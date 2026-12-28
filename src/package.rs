@@ -197,6 +197,30 @@ fn scope(original: &[u8], candidate: &[u8], fs: &[u8]) -> Result<()> {
     )?;
     check(sha(original) == crate::SHA, "Unexpected source firmware")
 }
+/// Read back the two independently supplied packages without relying on
+/// intermediate build products. Also used from a saved, relocatable kit.
+pub fn check_pair(original: &[u8], material: &[u8], record: &serde_json::Value) -> Result<()> {
+    check(
+        record["base_sha256"] == crate::SHA
+            && record["sha256"] == sha(material)
+            && record["version_unchanged"] == "8.11"
+            && record["hardware_validated"] == false,
+        "The supplied Material file does not match this build",
+    )?;
+    let len = record["runtime_bytes"]
+        .as_u64()
+        .ok_or("Missing runtime size")?;
+    check(
+        (96..=(TAIL - ROOT) as u64).contains(&len) && material.len() == END,
+        "Invalid Material size",
+    )?;
+    let runtime = &material[ROOT..ROOT + len as usize];
+    check(
+        half(runtime, 20) == 4 && record["runtime_sha256"] == sha(runtime),
+        "Unexpected Material filesystem",
+    )?;
+    scope(original, material, runtime)
+}
 pub fn stock() -> Result<()> {
     let original = crate::checked_image()?;
     let rebuilt = compose(&original, &original[ROOT..TAIL])?;

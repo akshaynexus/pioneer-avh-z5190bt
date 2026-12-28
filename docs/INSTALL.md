@@ -2,9 +2,13 @@
 
 **This build can be tested on a computer. Keep its `.avh` away from the Pioneer USB updater.** The virtual machine boots a separate VExpress kernel with the Linux filesystem taken from the packaged update. It bypasses no receiver protection and does not exercise the Pioneer bootloader, updater or physical display.
 
+## Install or restore an image locally
+
+From a saved build, use `./bench-update.sh apply material` and then `./bench-update.sh run`. Press Escape to close Material. To choose the original image use `./bench-update.sh apply stock`. A stock run verifies Linux startup in the terminal. The factory display processor is outside the emulator. See [install, switch and recover](RESTORE.md) for persistence and failure handling.
+
 ## Boot directly into Material
 
-In the saved build directory on x86-64 Linux with SDL2, run one of the following. The viewer starts a bundled ARM virtual machine with the Linux filesystem from the rebuilt update. It waits for the booted service to produce the first Home frame before showing the window. There is no installation step.
+In the saved build directory on x86-64 Linux with SDL2, run one of the following. The viewer starts a bundled ARM virtual machine with the Linux filesystem from the rebuilt update. It waits for the booted service to produce the first Home frame before showing the window. This shortcut opens Material regardless of the image selected by `bench-update.sh`. It leaves the selection alone.
 
 ```sh
 ./run-boot.sh

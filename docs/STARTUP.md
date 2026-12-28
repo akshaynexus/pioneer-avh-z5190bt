@@ -1,6 +1,6 @@
 # Material startup on AVH-Z5190BT 8.11
 
-Build 04 puts the ARM interface in the Linux startup sequence. **The first interactive screen in the ARM guest is Material Home.** The Pioneer application on the other processor still controls the physical display. It has not handed that display or real touch events to this software. The custom file has no verified USB installation or recovery path.
+Build 05 puts the ARM interface in the Linux startup sequence. **The first interactive screen in the ARM guest is Material Home.** The Pioneer application on the other processor still controls the physical display. It has not handed that display or real touch events to this software. The custom file has no verified USB installation or recovery path.
 
 ## See the packaged system run
 
@@ -11,7 +11,7 @@ On compatible x86-64 Linux, run the following from a saved build. The first comm
 ./run-boot.sh --self-test
 ```
 
-The launcher checks the build hashes and copies the filesystem slice out of the experimental update. A separate VExpress kernel and initramfs mount the slice read-only. There is no host network or physical device passthrough. The test-only observer lives in memory, outside the candidate. On a cold boot the window waits for the first complete frame. Try Settings → Sound → Equalizer & presets. Tap the star, return to Settings and reopen the page from Favorites. Try the sliders in Equalizer, Subwoofer and Display. System → System information identifies Material 04. A fresh profile starts dark at maximum daytime brightness. Try **Settings → Spatial audio** for the local Dolby Atmos and stereo controls.
+The launcher checks the build hashes and copies the filesystem slice out of the experimental update. A separate VExpress kernel and initramfs mount the slice read-only. There is no host network or physical device passthrough. The test-only observer lives in memory, outside the candidate. On a cold boot the window waits for the first complete frame. Try Settings → Sound → Equalizer & presets. Tap the star, return to Settings and reopen the page from Favorites. Try the sliders in Equalizer, Subwoofer and Display. System → System information identifies Material 05. A fresh profile starts dark at maximum daytime brightness. Try **Settings → Spatial audio** for the local Dolby Atmos and stereo controls.
 
 ### What persists
 
@@ -20,6 +20,10 @@ The launcher checks the build hashes and copies the filesystem slice out of the 
 The private virtual display connection uses `AVH4`. The guest accepts one length-delimited JSON profile of up to 64 KiB and an optional RGB image of exactly 840 × 480 × 3 bytes. Loading is restricted to the unclaimed VExpress display. No paths or image decoder are supplied by this interface. On touch release, resume, exit and a poll that changes the view, the guest returns a validated settings snapshot. The host saves changes under its own profile directory. This exchange is specific to the virtual display. A physical board still needs a persistent settings service.
 
 A song argument starts the packaged ARM audio process under user-mode emulation on the computer. It uses the same profile as the guest. The private display connection carries video, input and preferences. The desktop player supplies listening output. These tests do not exercise the car amplifier.
+
+## How the original image is checked
+
+The [local installer](RESTORE.md) starts the staged Linux filesystem in an isolated guest before selecting it. The original and Material images use the same observer harness. The original test verifies the presence of factory startup files, observes `rcS` starting and finishing, and checks that the Material hook, directory and running service are absent. It never injects the new interface into stock. The observer exits after printing `AVH-STOCK PASS`. This covers Linux startup only. The separate Pioneer display application and receiver updater are outside the guest.
 
 ## What starts the panel
 
@@ -45,6 +49,6 @@ There is no verified call from the factory display manager into this adapter. Th
 ## Evidence
 
 * `reports/startup.log` records the original init chain, the running service, native framebuffer comparison, virtual evdev taps, suspend and resume, handoff to Settings, GStreamer, the day and night light signal, JOC audio changes and stop.
-* `reports/boot-tests.log` covers interactive controls, the profile round trip and the second boot. `out/boot/` contains 840 × 480 frames decoded from that live ARM video stream. `out/panel/` contains separate design renders from shared code.
+* `reports/boot-tests.log` covers both installed digests, interactive controls, the profile round trip, the second boot and the byte-for-byte stock restore. `out/boot/` contains 840 × 480 frames decoded from that live ARM video stream. `out/panel/` contains separate design renders from shared code.
 * `reports/container-tests.json` and `reports/stock-xz.json` bind the checks to the update bytes. The latter executes the pinned 8.11 ARM SquashFS decoder in CPU emulation with synthetic memory and storage pages. It compares the output of every identified XZ stream with liblzma at both 1 KiB and 4 KiB input granularity. This verifies decompression in isolation. The stock kernel, application processor, bootloader and updater have not run together.
 * `./run-test.sh` replays the startup and integration tests. Run `./build.sh compression` in the source tree to repeat the decoder comparison with the pinned kernel.

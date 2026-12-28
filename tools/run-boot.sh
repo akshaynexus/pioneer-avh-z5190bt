@@ -18,7 +18,13 @@ umask 077
 work=$(mktemp -d /tmp/avh-boot.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 (cd out/experimental-container && sha256sum --check --quiet SHA256SUMS)
-dd if=out/experimental-container/CVJ2791-G.avh of="$work/runtime" bs=512 \
+source_image=out/experimental-container/CVJ2791-G.avh
+if [[ -n ${AVH_BENCH_IMAGE:-} ]];then
+    [[ -O $AVH_BENCH_IMAGE && -f $AVH_BENCH_IMAGE && ! -L $AVH_BENCH_IMAGE ]]
+    cmp -- "$source_image" "$AVH_BENCH_IMAGE"
+    source_image=$AVH_BENCH_IMAGE
+fi
+dd if="$source_image" of="$work/runtime" bs=512 \
    skip=$((0x225f400/512)) count=$((0x12ec000/512)) status=none
 truncate -s 32M "$work/runtime"
 echo 'Booting the ARM filesystem. Opening Material Home through the 8.11 media libraries.'

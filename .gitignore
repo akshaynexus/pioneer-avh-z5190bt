@@ -14,3 +14,25 @@
 /offline/
 /.avh-download.*/
 /.avh-inputs.*/
+/third_party/atkinson/
+
+# Local input images, test installations, profiles and private exports
+*.avh
+*.squashfs
+*.img
+*.ko
+*.zip
+*.tar.zst
+*.cpio.gz
+.env
+.env.*
+*.key
+*.p12
+*.pfx
+*.pem
+/settings.json
+/wallpaper.rgb
+/board.json
+/avh-profile*.json
+/avh-settings*.json
+*.log

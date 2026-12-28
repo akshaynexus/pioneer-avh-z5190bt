@@ -39,7 +39,19 @@ tests(){
 workspace=$(tests out/tests.log)
 codecs=$(tests out/codecs.log)
 grep -q '^Audio checks passed' out/audio-tests.log
-grep -Fxq 'AVH-LIVE PASS' out/boot-tests.log
+[[ $(grep -Fxc 'AVH-LIVE PASS' out/boot-tests.log) == 2 ]]
+[[ $(grep -Fxc 'AVH-STOCK PASS' out/boot-tests.log) == 2 ]]
+grep -q '^AVH-RESTORE PASS' out/boot-tests.log
+for edition in material stock;do
+    if [[ $edition == stock ]];then
+        image=firmware/CVJ2791-G.avh
+    else
+        image=out/experimental-container/CVJ2791-G.avh
+    fi
+    sum=$(sha256sum < "$image" | cut -d' ' -f1)
+    grep -Fxq "AVH-INSTALL $edition verified $sum" out/boot-tests.log
+    grep -Fxq "AVH-SELECTED $edition $sum" out/boot-tests.log
+done
 grep -q '^Live boot passed' out/boot-tests.log
 grep -q '^AVH profile passed' out/boot-tests.log
 grep -q '^AVH restart passed' out/boot-tests.log
@@ -47,12 +59,25 @@ grep -q '^AVH live audio passed' out/boot-tests.log
 grep -q '^ARM panel passed' out/panel-tests.log
 grep -q '^ARM spatial controls passed' out/panel-tests.log
 grep -q '^ARM audio passed' out/panel-tests.log
+# Record whether every checked-in screenshot was reproduced by this build.
+# A deliberate UI edit can still be packaged before refreshing its gallery.
+gallery_matches=false
+if tools/screenshots.sh --check;then
+    gallery_matches=true
+else
+    echo 'Gallery differs from live captures. See docs/screenshots/README.md.' >&2
+fi
 mkdir -p Builds
 work=$(mktemp -d Builds/.stage.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 base="$work/release"
 mkdir -p "$base"/{out/vm,out/experimental-container,tools,reports}
 cp README.md CHANGELOG.md headunit.html "$base/"
+# Local copies only. Neither vendor image is part of the source ZIP or Git.
+mkdir "$base/firmware"
+cp firmware/CVJ2791-G.{avh,md5} "$base/firmware/"
+(cd "$base/firmware" && md5sum --quiet --check CVJ2791-G.md5)
+[[ $(sha256sum < "$base/firmware/CVJ2791-G.avh" | cut -d' ' -f1) == "$(jq -r .stock_avh_sha256 "$report")" ]]
 cp -a docs "$base/"
 mkdir "$base/fixtures"
 cp -a fixtures/openjoc "$base/fixtures/"
@@ -60,10 +85,10 @@ cp out/experimental-container/{CVJ2791-G.avh,SHA256SUMS,DO-NOT-FLASH.txt} "$base
 cp out/avh-bench-armv7 "$base/out/"
 cp out/vm/{zImage,vexpress-v2p-ca9.dtb,bench-init.cpio.gz} "$base/out/vm/"
 cp tools/boot-vm.sh tools/import-background.sh "$base/tools/"
-cp tools/run-test.sh tools/run-panel.sh tools/run-boot.sh "$base/"
+cp tools/run-test.sh tools/run-panel.sh tools/run-boot.sh tools/bench-update.sh "$base/"
 mkdir -p "$base/tools/bin"
 cp tools/bin/unsquashfs "$base/tools/bin/"
-cp target/release/avh-viewer "$base/tools/"
+cp target/release/avh-viewer target/release/pioneer "$base/tools/"
 cp -a tools/qemu "$base/tools/"
 cp -a out/panel out/boot "$base/out/"
 cp analysis/{container-tests,experimental-container,runtime-image,board,controls,stock-xz}.json "$base/reports/"
@@ -81,11 +106,11 @@ if [[ ${OFFLINE_KIT:-0} == 1 ]];then
     tools/make-offline.sh "$base/offline-inputs.tar.zst"
 fi
 jq -n --slurpfile menu state/pages.json --slurpfile xz analysis/stock-xz.json --slurpfile test "$report" --slurpfile pack analysis/experimental-container.json \
-    --argjson jobs "${JOBS:-1}" --argjson rust_tests "$workspace" --argjson codec_tests "$codecs" \
+    --argjson gallery_matches "$gallery_matches" --argjson jobs "${JOBS:-1}" --argjson rust_tests "$workspace" --argjson codec_tests "$codecs" \
     --arg src "$(cat out/source-before.sha256)" --arg arch "$(uname -m)" --arg rust "$(rustc -V)" \
     --arg cargo "$(cargo -V)" --arg make "$(make -v|sed -n '1p')" --arg llvm "$(llvm-objdump --version|sed -n '1p')" \
     '[$menu[0][].sections[]] as $pages | [$pages[].rows[]] as $rows |
-    {build:"AVH-Z5190BT 8.11 development build 04",scope:"Local ARM test package only. Keep off USB.",
+    {build:"AVH-Z5190BT 8.11 development build 05",scope:"Local ARM test package only. Keep off USB.",
       source_tree_sha256:$src,host:$arch,tools:{rust:$rust,cargo:$cargo,make:$make,llvm:$llvm},
       settings:{default_theme:($rows[]|select(.id=="theme_mode")|.options[.initial]),pages:($pages|length),
         rows:($rows|length),choice_lists:([$rows[]|select(.kind=="choice" or .id=="recipe" or .id=="slot")]|length),
@@ -93,6 +118,10 @@ jq -n --slurpfile menu state/pages.json --slurpfile xz analysis/stock-xz.json --
         receiver_settings_verified:false},
       arm_viewer_test:true,jobs:$jobs,workspace_tests:$rust_tests,codec_tests:$codec_tests,guest_checks:($test[0].milestones|length),
       container_sha256:$pack[0].sha256,base_sha256:$pack[0].base_sha256,container_bytes:$pack[0].bytes,
+      gallery_matches_captures:$gallery_matches,
+      local_install:{launcher:"bench-update.sh",cold_boot_before_commit:true,
+        material_sha256:$pack[0].sha256,stock_sha256:$pack[0].base_sha256,stock_readback_identical:true,
+        stock_linux_booted_in_guest:true,factory_display_emulated:false,physical_updater_used:false},
       flashable:false,original_init_files_preserved:true,stock_startup_preserved:false,
       added_linux_service:$test[0].startup.service,guest_home_screen:$test[0].startup.entry_screen,
       startup_checks:($test[0].startup.milestones|length),interactive_boot_test:true,
@@ -110,7 +139,7 @@ jq -n --slurpfile menu state/pages.json --slurpfile xz analysis/stock-xz.json --
 )
 check_source
 fingerprint=$(sha256sum < "$base/SHA256SUMS" | cut -c1-12)
-name="AVH-Z5190BT-8.11-lab04-$fingerprint"
+name="AVH-Z5190BT-8.11-lab05-$fingerprint"
 dest=Builds/$name
 if [[ -e "$dest" || -L "$dest" ]];then
     [[ ! -L "$dest" ]] && cmp "$base/SHA256SUMS" "$dest/SHA256SUMS" || exit 1
@@ -123,5 +152,5 @@ if [[ -e Builds/latest && ! -L Builds/latest ]];then
 fi
 ln -s "$name" "$work/latest"
 mv -Tf "$work/latest" Builds/latest
-echo "Saved $dest • $workspace workspace and $codecs codec tests. Run Builds/latest/run-boot.sh."
+echo "Saved $dest • $workspace workspace and $codecs codec tests. Run Builds/latest/bench-update.sh --self-test."
 echo 'Keep the experimental container off USB media. The physical updater and phone sessions have not been tested.'

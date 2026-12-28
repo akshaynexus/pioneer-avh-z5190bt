@@ -1,4 +1,4 @@
-# Finding settings in Material 04
+# Finding settings in Material 05
 
 **New profiles use Dark at full daytime brightness.** Change the palette under **Settings → Display & touch → Theme & clock → Appearance**. Follow dimmer switches between the light and dark palettes. The sun or moon on Home switches between light and dark colors. This leaves brightness unchanged and overrides Follow dimmer. Open **Display** to choose Day or Night and adjust its brightness. The default daylight request is 48 of 48. The physical backlight has not been measured.
 

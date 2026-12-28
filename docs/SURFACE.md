@@ -1,6 +1,6 @@
 # Native panel interface
 
-Build 04 starts one persistent service via rcS. The display owner can attach to that service using the [GStreamer or direct surface route](STARTUP.md). The standalone viewer and bench tools below use an independent process.
+Build 05 starts one persistent service via rcS. The display owner can attach to that service using the [GStreamer or direct surface route](STARTUP.md). The standalone viewer and bench tools below use an independent process.
 
 A parent that already owns the display can launch `avh-panel surface SETTINGS.json`. Use private inherited stdin and stdout pipes. The program begins suspended. It accepts no network messages, paths, file descriptors or shell commands through this protocol. Diagnostics go to stderr. The desktop reference is in `viewer/src/`.
 

@@ -51,7 +51,7 @@ test: stock kernel test-binaries codec-test
 codec-test:
 	+cargo test --release --locked --manifest-path third_party/livi/Cargo.toml --target-dir target/livi | tee out/codecs.log
 boot-test: bench
-	tools/run-boot.sh --self-test | tee out/boot-tests.log
+	tools/bench-update.sh --self-test | tee out/boot-tests.log
 panel-test: assemble
 	tools/run-panel.sh --self-test | tee out/panel-tests.log
 audio-test: test arm

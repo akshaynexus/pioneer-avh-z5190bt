@@ -283,3 +283,13 @@ impl Canvas {
         self.text(r, s, pt, self.t.hint, false, false)
     }
 }
+
+#[test]
+fn both_text_faces_cover_the_menu_catalog() {
+    let canvas = Canvas::new(Theme::new(true, false));
+    for face in &canvas.fonts[..2] {
+        for ch in avh_state::catalog::JSON.chars().filter(|c| !c.is_control()) {
+            assert_ne!(face.glyph_id(ch).0, 0, "Missing menu glyph {ch:?}");
+        }
+    }
+}

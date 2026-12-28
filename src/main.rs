@@ -1,4 +1,5 @@
 //! Offline AVH workbench. Packages are local files. No device writer.
+mod bench;
 mod board;
 mod compression;
 mod donor;
@@ -273,7 +274,23 @@ fn probe() -> Result<()> {
     check(child.wait()?.success(), "CPU simulation failed")
 }
 fn main() -> Result<()> {
-    env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    // The portable launcher runs from a saved kit, where the original Cargo
+    // checkout may be unavailable. Never send it back to a build machine path.
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("bench")) {
+        return bench::run(env::args_os().skip(2).collect());
+    }
+    let exe = env::current_exe()?;
+    let cwd = env::current_dir()?;
+    let root = exe
+        .ancestors()
+        .chain(cwd.ancestors())
+        .find(|p| {
+            p.join("tools/build.mk").is_file()
+                && p.join("src/package.rs").is_file()
+                && p.join("Cargo.toml").is_file()
+        })
+        .ok_or("Use bench-update.sh in a saved build, or run pioneer from the source project")?;
+    env::set_current_dir(root)?;
     match env::args().nth(1).as_deref(){
         Some("verify")=>verify(),
         Some("layout")=>package::stock(),
@@ -302,6 +319,6 @@ fn main() -> Result<()> {
             else{println!("Reference images absent. Skipping the optional donor comparison.")}
             vm::boot()
         },
-        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm|probe|driver|all]".into())
+        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm|probe|driver|bench|all]".into())
     }
 }

@@ -111,7 +111,7 @@ fn video(frame: &mut [u8]) -> Result<()> {
     }
     Err("8.11 video timeout".into())
 }
-fn installed() -> Result<u32> {
+fn linux_init() -> Result<()> {
     wait_for(
         || fs::read_link("/proc/1/exe").is_ok_and(|p| p == Path::new("/bin/busybox")),
         "BusyBox PID 1",
@@ -132,6 +132,62 @@ fn installed() -> Result<u32> {
     }
     // The stock logging script prints its prefix without a newline.
     println!("\nAVH-BOOT original Panasonic init handed off to BusyBox on read-only AVH root");
+    Ok(())
+}
+
+// This observer lives in the external initramfs. The restored image contains
+// no project code, so a response from the Material service is a failure.
+fn factory() -> Result<()> {
+    linux_init()?;
+    for path in [INIT, "/opt/avh-lab", SOCKET] {
+        if Path::new(path).try_exists()? {
+            return Err(format!("Material residue on the restored filesystem at {path}").into());
+        }
+    }
+    for path in [
+        "/etc/init.d/rcS",
+        "/etc/init.d/S70autostart",
+        "/usr/bin/CDP-IC",
+    ] {
+        if !Path::new(path).is_file() {
+            return Err(format!("Missing factory component {path}").into());
+        }
+    }
+    // Catch the real rcS shell between init's sysinit action and S70. The
+    // virtual CPU has no vehicle display, so do not infer UI or audio output.
+    let mut init_pid = None;
+    wait_for(
+        || {
+            let Ok(entries) = fs::read_dir("/proc") else {
+                return false;
+            };
+            for item in entries.flatten() {
+                let Ok(pid) = item.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if fs::read(item.path().join("cmdline"))
+                    .is_ok_and(|cmd| cmd.split(|v| *v == 0).any(|arg| arg == b"/etc/init.d/rcS"))
+                {
+                    init_pid = Some(pid);
+                    return true;
+                }
+            }
+            false
+        },
+        "factory rcS start",
+    )?;
+    let path = format!("/proc/{}", init_pid.ok_or("No factory rcS")?);
+    wait_for(|| !Path::new(&path).exists(), "factory rcS completion")?;
+    if Path::new(SOCKET).try_exists()? || fs::read_link("/proc/1/exe")? != Path::new("/bin/busybox")
+    {
+        return Err("Unexpected service after factory init".into());
+    }
+    println!("\nAVH-STOCK original rcS completed without the Material service");
+    Ok(())
+}
+
+fn installed() -> Result<u32> {
+    linux_init()?;
     let first = status("display=awaiting-owner page=Home paints=0")?;
     let pid = first
         .split_whitespace()
@@ -441,11 +497,14 @@ pub(super) fn check() -> Result<()> {
         "original filesystem mounts",
     )?;
     test_machine()?;
-    let session = fs::read_to_string("/proc/cmdline")?
-        .split_ascii_whitespace()
-        .any(|s| s == "avh_live=1");
-    let prefix = if session { "AVH-LIVE" } else { "AVH-BOOT" };
-    let outcome = if session { interactive() } else { observe() };
+    let args = fs::read_to_string("/proc/cmdline")?;
+    let arg = |key: &str| args.split_ascii_whitespace().any(|s| s == key);
+    let (prefix, outcome) = match (arg("avh_live=1"), arg("avh_stock_boot=1")) {
+        (true, false) => ("AVH-LIVE", interactive()),
+        (false, true) => ("AVH-STOCK", factory()),
+        (false, false) => ("AVH-BOOT", observe()),
+        _ => return Err("A factory boot cannot start Material".into()),
+    };
     match outcome {
         Ok(()) => println!("{prefix} PASS"),
         Err(e) => println!("{prefix} FAIL {e}"),

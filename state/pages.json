@@ -489,7 +489,7 @@
             "id": "cabin_route",
             "label": "Cabin mix",
             "kind": "read",
-            "caption": "4.1 → stereo monitor"
+            "caption": "4.1 to stereo monitor"
           },
           {
             "id": "height_route",
@@ -2586,7 +2586,7 @@
         "id": "info",
         "title": "System information",
         "icon": "e88e",
-        "note": "Material 04 uses Pioneer 8.11. The receiver version has not been read.",
+        "note": "Material 05 uses Pioneer 8.11. The receiver version has not been read.",
         "rows": [
           {
             "id": "model",
@@ -2604,7 +2604,7 @@
             "id": "installed",
             "label": "Interface build",
             "kind": "read",
-            "caption": "Material 04"
+            "caption": "Material 05"
           },
           {
             "id": "update",

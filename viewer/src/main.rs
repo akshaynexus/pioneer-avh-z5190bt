@@ -411,6 +411,13 @@ fn check_boot(
         return Err("Reapplying the same adjustment changed its result".into());
     }
     tap(panel, 44, 237)?;
+    tap(panel, 297, 42)?; // Enable the subwoofer before editing its level.
+    let trim = Settings::load(profile)?.mixer.trim();
+    tap(panel, 676, 200)?;
+    let sub = Settings::load(profile)?.mixer;
+    if !sub.sub() || sub.trim() != trim + 1 {
+        return Err("Subwoofer switch and level did not reach the audio profile".into());
+    }
     capture("subwoofer", &panel.pixels)?;
     tap(panel, 44, 330)?;
     capture("display", &panel.pixels)?;
@@ -496,6 +503,7 @@ fn run() -> Result<()> {
         let saved = Settings::load(&profile)?;
         if saved.favorites != ["eq"]
             || saved.mixer.curve()[0] == 0
+            || !saved.mixer.sub()
             || !saved.dark()
             || saved.value("height_db") != 0
         {

@@ -1,16 +1,16 @@
 # Pioneer firmware and the USB updater
 
-**Do not copy `out/experimental-container/CVJ2791-G.avh` to a USB drive.** The experimental file shares Pioneer's filename so the tools can check the real package layout. Its contents differ. A successful local test does not establish that the updater will accept it or that the receiver will recover if it fails. It also preserves the stock startup path, so it would not automatically replace the interface.
+**Do not copy `out/experimental-container/CVJ2791-G.avh` to a USB drive.** The experimental file shares Pioneer's filename so the tools can check the real package layout. Its contents differ. A successful local test does not establish that the updater will accept it or that the receiver will recover if it fails. The new Linux startup hook opens Material on the virtual receiver. The factory application still owns the physical screen and touch input.
 
 ## Run the custom build locally
 
-From the saved development build run `./run-boot.sh` on x86-64 Linux with SDL2. This boots Material from the updated Linux payload. The startup hook and media adapter are in the package. Pioneer's physical display manager has no verified integration with them. The original 8.11 procedure below installs the factory interface. It cannot apply the custom build. See [the actual startup test](STARTUP.md).
+The [local install and restore guide](RESTORE.md) uses a single launcher for both images. Its target is a regular file on the development computer. It can restore exactly the downloaded India 8.11 Linux image and show that its startup sequence runs. The receiver's updater and the physical display are outside that test. See [the startup test](STARTUP.md) for details.
 
 ## Identify the original update
 
 Pioneer's [India model list](https://pioneer-india.in/download-center/firmwares/avh-z5190bt/), [8.11 release notes](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) and [official installation PDF](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf) identify **AVH-Z5190BT/XNID**, **8.11**, **CVJ2791-G.avh**. The release addresses Bluetooth audio power loss with Android, a Pixel 3 recognition problem and one-character iPod titles. The PDF's version checklist repeats an A-series row. Use the Z5190BT/XNID model tables and product-specific page.
 
-The two photos show the model on the bezel. They do not establish the sales suffix or current version. Confirm both before using any official update. If the suffix or provenance is unclear, stop and confirm the exact regional package with Pioneer.
+The front bezel identifies the model. It cannot establish the sales suffix or current version. Confirm both before using any official update. If the suffix or provenance is unclear, stop and confirm the exact regional package with Pioneer.
 
 ## Stock update only
 
@@ -27,7 +27,7 @@ printf '%s  %s\n' f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af02
 5. Connect the drive. Turn the audio source off. Open Home → Settings → System → System Information → Firmware Update → Continue. Read the warning and verify the model and version before selecting Start.
 6. Leave the touchscreen, power and USB drive alone through progress, any black screen, completion and automatic restart. After normal startup confirm 8.11 in Firmware Information. For an error, follow the official PDF or contact Pioneer with the exact error and model. Never use a different model's package as a fallback.
 
-These steps install **Pioneer's original software**. They do not add the Material interface or wireless projection.
+These steps install **Pioneer's original software**. They do not add the Material interface or wireless projection. The guide does not document using an 8.11 file to replace another 8.11 installation, rolling back to an older release, or restoring a receiver that cannot enter the menu. Both images in the local kit identify as 8.11. Ask [Pioneer India support](https://pioneer-india.in/reach-us/) for a supported reinstallation or recovery method for the exact suffix and installed version.
 
 ## What would make a custom field test possible
 

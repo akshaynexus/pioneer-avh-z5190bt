@@ -1,4 +1,4 @@
-Pioneer AVH-Z5190BT 8.11 experimental ARM applications, build 04
+Pioneer AVH-Z5190BT 8.11 experimental ARM applications, build 05
 For isolated development and vendor integration. No road qualification.
 
 Local programs

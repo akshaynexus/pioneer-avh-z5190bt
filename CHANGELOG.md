@@ -1,5 +1,12 @@
 # Changes · AVH-Z5190BT 8.11
 
+## Development build 05
+
+* Added a single [local installer](docs/RESTORE.md) for Material and Pioneer India 8.11. It validates a staged image and boots its Linux filesystem before switching the active file. Stock restoration works independently of the custom image.
+* Verified the original startup sequence without the Material service. The build now checks both installed images, the saved Material profile after a cold boot and the exact restored bytes before packaging.
+* Added a [25-image comparison gallery](docs/screenshots/README.md) with the Pioneer sources, live ARM guest frames and detailed native settings. Added a catalog font check and tested subwoofer adjustments in the booted UI.
+* Included the original 8.11 file and bench launcher in local builds. The public repository contains the source and gallery. The separate vehicle display processor, phone sessions and receiver USB recovery remain unverified.
+
 ## Development build 04
 
 * Made Dark the default palette independently of the backlight. The Light and Follow dimmer options remain available. The day preset starts at maximum.

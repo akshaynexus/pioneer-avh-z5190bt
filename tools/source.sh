@@ -9,10 +9,15 @@ parts=(.gitignore Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh docs
     drivers/S60material drivers/*.sh drivers/*.mk drivers/*.txt drivers/COPYING drivers/*SHA256SUMS
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,NOTICE,LICENSE,Cargo.toml,Cargo.lock}
     third_party/livi/iap2-mfi/{src,Cargo.toml})
-# No binaries, captures, downloads, customer settings, keys or nested target trees.
+# Include the documented comparison images. Keep compiled binaries, firmware,
+# private captures, customer settings, keys and nested target trees out.
 list(){
     find "${parts[@]}" \( -name .git -o -name target -o -name node_modules -o -name .env \) -prune -o -type f -print0 | sort -zu
 }
+if [[ ${1:-} == --list ]];then
+    list
+    exit
+fi
 if [[ ${1:-} == --digest ]];then
     list | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
     exit

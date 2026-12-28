@@ -55,6 +55,12 @@ The installer embeds the finished ARM binaries. Twelve independent jobs compare 
 
 To supply specific downloads, set `AVH_CACHE` to a directory containing the original pinned filenames from the download lists, the driver SHA-256 manifests, `CVJ2791-G.zip` and both Pioneer PDFs. A first build without a local archive needs network access to Cargo and the listed download sites. Creating an offline archive additionally needs the sources for every target in Cargo.lock. `cargo fetch --locked` can prefetch these. The optional wireless comparison images are separate from the build inputs.
 
+## Local installation and rollback
+
+A full build now requires a [successful switch in both directions](RESTORE.md). It stages Material in a disposable directory, cold-boots the edited filesystem, exercises the UI across a restart, then installs and boots the original 8.11 filesystem. The release step checks both installed digests against the build reports. The original firmware stays in `firmware/` inside the private build. Both images and the optional offline input archive are excluded from Git and `source.zip`.
+
+The launcher `./bench-update.sh` in `Builds/latest` runs independently of a source checkout. Find the test record in `reports/boot-tests.log` and the local installation status in `BUILD.json`. The [gallery](screenshots/README.md) documents the extra screenshot comparison.
+
 ## Extra checks and reports
 
 ```sh
@@ -64,6 +70,8 @@ target/release/pioneer check-pack
 tools/verify-audio.sh
 tools/run-panel.sh --self-test
 tools/run-boot.sh --self-test
+tools/bench-update.sh --self-test
+tools/screenshots.sh --check
 node prototype/check-ui.cjs
 node prototype/check-settings.cjs
 node prototype/check-features.cjs
