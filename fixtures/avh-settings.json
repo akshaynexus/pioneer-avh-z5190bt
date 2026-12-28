@@ -1,0 +1,86 @@
+{
+  "format": "avh-lab-1",
+  "frequencies": [
+    50,
+    80,
+    125,
+    200,
+    315,
+    500,
+    800,
+    1250,
+    2000,
+    3150,
+    5000,
+    8000,
+    12500
+  ],
+  "curves": [
+    [
+      4,
+      4,
+      4,
+      4,
+      -2,
+      -2,
+      -2,
+      -2,
+      -2,
+      2,
+      2,
+      2,
+      2
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  ],
+  "bass": [
+    {
+      "enabled": true,
+      "index": 5,
+      "hz": 80,
+      "level": 0,
+      "reversed": false,
+      "delay": 0,
+      "width": 100
+    },
+    {
+      "enabled": false,
+      "index": 5,
+      "hz": 80,
+      "level": 0,
+      "reversed": false,
+      "delay": 0,
+      "width": 100
+    }
+  ],
+  "now": 0,
+  "levels": [
+    48,
+    14
+  ],
+  "mode": 0,
+  "order": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "source": 0,
+  "contrast": false
+}

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<record>
+    <attribute id="0x0001"><sequence><uuid value="ec884348-cd41-40a2-9727-575d50bf1fd3" /></sequence></attribute>
+    <attribute id="0x0002"><uint32 value="0x00000000" /></attribute>
+    <attribute id="0x0004"><sequence>
+        <sequence><uuid value="0x0100" /></sequence>
+        <sequence><uuid value="0x0003" /><uint8 value="0x04" /></sequence>
+    </sequence></attribute>
+    <attribute id="0x0005"><sequence><uuid value="0x1002" /></sequence></attribute>
+    <attribute id="0x0008"><uint8 value="0xff" /></attribute>
+    <attribute id="0x0009"><sequence><sequence><uuid value="0x1101" /><uint16 value="0x0100" /></sequence></sequence></attribute>
+    <attribute id="0x0100"><text value="CarPlay" /></attribute>
+</record>

@@ -1,0 +1,7 @@
+qemu-system-arm 11.2.0-1 https://geo.mirror.pkgbuild.com/extra/os/x86_64/qemu-system-arm-11.2.0-1-x86_64.pkg.tar.zst ab068ce6dab3e8de0867793cd8c9d3bd4ba71995ad769d60e02ccd44528f5f0a
+dtc 1:1.8.1-1 https://geo.mirror.pkgbuild.com/extra/os/x86_64/dtc-1:1.8.1-1-x86_64.pkg.tar.zst c377d325b42c4250102615e779cdeb67816a176cd0c55c018f7c81920057eb43
+rdma-core 66.0-1 https://geo.mirror.pkgbuild.com/extra/os/x86_64/rdma-core-66.0-1-x86_64.pkg.tar.zst b6725b8e8664789b76581f5491773ac1690a10a6a4e5ee91cbe02ea60976f748
+libslirp 4.9.9-1 https://geo.mirror.pkgbuild.com/extra/os/x86_64/libslirp-4.9.9-1-x86_64.pkg.tar.zst 7032891524904c0b054e5db445c9b5ec0f6e757ce6685c88efb8cadc646fea32
+libxdp 1.6.3-2 https://geo.mirror.pkgbuild.com/extra/os/x86_64/libxdp-1.6.3-2-x86_64.pkg.tar.zst 4146de33b9b12531064de40cb671537407c2267e4304159f407be92f2c8758a4
+ndctl 86-1 https://geo.mirror.pkgbuild.com/extra/os/x86_64/ndctl-86-1-x86_64.pkg.tar.zst 3ab9136f4460ee91872bfb618168b70a1d3569004525573e26b457aa1420f98d
+vde2 2.3.3-10 https://archive.archlinux.org/packages/v/vde2/vde2-2.3.3-10-x86_64.pkg.tar.zst deb9c99fc2334c9410ccf7ac8af68ffb1846df9eb6c02f523c15403052ef1f37

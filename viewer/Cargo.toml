@@ -1,0 +1,9 @@
+[package]
+name = "avh-viewer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sdl2 = {version="=0.38.0", default-features=false}
+avh-state = {path="../state"}

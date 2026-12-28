@@ -1,0 +1,15 @@
+Pioneer AVH-Z5190BT 8.11 development filesystem for VExpress only
+
+This is a read-only test filesystem. It cannot be installed using the Pioneer
+updater. It preserves the original startup files. Never rename it to .avh.
+Run cargo run --release --locked -- vm from the source tree for the guest.
+
+avh-panel and avh-audio implement touch controls and PCM processing.
+avh-receiver supports only an onboard SDIO radio on the target. It needs the
+actual hardware, board calibration and an authorized Bluetooth application.
+AirPlay is the vendor's internal name for the Apple CarPlay media library.
+The reference kernel modules are for the guest. A match on names and version
+strings alone does not establish ABI or RF compatibility.
+wireless, radios and the programs ending in -check are test fixtures or
+diagnostics. The guest never connects to a real phone or the car.
+See README.md and docs/ in the Rust project for the integration requirements.

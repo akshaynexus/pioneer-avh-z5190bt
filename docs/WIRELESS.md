@@ -1,0 +1,37 @@
+# Wireless CarPlay and Android Auto
+
+## What is physically known
+
+The India [AVH-Z5190BT manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) describes wired phone projection. The [AVH-Z9190BT manual](https://pioneer-india.in/media/download-center/avh-z9190bt-user-manual.pdf) describes Bluetooth and Wi-Fi pairing. The [India product comparison](https://pioneer-india.in/media/download-center/avh-z9190bt-catalogue.pdf#page=6) also distinguishes the models.
+
+The downloaded 8.11 filesystem contains `bcm4339_sta.bin`, firmware version 6.37.39.15, and an NVRAM file explicitly labeled as a sample. It has generic Linux wireless support, a UART Bluetooth patch and USB-oriented projection components. The software scan did not establish a working Broadcom host driver, a populated SDIO radio, antenna, qualifying calibration or a Wi-Fi boot configuration for this unit. An existing Bluetooth connection alone cannot confirm Wi-Fi.
+
+The Z9190BT reference image uses a different Android-based platform with an i.MX6 family processor, a Broadcom DHD stack, a different kernel and different transport APIs. Its wireless setup logic provided a comparison. No donor module or firmware was transplanted. The detailed comparison, when available, is in `reports/pioneer-wireless.json`. The receiver target here is the Panasonic `gerdac-hwe` ARM platform.
+
+## Code and interfaces
+
+1. **Internal radio** — `receiver/src/onboard.rs` requires one matching two-function SDIO card. BCM4335 and BCM4339 share the ID `02d0:4335`. The driver must identify the chip. An already configured device needs a matching driver, PHY and `wlan0`. When a validated board calibration digest is supplied, the program also checks the platform, stock blob and board NVRAM before asking the operating system to load its own driver. It rejects the sample. The reference modules are stored outside the kernel module search path. There is no external Wi-Fi fallback.
+2. **Access point** — `wifi.rs` uses nl80211, the installed supplicant in AP mode, WPA2-PSK/CCMP, per-session credentials and a private DHCP subnet. It checks that the selected 5 GHz channel is permitted by the PHY. Channel 36 at 5180 MHz was exercised in the virtual lab. No RF region override is used.
+3. **Bluetooth** — `receiver/platform/avh-spp.h` exposes the interface for the authorized Pioneer Bluetooth application. Its existing event handlers must register the required profiles, supply the actual local and remote addresses, and pass only paired, encrypted and user-authorized sessions. The library can relay a serial stream or exchange data through callbacks. The `pioneer` service checks the local process identity. The application has **not been integrated** with those callbacks. The optional `bluez` implementation requires a separate host with BlueZ and the Profile API.
+4. **Android Auto** — `android.rs` handles the wireless setup messages and local TCP session. `aoa.rs` provides the virtual Android Open Accessory endpoint for the stock USB-oriented library. `vhci-hcd` is a software controller, with a private local transport. It is not a physical dongle. The 8.11 port selector recognizes USB 1 and 2. The guest verified version exchange through Pioneer `libaapsink`. It did not authenticate a real phone or stream its display, sound or input.
+5. **CarPlay** — `carplay.rs` uses the real accessory coprocessor interface for an authorized session. The `invitation` handoff requires complete service metadata. The tested stock advertisement lacked the public key field. The `pioneer_bonjour` handoff uses the Pioneer controller APIs and the selected peer address. In the virtual test an unrelated controller was ignored and the selected peer received a connection request. These checks run separately from genuine MFi authentication. The Apple media library in the Pioneer image is named `libAirPlay`. The project adds no user-facing AirPlay casting mode.
+
+## Board profiles and local controls
+
+`fixtures/android-board.example.json` contains a test SSID, channel, a virtual Android port and `carplay: null`. The example disables Apple sessions. `avh-receiver validate BOARD.json` checks the data format without accessing a radio. A valid configuration cannot prove hardware availability.
+
+For authorized integration the optional `carplay` object specifies `mfi_bus`, `name`, `model`, `manufacturer`, `serial`, `hardware`, `firmware`, `instance` and optional `handoff`. Only use identity and a dedicated coprocessor bus from the actual approved accessory integration. No private keys, passphrases, fabricated identities or board calibration are included. The optional `board_nvram_sha256` must correspond to genuine calibration for this board. A digest cannot establish the provenance of those data.
+
+The `android` and `carplay` modes take an already authorized RFCOMM socket as standard input. The `pioneer` and `bluez` services own profile dispatch and session lifetimes. The `AVH_CONTROL` environment variable connects the panel to an existing local control socket. The panel can change admission for an available service. It cannot manufacture a pairing or start projection by changing a saved preference.
+
+## Evidence needed for an end-to-end result
+
+| Stage | Evidence still needed |
+| --- | --- |
+| Board | Exact regional board revision, populated radio and antenna, SDIO enumeration, matched kernel/driver and approved RF calibration |
+| Bluetooth | Vendor integration for pairing, encryption, consent and callback lifetime with a real phone |
+| Apple | Valid accessory session, usable discovery and handoff, actual Wi-Fi media plus touch, Siri, audio and location |
+| Android | Real setup, authenticated media session through the Pioneer receiver, input, microphone and audio |
+| Vehicle | Cold starts, reconnection, phone changes, reverse and call priority, suspend, shutdown and stock fallback |
+
+No result in the VM counts as a real phone session. The two phone services can be configured together, subject to the session admission rules. The test uses virtual radios and scripted protocol peers entirely inside the guest.

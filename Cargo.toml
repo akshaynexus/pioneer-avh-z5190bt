@@ -1,0 +1,36 @@
+[package]
+name = "pioneer"
+default-run = "pioneer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["controls", "radio-check", "audio", "wireless", "receiver", "state", "panel", "viewer"]
+default-members = [".", "controls", "radio-check", "audio", "wireless", "receiver", "state", "panel", "viewer"]
+exclude = ["third_party/livi"]
+resolver = "2"
+
+[dependencies]
+avh-controls = { path = "controls" }
+base64 = "0.22.1"
+crc32fast = "1.5.0"
+miniz_oxide = "0.8.9"
+memchr = "2.8"
+serde_json = "1.0"
+sha2 = "0.10.9"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+strip = "debuginfo"
+
+[profile.arm-lab]
+inherits = "release"
+panic = "abort"
+strip = "symbols"

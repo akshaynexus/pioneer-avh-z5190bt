@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AVH-Z5190BT • Control prototype</title>
+<style>%%MATERIAL_CSS%%
+%%SETTINGS_CSS%%</style>
+</head>
+<body>
+<main>
+<div id="unit" class="night" aria-label="AVH interaction prototype"></div>
+<footer>
+ <div class="deck"><input id="file" type="file" accept="audio/*" hidden>
+  <button id="open">Play a song</button><button id="bypass" aria-pressed="false" disabled>Bypass tuning</button>
+  <span id="fileName" role="status"></span>
+  <button id="saveSettings">Export</button><button id="loadSettings">Import</button>
+  <input id="backgroundFile" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+  <input id="settingsFile" type="file" accept=".json,application/json" hidden>
+ </div>
+ <audio id="player" controls hidden></audio>
+ <span role="status" id="notice"></span>
+ <p>Offline preview · Audio plays locally in stereo. Sources and backlight are simulated.</p>
+</footer>
+</main>
+<script id="dspSource">%%PROCESSOR%%</script>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const unit = el('unit');
+const moduleData=new WebAssembly.Module(Uint8Array.from(atob('%%CONTROLS%%'),x=>x.charCodeAt(0)));
+const c = new WebAssembly.Instance(moduleData).exports;
+const button = (action,content,attr='')=>`<button type="button" data-go="${action}" ${attr}>${content}</button>`;
+const press = v=>`aria-pressed="${!!v}"`;
+const disabled = v=>v?' disabled':'';
+const range = n=>Array.from({length:n},(_,i)=>i);
+const bands = range(13), slots = range(2), positions=range(6);
+const names = ['Apple CarPlay','Android Auto','Bluetooth','FM radio','USB','AUX'];
+const images = ['phone','nav','bt','fm','usb','aux'];
+const groups = [[0,3,'Bass'],[4,8,'Mids'],[9,12,'Treble']];
+const hz = i=>c.hz(i)>=1000?c.hz(i)/1000+'k':String(c.hz(i));
+const db = n=>n>0?'+'+n:String(n).replace('-','−');
+const key = 'avh5190.design.1';
+let page='home', fine=false, band=0, edit=false, first=-1, contrast=false;
+let context, preamp, bypass=false,solo=false,sendAudio,latestAudio='',audioBackend='';
+function bassSettings(){
+  return {enabled:!!c.sub(),index:c.cutoff(),hz:c.frequency()/10,level:c.trim(),reversed:!!c.reversed(),delay:c.delay(),width:c.width()};
+}
+function settings(){
+  const now = c.slot(), mode=c.night();
+  const curves=slots.map(i=>{c.select_slot(i);return bands.map(c.gain)});
+  const bass=slots.map(i=>{c.select_slot(i);return bassSettings()});
+  const levels=slots.map(i=>{c.set_night(i);return c.step()});
+  c.select_slot(now);c.set_night(mode);
+  return {format:'avh-lab-1',frequencies:bands.map(c.hz),curves,bass,now,levels,mode,order:positions.map(c.source_at),source:c.active_source(),contrast,details,favorites,calibration,pictures,clock_offset:clockOffset,...(touchGrid?{touch_grid:touchGrid}:{}),...(savedSound?{saved_sound:savedSound}:{})};
+}
+function save(){
+  try{localStorage.setItem(key,JSON.stringify(settings()))}catch{}
+}
+const cutoffs=[25,31.5,40,50,63,80,100,125,160,200,250];
+function restore(imported){
+  let s=imported;
+  if(!arguments.length){try{s=JSON.parse(localStorage.getItem(key))}catch{}}
+  const valid=(a,n,test)=>Array.isArray(a)&&a.length===n&&a.every(test);
+  const between=(v,a,b)=>Number.isInteger(v)&&v>=a&&v<=b;
+  const validSound=s=>s&&slots.includes(s.now)&&valid(s.curves,2,a=>valid(a,13,v=>Number.isInteger(v)&&Math.abs(v)<=12&&v%2===0))
+    &&valid(s.bass,2,b=>b&&typeof b.enabled==='boolean'&&typeof b.reversed==='boolean'&&
+      between(b.index,0,10)&&b.hz===cutoffs[b.index]&&between(b.level,-24,10)&&between(b.delay,0,140)&&between(b.width,0,150));
+  const mem=s?.saved_sound;
+  if((mem!=null&&(!validSound(mem)||!mem.details||!validDetails(mem)||!Object.keys(mem.details).every(k=>soundKeys.has(k))))||
+    !s||!validDisplay(s)||!validSound(s)||s.format!=='avh-lab-1'||!validDetails(s)||!valid(s.frequencies,13,(v,i)=>v===c.hz(i))||
+    !valid(s.levels,2,v=>Number.isInteger(v)&&v>=1&&v<=48)||
+    !valid(s.order,6,v=>positions.includes(v))||new Set(s.order).size!==6||
+    !slots.includes(s.mode)||!slots.includes(s.now)||!positions.includes(s.source)||typeof s.contrast!=='boolean'){
+    if(arguments.length)throw Error('Unsupported settings');
+    s={curves:[[4,4,4,4,-2,-2,-2,-2,-2,2,2,2,2],bands.map(()=>0)],now:0,levels:[48,14],mode:0,order:positions,source:0};
+    s.bass=slots.map(i=>({enabled:i===0,index:5,level:0,reversed:false,delay:0,width:100}));
+  }
+  pictures={...s.pictures};clockOffset=s.clock_offset||0;touchGrid=s.touch_grid||null;
+  savedSound=s.saved_sound||null;
+  details={...s.details};favorites=[...(s.favorites||[])];calibration=s.calibration?.slice()||[0,0,0,0];
+  c.reset_all();
+  slots.forEach(i=>{
+    c.select_slot(i);
+    s.curves[i].forEach((v,j)=>c.set_band(j,v));
+    const b=s.bass[i];
+    c.set_sub(b.enabled);c.set_cutoff(b.index);c.set_trim(b.level);c.set_reversed(b.reversed);
+    c.set_delay(b.delay);c.set_width(b.width);
+    c.clear_undo();
+    c.set_night(i);c.set_step(s.levels[i]);
+  });
+  c.select_slot(s.now);c.set_night(s.mode);contrast=!!s.contrast;
+  s.order.forEach((id,i)=>c.swap_sources(i,positions.find(pos=>c.source_at(pos)===id)));
+  c.choose_source(s.source);
+}
+%%MATERIAL_JS%%
+const catalog=%%SETTINGS_DATA%%;
+%%PREFERENCES_JS%%
+%%SETTINGS_JS%%
+function render(){
+  schedule();
+  const focus=document.activeElement?.dataset?.go;
+  if(!c.sub()||page!=='bass'||bypass)solo=false;
+  unit.className=(darkPalette()?'night ':'')+(contrast?'contrast':'');
+  const imageVisible=!contrast&&localPicture&&((page==='home'&&getPref('home_background')===3)||(page==='phone'&&getPref('av_background')===3));
+  unit.classList.toggle('has-background',!!imageVisible);
+  if(imageVisible)unit.style.setProperty('--local-picture','url("'+localPicture+'")');
+  else unit.style.removeProperty('--local-picture');
+  unit.dataset.accent=getPref('accent');unit.dataset.tint=page==='home'?getPref('home_background'):0;
+  unit.innerHTML=nav()+({home,sound,bass,display,phone,menu}[page]());
+  drawSamples();
+  if(focus)Array.from(unit.querySelectorAll('button')).find(b=>b.dataset.go===focus)?.focus({preventScroll:true});
+  save();updateAudio();
+}
+unit.addEventListener('click',e=>{
+  const b=e.target.closest('button[data-go]');
+  if(!b||b.disabled)return;
+  const [action,...args]=b.dataset.go.split(' '), [n,m,d]=args.map(Number);
+  if(action==='pref'){menuAction(args);render();return}
+  if(['profile','max'].includes(action))setPref('trigger',0);
+  switch(action){
+    case 'home':case 'display':case 'sound':case 'bass':page=action;level=[];edit=false;first=-1;break;
+    case 'back':page=level.length?'menu':'home';break;
+    case 'sound-link':page='sound';level=[];break;
+    case 'display-link':page='display';level=[];break;
+    case 'mode':setPref('theme_mode',+darkPalette());break;
+    case 'quick':fine=false;break;
+    case 'fine':fine=true;break;
+    case 'band':band=n;fine=true;break;
+    case 'prev':band=Math.max(band-1,0);break;
+    case 'next':band=Math.min(band+1,12);break;
+    case 'slot':c.select_slot(n);solo=false;break;
+    case 'sub':c.set_sub(!c.sub());break;
+    case 'cutoff':c.set_cutoff(c.cutoff()+n);break;
+    case 'trim':c.set_trim(c.trim()+n);break;
+    case 'delay':c.set_delay(c.delay()+n);break;
+    case 'width':c.set_width(c.width()+n*5);break;
+    case 'phase':c.set_reversed(!c.reversed());break;
+    case 'solo':solo=!solo;break;
+    case 'reset-bass':c.reset_bass();break;
+    case 'level':c.change(n,m,d);break;
+    case 'flat':c.flatten();break;
+    case 'undo':c.undo();break;
+    case 'edit':edit=!edit;first=-1;break;
+    case 'source':
+      if(!edit){c.choose_source(c.source_at(n));if(c.active_source()<2)page="phone";}
+      else if(first<0)first=n;
+      else{c.swap_sources(first,n);first=-1}
+      break;
+    case 'dim':displaySet(displayStep()+n);break;
+    case 'profile':c.set_night(n);break;
+    case 'max':c.set_night(0);displaySet(48);break;
+    case 'contrast':contrast=!contrast;break;
+  }
+  render();
+});
+function showSlider(input){
+  const v=Number(input.value), id=input.id;
+  input.parentElement.style.setProperty('--at',100*(v-input.min)/(input.max-input.min)+'%');
+  if(id.startsWith('opt-')){
+    const item=fields[id.slice(4)];
+    input.closest('.zone').querySelector('output').textContent=formatted(item,v);
+    drawSamples(item.id,v);
+  }else if(id==='range'){
+    displaySet(v);
+    el('level').innerHTML=displayStep()+' <em>/ 48</em>';
+    el('request').textContent=requestValue()+' / 100';
+    unit.querySelector('[data-go="dim -1"]').disabled=displayStep()===1;
+    unit.querySelector('[data-go="dim 1"]').disabled=displayStep()===48;
+    save();
+  }else{
+    input.closest('.zone').querySelector('output').textContent=
+      id==='width'?v+'%':id==='delay'?(v*25/343).toFixed(2)+' ms':id==='cutoff'?cutoffs[v]+' Hz':db(v)+' dB';
+  }
+}
+unit.addEventListener('input',e=>{if(e.target.matches('input[type=range]'))showSlider(e.target)});
+unit.addEventListener('change',e=>{
+  if(!e.target.matches('input[type=range]'))return;
+  const id=e.target.id,v=Number(e.target.value), [kind,a,b]=id.split('-');
+  if(kind==='opt')setPref(a,v);
+  else if(kind==='level')c.move_group(+a,+b,v);
+  else if(id==='range'){showSlider(e.target);return;}
+  else if(['cutoff','trim','delay','width'].includes(id))c['set_'+id](v);
+  const focus=document.activeElement===e.target;
+  render();
+  if(focus)el(id)?.focus({preventScroll:true});
+});
+function audioSettings(){
+  const scene=%%AUDIO_KEYS%%.map(k=>getPref(k==='source_trim'?'src'+c.active_source():k));
+  return {gains:bands.map(c.gain),bass:bassSettings(),scene,bypass,solo};
+}
+function updateAudio(){
+  if(!sendAudio)return;
+  const config=audioSettings(),key=JSON.stringify(config);
+  if(latestAudio===key)return;
+  sendAudio(config);latestAudio=key;
+}
+const player=el('player');
+let songURL;
+async function audioSetup(){
+  if(sendAudio)return;
+  if(!context)context=new AudioContext({sampleRate:48000});
+  const config=audioSettings();
+  let processor;
+  if(context.audioWorklet){
+    // A local file may have an opaque origin. A data URL works in that case.
+    const url='data:text/javascript;charset=utf-8,'+encodeURIComponent(el('dspSource').textContent);
+    try{
+      await context.audioWorklet.addModule(url);
+      processor=new AudioWorkletNode(context,'avh-controls',{numberOfInputs:1,numberOfOutputs:1,
+        outputChannelCount:[2],processorOptions:{module:moduleData,settings:config}});
+      processor.onprocessorerror=()=>{player.pause();el('fileName').textContent='Audio processing stopped. Reload the page to retry.'};
+      sendAudio=v=>processor.port.postMessage(v);
+      audioBackend='worklet';
+    }catch{processor=undefined}
+  }
+  if(!processor){
+    const dsp=rustAudio(moduleData,context.sampleRate);
+    dsp.configure(config);
+    processor=context.createScriptProcessor(1024,2,2);
+    processor.onaudioprocess=e=>{
+      const stereo=buf=>[buf.getChannelData(0),buf.getChannelData(1)];
+      dsp.process(stereo(e.inputBuffer),stereo(e.outputBuffer));
+    };
+    sendAudio=dsp.configure;
+    audioBackend='script';
+  }
+  latestAudio=JSON.stringify(config);
+  preamp=context.createGain();preamp.gain.value=.19;
+  const limit=context.createDynamicsCompressor();
+  limit.threshold.value=-3;limit.knee.value=2;limit.ratio.value=16;
+  context.createMediaElementSource(player).connect(preamp).connect(processor).connect(limit).connect(context.destination);
+  updateAudio();
+}
+el('open').innerHTML=icon('music')+'Play a song';
+el('open').onclick=()=>el('file').click();
+el('file').onchange=async()=>{
+  const file=el('file').files[0]; if(!file)return;
+  try{
+    player.pause();
+    el('open').disabled=true;
+    await audioSetup();
+    if(songURL)URL.revokeObjectURL(songURL);
+    songURL=URL.createObjectURL(file);
+    player.src=songURL;
+    player.hidden=false;el('bypass').disabled=false;
+    el('fileName').textContent=file.name;
+    el('open').innerHTML=icon('music')+'Change song';
+  }catch{el('fileName').textContent='Audio preview unavailable in this viewer. Open the HTML in a browser.'}
+  finally{el('open').disabled=false;el('file').value=''}
+};
+player.addEventListener('play',()=>context?.resume());
+player.addEventListener('error',()=>{el('fileName').textContent='Choose a supported local audio file.'});
+el('bypass').onclick=()=>{
+  bypass=!bypass;
+  el('bypass').setAttribute('aria-pressed',String(bypass));
+  el('bypass').textContent=bypass?'Enable tuning':'Bypass tuning';
+  render();
+};
+el('saveSettings').onclick=()=>{
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(settings(),null,2)],{type:'application/json'}));
+  link.download='avh-settings.json';link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),2000);
+};
+el('loadSettings').onclick=()=>el('settingsFile').click();
+el('settingsFile').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  try{
+    if(file.size>65536)throw Error();
+    restore(JSON.parse(await file.text()));solo=false;edit=false;first=-1;render();
+    el('notice').textContent='Settings loaded';
+  }catch{el('notice').textContent='Invalid settings. No changes made.'}
+  finally{e.target.value=''}
+};
+restore();render();
+</script>
+</body>
+</html>

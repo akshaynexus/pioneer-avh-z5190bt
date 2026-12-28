@@ -1,0 +1,12 @@
+[package]
+name = "avh-wireless"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+avh-state = { path = "../state" }
+libc = "0.2"
+avh-receiver = { path = "../receiver" }
+livi-setup-codecs = { path = "../third_party/livi" }

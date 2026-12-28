@@ -1,0 +1,487 @@
+//! Create a filesystem for the VExpress development VM. Reference modules stay
+//! out of the kernel's search path. The sole radio link selects the existing
+//! Pioneer 4339 firmware. No board-specific calibration is assumed.
+use crate::{
+    check,
+    inspect::{self, ROOTFS},
+    run, sha, Result,
+};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+
+fn inventory(data: &[u8]) -> Result<BTreeMap<String, String>> {
+    const SEP: &[u8] = b"#\n# START OF DATA - DO NOT MODIFY\n#\n";
+    let end = data
+        .windows(SEP.len())
+        .position(|s| s == SEP)
+        .ok_or("Missing SquashFS data marker")?;
+    let payload = &data[end + SEP.len()..];
+    let mut files = BTreeMap::new();
+    for line in std::str::from_utf8(&data[..end])?.lines() {
+        let a: Vec<_> = line.split_whitespace().collect();
+        check(a.len() >= 6, "Bad pseudo file record")?;
+        let record = if a[1] == "R" {
+            let n: usize = a[6].parse()?;
+            let p: usize = a[7].parse()?;
+            format!(
+                "{} {}",
+                a[..7].join(" "),
+                sha(payload.get(p..p + n).ok_or("Bad file slice")?)
+            )
+        } else {
+            line.to_string()
+        };
+        check(
+            files.insert(a[0].to_owned(), record).is_none(),
+            "Duplicate inode",
+        )?;
+    }
+    Ok(files)
+}
+fn snapshot(path: &str, dest: &str) -> Result<BTreeMap<String, String>> {
+    inspect::squash(&["-pf", dest, path])?;
+    inventory(&fs::read(dest)?)
+}
+pub fn stage() -> Result<()> {
+    crate::build()?;
+    if !Path::new("out/radios-armv7").is_file() {
+        run(Command::new("bash").arg("drivers/build-virtual.sh"))?;
+    }
+    assemble()
+}
+pub fn assemble() -> Result<()> {
+    let data = crate::checked_image()?;
+    inspect::analyze(&data)?;
+    let report: serde_json::Value = serde_json::from_slice(&fs::read("analysis/controls.json")?)?;
+    let d = &report["driver_audit"];
+    check(
+        d["descriptors"]["descriptor_match"] == true
+            && d["tag_match"] == true
+            && d["missing"] == serde_json::json!([]),
+        "Reference module build failed compatibility screening",
+    )?;
+    let tmp = format!("out/staging-{}", std::process::id());
+    fs::create_dir(&tmp)?;
+    let result = pack(&tmp, true);
+    fs::remove_dir_all(&tmp)?;
+    result
+}
+fn stock_transport(tmp: &str) -> Result<()> {
+    let source = format!("{tmp}/transport.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "tools/stock-usb.rs",
+        &source,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    for file in [
+        "lib/libc-2.19-2014.04.so",
+        "usr/lib/libusb-1.0.so.0.1.0",
+        "usr/lib/libstdc++.so.6.0.19",
+        "usr/lib/libaapsink.so",
+    ] {
+        let name = Path::new(file).file_name().unwrap();
+        fs::write(
+            Path::new(tmp).join(name),
+            inspect::squash(&["-cat", ROOTFS, file])?,
+        )?;
+    }
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-s",
+        &source,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+        "-l:libusb-1.0.so.0.1.0",
+        "-l:libstdc++.so.6.0.19",
+        "-l:libaapsink.so",
+        "-o",
+        "out/usb-check-armv7",
+    ]))?;
+    let airplay = format!("{tmp}/airplay.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/airplay.rs",
+        &airplay,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    let mut ld = Command::new("ld.lld");
+    ld.args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-s",
+        &airplay,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+    ]);
+    for name in [
+        "libgstreamer-0.10.so.0.30.0",
+        "libisc.so",
+        "libAirPlaySupport.so",
+        "libAirPlay.so",
+        "libCoreUtils.so",
+        "libAudioStream.so",
+        "libScreenStream.so",
+    ] {
+        fs::write(
+            Path::new(tmp).join(name),
+            inspect::squash(&["-cat", ROOTFS, &format!("usr/lib/{name}")])?,
+        )?;
+        ld.arg(format!("-l:{name}"));
+    }
+    run(ld.args(["-o", "out/airplay-server-armv7"]))?;
+    let dns = format!("{tmp}/dns.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/airplay-info.rs",
+        &dns,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    fs::write(
+        Path::new(tmp).join("libdns_sd.so.1"),
+        inspect::squash(&["-cat", ROOTFS, "usr/lib/libdns_sd.so.1"])?,
+    )?;
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-s",
+        &dns,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+        "-l:libdns_sd.so.1",
+        "-o",
+        "out/airplay-info-armv7",
+    ]))?;
+    let spp = format!("{tmp}/spp.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/spp.rs",
+        &spp,
+        &["--emit=obj", "--crate-type=lib", "-Crelocation-model=pic"],
+    )?;
+    for path in ["lib/libgcc_s.so.1", "usr/lib/libbt_stack.so"] {
+        let name = Path::new(path).file_name().unwrap();
+        fs::write(
+            Path::new(tmp).join(name),
+            inspect::squash(&["-cat", ROOTFS, path])?,
+        )?;
+    }
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "-shared",
+        "-z",
+        "defs",
+        "-z",
+        "relro",
+        "-z",
+        "now",
+        "-soname",
+        "libavh-spp.so",
+        "-s",
+        &spp,
+        "-L",
+        tmp,
+        "-l:libbt_stack.so",
+        "-l:libc-2.19-2014.04.so",
+        "-l:libgcc_s.so.1",
+        "-o",
+        "out/libavh-spp.so",
+    ]))?;
+    let serial = format!("{tmp}/serial.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "tools/spp-check.rs",
+        &serial,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-s",
+        &serial,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+        "-Lout",
+        "-l:libavh-spp.so",
+        "-rpath",
+        "/opt/avh-lab",
+        "-o",
+        "out/spp-check-armv7",
+    ]))?;
+    stock_video(tmp)
+}
+// The display owner and its isolated test program both use the vendor ABI.
+fn stock_video(tmp: &str) -> Result<()> {
+    for name in ["libgobject-2.0.so.0.4200.0", "libgstapp-0.10.so.0.25.0"] {
+        fs::write(
+            Path::new(tmp).join(name),
+            inspect::squash(&["-cat", ROOTFS, &format!("usr/lib/{name}")])?,
+        )?;
+    }
+    for (file, output, library) in [
+        ("receiver/platform/video.rs", "out/libavh-video.so", true),
+        ("tools/video-check.rs", "out/video-check-armv7", false),
+    ] {
+        let obj = format!("{tmp}/video.o");
+        let relocation = if library {
+            "-Crelocation-model=pic"
+        } else {
+            "-Crelocation-model=static"
+        };
+        crate::compile(
+            "armv7-unknown-linux-musleabihf",
+            file,
+            &obj,
+            &["--emit=obj", "--crate-type=lib", relocation],
+        )?;
+        let mut linker = Command::new("ld.lld");
+        linker.args([
+            "-m",
+            "armelf_linux_eabi",
+            "--allow-shlib-undefined",
+            "-z",
+            "defs",
+            "-z",
+            "relro",
+            "-z",
+            "now",
+            "-s",
+            &obj,
+            "-L",
+            tmp,
+            "-l:libc-2.19-2014.04.so",
+            "-l:libgobject-2.0.so.0.4200.0",
+            "-l:libgstreamer-0.10.so.0.30.0",
+            "-l:libgstapp-0.10.so.0.25.0",
+            "-l:libgcc_s.so.1",
+        ]);
+        if library {
+            linker.args(["-shared", "-soname", "libavh-video.so"]);
+        } else {
+            linker.args([
+                "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+                "-Lout",
+                "-l:libavh-video.so",
+                "-rpath",
+                "/opt/avh-lab",
+            ]);
+        }
+        run(linker.args(["-o", output]))?;
+    }
+    Ok(())
+}
+pub fn runtime() -> Result<()> {
+    let tmp = format!("out/runtime-{}", std::process::id());
+    fs::create_dir(&tmp)?;
+    let result = pack(&tmp, false);
+    fs::remove_dir_all(&tmp)?;
+    result
+}
+fn pack(tmp: &str, lab: bool) -> Result<()> {
+    if lab {
+        stock_transport(tmp)?;
+    }
+    let snapshot_path = format!("{tmp}/original.pf");
+    let original = snapshot(ROOTFS, &snapshot_path)?;
+    check(original.len() == 1072, "Unexpected original file count")?;
+    let candidate = format!("{tmp}/candidate.squashfs");
+    let mut builder = Command::new("tools/bin/mksquashfs");
+    let workers = std::env::var("JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .to_string();
+    let empty = format!("{tmp}/empty");
+    fs::create_dir(&empty)?;
+    builder.arg(empty).args([
+        &candidate,
+        "-root-time",
+        "1542219835",
+        "-root-mode",
+        "0775",
+        "-root-uid",
+        "0",
+        "-root-gid",
+        "0",
+        "-noappend",
+        "-no-xattrs",
+        "-comp",
+        "xz",
+        "-Xdict-size",
+        "131072",
+        "-b",
+        "131072",
+        "-processors",
+        &workers,
+        "-mkfs-time",
+        "1542223442",
+        "-no-progress",
+        "-pf",
+        &snapshot_path,
+        "-p",
+        "opt/avh-lab D 1542223442 755 0 0",
+        "-p",
+        "etc/init.d/S60material F 1542223442 755 0 0 cat drivers/S60material",
+    ]);
+    const RADIO_PATH: &str = "lib/firmware/brcm/brcmfmac4339-sdio.bin";
+    builder.args([
+        "-p",
+        "lib/firmware/brcm D 1542223442 755 0 0",
+        "-p",
+        &format!("{RADIO_PATH} S 1542223442 777 0 0 ../bcm4339_sta.bin"),
+    ]);
+    let mut additions = vec![
+        ("brcmutil.ko", "drivers/reference/brcmutil.ko", "644"),
+        ("brcmfmac.ko", "drivers/reference/brcmfmac.ko", "644"),
+        ("usbip-core.ko", "drivers/reference/usbip-core.ko", "644"),
+        ("vhci-hcd.ko", "drivers/reference/vhci-hcd.ko", "644"),
+        ("airplay-server", "out/airplay-server-armv7", "755"),
+        ("airplay-info", "out/airplay-info-armv7", "755"),
+        ("avh-receiver", "out/receiver-armv7", "755"),
+        ("libavh-spp.so", "out/libavh-spp.so", "755"),
+        ("libavh-video.so", "out/libavh-video.so", "755"),
+        ("avh-video.h", "receiver/platform/avh-video.h", "644"),
+        ("avh-panel", "out/panel-armv7", "755"),
+        ("Roboto-OFL.txt", "third_party/material/OFL.txt", "644"),
+        (
+            "Material-Symbols-LICENSE.txt",
+            "third_party/material/LICENSE",
+            "644",
+        ),
+        (
+            "android-board.example.json",
+            "fixtures/android-board.example.json",
+            "644",
+        ),
+        ("avh-audio", "out/avh-audio-armv7", "755"),
+        ("avh-settings.json", "fixtures/avh-settings.json", "644"),
+        ("libm-LICENSE.txt", "third_party/libm/LICENSE.txt", "644"),
+        ("LIVI-LICENSE.txt", "third_party/livi/LICENSE", "644"),
+        ("LIVI-NOTICE.txt", "third_party/livi/NOTICE", "644"),
+        ("musl-COPYRIGHT.txt", "third_party/musl/COPYRIGHT", "644"),
+        ("avh-spp.h", "receiver/platform/avh-spp.h", "644"),
+        (
+            "README.txt",
+            if lab {
+                "drivers/LAB.txt"
+            } else {
+                "drivers/RUNTIME.txt"
+            },
+            "644",
+        ),
+    ];
+    if lab {
+        additions.extend([
+            ("usb-check", "out/usb-check-armv7", "755"),
+            ("spp-check", "out/spp-check-armv7", "755"),
+            ("radios", "out/radios-armv7", "755"),
+            ("radio-check", "out/radio-check-armv7", "755"),
+            ("wireless", "out/wireless-armv7", "755"),
+        ]);
+    }
+    for &(path, input, mode) in &additions {
+        builder.arg("-p").arg(format!(
+            "opt/avh-lab/{path} F 1542223442 {mode} 0 0 cat {input}"
+        ));
+    }
+    run(&mut builder)?;
+    let built = snapshot(&candidate, &format!("{tmp}/check.pf"))?;
+    for (path, record) in &original {
+        if Some(record) != built.get(path) {
+            return Err(format!("Stock entry changed at {path}").into());
+        }
+    }
+    check(
+        built.len() == original.len() + additions.len() + 4,
+        "Unexpected additions",
+    )?;
+    check(
+        built
+            .get(RADIO_PATH)
+            .is_some_and(|s| s.ends_with(" ../bcm4339_sta.bin"))
+            && !built.contains_key("lib/firmware/brcm/brcmfmac4339-sdio.txt"),
+        "Invalid radio firmware map",
+    )?;
+    let service = "etc/init.d/S60material";
+    let boot_script = inspect::squash(&["-cat", &candidate, service])?;
+    check(
+        built
+            .get(service)
+            .is_some_and(|s| s.starts_with("etc/init.d/S60material R 1542223442 755 0 0 "))
+            && boot_script == fs::read("drivers/S60material")?
+            && boot_script.ends_with(b"exec /opt/avh-lab/avh-panel service \"$@\"\n"),
+        "Boot service permissions, executable or arguments changed",
+    )?;
+    for (name, input, _) in additions {
+        let bytes = inspect::squash(&["-cat", &candidate, &format!("opt/avh-lab/{name}")])?;
+        check(bytes == fs::read(input)?, "New file failed readback")?;
+    }
+    let artifact = if lab {
+        "avh-lab.squashfs"
+    } else {
+        "avh-runtime.squashfs"
+    };
+    let dest = Path::new("out").join(artifact);
+    let actual = fs::read(&candidate)?;
+    check(
+        inspect::word(&actual, 12) == 131072 && inspect::half(&actual, 20) == 4,
+        "Expected 128 KiB XZ filesystem",
+    )?;
+    let span = 0x354b400 - 0x225f400;
+    check(
+        actual.len() <= span && actual.len() <= crate::board::ROOT_BUDGET,
+        "Filesystem exceeds Z5190BT size budget",
+    )?;
+    fs::rename(&candidate, dest)?;
+    let report = serde_json::json!({"artifact":artifact,"test_programs":lab,"stock_entries_preserved":original.len(),
+        "panel_startup_script":format!("/{service}"),"panel_startup_script_sha256":sha(&boot_script),"physical_screen_ownership_verified":false,
+        "new_paths":built.keys().filter(|p|!original.contains_key(*p)).collect::<Vec<_>>(),
+        "compression":"xz","block_size":131072,"bytes":actual.len(),"stock_padded_span":span,"sha256":sha(&actual),"fits_original_span":actual.len()<=span,
+        "device_tree_limit":crate::board::ROOT_BUDGET,"fits_partition":actual.len()<=crate::board::ROOT_BUDGET,
+        "sdio_radio_firmware":RADIO_PATH,"board_qualified_calibration":false,"external_wifi_supported":false,
+        "space_left_bytes":span as i64 - actual.len() as i64,"driver_autoload":false,"flashable":false,"radio_detected":null,"wireless_projection_verified":false});
+    fs::write(
+        if lab {
+            "analysis/lab-image.json"
+        } else {
+            "analysis/runtime-image.json"
+        },
+        serde_json::to_string_pretty(&report)? + "\n",
+    )?;
+    println!(
+        "Verified {artifact}, {} bytes, {} original entries matched.",
+        actual.len(),
+        original.len()
+    );
+    Ok(())
+}

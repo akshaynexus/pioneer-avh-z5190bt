@@ -1,0 +1,4 @@
+#!/bin/sh
+# Additional UI service, run by the original rcS and rcK scripts.
+# A failed start must leave the other receiver services free to initialize.
+exec /opt/avh-lab/avh-panel service "$@"

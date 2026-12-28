@@ -1,0 +1,2896 @@
+[
+  {
+    "id": "sound",
+    "title": "Sound",
+    "icon": "e01d",
+    "summary": "Equalizer, bass and presets",
+    "sections": [
+      {
+        "id": "eq",
+        "title": "Equalizer & presets",
+        "icon": "e1b8",
+        "note": "These are custom curves. Applying one changes the active preset.",
+        "rows": [
+          {
+            "id": "equalizer",
+            "label": "Graphic equalizer",
+            "kind": "action",
+            "caption": "13 bands"
+          },
+          {
+            "id": "recipe",
+            "label": "Sound profiles",
+            "kind": "action",
+            "caption": "Choose a curve"
+          },
+          {
+            "id": "slot",
+            "label": "Active preset",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "copy",
+            "label": "Copy to other preset",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "undo",
+            "label": "Undo last adjustment",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "stage",
+        "title": "Fader & balance",
+        "icon": "e429",
+        "note": "Negative values favor the left or front. Zero centers the sound.",
+        "rows": [
+          {
+            "id": "balance",
+            "label": "Left / right",
+            "kind": "range",
+            "min": -15,
+            "max": 15,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "fader",
+            "label": "Front / rear",
+            "kind": "range",
+            "min": -15,
+            "max": 15,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "seat",
+            "label": "Listening position",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Front left",
+              "Front right",
+              "Front",
+              "All"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "space",
+            "label": "Stereo ambience",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Studio",
+              "Wide cabin"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "center",
+            "label": "Center the sound",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "tone",
+        "title": "Bass, loudness & tone",
+        "icon": "e050",
+        "note": "The low and high bands use custom compensation curves.",
+        "rows": [
+          {
+            "id": "boost",
+            "label": "Bass boost",
+            "kind": "range",
+            "min": 0,
+            "max": 6,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "loudness",
+            "label": "Loudness",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Low",
+              "Mid",
+              "High"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "leveler",
+            "label": "Auto level control",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Mode 1",
+              "Mode 2"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "retriever",
+            "label": "Sound Retriever",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Mode 1",
+              "Mode 2"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "preamp",
+            "label": "Preamp",
+            "kind": "range",
+            "min": -12,
+            "max": 0,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          }
+        ]
+      },
+      {
+        "id": "sources",
+        "title": "Source levels",
+        "icon": "e60f",
+        "note": "Source trim uses FM as the reference. See More source levels for Disc and AV.",
+        "rows": [
+          {
+            "id": "src0",
+            "label": "Apple CarPlay",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src1",
+            "label": "Android Auto",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src2",
+            "label": "Bluetooth",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src4",
+            "label": "USB",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src5",
+            "label": "AUX",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          }
+        ]
+      },
+      {
+        "id": "profiles",
+        "title": "Save & load sound",
+        "icon": "e1b8",
+        "note": "Save both presets, speaker tuning and spatial audio in one local snapshot.",
+        "rows": [
+          {
+            "id": "save_audio",
+            "label": "Save sound settings",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "load_audio",
+            "label": "Load saved sound",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "reset_audio",
+            "label": "Restore initial sound",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "autoeq",
+            "label": "Auto EQ results",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "snapshot",
+            "label": "Saved profile",
+            "kind": "read",
+            "caption": "Empty"
+          }
+        ]
+      },
+      {
+        "id": "other_levels",
+        "title": "More source levels",
+        "icon": "e60f",
+        "note": "FM is the fixed reference. These inputs require a receiver source.",
+        "rows": [
+          {
+            "id": "src3_ref",
+            "label": "FM reference",
+            "kind": "read",
+            "caption": "0 dB"
+          },
+          {
+            "id": "src_am",
+            "label": "AM radio",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src_disc",
+            "label": "CD / DVD",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src_av",
+            "label": "AV input",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "src_app",
+            "label": "AppRadio Mode +",
+            "kind": "range",
+            "min": -4,
+            "max": 4,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          }
+        ]
+      },
+      {
+        "id": "volume",
+        "title": "Playback volume",
+        "icon": "e050",
+        "note": "Local player output. 0 dB plays at the original mix level.",
+        "rows": [
+          {
+            "id": "monitor_db",
+            "label": "Media level",
+            "kind": "range",
+            "min": -60,
+            "max": 0,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "monitor_mute",
+            "label": "Mute media",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "guidance",
+            "label": "Phone & guidance audio",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "sources",
+            "label": "Source levels",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "spatial",
+    "title": "Spatial audio",
+    "icon": "e429",
+    "summary": "Dolby Atmos and stereo",
+    "sections": [
+      {
+        "id": "atmos",
+        "title": "Dolby Atmos",
+        "icon": "e01d",
+        "note": "For local E-AC-3 JOC files. Playback mode and layout apply on the next track.",
+        "rows": [
+          {
+            "id": "atmos_mode",
+            "label": "Local playback",
+            "kind": "choice",
+            "options": [
+              "Auto · JOC",
+              "Off · stereo"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "joc_layout",
+            "label": "Speaker render",
+            "kind": "choice",
+            "options": [
+              "5.1.4",
+              "5.1"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "center_db",
+            "label": "Center",
+            "kind": "range",
+            "min": -12,
+            "max": 6,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "height_db",
+            "label": "Height mix · 5.1.4",
+            "kind": "range",
+            "min": -12,
+            "max": 6,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "surround_db",
+            "label": "Surrounds",
+            "kind": "range",
+            "min": -12,
+            "max": 6,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          }
+        ]
+      },
+      {
+        "id": "stereo",
+        "title": "Stereo soundstage",
+        "icon": "e429",
+        "note": "100% preserves stereo. Increase width for more separation or add rear delay.",
+        "rows": [
+          {
+            "id": "stereo_width",
+            "label": "Stereo width",
+            "kind": "range",
+            "min": 0,
+            "max": 150,
+            "step": 5,
+            "initial": 100,
+            "unit": "%"
+          },
+          {
+            "id": "space",
+            "label": "Stereo ambience",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Studio",
+              "Wide cabin"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "rear_lag",
+            "label": "Rear delay",
+            "kind": "range",
+            "min": 0,
+            "max": 8,
+            "step": 1,
+            "initial": 0,
+            "unit": "ms"
+          },
+          {
+            "id": "seat",
+            "label": "Listening position",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Front left",
+              "Front right",
+              "Front",
+              "All"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "restore_space",
+            "label": "Reset soundstage",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "formats",
+        "title": "Audio formats",
+        "icon": "e88e",
+        "note": "CarPlay and Android Auto have no verified Atmos input on this unit.",
+        "rows": [
+          {
+            "id": "raw_joc",
+            "label": "Local Atmos input",
+            "kind": "read",
+            "caption": "E-AC-3 JOC"
+          },
+          {
+            "id": "cabin_route",
+            "label": "Cabin mix",
+            "kind": "read",
+            "caption": "4.1 → stereo monitor"
+          },
+          {
+            "id": "height_route",
+            "label": "Height speakers",
+            "kind": "read",
+            "caption": "Folded into cabin"
+          },
+          {
+            "id": "cp_fmt",
+            "label": "Apple Music · CarPlay",
+            "kind": "read",
+            "caption": "Stereo path"
+          },
+          {
+            "id": "aa_fmt",
+            "label": "Android Auto",
+            "kind": "read",
+            "caption": "Stereo path"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "tuning",
+    "title": "Speaker setup",
+    "icon": "e32d",
+    "summary": "Levels, filters and timing",
+    "sections": [
+      {
+        "id": "speakers",
+        "title": "Speaker levels",
+        "icon": "e32e",
+        "note": "Standard uses front and rear. Network uses high and mid. Wiring stays unchanged.",
+        "rows": [
+          {
+            "id": "gain0",
+            "label": "Front left",
+            "kind": "range",
+            "min": -24,
+            "max": 10,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "gain1",
+            "label": "Front right",
+            "kind": "range",
+            "min": -24,
+            "max": 10,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "gain2",
+            "label": "Rear left",
+            "kind": "range",
+            "min": -24,
+            "max": 10,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "gain3",
+            "label": "Rear right",
+            "kind": "range",
+            "min": -24,
+            "max": 10,
+            "step": 1,
+            "initial": 0,
+            "unit": "dB"
+          },
+          {
+            "id": "subwoofer",
+            "label": "Subwoofer level",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "timing",
+        "title": "Time alignment",
+        "icon": "efd6",
+        "note": "Distance correction and additional rear delay combine at the speakers.",
+        "rows": [
+          {
+            "id": "seat",
+            "label": "Listening position",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Front left",
+              "Front right",
+              "Front",
+              "All"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "time_align",
+            "label": "Time alignment",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "distances",
+            "label": "Speaker distances",
+            "kind": "action",
+            "caption": "5 channels"
+          },
+          {
+            "id": "delayview",
+            "label": "Calculated delays",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "subwoofer",
+            "label": "Extra sub delay",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "distances",
+        "title": "Speaker distances",
+        "icon": "e32d",
+        "note": "Measure from the listening position to each speaker. Distances are in cm.",
+        "rows": [
+          {
+            "id": "dist0",
+            "label": "Front left",
+            "kind": "range",
+            "min": 0,
+            "max": 350,
+            "step": 1,
+            "initial": 100,
+            "unit": "cm"
+          },
+          {
+            "id": "dist1",
+            "label": "Front right",
+            "kind": "range",
+            "min": 0,
+            "max": 350,
+            "step": 1,
+            "initial": 100,
+            "unit": "cm"
+          },
+          {
+            "id": "dist2",
+            "label": "Rear left",
+            "kind": "range",
+            "min": 0,
+            "max": 350,
+            "step": 1,
+            "initial": 100,
+            "unit": "cm"
+          },
+          {
+            "id": "dist3",
+            "label": "Rear right",
+            "kind": "range",
+            "min": 0,
+            "max": 350,
+            "step": 1,
+            "initial": 100,
+            "unit": "cm"
+          },
+          {
+            "id": "dist4",
+            "label": "Subwoofer",
+            "kind": "range",
+            "min": 0,
+            "max": 350,
+            "step": 1,
+            "initial": 100,
+            "unit": "cm"
+          }
+        ]
+      },
+      {
+        "id": "delayview",
+        "title": "Calculated delays",
+        "icon": "efd6",
+        "note": "Relative to the farthest speaker, before extra subwoofer delay.",
+        "rows": [
+          {
+            "id": "lag0",
+            "label": "Front left",
+            "kind": "read",
+            "caption": ""
+          },
+          {
+            "id": "lag1",
+            "label": "Front right",
+            "kind": "read",
+            "caption": ""
+          },
+          {
+            "id": "lag2",
+            "label": "Rear left",
+            "kind": "read",
+            "caption": ""
+          },
+          {
+            "id": "lag3",
+            "label": "Rear right",
+            "kind": "read",
+            "caption": ""
+          },
+          {
+            "id": "lag4",
+            "label": "Subwoofer",
+            "kind": "read",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "measure",
+        "title": "Auto EQ & time alignment",
+        "icon": "e1b8",
+        "note": "Needs a parked car, Pioneer measurement microphone and a connected audio service.",
+        "rows": [
+          {
+            "id": "measure_seat",
+            "label": "Microphone position",
+            "kind": "choice",
+            "options": [
+              "Front left",
+              "Front right"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "mic_check",
+            "label": "Measurement microphone",
+            "kind": "read",
+            "caption": "Unavailable"
+          },
+          {
+            "id": "run_measure",
+            "label": "Start measurement",
+            "kind": "read",
+            "caption": "Receiver required"
+          },
+          {
+            "id": "autoeq_load",
+            "label": "Load Auto EQ & TA",
+            "kind": "read",
+            "caption": "No measurement"
+          },
+          {
+            "id": "timing",
+            "label": "Manual time alignment",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "filters",
+        "title": "Crossover filters",
+        "icon": "e429",
+        "note": "Follow sub uses the subwoofer crossover when enabled.",
+        "rows": [
+          {
+            "id": "front_hp",
+            "label": "Front high-pass",
+            "kind": "choice",
+            "options": [
+              "Follow sub",
+              "Full range",
+              "40 Hz",
+              "50 Hz",
+              "63 Hz",
+              "80 Hz",
+              "100 Hz",
+              "125 Hz",
+              "160 Hz",
+              "200 Hz",
+              "250 Hz"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "rear_hp",
+            "label": "Rear high-pass",
+            "kind": "choice",
+            "options": [
+              "Follow sub",
+              "Full range",
+              "40 Hz",
+              "50 Hz",
+              "63 Hz",
+              "80 Hz",
+              "100 Hz",
+              "125 Hz",
+              "160 Hz",
+              "200 Hz",
+              "250 Hz"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "hp_order",
+            "label": "High-pass slope",
+            "kind": "choice",
+            "options": [
+              "12 dB/oct",
+              "24 dB/oct"
+            ],
+            "initial": 1
+          },
+          {
+            "id": "lp_order",
+            "label": "Sub low-pass slope",
+            "kind": "choice",
+            "options": [
+              "12 dB/oct",
+              "24 dB/oct"
+            ],
+            "initial": 1
+          },
+          {
+            "id": "subwoofer",
+            "label": "Subwoofer & phase",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "speaker_output",
+        "title": "Output & muting",
+        "icon": "e32d",
+        "note": "Wiring preview only. Changing speaker mode on the receiver requires a reset.",
+        "rows": [
+          {
+            "id": "speaker_mode",
+            "label": "Speaker mode",
+            "kind": "choice",
+            "options": [
+              "Standard",
+              "Network"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "rear_output",
+            "label": "Rear speaker output",
+            "kind": "choice",
+            "options": [
+              "Rear",
+              "Subwoofer"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "mute",
+            "label": "Mute level",
+            "kind": "choice",
+            "options": [
+              "Attenuate 20 dB",
+              "Mute",
+              "Off"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "auto_mix",
+            "label": "Auto mix",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "beep",
+            "label": "Touch beep",
+            "kind": "toggle",
+            "initial": 1
+          }
+        ]
+      },
+      {
+        "id": "autoeq",
+        "title": "Auto EQ & measurement",
+        "icon": "e1b8",
+        "note": "Measuring a cabin needs the Pioneer microphone and audio routing.",
+        "rows": [
+          {
+            "id": "measurement",
+            "label": "Microphone",
+            "kind": "read",
+            "caption": "Unavailable"
+          },
+          {
+            "id": "automatic",
+            "label": "Auto EQ",
+            "kind": "read",
+            "caption": "No measurement"
+          },
+          {
+            "id": "distances",
+            "label": "Manual speaker distances",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "speakers",
+            "label": "Manual speaker levels",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "measure",
+            "label": "Measure EQ & time alignment",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "network",
+        "title": "Network crossover",
+        "icon": "e429",
+        "note": "Network profile only. The four-speaker player never drives individual tweeters.",
+        "rows": [
+          {
+            "id": "high_hp",
+            "label": "Tweeter HPF",
+            "kind": "choice",
+            "options": [
+              "1.25 kHz",
+              "1.6 kHz",
+              "2 kHz",
+              "2.5 kHz",
+              "3.15 kHz",
+              "4 kHz",
+              "5 kHz",
+              "6.3 kHz",
+              "8 kHz",
+              "10 kHz",
+              "12.5 kHz"
+            ],
+            "initial": 4
+          },
+          {
+            "id": "mid_lp",
+            "label": "Midrange LPF",
+            "kind": "choice",
+            "options": [
+              "1.25 kHz",
+              "1.6 kHz",
+              "2 kHz",
+              "2.5 kHz",
+              "3.15 kHz",
+              "4 kHz",
+              "5 kHz",
+              "6.3 kHz",
+              "8 kHz",
+              "10 kHz",
+              "12.5 kHz"
+            ],
+            "initial": 4
+          },
+          {
+            "id": "mid_hp",
+            "label": "Midrange HPF",
+            "kind": "choice",
+            "options": [
+              "Full range",
+              "25 Hz",
+              "31.5 Hz",
+              "40 Hz",
+              "50 Hz",
+              "63 Hz",
+              "80 Hz",
+              "100 Hz",
+              "125 Hz",
+              "160 Hz",
+              "200 Hz",
+              "250 Hz"
+            ],
+            "initial": 6
+          },
+          {
+            "id": "high_slope",
+            "label": "Tweeter slope",
+            "kind": "choice",
+            "options": [
+              "6 dB/oct",
+              "12 dB/oct",
+              "18 dB/oct",
+              "24 dB/oct"
+            ],
+            "initial": 3
+          },
+          {
+            "id": "mid_slope",
+            "label": "Midrange slope",
+            "kind": "choice",
+            "options": [
+              "6 dB/oct",
+              "12 dB/oct",
+              "18 dB/oct",
+              "24 dB/oct"
+            ],
+            "initial": 3
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "visual",
+    "title": "Display & touch",
+    "icon": "eb97",
+    "summary": "Dimmer, colors and touch",
+    "sections": [
+      {
+        "id": "brightness",
+        "title": "Brightness & dimmer",
+        "icon": "e3ab",
+        "note": "Scheduled mode uses the local clock. Headlights need a vehicle signal.",
+        "rows": [
+          {
+            "id": "display",
+            "label": "Day and night brightness",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "trigger",
+            "label": "Dimmer trigger",
+            "kind": "choice",
+            "options": [
+              "Manual",
+              "Schedule",
+              "Headlights"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "sunset",
+            "label": "Night starts",
+            "kind": "range",
+            "min": 0,
+            "max": 1425,
+            "step": 15,
+            "initial": 1080,
+            "unit": "clock"
+          },
+          {
+            "id": "sunrise",
+            "label": "Day starts",
+            "kind": "range",
+            "min": 0,
+            "max": 1425,
+            "step": 15,
+            "initial": 420,
+            "unit": "clock"
+          },
+          {
+            "id": "contrast",
+            "label": "High contrast",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "picture",
+        "title": "Picture adjustment",
+        "icon": "e3f4",
+        "note": "Use Picture by source to change the input. The strip previews your adjustments.",
+        "rows": [
+          {
+            "id": "black",
+            "label": "Brightness",
+            "kind": "range",
+            "min": -24,
+            "max": 24,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "picture_contrast",
+            "label": "Contrast",
+            "kind": "range",
+            "min": -24,
+            "max": 24,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "chroma",
+            "label": "Color",
+            "kind": "range",
+            "min": -24,
+            "max": 24,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "hue",
+            "label": "Hue",
+            "kind": "range",
+            "min": -24,
+            "max": 24,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "temp",
+            "label": "Temperature",
+            "kind": "range",
+            "min": -3,
+            "max": 3,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          }
+        ]
+      },
+      {
+        "id": "source_picture",
+        "title": "Picture by source",
+        "icon": "e3f4",
+        "note": "Brightness, contrast and dimmer have separate day and night values per source.",
+        "rows": [
+          {
+            "id": "picture_source",
+            "label": "Edit source",
+            "kind": "choice",
+            "options": [
+              "Current",
+              "Apple CarPlay",
+              "Android Auto",
+              "Bluetooth",
+              "Radio",
+              "USB",
+              "AUX",
+              "Camera",
+              "AV input",
+              "Disc",
+              "AppRadio Mode +"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "display",
+            "label": "Day or night",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "picture_step",
+            "label": "Dimmer",
+            "kind": "range",
+            "min": 1,
+            "max": 48,
+            "step": 1,
+            "initial": 48,
+            "unit": ""
+          },
+          {
+            "id": "picture",
+            "label": "Picture adjustment",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "reset_picture",
+            "label": "Clear source overrides",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "theme",
+        "title": "Theme & clock",
+        "icon": "e40a",
+        "note": "Appearance changes the colors. The dimmer controls brightness separately.",
+        "rows": [
+          {
+            "id": "theme_mode",
+            "label": "Appearance",
+            "kind": "choice",
+            "options": [
+              "Dark",
+              "Light",
+              "Follow dimmer"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "accent",
+            "label": "Accent",
+            "kind": "choice",
+            "options": [
+              "Blue",
+              "Teal",
+              "Violet",
+              "Amber",
+              "Rose"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "clock",
+            "label": "Home clock",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "12 hour",
+              "24 hour"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "home_background",
+            "label": "Home background",
+            "kind": "choice",
+            "options": [
+              "Plain",
+              "Soft tint",
+              "Off",
+              "Imported image"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "av_background",
+            "label": "AV background",
+            "kind": "choice",
+            "options": [
+              "Plain",
+              "Artwork",
+              "Off",
+              "Imported image"
+            ],
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "touch",
+        "title": "Touch response",
+        "icon": "e913",
+        "note": "Adjust how far a finger may drift. No change to digitizer voltage.",
+        "rows": [
+          {
+            "id": "tolerance",
+            "label": "Finger drift",
+            "kind": "choice",
+            "options": [
+              "16 px",
+              "24 px",
+              "32 px",
+              "40 px",
+              "48 px"
+            ],
+            "initial": 2
+          },
+          {
+            "id": "debounce",
+            "label": "Ignore repeated taps",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "80 ms",
+              "150 ms",
+              "250 ms"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "calibrate",
+            "label": "Quick calibration",
+            "kind": "action",
+            "caption": "Start"
+          },
+          {
+            "id": "fine_cal",
+            "label": "16-point calibration",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "reset_cal",
+            "label": "Reset calibration",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "screen",
+        "title": "Screen format",
+        "icon": "eb97",
+        "note": "Video size is a preference. Changing refresh rate needs the display controller.",
+        "rows": [
+          {
+            "id": "zoom",
+            "label": "Screen fit",
+            "kind": "choice",
+            "options": [
+              "Full",
+              "Normal",
+              "Zoom",
+              "Trim"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "frame_rate",
+            "label": "CarPlay video",
+            "kind": "read",
+            "caption": "30 fps configured"
+          },
+          {
+            "id": "resolution",
+            "label": "CarPlay canvas",
+            "kind": "read",
+            "caption": "840 × 480"
+          },
+          {
+            "id": "lcd",
+            "label": "Panel refresh",
+            "kind": "read",
+            "caption": "Unverified"
+          }
+        ]
+      },
+      {
+        "id": "keys",
+        "title": "Key illumination",
+        "icon": "e40a",
+        "note": "Preview a custom color here. Lighting the physical keys needs the receiver.",
+        "rows": [
+          {
+            "id": "illumination",
+            "label": "Key illumination",
+            "kind": "choice",
+            "options": [
+              "Match theme",
+              "White",
+              "Blue",
+              "Green",
+              "Red",
+              "Violet",
+              "Off",
+              "Custom",
+              "Rainbow"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "key_r",
+            "label": "Red",
+            "kind": "range",
+            "min": 0,
+            "max": 255,
+            "step": 1,
+            "initial": 171,
+            "unit": ""
+          },
+          {
+            "id": "key_g",
+            "label": "Green",
+            "kind": "range",
+            "min": 0,
+            "max": 255,
+            "step": 1,
+            "initial": 199,
+            "unit": ""
+          },
+          {
+            "id": "key_b",
+            "label": "Blue",
+            "kind": "range",
+            "min": 0,
+            "max": 255,
+            "step": 1,
+            "initial": 255,
+            "unit": ""
+          }
+        ]
+      },
+      {
+        "id": "wallpaper",
+        "title": "Background & clock",
+        "icon": "e40a",
+        "note": "Set AVH_BACKGROUND when launching the player to import a local image.",
+        "rows": [
+          {
+            "id": "home_background",
+            "label": "Home background",
+            "kind": "choice",
+            "options": [
+              "Plain",
+              "Soft tint",
+              "Off",
+              "Imported image"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "av_background",
+            "label": "AV background",
+            "kind": "choice",
+            "options": [
+              "Plain",
+              "Artwork",
+              "Off",
+              "Imported image"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "clock_style",
+            "label": "Clock style",
+            "kind": "choice",
+            "options": [
+              "Digital",
+              "Dial"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "date_time",
+            "label": "Date & time",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "wallpaper_input",
+            "label": "Imported image",
+            "kind": "read",
+            "caption": "None"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "phones",
+    "title": "Phone & Bluetooth",
+    "icon": "e7ba",
+    "summary": "Wireless links, pairing and calls",
+    "sections": [
+      {
+        "id": "projection",
+        "title": "Phone projection",
+        "icon": "e63e",
+        "note": "Driver side and auto-launch are preferences for a future receiver session.",
+        "rows": [
+          {
+            "id": "carplay",
+            "label": "Apple CarPlay",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "android",
+            "label": "Android Auto",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "wifi",
+            "label": "Wi-Fi interface",
+            "kind": "read",
+            "caption": "SDIO required"
+          },
+          {
+            "id": "side",
+            "label": "Driver position",
+            "kind": "choice",
+            "options": [
+              "Left",
+              "Right"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "aa_launch",
+            "label": "Android Auto auto-launch",
+            "kind": "toggle",
+            "initial": 1
+          }
+        ]
+      },
+      {
+        "id": "bluetooth",
+        "title": "Bluetooth devices",
+        "icon": "e1a7",
+        "note": "Stored locally. Pairing and device changes belong to Pioneer.",
+        "rows": [
+          {
+            "id": "paired",
+            "label": "Connection",
+            "kind": "action",
+            "caption": "Manage devices"
+          },
+          {
+            "id": "auto_connect",
+            "label": "Auto connect",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "visible",
+            "label": "Visibility",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "pairing",
+            "label": "Pairing & PIN",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "bt_clear",
+            "label": "Clear Bluetooth memory",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "calls",
+        "title": "Phone calls",
+        "icon": "f0d4",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "answer",
+            "label": "Auto answer",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "ring",
+            "label": "Ring tone",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "names",
+            "label": "Contact names",
+            "kind": "choice",
+            "options": [
+              "First name first",
+              "Last name first"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "outgoing",
+            "label": "Outgoing voice level",
+            "kind": "choice",
+            "options": [
+              "Low",
+              "Normal",
+              "High"
+            ],
+            "initial": 1
+          },
+          {
+            "id": "private_call",
+            "label": "Private mode",
+            "kind": "toggle",
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "device",
+        "title": "Device information",
+        "icon": "e88e",
+        "note": "The receiver supplies Bluetooth and Wi-Fi identifiers when connected.",
+        "rows": [
+          {
+            "id": "bt_name",
+            "label": "Device name",
+            "kind": "read",
+            "caption": "AVH-Z5190BT"
+          },
+          {
+            "id": "bt_address",
+            "label": "Bluetooth address",
+            "kind": "read",
+            "caption": "Unavailable"
+          },
+          {
+            "id": "net_id",
+            "label": "Wi-Fi address",
+            "kind": "read",
+            "caption": "Unavailable"
+          },
+          {
+            "id": "wifi_status",
+            "label": "Wireless link",
+            "kind": "read",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "paired",
+        "title": "Device connections",
+        "icon": "e1a7",
+        "note": "Up to five devices can be registered. Receiver Bluetooth is unavailable here.",
+        "rows": [
+          {
+            "id": "bt_scan",
+            "label": "Search for devices",
+            "kind": "read",
+            "caption": "Receiver required"
+          },
+          {
+            "id": "bt_list",
+            "label": "Registered devices",
+            "kind": "read",
+            "caption": "No device list"
+          },
+          {
+            "id": "bt_connect",
+            "label": "Connect or disconnect",
+            "kind": "read",
+            "caption": "Select a device"
+          },
+          {
+            "id": "bt_remove",
+            "label": "Delete registration",
+            "kind": "read",
+            "caption": "Select a device"
+          },
+          {
+            "id": "pairing",
+            "label": "Pairing options",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "pairing",
+        "title": "Pairing & PIN",
+        "icon": "e1a7",
+        "note": "Pair on the receiver. This profile never stores a Bluetooth PIN.",
+        "rows": [
+          {
+            "id": "auto_connect",
+            "label": "Auto connect",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "visible",
+            "label": "Visibility",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "bt_pin",
+            "label": "PIN code input",
+            "kind": "read",
+            "caption": "Up to 8 digits on unit"
+          },
+          {
+            "id": "ssp",
+            "label": "Pairing confirmation",
+            "kind": "read",
+            "caption": "On receiver"
+          },
+          {
+            "id": "device",
+            "label": "Device information",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "bt_clear",
+        "title": "Bluetooth memory",
+        "icon": "e1a7",
+        "note": "Clearing registrations requires a connection to the receiver. No data was erased.",
+        "rows": [
+          {
+            "id": "bt_store",
+            "label": "Device memory",
+            "kind": "read",
+            "caption": "Receiver offline"
+          },
+          {
+            "id": "bt_purge",
+            "label": "Clear registrations",
+            "kind": "read",
+            "caption": "Unavailable"
+          },
+          {
+            "id": "paired",
+            "label": "Device connections",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "guidance",
+        "title": "Phone & guidance audio",
+        "icon": "e050",
+        "note": "Receiver preferences. Phone guidance and AppRadio mixing need an active session.",
+        "rows": [
+          {
+            "id": "cp_guidance",
+            "label": "CarPlay guidance",
+            "kind": "range",
+            "min": 0,
+            "max": 100,
+            "step": 1,
+            "initial": 70,
+            "unit": "%"
+          },
+          {
+            "id": "aa_guidance",
+            "label": "Android guidance",
+            "kind": "range",
+            "min": 0,
+            "max": 100,
+            "step": 1,
+            "initial": 70,
+            "unit": "%"
+          },
+          {
+            "id": "guide_mute",
+            "label": "Mute guidance",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "app_volume",
+            "label": "AppRadio mix",
+            "kind": "range",
+            "min": 0,
+            "max": 100,
+            "step": 1,
+            "initial": 50,
+            "unit": "%"
+          },
+          {
+            "id": "app_mute",
+            "label": "Mute AppRadio",
+            "kind": "toggle",
+            "initial": 0
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sources",
+    "title": "Sources & radio",
+    "icon": "e03e",
+    "summary": "Inputs, FM, AM and MIXTRAX",
+    "sections": [
+      {
+        "id": "input",
+        "title": "Input & output",
+        "icon": "efe6",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "bt_audio",
+            "label": "Bluetooth audio",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "usb_mtp",
+            "label": "USB MTP",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "av_input",
+            "label": "AV input",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "aux",
+            "label": "AUX input",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "app_radio",
+            "label": "AppRadio Mode + sound",
+            "kind": "choice",
+            "options": [
+              "Head unit",
+              "Phone"
+            ],
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "radio",
+        "title": "Radio tuning",
+        "icon": "e03e",
+        "note": "Manual FM tuning steps are 50 kHz. FM step sets the receiver seek interval.",
+        "rows": [
+          {
+            "id": "fm_step",
+            "label": "FM step",
+            "kind": "choice",
+            "options": [
+              "100 kHz",
+              "50 kHz"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "am_step",
+            "label": "AM step",
+            "kind": "choice",
+            "options": [
+              "9 kHz",
+              "10 kHz"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "local_fm",
+            "label": "Local FM",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Level 1",
+              "Level 2",
+              "Level 3",
+              "Level 4"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "local_am",
+            "label": "Local AM",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Level 1",
+              "Level 2"
+            ],
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "rds",
+        "title": "RDS & interrupts",
+        "icon": "e03e",
+        "note": "RDS depends on the station and region. See Interruptions for alarms.",
+        "rows": [
+          {
+            "id": "region",
+            "label": "Regional",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "alternate",
+            "label": "Alternative frequency",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "pi",
+            "label": "Auto PI",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "traffic",
+            "label": "Traffic announcements",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "news",
+            "label": "News interrupt",
+            "kind": "toggle",
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "mix",
+        "title": "MIXTRAX",
+        "icon": "e405",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "duration",
+            "label": "Short playback",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "60 sec",
+              "90 sec",
+              "120 sec",
+              "150 sec",
+              "180 sec",
+              "Random"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "mix_display",
+            "label": "Display effects",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "cut_in",
+            "label": "Cut-in effects",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "effect",
+            "label": "Effect style",
+            "kind": "choice",
+            "options": [
+              "Standard",
+              "Simple",
+              "Custom"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "flash",
+            "label": "Flash pattern",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "flash",
+        "title": "Flash pattern",
+        "icon": "e40a",
+        "note": "Volume and bass use patterns 1–6. Random uses modes 1–3.",
+        "rows": [
+          {
+            "id": "pattern",
+            "label": "React to",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Volume",
+              "Bass",
+              "Random"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "flash_number",
+            "label": "Pattern",
+            "kind": "range",
+            "min": 1,
+            "max": 6,
+            "step": 1,
+            "initial": 1,
+            "unit": ""
+          },
+          {
+            "id": "random",
+            "label": "Random mode",
+            "kind": "range",
+            "min": 1,
+            "max": 3,
+            "step": 1,
+            "initial": 1,
+            "unit": ""
+          }
+        ]
+      },
+      {
+        "id": "interrupt",
+        "title": "Alerts & audio",
+        "icon": "e050",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "alarm",
+            "label": "Alarm interrupt",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "traffic",
+            "label": "Traffic announcements",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "news",
+            "label": "News interrupt",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "speaker_output",
+            "label": "Mute level",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "stations",
+        "title": "Tuner & station memory",
+        "icon": "e03e",
+        "note": "Station scanning and preset memory need the radio tuner.",
+        "rows": [
+          {
+            "id": "radio_band",
+            "label": "Band",
+            "kind": "choice",
+            "options": [
+              "FM1",
+              "FM2",
+              "FM3",
+              "AM"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "pty",
+            "label": "Program type",
+            "kind": "choice",
+            "options": [
+              "News & info",
+              "Popular",
+              "Classics",
+              "Others"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "bsm",
+            "label": "Best stations memory",
+            "kind": "read",
+            "caption": "Tuner required"
+          },
+          {
+            "id": "radio",
+            "label": "Radio tuning",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "rds",
+            "label": "RDS preferences",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "camera",
+    "title": "Camera",
+    "icon": "e04b",
+    "summary": "Rear view and parking guides",
+    "sections": [
+      {
+        "id": "rear",
+        "title": "Rear camera",
+        "icon": "e04b",
+        "note": "Stored only. No changes to reverse switching or camera polarity.",
+        "rows": [
+          {
+            "id": "camera_input",
+            "label": "Rear camera input",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "polarity",
+            "label": "Trigger polarity",
+            "kind": "choice",
+            "options": [
+              "Battery",
+              "Ground"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "guides",
+            "label": "Parking guides",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "signal_camera",
+            "label": "Video signal",
+            "kind": "choice",
+            "options": [
+              "Auto",
+              "PAL",
+              "NTSC",
+              "PAL-M",
+              "PAL-N",
+              "SECAM"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "guide",
+            "label": "Adjust guide layout",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "guide",
+        "title": "Parking guide layout",
+        "icon": "e3b4",
+        "note": "Illustration only. Never use this preview for parking.",
+        "rows": [
+          {
+            "id": "near",
+            "label": "Near width",
+            "kind": "range",
+            "min": 40,
+            "max": 94,
+            "step": 2,
+            "initial": 84,
+            "unit": "%"
+          },
+          {
+            "id": "far",
+            "label": "Far width",
+            "kind": "range",
+            "min": 10,
+            "max": 60,
+            "step": 2,
+            "initial": 30,
+            "unit": "%"
+          },
+          {
+            "id": "horizon",
+            "label": "Top edge",
+            "kind": "range",
+            "min": 10,
+            "max": 70,
+            "step": 2,
+            "initial": 26,
+            "unit": "%"
+          },
+          {
+            "id": "shift",
+            "label": "Horizontal offset",
+            "kind": "range",
+            "min": -15,
+            "max": 15,
+            "step": 1,
+            "initial": 0,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "id": "camera_view",
+        "title": "Camera view",
+        "icon": "e04b",
+        "note": "Illustration only. No camera feed or reverse trigger is connected.",
+        "rows": [
+          {
+            "id": "camera_input",
+            "label": "Rear camera input",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "guides",
+            "label": "Parking guides",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "guide",
+            "label": "Edit parking guides",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "guide_default",
+            "label": "Restore guide layout",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "source_picture",
+            "label": "Camera picture settings",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "video",
+    "title": "Video & DVD",
+    "icon": "e404",
+    "summary": "Signal, subtitles and playback",
+    "sections": [
+      {
+        "id": "signal",
+        "title": "Video signal",
+        "icon": "e8c2",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "signal_av",
+            "label": "AV",
+            "kind": "choice",
+            "options": [
+              "Auto",
+              "PAL",
+              "NTSC",
+              "PAL-M",
+              "PAL-N",
+              "SECAM"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "signal_aux",
+            "label": "AUX",
+            "kind": "choice",
+            "options": [
+              "Auto",
+              "PAL",
+              "NTSC",
+              "PAL-M",
+              "PAL-N",
+              "SECAM"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "signal_camera",
+            "label": "Rear camera",
+            "kind": "choice",
+            "options": [
+              "Auto",
+              "PAL",
+              "NTSC",
+              "PAL-M",
+              "PAL-N",
+              "SECAM"
+            ],
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "dvd",
+        "title": "DVD playback",
+        "icon": "e019",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "aspect",
+            "label": "Rear display",
+            "kind": "choice",
+            "options": [
+              "16:9",
+              "Letter box",
+              "Pan and scan"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "angle",
+            "label": "Multi-angle indicator",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "auto_dvd",
+            "label": "DVD auto play",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "parent",
+            "label": "Parental lock",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "languages",
+        "title": "DVD languages",
+        "icon": "ea07",
+        "note": "Choose Other for any track, then enter its four-digit DVD language code.",
+        "rows": [
+          {
+            "id": "subtitles",
+            "label": "Subtitles",
+            "kind": "choice",
+            "options": [
+              "English",
+              "Arabic",
+              "Chinese",
+              "French",
+              "German",
+              "Hindi",
+              "Italian",
+              "Japanese",
+              "Korean",
+              "Portuguese",
+              "Spanish",
+              "Other"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "dub",
+            "label": "Audio",
+            "kind": "choice",
+            "options": [
+              "English",
+              "Arabic",
+              "Chinese",
+              "French",
+              "German",
+              "Hindi",
+              "Italian",
+              "Japanese",
+              "Korean",
+              "Portuguese",
+              "Spanish",
+              "Other"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "dvd_menu",
+            "label": "Menus",
+            "kind": "choice",
+            "options": [
+              "English",
+              "Arabic",
+              "Chinese",
+              "French",
+              "German",
+              "Hindi",
+              "Italian",
+              "Japanese",
+              "Korean",
+              "Portuguese",
+              "Spanish",
+              "Other"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "codes",
+            "label": "Other language codes",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "photos",
+        "title": "Photos & screen fit",
+        "icon": "e3f4",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "interval",
+            "label": "Photo interval",
+            "kind": "choice",
+            "options": [
+              "5 seconds",
+              "10 seconds",
+              "15 seconds",
+              "Manual"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "zoom",
+            "label": "Screen fit",
+            "kind": "choice",
+            "options": [
+              "Full",
+              "Normal",
+              "Zoom",
+              "Trim"
+            ],
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "parent",
+        "title": "Parental controls",
+        "icon": "e019",
+        "note": "The disc player must enforce the rating and verify a PIN. No lock is active here.",
+        "rows": [
+          {
+            "id": "parent_limit",
+            "label": "Rating preference",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "1 · Strictest",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8 · Least strict"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "parent_pin",
+            "label": "Four-digit code",
+            "kind": "read",
+            "caption": "Set on receiver"
+          },
+          {
+            "id": "parent_status",
+            "label": "Playback enforcement",
+            "kind": "read",
+            "caption": "Unavailable"
+          }
+        ]
+      },
+      {
+        "id": "codes",
+        "title": "DVD language codes",
+        "icon": "ea07",
+        "note": "A code applies only when its language is set to Other. Codes use four digits.",
+        "rows": [
+          {
+            "id": "code_0",
+            "label": "Subtitle",
+            "kind": "range",
+            "min": 0,
+            "max": 9999,
+            "step": 1,
+            "initial": 0,
+            "unit": "code"
+          },
+          {
+            "id": "code_1",
+            "label": "Audio",
+            "kind": "range",
+            "min": 0,
+            "max": 9999,
+            "step": 1,
+            "initial": 0,
+            "unit": "code"
+          },
+          {
+            "id": "code_2",
+            "label": "Menu",
+            "kind": "range",
+            "min": 0,
+            "max": 9999,
+            "step": 1,
+            "initial": 0,
+            "unit": "code"
+          },
+          {
+            "id": "languages",
+            "label": "DVD language preferences",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "system",
+    "title": "System",
+    "icon": "e8b8",
+    "summary": "Controls, firmware and reset",
+    "sections": [
+      {
+        "id": "general",
+        "title": "System preferences",
+        "icon": "e8b8",
+        "note": "Saved locally. Requires the Pioneer hardware interface.",
+        "rows": [
+          {
+            "id": "beep",
+            "label": "Touch beep",
+            "kind": "toggle",
+            "initial": 1
+          },
+          {
+            "id": "demo",
+            "label": "Demo mode",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "keyboard",
+            "label": "Keyboard",
+            "kind": "choice",
+            "options": [
+              "QWERTY",
+              "QWERTZ",
+              "AZERTY"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "side",
+            "label": "Driver position",
+            "kind": "choice",
+            "options": [
+              "Left",
+              "Right"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "keyboard_lang",
+            "label": "Keyboard language",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "wheel",
+        "title": "Steering wheel",
+        "icon": "eff7",
+        "note": "Requires the correct vehicle wiring and steering interface.",
+        "rows": [
+          {
+            "id": "adapter",
+            "label": "Steering control",
+            "kind": "choice",
+            "options": [
+              "With adapter",
+              "Without adapter"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "wheel_learn",
+            "label": "Learn buttons",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "info",
+        "title": "System information",
+        "icon": "e88e",
+        "note": "Material 04 uses Pioneer 8.11. The receiver version has not been read.",
+        "rows": [
+          {
+            "id": "model",
+            "label": "Model",
+            "kind": "read",
+            "caption": "AVH-Z5190BT"
+          },
+          {
+            "id": "firmware",
+            "label": "India firmware",
+            "kind": "read",
+            "caption": "8.11"
+          },
+          {
+            "id": "installed",
+            "label": "Interface build",
+            "kind": "read",
+            "caption": "Material 04"
+          },
+          {
+            "id": "update",
+            "label": "Firmware update",
+            "kind": "action",
+            "caption": "Unverified"
+          },
+          {
+            "id": "licence",
+            "label": "Licenses",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "licence",
+        "title": "Licenses",
+        "icon": "e88e",
+        "note": "Full license texts are supplied with the source project.",
+        "rows": [
+          {
+            "id": "font",
+            "label": "Roboto",
+            "kind": "read",
+            "caption": "SIL OFL 1.1"
+          },
+          {
+            "id": "icons",
+            "label": "Material Symbols",
+            "kind": "read",
+            "caption": "Apache 2.0"
+          },
+          {
+            "id": "wireless",
+            "label": "LIVI components",
+            "kind": "read",
+            "caption": "GPL 3 or later"
+          },
+          {
+            "id": "linux",
+            "label": "Linux reference",
+            "kind": "read",
+            "caption": "GPL 2"
+          }
+        ]
+      },
+      {
+        "id": "reset",
+        "title": "Restore settings",
+        "icon": "e8b3",
+        "note": "These actions affect local preferences only. No device data is erased.",
+        "rows": [
+          {
+            "id": "reset_audio",
+            "label": "Reset speaker tuning",
+            "kind": "action",
+            "caption": "Review"
+          },
+          {
+            "id": "reset_screen",
+            "label": "Reset display and touch",
+            "kind": "action",
+            "caption": "Review"
+          },
+          {
+            "id": "reset_all",
+            "label": "Restore all preferences",
+            "kind": "action",
+            "caption": "Review"
+          }
+        ]
+      },
+      {
+        "id": "date_time",
+        "title": "Date & time",
+        "icon": "efd6",
+        "note": "Tap the clock on Sources to edit. This changes the panel clock only.",
+        "rows": [
+          {
+            "id": "clock",
+            "label": "Clock on sources",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "12 hour",
+              "24 hour"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "date_order",
+            "label": "Date order",
+            "kind": "choice",
+            "options": [
+              "Hidden",
+              "Day · month",
+              "Month · day"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "set_clock",
+            "label": "Set date and time",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "sync_clock",
+            "label": "Use system clock",
+            "kind": "action",
+            "caption": ""
+          },
+          {
+            "id": "local_time",
+            "label": "Panel date and time",
+            "kind": "read",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "set_clock",
+        "title": "Set date and time",
+        "icon": "efd6",
+        "note": "The clock keeps running. Day values are limited to the selected month.",
+        "rows": [
+          {
+            "id": "time_year",
+            "label": "Year",
+            "kind": "range",
+            "min": 1970,
+            "max": 2099,
+            "step": 1,
+            "initial": 2026,
+            "unit": ""
+          },
+          {
+            "id": "time_month",
+            "label": "Month",
+            "kind": "range",
+            "min": 1,
+            "max": 12,
+            "step": 1,
+            "initial": 1,
+            "unit": ""
+          },
+          {
+            "id": "time_day",
+            "label": "Day",
+            "kind": "range",
+            "min": 1,
+            "max": 31,
+            "step": 1,
+            "initial": 1,
+            "unit": ""
+          },
+          {
+            "id": "time_hour",
+            "label": "Hour",
+            "kind": "range",
+            "min": 0,
+            "max": 23,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          },
+          {
+            "id": "time_min",
+            "label": "Minute",
+            "kind": "range",
+            "min": 0,
+            "max": 59,
+            "step": 1,
+            "initial": 0,
+            "unit": ""
+          }
+        ]
+      },
+      {
+        "id": "update",
+        "title": "Firmware update",
+        "icon": "e88e",
+        "note": "Use Pioneer’s procedure for official updates. Keep this development image off USB.",
+        "rows": [
+          {
+            "id": "firmware",
+            "label": "India source image",
+            "kind": "read",
+            "caption": "8.11"
+          },
+          {
+            "id": "version",
+            "label": "Receiver version",
+            "kind": "read",
+            "caption": "Not connected"
+          },
+          {
+            "id": "custom_ready",
+            "label": "Custom USB install",
+            "kind": "read",
+            "caption": "Unverified"
+          },
+          {
+            "id": "updater",
+            "label": "Start update",
+            "kind": "read",
+            "caption": "Receiver required"
+          },
+          {
+            "id": "licence",
+            "label": "Open source licenses",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
+      },
+      {
+        "id": "keyboard_lang",
+        "title": "Keyboard language",
+        "icon": "ea07",
+        "note": "Match the iPhone language for AppRadio Mode +. This is a local preference.",
+        "rows": [
+          {
+            "id": "keyboard_lang_id",
+            "label": "Language",
+            "kind": "choice",
+            "options": [
+              "Match phone",
+              "English",
+              "Arabic",
+              "French",
+              "German",
+              "Hindi",
+              "Italian",
+              "Japanese",
+              "Korean",
+              "Portuguese",
+              "Spanish",
+              "Chinese"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "keyboard",
+            "label": "Keyboard",
+            "kind": "choice",
+            "options": [
+              "QWERTY",
+              "QWERTZ",
+              "AZERTY"
+            ],
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "wheel_learn",
+        "title": "Steering controls",
+        "icon": "eff7",
+        "note": "Learning needs a parked vehicle and the correct Pioneer steering interface.",
+        "rows": [
+          {
+            "id": "adapter",
+            "label": "Steering control",
+            "kind": "choice",
+            "options": [
+              "With adapter",
+              "Without adapter"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "wheel_keys",
+            "label": "Detected buttons",
+            "kind": "read",
+            "caption": "No input signal"
+          },
+          {
+            "id": "wheel_assign",
+            "label": "Assign or reset buttons",
+            "kind": "read",
+            "caption": "Receiver required"
+          }
+        ]
+      }
+    ]
+  }
+]

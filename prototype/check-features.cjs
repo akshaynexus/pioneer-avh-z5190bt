@@ -1,0 +1,90 @@
+// Cross-check preferences through real touches, persistence and the ARM JSON reader.
+const {chromium}=require(process.env.PLAYWRIGHT_CORE||'playwright');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const {pathToFileURL}=require('node:url');
+const {spawnSync}=require('node:child_process');
+const os=require('node:os');
+const root=path.resolve(__dirname,'..');
+const screen=pathToFileURL(path.join(root,'headunit.html')).href;
+(async()=>{
+  const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'avh-controls-'));
+  const browser=await chromium.launch({headless:true});
+  try{
+    for(const width of [840,360]){
+      const tab=await browser.newPage({viewport:{width,height:830},offline:true,hasTouch:true});
+      const errors=[];tab.on('pageerror',e=>errors.push(e.message));
+      tab.setDefaultTimeout(5000);await tab.goto(screen);
+      const go=async id=>tab.locator('[data-go="'+id+'"]').tap();
+      const tap=id=>go('pref '+id);
+      const open=async(g,p)=>{await tap('root');await tap('group '+g);await tap('leaf '+p)};
+      const v=id=>tab.evaluate(k=>getPref(k),id);
+      const pick=async(id,n)=>{await tap('open '+id);await tap('select '+id+' '+n)};
+      const layout=async()=>{
+        const bad=await tab.evaluate(()=>[...unit.querySelectorAll('button,output,.zone,.menu,header,.notice,.preferences,.codepage,.categories,.pref-row')].filter(e=>e.offsetWidth&&(e.scrollWidth>e.clientWidth+2||e.scrollHeight>e.clientHeight+2)).map(e=>e.outerHTML.slice(0,105)));
+        assert.deepEqual(bad,[]);
+      };
+      const appearance=()=>tab.evaluate(()=>[darkPalette(),c.night(),c.step()]);
+      assert.deepEqual(await appearance(),[true,0,48]);
+      await go('mode');assert.deepEqual(await appearance(),[false,0,48]);
+      await go('mode');assert.deepEqual(await appearance(),[true,0,48]);
+      await open('visual','theme');await pick('theme_mode',2);
+      assert.equal(await tab.evaluate(()=>darkPalette()),false);
+      await go('display');await go('profile 1');assert.equal(await tab.evaluate(()=>darkPalette()),true);
+      await go('max');await open('visual','theme');await pick('theme_mode',0);
+      await open('visual','source_picture');
+      await tap('move picture_step -1');assert.equal(await v('picture_step'),47);
+      await tap('open picture');await tap('move black 1');await tap('move hue 1');
+      await tap('back');await tap('open display');await go('profile 1');await tap('return');await tap('open picture');
+      assert.deepEqual(await Promise.all(['black','hue','picture_step'].map(v)),[0,1,14]);
+      await tap('back');await pick('picture_source',7);await tap('open picture');
+      assert.deepEqual(await Promise.all(['black','hue','picture_step'].map(v)),[0,0,14]);
+      await go('display');await go('max');
+      await open('tuning','speaker_output');await pick('speaker_mode',1);
+      await open('tuning','speakers');assert.match(await tab.locator('.preferences').textContent(),/High left.*Mid right/);
+      await tap('move gain0 1');
+      await open('tuning','speaker_output');await pick('speaker_mode',0);
+      await open('spatial','atmos');await tap('move height_db 1');await tap('move center_db -1');await layout();
+      await pick('joc_layout',1);assert.match(await tab.locator('.preferences').textContent(),/Select 5\.1\.4/);
+      await pick('joc_layout',0);await pick('atmos_mode',1);await layout();
+      assert.equal(await tab.locator('#opt-height_db').count(),0);
+      await pick('atmos_mode',0);await tap('back');await tap('leaf stereo');await layout();
+      await tap('move rear_lag 1');await tap('move stereo_width 1');await pick('space',1);
+      await open('sound','profiles');await tap('open save_audio');assert.equal(await tab.evaluate(()=>soundStatus()),'Saved');
+      await tap('open reset_audio');await tap('confirm reset_audio');
+      assert.equal(await v('height_db'),0);assert.equal(await v('stereo_width'),100);
+      await tab.reload();await open('sound','profiles');await tap('open load_audio');await layout();await tap('confirm load_audio');
+      assert.deepEqual(await Promise.all(['height_db','center_db','rear_lag','space','stereo_width','gain0'].map(v)),[1,-1,1,1,105,1]);
+      await open('video','languages');await pick('subtitles',11);await tap('open codes');await tap('open code_0');
+      await layout();for(const key of [0,5,1,3,'Erase',4,'Apply'])await tap('key '+key);
+      assert.equal(await v('code_0'),514);assert.match(await tab.locator('.preferences').textContent(),/0514/);
+      await open('visual','touch');await tap('open fine_cal');
+      for(let i=0;i<16;i++)await tab.locator('#target').tap();
+      assert.match(await tab.locator('h2').textContent(),/16 targets checked/);
+      await tap('back');await open('system','date_time');await pick('clock',2);await pick('date_order',1);
+      await tap('open set_clock');await tap('move time_year 1');await layout();
+      await tap('back');await layout();await tap('open sync_clock');
+      await go('home');await layout();
+      if(width===840){await tap('clock');assert.equal(await tab.locator('h1').textContent(),'Date & time');}
+      await open('visual','wallpaper');
+      await tab.locator('#backgroundFile').setInputFiles(path.join(root,'out/panel/home.png'));
+      await tab.waitForFunction(()=>!!localPicture);
+      await pick('home_background',3);await go('home');await layout();
+      assert.equal(await v('home_background'),3);
+      assert(await tab.evaluate(()=>unit.classList.contains('has-background')));
+      const data=await tab.evaluate(()=>settings());
+      await tab.reload();assert.deepEqual(await tab.evaluate(()=>settings()),data);
+      assert(await tab.evaluate(()=>unit.classList.contains('has-background')));
+      const output=path.join(tmp,width+'.json');await fs.writeFile(output,JSON.stringify(data));
+      const read=spawnSync('qemu-arm',[path.join(root,'out/panel-armv7'),'console',output],{encoding:'utf8',input:'read\nquit\n',timeout:15000});
+      assert.equal(read.status,0,read.stderr);
+      const match=read.stdout.match(/Home None (\{.*\})/);
+      assert(match,read.stdout);
+      assert.deepEqual(JSON.parse(match[1]),data);
+      assert.deepEqual(errors,[]);
+      console.log(width,'dark theme, picture banks, network labels, spatial, sound memory, codes, calibration, clock, local wallpaper and ARM round trip passed');
+      await tab.close();
+    }
+  }finally{await browser.close();await fs.rm(tmp,{recursive:true,force:true});}
+})().catch(e=>{console.error(e);process.exitCode=1});

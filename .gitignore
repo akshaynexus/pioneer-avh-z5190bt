@@ -1,0 +1,16 @@
+/target/
+/out/
+/firmware/
+/analysis/
+/tools/bin/
+/tools/lib/
+/tools/qemu/
+/drivers/sources/
+/drivers/reference/
+/drivers/toolchain/
+/third_party/livi/target/
+/headunit.html
+/Builds/
+/offline/
+/.avh-download.*/
+/.avh-inputs.*/

@@ -1,0 +1,20 @@
+Pioneer AVH-Z5190BT 8.11 experimental ARM applications, build 04
+For isolated development and vendor integration. No road qualification.
+
+Local programs
+  avh-panel      Material touch interface, settings and surface transport
+  avh-audio      PCM mixer, EQ, 4.1 bass management and local JOC renderer
+  avh-receiver   SDIO, Bluetooth and phone projection adapters
+  libavh-video.so  Display owner adapter for GStreamer 0.10 UYVY video
+  libavh-spp.so  Linked interface for the authorized Bluetooth application
+  airplay-*      Internal Pioneer CarPlay media interfaces
+
+The kernel modules here are upstream reference builds outside the module
+search path. Do not insert them on a receiver. The radio requires a matching
+kernel build and a qualified board profile. No board-specific identities,
+private keys, RF calibration or passwords are supplied in this package.
+
+The original rcS starts Material Home via /etc/init.d/S60material. The
+original application still owns the vehicle controls and the real panel.
+The display manager must supply video focus, a sink and touch events.
+The development guest supplies a temporary display. See docs/STARTUP.md.

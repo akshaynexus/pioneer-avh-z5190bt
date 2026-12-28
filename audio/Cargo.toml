@@ -1,0 +1,18 @@
+[package]
+name = "avh-audio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+joc = ["dep:openjoc-api", "dep:openjoc-eac3"]
+
+[dependencies]
+avh-state = { path = "../state" }
+avh-controls = { path = "../controls" }
+hound = "3.5.1"
+openjoc-api = { version = "=0.23.0", optional = true, default-features = false }
+openjoc-eac3 = { version = "=0.23.0", optional = true }
+[dev-dependencies]
+serde_json = "1.0"

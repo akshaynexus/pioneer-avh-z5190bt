@@ -1,0 +1,12 @@
+[package]
+name = "avh-panel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tiny-skia = {version="0.11.4",default-features=false,features=["std","png-format"]}
+ab_glyph = "0.2.32"
+avh-state = { path = "../state" }
+avh-controls = { path = "../controls" }
+libc = "0.2"

@@ -1,0 +1,9 @@
+EXPERIMENTAL OFFLINE CONTAINER. KEEP OFF USB MEDIA.
+This file uses the Pioneer filename to test the actual package layout.
+It differs from the Pioneer download. Hardware compatibility, updater
+acceptance and recovery have not been established. It could leave the
+receiver inoperable. Linux starts Material Home via S60material. The
+physical display and vehicle controls still belong to the factory system.
+The package does not enable wireless projection on a verified radio.
+Use the ARM bench installer or the isolated VM in docs/INSTALL.md.
+Only the unmodified regional download is a supported firmware update.

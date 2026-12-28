@@ -1,0 +1,456 @@
+//! Observer in the VExpress initramfs. The normal firmware init and rcS
+//! must discover and start Material without any help from this program.
+use crate::{paneltest, run, wait_for, Result};
+use avh_state::{
+    boot::{Command as Request, INIT, SETTINGS, SOCKET},
+    surface::{self, Event, FRAME},
+    Settings,
+};
+use std::{
+    fs::{self, File},
+    os::unix::fs::FileExt,
+    path::Path,
+    thread,
+    time::Duration,
+};
+
+fn test_machine() -> Result<()> {
+    let cmd = fs::read_to_string("/proc/cmdline")?;
+    let required = [
+        "avh_container_test=1",
+        "avh_panel_boot=1",
+        "init=init",
+        "rdinit=/init",
+    ];
+    // SAFETY: getppid has no arguments or memory effects.
+    if unsafe { libc::getppid() } != 1
+        || std::process::id() == 1
+        || std::env::current_exe()? != Path::new("/mnt/wireless")
+        || !required
+            .iter()
+            .all(|k| cmd.split_ascii_whitespace().any(|s| s == *k))
+        || !fs::read("/proc/device-tree/compatible")?
+            .split(|b| *b == 0)
+            .any(|s| s == b"arm,vexpress,v2p-ca9")
+        || !fs::read_to_string("/proc/mounts")?
+            .lines()
+            .any(|s| s.contains(" / squashfs ro,"))
+    {
+        return Err("Expected a separate test observer on the isolated VExpress guest".into());
+    }
+    Ok(())
+}
+fn surface(event: Event, buf: &mut [u8]) -> Result<bool> {
+    Ok(surface::receive(Request::Surface(event).send()?, buf)?)
+}
+fn status(pattern: &str) -> Result<String> {
+    let mut msg = String::new();
+    wait_for(
+        || {
+            if let Ok(s) = Request::Status.request() {
+                msg = s;
+            }
+            msg.contains(pattern)
+        },
+        pattern,
+    )
+    .map_err(|e| format!("{e}. Last status {msg:?}"))?;
+    Ok(msg)
+}
+fn framebuffer() -> Result<Vec<u8>> {
+    let mut data = vec![0; FRAME / 2];
+    File::open("/dev/fb0")?.read_exact_at(&mut data, 0)?;
+    Ok(data)
+}
+fn pack(r: u8, g: u8, b: u8) -> [u8; 2] {
+    let scale = |v: u8, m: u16| (v as u16 * m + 127) / 255;
+    (scale(r, 31) | (scale(g, 63) << 5) | (scale(b, 31) << 11)).to_le_bytes()
+}
+fn gst_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("/mnt/video-check");
+    cmd.env("HOME", "/tmp")
+        .env("GST_REGISTRY", "/tmp/avh-gst.bin")
+        .env("GST_REGISTRY_FORK", "no")
+        .env("GST_PLUGIN_SYSTEM_PATH", "/usr/lib/gstreamer-0.10")
+        .env("OMX_BELLAGIO_REGISTRY", "/.omxregister")
+        .env("BELLAGIO_SEARCH_PATH", "/usr/lib:/usr/lib/gstreamer-0.10");
+    cmd
+}
+fn video(frame: &mut [u8]) -> Result<()> {
+    use avh_state::uyvy::{self, SIZE};
+    eprintln!("AVH-DISPLAY validating rendered scenes");
+    // Capture two scenes independently through the RGBA compositor interface.
+    let mut reference = vec![0; 2 * SIZE];
+    for (y, start) in [(144, SIZE), (423, 0)] {
+        surface(Event::Down(44, y), frame)?;
+        if !surface(Event::Up(44, y), frame)? {
+            return Err("Missing new scene".into());
+        }
+        uyvy::convert(frame, &mut reference[start..start + SIZE])?;
+    }
+    if reference[..SIZE] == reference[SIZE..] || surface(Event::Close, frame)? {
+        return Err("Invalid video reference".into());
+    }
+    const REF: &str = "/tmp/avh-video-test.ref";
+    fs::write(REF, &reference)?;
+    let mut worker = crate::Service(gst_command().stdin(File::open(REF)?).spawn()?);
+    eprintln!(
+        "AVH-DISPLAY started original GStreamer worker {}",
+        worker.0.id()
+    );
+    for _ in 0..300 {
+        if let Some(exit) = worker.0.try_wait()? {
+            fs::remove_file(REF)?;
+            if !exit.success() {
+                return Err(format!("8.11 video test {exit}").into());
+            }
+            status("display=released page=Eq ")?;
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("8.11 video timeout".into())
+}
+fn installed() -> Result<u32> {
+    wait_for(
+        || fs::read_link("/proc/1/exe").is_ok_and(|p| p == Path::new("/bin/busybox")),
+        "BusyBox PID 1",
+    )?;
+    wait_for(
+        || {
+            fs::read_to_string("/sys/class/graphics/fb0/name")
+                .is_ok_and(|s| s.trim() == "Virtual FB")
+        },
+        "virtual framebuffer discovery",
+    )?;
+    if fs::read_link("/dev/random")? != Path::new("/dev/urandom")
+        || !fs::read_to_string("/proc/mounts")?
+            .lines()
+            .any(|s| s.contains(" /lib/modules tmpfs ro,"))
+    {
+        return Err("Missing Panasonic init side effect or peripheral isolation".into());
+    }
+    // The stock logging script prints its prefix without a newline.
+    println!("\nAVH-BOOT original Panasonic init handed off to BusyBox on read-only AVH root");
+    let first = status("display=awaiting-owner page=Home paints=0")?;
+    let pid = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.strip_prefix("pid="))
+        .ok_or("No service process")?
+        .parse::<u32>()?;
+    if pid <= 1
+        || fs::read_link(format!("/proc/{pid}/exe"))? != Path::new("/opt/avh-lab/avh-panel")
+        || fs::read(format!("/proc/{pid}/cmdline"))? != b"/opt/avh-lab/avh-panel\0service\0run\0"
+    {
+        return Err("Unexpected panel executable".into());
+    }
+    println!("AVH-BOOT rcS launched the installed Material service on Home");
+    Ok(pid)
+}
+fn interactive() -> Result<()> {
+    let pid = installed()?;
+    // Linux 3.14 numbers even the empty MMIO slots on VExpress. Match the
+    // advertised port name instead of assuming a particular bus index.
+    let mut port = None;
+    wait_for(
+        || {
+            for index in 0..8 {
+                let path = format!("/dev/vport{index}p1");
+                if Path::new(&path).exists()
+                    && fs::read_to_string(format!("/sys/class/virtio-ports/vport{index}p1/name"))
+                        .is_ok_and(|s| s.trim_end_matches(['\n', '\0']) == "avh.material")
+                {
+                    port = Some(path);
+                    return true;
+                }
+            }
+            false
+        },
+        "dedicated interactive virtio port",
+    )
+    .map_err(|e| {
+        let nodes = fs::read_dir("/dev")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|p| p.file_name().into_string().ok())
+            .filter(|s| s.starts_with("vport"))
+            .collect::<Vec<_>>();
+        format!("{e} (ports {nodes:?})")
+    })?;
+    let mut device = File::options()
+        .read(true)
+        .write(true)
+        .open(port.ok_or("Missing display port")?)?;
+    use avh_state::transfer;
+    use std::{
+        io::{Read, Write},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    device.write_all(transfer::HELLO)?;
+    transfer::receive(&mut device)?.save(SETTINGS)?;
+    if let Some(rgb) = transfer::receive_image(&mut device)? {
+        fs::write(Path::new(SETTINGS).with_file_name(transfer::IMAGE), rgb)?;
+    }
+    let loaded = Request::LoadVirtualProfile.request()?;
+    if !loaded.contains(&format!(" pid={pid} display=awaiting-owner page=Home ")) {
+        return Err("No profile acknowledgement from the running Material service".into());
+    }
+    crate::save("/tmp/avh-video-interactive", "")?;
+    println!("AVH-LIVE using the booted Material service through Pioneer GStreamer");
+    // Keep the original GStreamer verifier protocol intact. Interleave a
+    // bounded settings snapshot at commit boundaries on the host port only.
+    let (mut media, child) = UnixStream::pair()?;
+    let mut worker = crate::Service(gst_command().stdin(OwnedFd::from(child)).spawn()?);
+    let mut header = [0; 4];
+    media.read_exact(&mut header)?;
+    if &header != b"AVH3" {
+        return Err("No 8.11 video worker".into());
+    }
+    let mut bytes = vec![0; avh_state::uyvy::SIZE];
+    loop {
+        let event = Event::read(&mut device)?.ok_or("Host display closed unexpectedly")?;
+        event.write(&mut media)?;
+        media.read_exact(&mut header)?;
+        let n = u32::from_le_bytes(header) as usize;
+        if n != 0 && n != bytes.len() {
+            return Err("Unexpected media frame size".into());
+        }
+        media.read_exact(&mut bytes[..n])?;
+        device.write_all(&header)?;
+        device.write_all(&bytes[..n])?;
+        if event.commits_profile(n != 0) {
+            transfer::send(&mut device, &Settings::load(SETTINGS)?)?;
+        }
+        if event == Event::Close {
+            break;
+        }
+    }
+    let exit = worker.0.wait()?;
+    if !exit.success() {
+        return Err(format!("Video worker exited {exit}").into());
+    }
+    let last = Request::Status.request()?;
+    if !last.contains(&format!(" pid={pid} display=released ")) {
+        return Err("Unexpected panel at exit".into());
+    }
+    run(INIT, &["stop"])?;
+    wait_for(|| !Path::new(SOCKET).exists(), "interactive panel exit")?;
+    Ok(())
+}
+/// Exercise the installed sound pipeline with the exact settings written by
+/// the booted UI. The public synthetic test packet lives in the guest observer,
+/// outside the firmware image and receiver storage.
+fn spatial(frame: &mut [u8]) -> Result<()> {
+    const CLIP: &str = "/tmp/local-test.ec3";
+    fs::write(
+        CLIP,
+        include_bytes!("../../fixtures/openjoc/timestamps.ec3"),
+    )?;
+    let render = || -> Result<Vec<u8>> {
+        let result = std::process::Command::new("/opt/avh-lab/avh-audio")
+            .args(["monitor", CLIP, SETTINGS])
+            .output()?;
+        if !result.status.success()
+            || result.stdout.len() != 9248 * 4
+            || result.stdout.iter().all(|&v| v == 0)
+            || !String::from_utf8_lossy(&result.stderr).contains("layout 5.1.4.")
+        {
+            return Err(format!(
+                "Object monitor {} ({} bytes) {}",
+                result.status,
+                result.stdout.len(),
+                String::from_utf8_lossy(&result.stderr)
+            )
+            .into());
+        }
+        Ok(result.stdout)
+    };
+    eprintln!("AVH-AUDIO testing installed ARM object renderer");
+    let before = render()?;
+    eprintln!("AVH-AUDIO initial render {} bytes", before.len());
+    if !surface(Event::Resume, frame)? {
+        return Err("No sound settings surface".into());
+    }
+    let mut tap = |x, y| -> Result<()> {
+        surface(Event::Down(x, y), frame)?;
+        if !surface(Event::Up(x, y), frame)? {
+            return Err(format!("No frame at {x},{y}").into());
+        }
+        Ok(())
+    };
+    tap(44, 423)?; // Settings
+    tap(601, 118)?; // Spatial audio
+    tap(226, 117)?; // Dolby Atmos
+    tap(335, 316)?; // Height -12 dB
+    tap(335, 384)?; // Surround -12 dB
+    tap(671, 248)?; // Center +6 dB
+    tap(130, 36)?;
+    tap(601, 117)?; // Stereo soundstage
+    tap(459, 248)?; // Rear lag 3 ms
+    let s = Settings::load(SETTINGS)?;
+    if !s.dark()
+        || s.request() != 100
+        || s.value("height_db") != -12
+        || s.value("surround_db") != -12
+        || s.value("center_db") != 6
+        || s.value("rear_lag") != 3
+        || !s.mixer.curve().starts_with(&[2])
+    {
+        return Err(format!("Unexpected spatial controls {:?}", s.details).into());
+    }
+    eprintln!("AVH-AUDIO checking edited cabin mix");
+    if before == render()? {
+        return Err("Spatial controls did not change the PCM signal".into());
+    }
+    tap(44, 423)?;
+    tap(601, 192)?; // Display & touch
+    tap(226, 120)?; // Brightness
+    tap(226, 180)?; // Trigger
+    tap(226, 222)?; // Headlights
+    for (night, expected) in [(true, 14), (false, 48)] {
+        let state = Request::Illumination(night).request()?;
+        let actual = Settings::load(SETTINGS)?;
+        if actual.value("trigger") != 2
+            || actual.step() != expected
+            || !actual.dark()
+            || !state.contains(&format!(
+                " theme=dark level={expected} request={}",
+                actual.request()
+            ))
+        {
+            return Err(format!("Illumination signal failed: {state}").into());
+        }
+    }
+    println!("AVH-BOOT illumination switched night 14 and day 48 with dark appearance retained");
+    surface(Event::Close, frame)?;
+    fs::remove_file(CLIP)?;
+    println!(
+        "AVH-BOOT dark UI adjusted 5.1.4 JOC and the packaged ARM monitor changed 9248 frames"
+    );
+    Ok(())
+}
+fn observe() -> Result<()> {
+    let pid = installed()?;
+    paneltest::configure_virtual()?;
+    let mut d = paneltest::make_touch()?;
+    status("display=framebuffer page=Home paints=1")?;
+    let home = framebuffer()?;
+    for (x, y, color) in [
+        (20, 204, pack(0x1d, 0x21, 0x29)),
+        (24, 42, pack(0x25, 0x47, 0x79)),
+        (420, 475, pack(0x11, 0x13, 0x18)),
+    ] {
+        let offset = 2 * (y * 840 + x);
+        if home[offset..offset + 2] != color {
+            return Err(format!("Unexpected Home pixel at {x},{y}").into());
+        }
+    }
+    // Compare the actual framebuffer with a second delivery of the same
+    // scene. Ignore the live clock and any console cursor in the upper left.
+    Request::Release.request()?;
+    let mut frame = vec![0; FRAME];
+    if !surface(Event::Resume, &mut frame)? {
+        return Err("No rendered Home scene".into());
+    }
+    let mut pixels = 0;
+    for (i, (p, q)) in home
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(frame.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let (x, y) = (i % 840, i / 840);
+        if y < 80 && (x < 16 || (470..620).contains(&x)) {
+            continue;
+        }
+        if *p != pack(q[0], q[1], q[2]) {
+            return Err(format!("Pixel mismatch at {x},{y}").into());
+        }
+        pixels += 1;
+    }
+    if pixels < 385000 {
+        return Err("Insufficient coverage".into());
+    }
+    println!("AVH-BOOT Material Home verified on the 840x480 framebuffer against RGBA output");
+    surface(Event::Close, &mut frame)?;
+    let event = (0u8..64)
+        .find(|i| {
+            fs::read_to_string(format!("/sys/class/input/event{i}/device/name"))
+                .is_ok_and(|s| s.trim() == "AVH virtual panel")
+        })
+        .ok_or("No virtual touchscreen")?;
+    Request::Framebuffer(0, event).request()?;
+    paneltest::tap(&mut d, 44, 144)?;
+    status("display=framebuffer page=Eq ")?;
+    paneltest::tap(&mut d, 497, 264)?;
+    wait_for(
+        || Settings::load(SETTINGS).is_ok_and(|s| s.mixer.curve()[0] == 2),
+        "running service EQ",
+    )?;
+    if framebuffer()? == home {
+        return Err("No new framebuffer after touch".into());
+    }
+    println!("AVH-BOOT virtual touch opened EQ and set bass to +2 dB");
+    let old = run(INIT, &["suspend"])?;
+    if !old.contains("display=suspended page=Eq ") || surface(Event::Resume, &mut frame)? {
+        return Err("Priority suspension failed".into());
+    }
+    paneltest::tap(&mut d, 44, 237)?;
+    thread::sleep(Duration::from_millis(160));
+    if Request::Status.request()? != old {
+        return Err("Input reached a suspended screen".into());
+    }
+    run(INIT, &["resume"])?;
+    status("display=framebuffer page=Eq ")?;
+    paneltest::tap(&mut d, 44, 237)?;
+    status("display=framebuffer page=Sub ")?;
+    println!("AVH-BOOT suspend blocked input and output until resume");
+    run(INIT, &["release"])?;
+    status("display=released page=Sub ")?;
+    if !surface(Event::Resume, &mut frame)? {
+        return Err("Owner failed to acquire surface".into());
+    }
+    let sub = frame.clone();
+    surface(Event::Down(44, 423), &mut frame)?;
+    if !surface(Event::Up(44, 423), &mut frame)? || sub == frame {
+        return Err("No settings output".into());
+    }
+    let after = status("display=surface page=Settings ")?;
+    if !after.contains(&format!(" pid={pid} ")) {
+        return Err("Owner handoff did not preserve the UI session".into());
+    }
+    println!("AVH-BOOT owner received Settings after handoff in the same session");
+    video(&mut frame)?;
+    println!("AVH-BOOT Pioneer GStreamer UYVY Settings and EQ frames matched the video sink caps and source pixels");
+    spatial(&mut frame)?;
+    run(INIT, &["stop"])?;
+    wait_for(
+        || !Path::new(SOCKET).exists() && !Path::new(&format!("/proc/{pid}/exe")).exists(),
+        "service exit",
+    )?;
+    println!("AVH-BOOT packaged stop hook released the panel");
+    Ok(())
+}
+pub(super) fn check() -> Result<()> {
+    // /proc and /sys are mounted by the original inittab after we spawn.
+    wait_for(
+        || Path::new("/proc/device-tree/compatible").exists(),
+        "original filesystem mounts",
+    )?;
+    test_machine()?;
+    let session = fs::read_to_string("/proc/cmdline")?
+        .split_ascii_whitespace()
+        .any(|s| s == "avh_live=1");
+    let prefix = if session { "AVH-LIVE" } else { "AVH-BOOT" };
+    let outcome = if session { interactive() } else { observe() };
+    match outcome {
+        Ok(()) => println!("{prefix} PASS"),
+        Err(e) => println!("{prefix} FAIL {e}"),
+    }
+    test_machine()?;
+    run("/sbin/poweroff", &["-f"])?;
+    Ok(())
+}

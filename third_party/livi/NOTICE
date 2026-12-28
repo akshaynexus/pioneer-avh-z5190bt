@@ -1,0 +1,23 @@
+This local subset is based on LIVI by Lasse Heitgres and contributors.
+Copyright (C) 2025 Lasse Heitgres
+GNU General Public License v3.0 or later. See LICENSE in this directory.
+
+Upstream https://github.com/Ioniq3/pi-carplay
+Source commit 3a2781f8b8a28806e8ebf583208d2b7383453053
+Path native/livi-helperd/crates
+
+Local changes for this AVH laboratory project, 2026-12-28
+
+* Combined the iap2-csm control codec and selected messages, iap2-link
+  (link.rs), livi-aa setup protocol (proto.rs and wpp.rs) and livi-wifi
+  (nl80211.rs) as a private Rust crate. Kept the setup message types used
+  by this application. Added access point channel handling and an isolated
+  guest-only client helper.
+* Adapted the Linux iap2-mfi interface for the local coprocessor and
+  removed unrelated network and transport code. The real accessory must
+  supply its own certificate, signing device and identity.
+* Adapted SDP records from livi-runtime/src/bt.rs in sdp/*.xml.
+* Added local Cargo manifests and a lockfile.
+
+LIVI is provided without warranty. This is an independent project.
+No Pioneer, Apple or Google approval is implied.

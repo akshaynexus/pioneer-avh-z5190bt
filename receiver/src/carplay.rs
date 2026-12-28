@@ -1,0 +1,531 @@
+//! iAP2 link and CarPlay handoff to an existing AirPlay receiver.
+//! Authentication is delegated to a real, provisioned accessory coprocessor.
+//! No software identity, fallback success, network signing service or stored
+//! phone credentials are supplied.
+use super::{
+    aoa::{ready, wait},
+    bonjour::{PioneerServer, PublicService},
+    require,
+    wifi::{self, AccessPoint, Network},
+    Result,
+};
+use iap2_mfi::{AuthCoprocessor, I2cCoprocessor};
+use livi_setup_codecs::{
+    frame_header,
+    link::{Event, LinkConfig, LinkEngine, CONTROL_SESSION_ID},
+    messages::{authentication::*, car_play::*, identification::*, wifi::*},
+    CsmMessage,
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::Ipv6Addr,
+    os::fd::AsRawFd,
+    time::{Duration, Instant},
+};
+
+/// Explicit protocol selection. An incomplete modern service never triggers
+/// a fallback. Both paths use the accessory's actual identity and MFi chip.
+pub enum Handoff {
+    Invitation(PublicService),
+    PioneerBonjour { peer: [u8; 6] },
+}
+impl Handoff {
+    fn port(&self) -> u16 {
+        match self {
+            Self::Invitation(s) => s.port,
+            Self::PioneerBonjour { .. } => 7000,
+        }
+    }
+}
+pub struct Endpoint {
+    pub name: String,
+    pub model: String,
+    pub manufacturer: String,
+    pub serial: String,
+    pub hardware: String,
+    pub firmware: String,
+    pub bt_mac: [u8; 6],
+    pub handoff: Handoff,
+}
+impl Endpoint {
+    pub fn validate(&self) -> Result<()> {
+        require(
+            self.bt_mac != [0; 6] && self.bt_mac != [255; 6],
+            "Invalid Bluetooth address",
+        )?;
+        for field in [
+            &self.name,
+            &self.model,
+            &self.manufacturer,
+            &self.serial,
+            &self.hardware,
+            &self.firmware,
+        ] {
+            require(
+                !field.is_empty() && field.len() <= 128 && field.chars().all(|c| !c.is_control()),
+                "Invalid or missing accessory metadata",
+            )?;
+        }
+        match &self.handoff {
+            Handoff::Invitation(s) => require(
+                s.complete() && s.port > 0,
+                "Incomplete local service announcement",
+            )?,
+            Handoff::PioneerBonjour { peer } => require(
+                *peer != self.bt_mac && *peer != [0; 6] && *peer != [255; 6],
+                "Invalid Bluetooth controller address",
+            )?,
+        }
+        Ok(())
+    }
+    fn identify(&self, ap: &Network) -> Vec<u8> {
+        let ids = |list: &[u16]| list.iter().flat_map(|id| id.to_be_bytes()).collect();
+        IdentificationInformation {
+            name: self.name.clone(),
+            model_identifier: self.model.clone(),
+            manufacturer: self.manufacturer.clone(),
+            serial_number: self.serial.clone(),
+            firmware_version: self.firmware.clone(),
+            hardware_version: self.hardware.clone(),
+            messages_sent_by_accessory: ids(match self.handoff {
+                Handoff::Invitation(_) => &[0x5703, 0x4301],
+                Handoff::PioneerBonjour { .. } => &[0x5703],
+            }),
+            messages_received_from_accessory: ids(match self.handoff {
+                Handoff::Invitation(_) => &[0x4e0d, 0x4e0e, 0x5702, 0x4300],
+                Handoff::PioneerBonjour { .. } => &[0x4e0d, 0x4e0e, 0x5702],
+            }),
+            power_providing_capability: PowerProvidingCapability::None,
+            maximum_current_drawn_from_device: 0,
+            supported_external_accessory_protocol: vec![],
+            app_match_team_id: None,
+            current_language: "en".into(),
+            supported_language: vec!["en".into()],
+            serial_transport_component: vec![],
+            usb_device_transport_component: vec![],
+            usb_host_transport_component: vec![],
+            bluetooth_transport_component: vec![BluetoothTransportComponent {
+                id: 0,
+                name: "Bluetooth".into(),
+                supports_iap2_connection: true,
+                bluetooth_transport_mac: self.bt_mac.to_vec(),
+            }],
+            vehicle_information_component: None,
+            vehicle_status_component: None,
+            location_information_component: None,
+            wireless_car_play_transport_component: Some(WirelessCarPlayTransportComponent {
+                id: 1,
+                name: ap.ssid.clone(),
+                supports_iap2_connection: true,
+                supports_car_play: true,
+            }),
+            route_guidance_display_component: vec![],
+        }
+        .encode()
+    }
+    fn invitation(service: &PublicService, ap: &Network, addr: Ipv6Addr) -> Vec<u8> {
+        CarPlayStartSession {
+            wired_attributes: None,
+            wireless_attributes: Some(CarPlayStartSessionWirelessAttributes {
+                wifi_ssid: Some(ap.ssid.clone()),
+                passphrase: Some(ap.key.clone()),
+                channel: Some(ap.channel),
+                ip_address: vec![addr.to_string()],
+                security_type: Some(SecurityType::WpaWpa2 as u8),
+            }),
+            port: Some(u32::from(service.port)),
+            device_identifier: Some(service.device_id.clone()),
+            public_key: Some(service.public_key.clone()),
+            source_version: Some(service.source_version.clone()),
+        }
+        .encode()
+    }
+}
+
+/// Only accept a local IPv6 listener, not an address in a settings file.
+/// Check for a live connection separately from an invitation or TCP listener.
+pub fn socket_state(port: u16, address: Ipv6Addr, established: bool) -> Result<bool> {
+    let table = fs::read_to_string("/proc/net/tcp6")?;
+    Ok(has_socket(&table, port, address, established))
+}
+fn has_socket(table: &str, port: u16, address: Ipv6Addr, established: bool) -> bool {
+    table.lines().any(|s| {
+        let mut f = s.split_ascii_whitespace().skip(1);
+        let Some((ip, p)) = f.next().and_then(|s| s.split_once(':')) else {
+            return false;
+        };
+        if u16::from_str_radix(p, 16) != Ok(port) || ip.len() != 32 || !ip.is_ascii() {
+            return false;
+        }
+        let mut octets = [0; 16];
+        for i in 0..4 {
+            let Ok(word) = u32::from_str_radix(&ip[i * 8..][..8], 16) else {
+                return false;
+            };
+            octets[i * 4..][..4].copy_from_slice(&word.to_ne_bytes());
+        }
+        let addr = Ipv6Addr::from(octets);
+        (addr == address || (!established && addr.is_unspecified()))
+            && f.nth(1) == Some(if established { "01" } else { "0A" })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Identifying,
+    Identified,
+    Certificate,
+    Answered,
+    Ready,
+    Invited,
+}
+impl Phase {
+    fn authenticated(&self) -> bool {
+        matches!(self, Self::Ready | Self::Invited)
+    }
+}
+
+fn respond(
+    frame: &[u8],
+    phase: &mut Phase,
+    device: &Endpoint,
+    net: &Network,
+    addr: Ipv6Addr,
+    auth: &mut dyn AuthCoprocessor,
+) -> Result<Option<Vec<u8>>> {
+    use Phase::*;
+    let (kind, _) = frame_header(frame)?;
+    let answer = match kind {
+        StartIdentification::MSG_ID if matches!(phase, Idle | Identifying) => {
+            StartIdentification::decode(frame)?;
+            *phase = Identifying;
+            device.identify(net)
+        }
+        IdentificationAccepted::MSG_ID if *phase == Identifying => {
+            IdentificationAccepted::decode(frame)?;
+            *phase = Identified;
+            return Ok(None);
+        }
+        IdentificationRejected::MSG_ID => {
+            return Err("iPhone declined accessory identification".into())
+        }
+        RequestAuthenticationCertificate::MSG_ID if matches!(phase, Identified | Certificate) => {
+            RequestAuthenticationCertificate::decode(frame)?;
+            let certificate = auth.read_certificate()?;
+            require(
+                !certificate.is_empty() && certificate.len() <= 8192,
+                "Accessory certificate unavailable",
+            )?;
+            *phase = Certificate;
+            AuthenticationCertificate { certificate }.encode()
+        }
+        RequestAuthenticationChallengeResponse::MSG_ID if *phase == Certificate => {
+            let req = RequestAuthenticationChallengeResponse::decode(frame)?;
+            require(
+                !req.challenge.is_empty() && req.challenge.len() <= iap2_mfi::CHALLENGE_MAX,
+                "Invalid iAP2 challenge",
+            )?;
+            let response = auth.generate_challenge_response(&req.challenge)?;
+            require(
+                !response.is_empty() && response.len() <= 2048,
+                "Accessory authorization failed",
+            )?;
+            *phase = Answered;
+            AuthenticationResponse { response }.encode()
+        }
+        AuthenticationSucceeded::MSG_ID if *phase == Answered => {
+            AuthenticationSucceeded::decode(frame)?;
+            *phase = Ready;
+            return Ok(None);
+        }
+        AuthenticationFailed::MSG_ID => {
+            return Err("iPhone declined accessory authentication".into())
+        }
+        RequestAccessoryWiFiConfigurationInformation::MSG_ID if phase.authenticated() => {
+            RequestAccessoryWiFiConfigurationInformation::decode(frame)?;
+            if matches!(device.handoff, Handoff::PioneerBonjour { .. }) {
+                *phase = Invited;
+            }
+            net.apple_configuration()
+        }
+        CarPlayAvailability::MSG_ID if phase.authenticated() => {
+            let offer = CarPlayAvailability::decode(frame)?;
+            let enabled = offer.wireless_attributes.and_then(|w| w.available);
+            require(
+                enabled == Some(true),
+                "iPhone did not offer wireless CarPlay",
+            )?;
+            let Handoff::Invitation(service) = &device.handoff else {
+                return Ok(None);
+            };
+            require(
+                socket_state(service.port, addr, false)?,
+                "Local AirPlay service stopped",
+            )?;
+            *phase = Invited;
+            Endpoint::invitation(service, net, addr)
+        }
+        WirelessCarPlayUpdate::MSG_ID if phase.authenticated() => {
+            require(
+                WirelessCarPlayUpdate::decode(frame)?.status == WirelessCarPlayStatus::Available,
+                "Wireless CarPlay unavailable",
+            )?;
+            return Ok(None);
+        }
+        DeviceTransportIdentifierNotification::MSG_ID => return Ok(None),
+        0x1d00..=0x1d03 | 0xaa00..=0xaa05 | 0x5702 | 0x4300 | 0x4e0d => {
+            return Err("Out-of-sequence iAP2 message".into())
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(answer))
+}
+
+#[derive(Default)]
+struct Frames(Vec<u8>);
+impl Frames {
+    fn push(&mut self, data: &[u8]) -> Result<()> {
+        require(
+            self.0.len() + data.len() <= 131070,
+            "Control frame buffer full",
+        )?;
+        self.0.extend(data);
+        Ok(())
+    }
+    fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.0.len() < 6 {
+            return Ok(None);
+        }
+        let len = u16::from_be_bytes([self.0[2], self.0[3]]) as usize;
+        require(
+            self.0[..2] == [0x40, 0x40] && len >= 6,
+            "Invalid control header",
+        )?;
+        if self.0.len() < len {
+            return Ok(None);
+        }
+        Ok(Some(self.0.drain(..len).collect()))
+    }
+}
+
+/// The RFCOMM channel can close after Wi-Fi handoff. Keep the AP up until the
+/// actual receiver connection closes. A TCP connection alone does not imply
+/// successful CarPlay projection.
+pub fn run<B: Read + Write + AsRawFd>(
+    ap: &mut AccessPoint,
+    bt: &mut B,
+    device: &Endpoint,
+    bus: u32,
+    mut connected: impl FnMut(),
+) -> Result<()> {
+    device.validate()?;
+    let addr = wifi::link_local(wifi::IFACE)?;
+    let port = device.handoff.port();
+    let existing = socket_state(port, addr, false)?;
+    match device.handoff {
+        Handoff::Invitation(_) => require(existing, "Start the authorized AirPlay receiver first")?,
+        Handoff::PioneerBonjour { .. } => require(
+            !existing,
+            "A different CarPlay media runtime is already listening",
+        )?,
+    }
+    let mut controller = None;
+    // Platform powers and reserves the physical chip. Never change GPIO lines.
+    let mut hardware = I2cCoprocessor::open(bus, -1)?;
+    let mut link = LinkEngine::new(LinkConfig {
+        max_outgoing: 4,
+        control_version: 2,
+        ..LinkConfig::default()
+    });
+    let now = Instant::now();
+    let ticks = || now.elapsed().as_millis() as u64;
+    link.start(false, ticks());
+    let mut phase = Phase::Idle;
+    let mut frames = Frames::default();
+    let mut data = [0u8; 4096];
+    let mut bt_open = true;
+    let mut last_check = 0u64;
+    let mut last_connection = None;
+    loop {
+        if bt_open {
+            link.advance_time(ticks());
+            while let Some(event) = link.poll_event() {
+                match event {
+                    Event::Control(bytes) => {
+                        frames.push(&bytes)?;
+                        while let Some(msg) = frames.next()? {
+                            if let Some(response) =
+                                respond(&msg, &mut phase, device, &ap.network, addr, &mut hardware)?
+                            {
+                                if let Handoff::PioneerBonjour { peer } = device.handoff {
+                                    // Only the authenticated Wi-Fi request transitions us to
+                                    // Invited. Launch before issuing the ephemeral network data.
+                                    if phase == Phase::Invited && controller.is_none() {
+                                        controller = Some(PioneerServer::launch(peer)?);
+                                    }
+                                }
+                                link.send(CONTROL_SESSION_ID, response, ticks());
+                            }
+                        }
+                    }
+                    Event::Dead { .. } => {
+                        bt_open = false;
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+            if bt_open {
+                bt.write_all(&link.take_output())?;
+            }
+        }
+        require(
+            bt_open || phase == Phase::Invited,
+            "iAP2 disconnected before handoff",
+        )?;
+        let t = ticks();
+        if t >= last_check + 500 {
+            ap.healthy()?;
+            let live = if let Some(server) = controller.as_mut() {
+                server.healthy()?;
+                let mut live = false;
+                for row in fs::read_to_string("/proc/net/tcp6")?.lines() {
+                    if has_socket(row, port, addr, true) {
+                        if let Some(id) = row
+                            .split_ascii_whitespace()
+                            .nth(9)
+                            .and_then(|v| v.parse::<u64>().ok())
+                        {
+                            if id != 0 && server.owns(id)? {
+                                live = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                live
+            } else {
+                phase == Phase::Invited && socket_state(port, addr, true)?
+            };
+            if live {
+                if last_connection.is_none() {
+                    connected();
+                    println!("Local AirPlay control socket connected");
+                }
+                last_connection = Some(t);
+            }
+            if last_connection.is_some_and(|v| t > v + 4000) {
+                return Ok(());
+            }
+            last_check = t;
+        }
+        require(
+            last_connection.is_some() || now.elapsed() < Duration::from_secs(90),
+            "CarPlay session did not connect",
+        )?;
+        let ms = link
+            .next_deadline()
+            .map_or(500, |v| v.saturating_sub(t).min(500)) as i32;
+        let mut fd = [ready(
+            if bt_open { bt.as_raw_fd() } else { -1 },
+            libc::POLLIN,
+        )];
+        if wait(&mut fd, if bt_open { ms } else { 500 })? {
+            let n = bt.read(&mut data)?;
+            if n == 0 {
+                bt_open = false;
+            } else {
+                link.feed(&data[..n], ticks());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_wifi_or_invitations_before_hardware_authorization() {
+        let device = Endpoint {
+            name: "Test".into(),
+            model: "Lab".into(),
+            manufacturer: "Lab".into(),
+            serial: "test".into(),
+            hardware: "test".into(),
+            firmware: "test".into(),
+            bt_mac: [2, 1, 1, 1, 1, 1],
+            handoff: Handoff::Invitation(PublicService {
+                device_id: String::new(),
+                source_version: String::new(),
+                public_key: String::new(),
+                port: 7000,
+            }),
+        };
+        assert!(device.validate().is_err());
+        let net = Network {
+            ssid: "Isolated".into(),
+            channel: 36,
+            bssid: "02:00:00:00:00:01".into(),
+            key: "Test only".into(),
+        };
+        let addr = "fe80::1".parse::<Ipv6Addr>().unwrap();
+        let mut auth = iap2_mfi::NoCoprocessor;
+        let mut phase = Phase::Idle;
+        let mut feed = |frame: Vec<u8>| respond(&frame, &mut phase, &device, &net, addr, &mut auth);
+        assert!(feed(RequestAccessoryWiFiConfigurationInformation {}.encode()).is_err());
+        assert!(feed(AuthenticationSucceeded {}.encode()).is_err());
+        let identity = feed(StartIdentification {}.encode()).unwrap().unwrap();
+        assert!(IdentificationInformation::decode(&identity).is_ok());
+        assert!(feed(IdentificationAccepted {}.encode()).unwrap().is_none());
+        assert!(feed(RequestAuthenticationCertificate {}.encode()).is_err());
+        assert!(feed(RequestAccessoryWiFiConfigurationInformation {}.encode()).is_err());
+        assert!(feed(
+            CarPlayAvailability {
+                wired_attributes: None,
+                wireless_attributes: Some(CarPlayAvailabilityWirelessAttributes {
+                    available: Some(true),
+                    bluetooth_transport_identifier: None
+                })
+            }
+            .encode()
+        )
+        .is_err());
+        assert!(!phase.authenticated());
+    }
+    #[test]
+    fn fragments_and_pipelining() {
+        let a = StartIdentification {}.encode();
+        let b = IdentificationAccepted {}.encode();
+        for i in 0..a.len() {
+            let mut f = Frames::default();
+            f.push(&a[..i]).unwrap();
+            assert!(f.next().unwrap().is_none());
+            f.push(&a[i..]).unwrap();
+            f.push(&b).unwrap();
+            assert_eq!(f.next().unwrap(), Some(a.clone()));
+            assert_eq!(f.next().unwrap(), Some(b.clone()));
+            assert!(f.next().unwrap().is_none());
+        }
+        let mut f = Frames::default();
+        f.push(b"@@\0\x05\0\0").unwrap();
+        assert!(f.next().is_err());
+    }
+    #[test]
+    fn only_active_ipv6_transport_counts() {
+        let addr = "fe80::1".parse::<Ipv6Addr>().unwrap();
+        let network = addr
+            .octets()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| format!("{:08X}", u32::from_ne_bytes(*v)))
+            .collect::<String>();
+        let table = format!("0: {:032X}:1B58 peer 0A\n1: {network}:1B58 peer 01\n", 0);
+        assert!(has_socket(&table, 7000, addr, false));
+        assert!(has_socket(&table, 7000, addr, true));
+        assert!(!has_socket(&table, 7001, addr, true));
+        assert!(!has_socket(&table, 7000, "fe80::2".parse().unwrap(), true));
+    }
+}

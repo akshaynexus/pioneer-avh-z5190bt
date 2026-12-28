@@ -1,0 +1,346 @@
+//! Real-time four-speaker and bass management for stereo PCM. The optional
+//! reflected side signal is a stereo effect. It does not reconstruct objects.
+use super::{cascade, Frame, Processor, Section, Tuning, CROSSOVERS, PI};
+use libm::{cos, exp, pow, round, sin};
+// Time alignment can add 350 cm (~10.2 ms) to the 8 ms rear effect at 192 kHz.
+const DELAY_LEN: usize = 4096;
+pub const FIELDS: [&str; 27] = [
+    "gain0",
+    "gain1",
+    "gain2",
+    "gain3",
+    "dist0",
+    "dist1",
+    "dist2",
+    "dist3",
+    "dist4",
+    "time_align",
+    "balance",
+    "fader",
+    "seat",
+    "space",
+    "front_hp",
+    "rear_hp",
+    "hp_order",
+    "lp_order",
+    "boost",
+    "loudness",
+    "leveler",
+    "retriever",
+    "preamp",
+    "source_trim",
+    "rear_lag",
+    "monitor_db",
+    "monitor_mute",
+];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scene(pub [i16; FIELDS.len()]);
+impl Scene {
+    pub const FLAT: Self = Self([
+        0, 0, 0, 0, 100, 100, 100, 100, 100, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    pub fn delays_cm(self, bass: bool) -> [u16; 5] {
+        let mut out = [0; 5];
+        if self.0[9] == 1 {
+            let distances = &self.0[4..if bass { 9 } else { 8 }];
+            let max = distances.iter().copied().max().unwrap_or(0);
+            for (target, cm) in out.iter_mut().zip(distances) {
+                *target = max.saturating_sub(*cm) as u16;
+            }
+        }
+        out
+    }
+    fn valid(&self) -> bool {
+        let min = [
+            -24, -24, -24, -24, 0, 0, 0, 0, 0, 0, -15, -15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -12, -4,
+            0, -60, 0,
+        ];
+        let max = [
+            10, 10, 10, 10, 350, 350, 350, 350, 350, 1, 15, 15, 4, 2, 10, 10, 1, 1, 6, 3, 2, 2, 0,
+            4, 8, 0, 1,
+        ];
+        (0..self.0.len()).all(|i| (min[i]..=max[i]).contains(&self.0[i]))
+    }
+}
+impl Default for Scene {
+    fn default() -> Self {
+        Self::FLAT
+    }
+}
+
+/// WAVE channel order FL, FR, LFE, Ls, Rs.
+#[derive(Default, Copy, Clone, Debug, PartialEq)]
+pub struct Speakers(pub [f32; 5]);
+impl Speakers {
+    pub fn stereo_pair(self) -> Frame {
+        let [fl, fr, sub, rl, rr] = self.0;
+        Frame {
+            left: (fl + rl) * 0.5,
+            right: (fr + rr) * 0.5,
+            sub,
+        }
+    }
+    pub fn monitor(self, solo: bool) -> [f32; 2] {
+        self.stereo_pair().monitor(solo)
+    }
+    pub fn blend(self, other: Self, w: f32) -> Self {
+        Self(core::array::from_fn(|i| {
+            self.0[i] + (other.0[i] - self.0[i]) * w
+        }))
+    }
+}
+fn split(rate: f64, hz: f64, high: bool, fourth: bool) -> [Section; 2] {
+    if fourth {
+        return [Section::butterworth(rate, hz, high); 2];
+    }
+    // Linkwitz-Riley 2, Q=0.5. Aligned low output has inverted polarity.
+    let w = 2. * PI * hz / rate;
+    let c = cos(w);
+    let alpha = sin(w);
+    let sign = if high { -1. } else { 1. };
+    let b = (1. - sign * c) * 0.5;
+    [
+        Section::new([b, sign * 2. * b, b], [1. + alpha, -2. * c, 1. - alpha]),
+        Section::UNITY,
+    ]
+}
+pub fn gain(db: i16) -> f32 {
+    pow(10., f64::from(db) / 20.) as f32
+}
+fn tilt(pan: i16) -> [f32; 2] {
+    let quieter = 1. - f32::from(pan.abs()) / 15.;
+    if pan >= 0 {
+        [quieter, 1.]
+    } else {
+        [1., quieter]
+    }
+}
+pub struct Mixer {
+    stereo: Processor,
+    high: [[Section; 2]; 4],
+    trim: [f32; 4],
+    input: f32,
+    pub output_gain: f32,
+    tone: [[Section; 2]; 2],
+    delay: [[f32; DELAY_LEN]; 5],
+    lag: [usize; 5],
+    time: usize,
+    side: [f32; DELAY_LEN],
+    reflection: usize,
+    reflection_gain: f32,
+    strength: f32,
+    detector: f32,
+    release: f32,
+    attack: f32,
+}
+impl Mixer {
+    pub fn new(rate: u32, t: Tuning, scene: Scene) -> Option<Self> {
+        if !scene.valid() {
+            return None;
+        }
+        let [fl, fr, rl, rr, _, _, _, _, _, _, bal, fade, seat, space, front, rear, hp, lp, boost, loud, leveler, detail, pre, src, rear_ms, volume, muted] =
+            scene.0;
+        let mut stereo = Processor::new(rate, t)?;
+        // Preserve full-range left and right until the independently configured
+        // front/rear filters. The sub bus is generated exactly once.
+        stereo.high = [[Section::UNITY; 2]; 2];
+        let rate = f64::from(rate);
+        let fc = f64::from(CROSSOVERS[t.cutoff as usize]) / 10.;
+        stereo.low = split(rate, fc, false, lp == 1);
+        if lp == 0 {
+            stereo.sub_gain *= -1.;
+        }
+        let pair = |index: i16| {
+            let freq = match index {
+                0 if t.sub_enabled => fc,
+                0 | 1 => return [Section::UNITY; 2],
+                n => f64::from(CROSSOVERS[n as usize]) / 10.,
+            };
+            split(rate, freq, true, hp == 1)
+        };
+        let front = pair(front);
+        let rear = pair(rear);
+        let mut lag = scene
+            .delays_cm(t.sub_enabled)
+            .map(|cm| round(rate * f64::from(cm) / 34300.) as usize);
+        for samples in &mut lag[2..4] {
+            *samples += round(rate * f64::from(rear_ms) / 1000.) as usize;
+        }
+        if lag.iter().any(|n| *n >= DELAY_LEN) {
+            return None;
+        }
+        let [l, r] = tilt(bal);
+        let [f, b] = tilt(fade);
+        let focus = match seat {
+            1 => [1., 0.8, 0.7, 0.6],
+            2 => [0.8, 1., 0.6, 0.7],
+            3 => [1., 1., 0.65, 0.65],
+            _ => [1.; 4],
+        };
+        let weight = [l * f, r * f, l * b, r * b];
+        let trim = core::array::from_fn(|i| weight[i] * focus[i] * gain([fl, fr, rl, rr][i]));
+        let reflection = round(rate * [0., 0.004, 0.009][space as usize]) as usize;
+        let tone = [
+            Section::peak(rate, 84., (boost + loud) as i8),
+            Section::peak(rate, 7200., (detail * 2 + loud) as i8),
+        ];
+        Some(Self {
+            stereo,
+            high: [front, front, rear, rear],
+            input: gain(pre + src),
+            output_gain: if muted == 1 { 0. } else { gain(volume) },
+            tone: [tone; 2],
+            trim,
+            delay: [[0.; DELAY_LEN]; 5],
+            lag,
+            time: 0,
+            side: [0.; DELAY_LEN],
+            reflection,
+            reflection_gain: [0., 0.13, 0.28][space as usize],
+            strength: [0., 0.38, 0.68][leveler as usize],
+            detector: 0.,
+            release: exp(-1. / (rate * 0.35)) as f32,
+            attack: exp(-1. / (rate * 0.005)) as f32,
+        })
+    }
+    pub fn delay_samples(&self) -> usize {
+        self.stereo.delay_samples() + self.lag[4]
+    }
+    pub fn tick(&mut self, left: f32, right: f32) -> Speakers {
+        self.tick_with_lfe(left, right, 0.)
+    }
+    /// Accept a separate, already band-limited LFE feed. Its trim and
+    /// timing match the redirected bass. With the sub disabled it is muted.
+    pub fn tick_with_lfe(&mut self, left: f32, right: f32, lfe: f32) -> Speakers {
+        let [mut l, mut r] = [left, right].map(|v| if v.is_finite() { v * self.input } else { 0. });
+        if self.strength > 0. {
+            let peak = l.abs().max(r.abs());
+            let coeff = if peak > self.detector {
+                self.attack
+            } else {
+                self.release
+            };
+            self.detector = coeff * self.detector + (1. - coeff) * peak;
+            let multiplier = 1. / (1. + self.strength * (self.detector * 8. - 1.).max(0.));
+            l *= multiplier;
+            r *= multiplier;
+        }
+        let l = cascade(&mut self.tone[0], l as f64) as f32;
+        let r = cascade(&mut self.tone[1], r as f64) as f32;
+        let Frame { left, right, sub } = self.stereo.tick_inner(
+            l,
+            r,
+            if lfe.is_finite() {
+                lfe * self.input
+            } else {
+                0.
+            },
+        );
+        self.side[self.time] = (left - right) * 0.5;
+        let side =
+            self.side[(self.time + DELAY_LEN - self.reflection) % DELAY_LEN] * self.reflection_gain;
+        let raw = [left, right, left + side, right - side];
+        let mut out = [0.; 5];
+        for i in 0..5 {
+            let v = if i == 4 {
+                sub
+            } else {
+                cascade(&mut self.high[i], f64::from(raw[i])) as f32 * self.trim[i]
+            };
+            self.delay[i][self.time] = v;
+            out[i] = self.delay[i][(self.time + DELAY_LEN - self.lag[i]) % DELAY_LEN];
+        }
+        self.time = (self.time + 1) % DELAY_LEN;
+        Speakers([out[0], out[1], out[4], out[2], out[3]].map(|v| v * self.output_gain))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_match_stereo_and_sub() {
+        for bass in [false, true] {
+            let t = Tuning {
+                sub_enabled: bass,
+                ..Tuning::FLAT
+            };
+            let mut a = Processor::new(48000, t).unwrap();
+            let mut b = Mixer::new(48000, t, Scene::default()).unwrap();
+            for i in 0..2048 {
+                let x = (i % 199) as f32 / 128. - 0.5;
+                let f = a.tick(x, x * 0.25);
+                let actual = b.tick(x, x * 0.25).stereo_pair();
+                for (a, b) in [
+                    (f.left, actual.left),
+                    (f.right, actual.right),
+                    (f.sub, actual.sub),
+                ] {
+                    assert!((a - b).abs() < 1e-6);
+                }
+            }
+        }
+    }
+    #[test]
+    fn isolated_speaker_and_distance() {
+        let mut s = Scene::default();
+        s.0[10] = -15;
+        s.0[11] = 15;
+        s.0[6] = 0;
+        s.0[4] = 343;
+        s.0[9] = 1;
+        let mut p = Mixer::new(48000, Tuning::FLAT, s).unwrap();
+        assert_eq!(p.tick(1., 1.).0, [0.; 5]);
+        for _ in 1..480 {
+            assert_eq!(p.tick(0., 0.).0, [0.; 5])
+        }
+        assert_eq!(p.tick(0., 0.).0, [0., 0., 0., 1., 0.]);
+        s.0[4] = 351;
+        assert!(Mixer::new(48000, Tuning::FLAT, s).is_none());
+    }
+    #[test]
+    fn media_volume_and_mute_cover_the_lfe_too() {
+        let mut s = Scene::default();
+        let t = Tuning {
+            sub_enabled: true,
+            ..Tuning::FLAT
+        };
+        s.0[25] = -6;
+        let mut m = Mixer::new(48000, t, s).unwrap();
+        assert!((m.tick_with_lfe(0., 0., 1.).0[2] - 0.5011872).abs() < 0.0001);
+        s.0[26] = 1;
+        let mut m = Mixer::new(48000, t, s).unwrap();
+        assert_eq!(m.tick_with_lfe(0.9, -0.4, 0.2).0, [0.; 5]);
+        s.0[25] = 1;
+        assert!(Mixer::new(48000, t, s).is_none());
+    }
+    #[test]
+    fn rear_delay_moves_only_the_rear_pair() {
+        let mut scene = Scene::default();
+        scene.0[24] = 7;
+        let mut m = Mixer::new(48000, Tuning::FLAT, scene).unwrap();
+        assert_eq!(m.tick(0.7, 0.3).0, [0.7, 0.3, 0., 0., 0.]);
+        for _ in 1..336 {
+            assert_eq!(m.tick(0., 0.).0, [0.; 5]);
+        }
+        assert_eq!(m.tick(0., 0.).0, [0., 0., 0., 0.7, 0.3]);
+        scene.0[24] = 9;
+        assert!(Mixer::new(48000, Tuning::FLAT, scene).is_none());
+    }
+    #[test]
+    fn rear_ambience_preserves_mono() {
+        let mut s = Scene::default();
+        s.0[13] = 2;
+        let mut p = Mixer::new(48000, Tuning::FLAT, s).unwrap();
+        let mut q = Mixer::new(48000, Tuning::FLAT, s).unwrap();
+        for i in 0..480 {
+            let n = if i == 0 { 1. } else { 0. };
+            let plain = p.tick(n, n);
+            assert_eq!(plain.0, [n, n, 0., n, n]);
+            let r = q.tick(n, -n);
+            if i == 432 {
+                assert_eq!(r.0, [0., 0., 0., 0.28, -0.28])
+            }
+        }
+    }
+}

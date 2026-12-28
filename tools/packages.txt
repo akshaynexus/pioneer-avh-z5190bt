@@ -1,0 +1,3 @@
+binwalk 3.1.0-2 https://geo.mirror.pkgbuild.com/extra/os/x86_64/binwalk-3.1.0-2-x86_64.pkg.tar.zst db4db4eeea00b36db255a670b3c961e4ac9a89956a4b91a1544a91db01b78021
+squashfs-tools 4.7.5-1 https://geo.mirror.pkgbuild.com/extra/os/x86_64/squashfs-tools-4.7.5-1-x86_64.pkg.tar.zst ebb145471e5a1c47b5bc49bbc21f83c6ab6ee61940ab5aeb5fea51d936407c9b
+unicorn 2.1.4-2 https://geo.mirror.pkgbuild.com/extra/os/x86_64/unicorn-2.1.4-2-x86_64.pkg.tar.zst 180f27f750034545e158191ff28c19ff56dc56fc803cbe2b40b7abd91b2283d3

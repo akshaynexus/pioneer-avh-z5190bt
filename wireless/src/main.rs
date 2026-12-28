@@ -1,0 +1,568 @@
+//! In-guest integration test, running on Linux 3.14.19. There is no connection
+//! to an external network or phone. The startup test uses a separate guest.
+mod boot;
+mod controller;
+mod discovery;
+mod handoff;
+mod iap_fixture;
+mod paneltest;
+mod radios;
+mod serial;
+use avh_receiver::bluetooth;
+use avh_receiver::{android, aoa, wifi::AccessPoint};
+use handoff::{Client, Join, AP_IP, FREQ, SSID};
+use livi_setup_codecs::nl80211;
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    net::{SocketAddrV6, TcpStream},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    process::{self, Child, Command, Stdio},
+    thread,
+    time::Duration,
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const ROOT: &str = "/opt/avh-lab";
+fn fixture(name: &str) -> std::path::PathBuf {
+    let in_ram = env::var_os("AVH_VM_FIXTURES").is_some_and(|v| v == "/mnt");
+    Path::new(if in_ram { "/mnt" } else { ROOT }).join(name)
+}
+struct Service(Child);
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn run(cmd: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(cmd).args(args).output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        return Err(format!(
+            "{cmd} exited {}. {} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            stdout
+        )
+        .into());
+    }
+    Ok(stdout)
+}
+fn save(path: &str, value: &str) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(value.as_bytes())?;
+    Ok(())
+}
+fn wait_for<F: FnMut() -> bool>(mut f: F, why: &str) -> Result<()> {
+    for _ in 0..120 {
+        if f() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("Timed out during {why}").into())
+}
+fn wifi_status(iface: &str) -> String {
+    run(
+        "/usr/sbin/wpa_cli",
+        &["-p", "/tmp/control", "-i", iface, "status"],
+    )
+    .unwrap_or_default()
+}
+fn require_guest() -> Result<()> {
+    let compatible = fs::read("/proc/device-tree/compatible")?;
+    if !compatible
+        .split(|b| *b == 0)
+        .any(|s| s == b"arm,vexpress,v2p-ca9")
+        || !fs::read_to_string("/proc/cmdline")?.contains("init=/opt/avh-lab/wireless virtual-test")
+    {
+        return Err("Requires the isolated AVH test guest".into());
+    }
+    Ok(())
+}
+fn setup_guest() -> Result<()> {
+    if process::id() != 1 || env::args().nth(1).as_deref() != Some("virtual-test") {
+        return Err("Expected guest init".into());
+    }
+    run("/bin/mount", &["-t", "proc", "proc", "/proc"])?;
+    run("/bin/mount", &["-t", "sysfs", "sysfs", "/sys"])?;
+    require_guest()?;
+    for dir in ["/tmp", "/var"] {
+        run("/bin/mount", &["-t", "tmpfs", "tmpfs", dir])?;
+    }
+    fs::create_dir_all("/dev/pts")?;
+    run("/bin/mount", &["-t", "devpts", "devpts", "/dev/pts"])?;
+    save("/tmp/avh-virtual-serial", "")?;
+    fs::create_dir_all("/var/run")?;
+    fs::create_dir_all("/tmp/control")?;
+    env::set_current_dir(ROOT)?;
+    if fs::read_to_string("/proc/cmdline")?.contains("avh_container_test=1") {
+        if !fs::read_to_string("/proc/mounts")?
+            .lines()
+            .any(|s| s.contains(" / squashfs ro,"))
+        {
+            return Err("Expected the packaged read-only filesystem".into());
+        }
+        let installer = "/mnt/avh-bench";
+        for op in ["install", "verify", "install"] {
+            run(installer, &[op])?;
+        }
+        for name in [
+            "avh-panel",
+            "avh-receiver",
+            "avh-audio",
+            "libavh-spp.so",
+            "libavh-video.so",
+            "avh-video.h",
+            "airplay-server",
+            "airplay-info",
+        ] {
+            if fs::read(Path::new("/tmp/avh-811-test").join(name))? != fs::read(name)? {
+                return Err("Bench installer and packaged runtime differ".into());
+            }
+        }
+        run(
+            "/tmp/avh-811-test/avh-receiver",
+            &["validate", "/tmp/avh-811-test/example-board.json"],
+        )?;
+        run(installer, &["uninstall"])?;
+        if Path::new("/tmp/avh-811-test").exists() {
+            return Err("Bench directory not removed".into());
+        }
+        println!(
+            "AVH-LAB ARM bench install, verify, repeat and removal passed with packaged binaries"
+        );
+    }
+    for iface in ["wlan0", "wlan1", "wlan2"] {
+        let path = fs::canonicalize(format!("/sys/class/net/{iface}/device/driver"))?;
+        println!("AVH-LAB {iface} driver {}", path.display());
+        if path.file_name().is_none_or(|x| x != "mac80211_hwsim") {
+            return Err("Expected simulated radios".into());
+        }
+    }
+    Ok(())
+}
+fn wlan(nic: &str, j: &Join, ap: bool) -> Result<Service> {
+    let mode = if ap {
+        "mode=2\nfrequency"
+    } else {
+        "mode=0\nscan_freq"
+    };
+    let cfg = format!("/tmp/{nic}.conf");
+    let text=format!("ctrl_interface=/tmp/control\nnetwork={{\nssid=\"{}\"\n{mode}={FREQ}\nkey_mgmt=WPA-PSK\nproto=RSN\npairwise=CCMP\ngroup=CCMP\npsk=\"{}\"\n}}\n",j.ssid,j.key);
+    save(&cfg, &text)?;
+    let log = fs::File::create_new(format!("/tmp/{nic}.log"))?;
+    let mut process = Service(
+        Command::new("/usr/sbin/wpa_supplicant")
+            .args(["-Dnl80211", "-i", nic, "-c", &cfg])
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .stdin(Stdio::null())
+            .spawn()?,
+    );
+    wait_for(
+        || {
+            process.0.try_wait().ok().flatten().is_some()
+                || wifi_status(nic).contains("wpa_state=COMPLETED")
+        },
+        nic,
+    )?;
+    if let Some(status) = process.0.try_wait()? {
+        return Err(format!("wpa_supplicant exited {status}").into());
+    }
+    let status = wifi_status(nic);
+    for line in [
+        "wpa_state=COMPLETED",
+        "freq=5180",
+        "pairwise_cipher=CCMP",
+        "key_mgmt=WPA2-PSK",
+        if ap { "mode=AP" } else { "mode=station" },
+    ] {
+        if !status.lines().any(|s| s == line) {
+            return Err(format!("{nic} missing {line}").into());
+        }
+    }
+    println!(
+        "AVH-LAB {nic} {} {FREQ} MHz WPA2-PSK CCMP completed",
+        if ap { "AP" } else { "station" }
+    );
+    Ok(process)
+}
+fn negotiate_android() -> Result<Vec<u8>> {
+    use livi_setup_codecs::{proto, wpp};
+    let mut input = io::stdin().lock();
+    // The parent supplies a duplex socket as fd 0.
+    let mut output = fs::File::from(std::os::fd::AsFd::as_fd(&input).try_clone_to_owned()?);
+    let mut frames = Vec::<u8>::new();
+    for (request, answer) in [
+        (
+            wpp::MSG_WIFI_VERSION_REQUEST,
+            wpp::frame(wpp::MSG_WIFI_VERSION_RESPONSE, &proto::pb_varint(1, 6)),
+        ),
+        (
+            wpp::MSG_WIFI_START_REQUEST,
+            wpp::frame(wpp::MSG_WIFI_INFO_REQUEST, &[]),
+        ),
+        (wpp::MSG_WIFI_INFO_RESPONSE, vec![]),
+    ] {
+        let mut h = [0u8; 4];
+        input.read_exact(&mut h)?;
+        let n = u16::from_be_bytes([h[0], h[1]]) as usize;
+        if u16::from_be_bytes([h[2], h[3]]) != request || n > 512 {
+            return Err("Wrong WPP order".into());
+        }
+        let mut body = vec![0u8; n];
+        input.read_exact(&mut body)?;
+        frames.extend(h);
+        frames.extend(body);
+        output.write_all(&answer)?;
+    }
+    Ok(frames)
+}
+fn client(which: Client) -> Result<()> {
+    require_guest()?;
+    if process::id() == 1 {
+        return Err("Expected a test station".into());
+    }
+    // SAFETY: this single-threaded guest child has no open network sockets.
+    if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let i = which.phy();
+    let nic = format!("wlan{i}");
+    save(&format!("/tmp/ready{i}"), "")?;
+    let bytes = if which == Client::Android {
+        negotiate_android()?
+    } else {
+        let mut profile =
+            fs::File::from(std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned()?);
+        let bytes = iap_fixture::settings(&mut profile, None)?;
+        println!("AVH-LAB iAP2 link frames carried guest Wi-Fi messages only, no MFi identity");
+        bytes
+    };
+    let settings = which.decode(&bytes)?;
+    println!("AVH-LAB {} settings via RFCOMM", which.name());
+    let _wifi = wlan(&nic, &settings, false)?;
+    let lease = run(
+        "/sbin/udhcpc",
+        &[
+            "-n",
+            "-q",
+            "-f",
+            "-t",
+            "5",
+            "-T",
+            "1",
+            "-i",
+            &nic,
+            "-s",
+            "/bin/true",
+        ],
+    )?;
+    let ip = lease
+        .lines()
+        .find_map(|line| line.strip_prefix("Lease of ")?.split_whitespace().next())
+        .ok_or("No DHCP lease")?;
+    let address: std::net::Ipv4Addr = ip.parse()?;
+    if address.octets()[..3] != [192, 168, 50] || !(2..=15).contains(&address.octets()[3]) {
+        return Err("Unexpected guest address".into());
+    }
+    run(
+        "/sbin/ifconfig",
+        &[&nic, ip, "netmask", "255.255.255.0", "up"],
+    )?;
+    println!("AVH-LAB {} DHCP {ip}", which.name());
+    if which == Client::Android {
+        use livi_setup_codecs::wpp;
+        fs::File::from(std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned()?)
+            .write_all(&wpp::frame(wpp::MSG_WIFI_CONNECTION_STATUS, &[8, 0]))?;
+    }
+    let port = if which == Client::Apple {
+        discovery::resolve(address)?
+    } else {
+        which.port()
+    };
+    let mut tcp =
+        TcpStream::connect_timeout(&format!("{AP_IP}:{port}").parse()?, Duration::from_secs(5))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    if which == Client::Android {
+        let mut version = [0u8; 10];
+        tcp.read_exact(&mut version)?;
+        if version != [0, 3, 0, 6, 0, 1, 0, 1, 0, 7] {
+            return Err("AAP version frame mismatch".into());
+        }
+        tcp.write_all(&[0, 3, 0, 8, 0, 2, 0, 1, 0, 7, 0, 0])?;
+        // Keep the socket until the final URB has reached libusb.
+        wait_for(
+            || Path::new("/tmp/transport-confirmed").is_file(),
+            "AAP transfer confirmation",
+        )?;
+        println!("AVH-LAB Android virtual client received AAP version request over Wi-Fi");
+        return Ok(());
+    }
+    rtsp_options(tcp)?;
+    wait_for(
+        || avh_receiver::wifi::link_local(&nic).is_ok(),
+        "station IPv6 link-local",
+    )?;
+    let addr = fs::read_to_string("/tmp/avh-ipv6")?.trim().parse()?;
+    let name = std::ffi::CString::new(nic)?;
+    // SAFETY: the interface name is NUL-terminated and owned for the duration.
+    let scope = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if scope == 0 {
+        return Err("No IPv6 station interface".into());
+    }
+    let address = SocketAddrV6::new(addr, port, 0, scope);
+    let tcp = TcpStream::connect_timeout(&address.into(), Duration::from_secs(5))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+    rtsp_options(tcp)?;
+    println!("AVH-LAB stock AirPlay responded over Wi-Fi IPv4 and IPv6 link-local");
+    controller::receive(ip.parse()?)
+}
+fn rtsp_options(mut tcp: TcpStream) -> Result<()> {
+    tcp.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")?;
+    let mut data = Vec::new();
+    let mut b = [0; 1];
+    while !data.ends_with(b"\r\n\r\n") && data.len() < 4096 {
+        tcp.read_exact(&mut b)?;
+        data.push(b[0]);
+    }
+    let text = std::str::from_utf8(&data)?;
+    let status = text.lines().next().unwrap_or_default();
+    println!(
+        "AVH-LAB Pioneer RTSP OPTIONS status {}",
+        status.chars().take(28).collect::<String>()
+    );
+    if !status.starts_with("RTSP/1.0 200")
+        || !text.lines().any(|l| l.eq_ignore_ascii_case("CSeq: 1"))
+    {
+        return Err("AirPlay OPTIONS did not succeed".into());
+    }
+    Ok(())
+}
+fn start_apple() -> Result<avh_receiver::bonjour::PioneerServer> {
+    let addr = avh_receiver::wifi::link_local("wlan0")?;
+    save("/tmp/avh-ipv6", &addr.to_string())?;
+    fs::create_dir_all("/tmp/avh-home/Library/Preferences")?;
+    env::set_var("GST_REGISTRY", "/tmp/gst_registry");
+    env::set_var("HOME", "/tmp/avh-home");
+    let mut server = avh_receiver::bonjour::PioneerServer::launch([0, 0xaa, 1, 1, 0, 1])?;
+    for _ in 0..160 {
+        server.healthy()?;
+        if avh_receiver::carplay::socket_state(Client::Apple.port(), addr, false)? {
+            println!("AVH-LAB stock AirPlay server listening on IPv6");
+            return Ok(server);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err("AirPlay listener did not start".into())
+}
+fn exercise(which: Client, ap: &mut AccessPoint, controllers: &radios::Controllers) -> Result<()> {
+    let (socket, station) = controllers.channel(if which == Client::Android {
+        bluetooth::ANDROID
+    } else {
+        bluetooth::IAP2
+    })?;
+    let (mut bt, _relay) = serial::connect(socket)?;
+    let mut proc = Service(
+        Command::new(fixture("wireless"))
+            .arg(which.name())
+            .stdin(Stdio::from(station))
+            .spawn()?,
+    );
+    let index = which.phy();
+    let path = format!("/tmp/ready{index}");
+    wait_for(|| Path::new(&path).exists(), "new station namespace")?;
+    if fs::read_link("/proc/self/ns/net")?
+        == fs::read_link(format!("/proc/{}/ns/net", proc.0.id()))?
+    {
+        return Err("Station and AP must have distinct network stacks".into());
+    }
+    nl80211::assign_simulated_client(index, proc.0.id())?;
+    if which == Client::Android {
+        let stream = android::accept(ap, &mut bt)?;
+        println!("AVH-LAB Android setup crossed the linked ARM SPP relay");
+        println!("AVH-LAB WPP encrypted network stream connected");
+        save("/tmp/avh-virtual-usb", "")?;
+        println!(
+            "AVH-LAB local virtual bus {} available to Pioneer",
+            aoa::bus_number()?
+        );
+        let port = aoa::Port::attach(1)?;
+        let bridge = thread::spawn(move || port.project(stream).map_err(|e| e.to_string()));
+        // No udev daemon in the guest. Let the virtual host finish enumeration
+        // before libusb caches its initial device list.
+        wait_for(
+            || {
+                fs::read_dir("/sys/bus/usb/devices").is_ok_and(|mut devices| {
+                    devices.any(|entry| {
+                        let Ok(entry) = entry else { return false };
+                        let attr = |k: &str| {
+                            fs::read_to_string(entry.path().join(k))
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string()
+                        };
+                        attr("idVendor") == "18d1"
+                            && attr("idProduct") == "2d00"
+                            && attr("bConfigurationValue") == "1"
+                    })
+                })
+            },
+            "virtual Android accessory enumeration",
+        )?;
+        let mut stock = Service(Command::new(fixture("usb-check")).spawn()?);
+        let status = stock.0.wait()?;
+        save("/tmp/transport-confirmed", "")?;
+        let counts = bridge.join().map_err(|_| "Bridge thread failed")??;
+        if !status.success() {
+            return Err(format!("Pioneer bulk I/O fixture exited {status}").into());
+        }
+        println!("AVH-LAB stock PipeTransport selected bus, initialized AOA and located endpoints");
+        if !proc.0.wait()?.success() || counts.from_phone != 12 || counts.to_phone != 10 {
+            return Err("Bad version exchange".into());
+        }
+        println!("AVH-LAB Pioneer libaapsink through VHCI and WLAN passed AAP version exchange");
+        return Ok(());
+    }
+    iap_fixture::settings(&mut bt, Some(ap.network.apple_configuration()))?;
+    if !proc.0.wait()?.success() {
+        return Err("Station failed".into());
+    }
+    println!("AVH-LAB iAP2 setup crossed the linked ARM SPP relay");
+    Ok(())
+}
+fn test_panel() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create("/tmp/panel")?;
+    let path = "/tmp/panel/control";
+    let gateway = avh_state::connection::Gateway::new(false, true);
+    let _control = gateway.listen(path.into())?;
+    paneltest::configure()?;
+    let mut panel = Command::new("./avh-panel");
+    panel
+        .arg("selftest")
+        .env("AVH_CONTROL", path)
+        .env("AVH_TEST_ADMISSION", "1");
+    panel.arg("/dev/fb0");
+    let r = panel.output()?;
+    print!("{}", String::from_utf8_lossy(&r.stdout));
+    if !r.status.success() || !String::from_utf8_lossy(&r.stdout).contains("changed and restored") {
+        return Err(format!(
+            "ARM panel test failed. {}",
+            String::from_utf8_lossy(&r.stderr)
+        )
+        .into());
+    }
+    print!(
+        "{}",
+        run(
+            "./avh-receiver",
+            &["validate", "android-board.example.json"]
+        )?
+    );
+    paneltest::touch()?;
+    Ok(())
+}
+fn virtual_test() -> Result<()> {
+    setup_guest()?;
+    println!(
+        "AVH-LAB booted from read-only SquashFS on {}",
+        fs::read_to_string("/proc/sys/kernel/osrelease")?.trim()
+    );
+    test_panel()?;
+    for file in ["brcmutil.ko", "brcmfmac.ko", "usbip-core.ko", "vhci-hcd.ko"] {
+        run("/sbin/insmod", &[file])?;
+    }
+    let modules = fs::read_to_string("/proc/modules")?;
+    if !["brcmfmac ", "brcmutil "]
+        .iter()
+        .all(|name| modules.lines().any(|s| s.starts_with(name)))
+    {
+        return Err("Could not verify module registration".into());
+    }
+    println!(
+        "AVH-LAB Broadcom modules registered on upstream guest kernel, no SDIO device attached"
+    );
+    print!(
+        "{}",
+        run(fixture("radio-check").to_str().unwrap(), &["/sys"])?
+    );
+    println!(
+        "AVH-LAB stock {}",
+        run("/usr/sbin/wpa_supplicant", &["-v"])?
+            .lines()
+            .next()
+            .unwrap_or("unknown")
+    );
+    let list = nl80211::listing()?;
+    let capable = list
+        .lines()
+        .filter(|l| l.starts_with("chan 36 5180 ok "))
+        .count();
+    println!("AVH-LAB nl80211 found {capable} virtual radios supporting channel 36");
+    if capable != 3 {
+        return Err("Unexpected virtual band map".into());
+    }
+    let mut ap = AccessPoint::start(SSID, handoff::CHANNEL)?;
+    println!(
+        "AVH-LAB receiver AP on {} MHz WPA2-PSK CCMP completed",
+        ap.network.frequency()
+    );
+    let _discovery = discovery::advertise()?;
+    println!("Guest mDNS responder opened its local socket");
+    let controllers = radios::Controllers::start()?;
+    exercise(Client::Android, &mut ap, &controllers)?;
+    run("/sbin/ifconfig", &["lo", "127.0.0.1", "up"])?;
+    let _airplay = start_apple()?;
+    exercise(Client::Apple, &mut ap, &controllers)?;
+    let service = avh_receiver::bonjour::PublicService::resolve("CarPlay")?;
+    if service.port != Client::Apple.port() {
+        return Err("Local and wireless AirPlay port mismatch".into());
+    }
+    println!("AVH-LAB local DNS-SD port={} device_id_bytes={} public_key_bytes={} source_version_bytes={} complete={}",
+        service.port,service.device_id.len(),service.public_key.len(),service.source_version.len(),service.complete());
+    println!("AVH-LAB setup-message and virtual network tests only. No phone sessions.");
+    Ok(())
+}
+fn main() -> Result<()> {
+    if process::id() != 1 {
+        if env::args().nth(1).as_deref() == Some("startup-client") {
+            return boot::check();
+        }
+        for mode in [Client::Apple, Client::Android] {
+            if env::args().nth(1).as_deref() == Some(mode.name()) {
+                return client(mode);
+            }
+        }
+        println!("In-guest test executable. Use the workbench VM command.");
+        return Ok(());
+    }
+    println!("AVH-LAB entering isolated wireless tests");
+    match virtual_test() {
+        Ok(()) => println!("AVH-LAB PASS"),
+        Err(e) => {
+            println!("AVH-LAB FAIL {e}");
+            for log in ["wlan1", "wlan2", "mdns"] {
+                if let Ok(data) = fs::read_to_string(format!("/tmp/{log}.log")) {
+                    for line in data.lines().rev().take(7) {
+                        if !line.to_ascii_lowercase().contains("psk=") {
+                            println!("{line}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if Path::new("/sbin/poweroff").is_file() {
+        let _ = run("/sbin/poweroff", &["-f"]);
+    }
+    loop {
+        thread::park()
+    }
+}

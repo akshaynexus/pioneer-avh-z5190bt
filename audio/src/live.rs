@@ -1,0 +1,254 @@
+//! Interleaved stereo s16le in, interleaved s16le out. Reload complete panel
+//! snapshots in a worker. Preserve channel count for the lifetime of the stream.
+use super::{Result, Tuning, HEADROOM};
+use avh_controls::dsp::cabin::{Mixer, Scene, Speakers};
+use avh_state::Settings;
+use std::{
+    fs,
+    io::{self, Read, Write},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Routing {
+    Stereo,
+    Split,
+    Sub,
+    Cabin,
+}
+impl Routing {
+    fn parse(mode: &str) -> Result<Self> {
+        match mode {
+            "stereo" => Ok(Self::Stereo),
+            "2.1" => Ok(Self::Split),
+            "4.1" => Ok(Self::Cabin),
+            "sub" => Ok(Self::Sub),
+            _ => Err("Select stereo, 2.1, 4.1 or sub".into()),
+        }
+    }
+    pub(crate) fn write(self, s: Speakers, out: &mut [u8]) -> usize {
+        fn pack(n: f32) -> [u8; 2] {
+            (n.mul_add(32768., 0.).round().clamp(-32768., 32767.) as i16).to_le_bytes()
+        }
+        let f = s.stereo_pair();
+        let values = match self {
+            Self::Stereo => [f.left + f.sub, f.right + f.sub, 0., 0., 0.],
+            Self::Split => [f.left, f.right, f.sub, 0., 0.],
+            Self::Sub => [f.sub, 0., 0., 0., 0.],
+            Self::Cabin => s.0,
+        };
+        let channels = match self {
+            Self::Stereo => 2,
+            Self::Split => 3,
+            Self::Sub => 1,
+            Self::Cabin => 5,
+        };
+        for (dest, value) in out
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(channels)
+            .zip(values)
+        {
+            dest.copy_from_slice(&pack(value))
+        }
+        channels * 2
+    }
+}
+struct Live {
+    current: Box<Mixer>,
+    incoming: Option<Box<Mixer>>,
+    at: u32,
+    duration: u32,
+}
+impl Live {
+    fn new(t: Tuning, rate: u32, scene: Scene) -> Result<Self> {
+        Ok(Self {
+            current: Box::new(
+                Mixer::new(rate, t, scene)
+                    .ok_or("Unsupported sample rate or speaker configuration")?,
+            ),
+            incoming: None,
+            at: 0,
+            duration: rate / 25,
+        })
+    }
+    fn start(&mut self, new: Box<Mixer>) {
+        self.incoming = Some(new);
+        self.at = 0;
+    }
+    fn tick(&mut self, l: f32, r: f32) -> Speakers {
+        let a = self.current.tick(l, r);
+        let Some(fresh) = &mut self.incoming else {
+            return a;
+        };
+        let b = fresh.tick(l, r);
+        self.at += 1;
+        let delta = self.at as f32 / self.duration as f32;
+        // Interpolate entire signal paths, never the recursive coefficients.
+        let w = delta * delta * (3. - 2. * delta);
+        if self.at >= self.duration {
+            self.current = self.incoming.take().unwrap()
+        }
+        a.blend(b, w)
+    }
+}
+fn pump(
+    mut input: impl Read,
+    mut output: impl Write,
+    mut dsp: Live,
+    mode: Routing,
+    changes: &Receiver<Box<Mixer>>,
+) -> Result<()> {
+    let mut buf = [0u8; 1024];
+    let mut pcm = [0u8; 256 * 10];
+    let mut pending = 0;
+    loop {
+        let n = match input.read(&mut buf[pending..]) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 {
+            if pending != 0 {
+                return Err("Incomplete stereo frame".into());
+            }
+            output.flush()?;
+            return Ok(());
+        }
+        if dsp.incoming.is_none() {
+            if let Ok(new) = changes.try_recv() {
+                dsp.start(new)
+            }
+        }
+        let len = n + pending;
+        let mut offset = 0;
+        for frame in buf[..len].as_chunks::<4>().0 {
+            let to_float = |x, y| f32::from(i16::from_le_bytes([x, y])) * (HEADROOM / 32768.);
+            let value = dsp.tick(to_float(frame[0], frame[1]), to_float(frame[2], frame[3]));
+            offset += mode.write(value, &mut pcm[offset..]);
+        }
+        if offset > 0 {
+            output.write_all(&pcm[..offset])?;
+            output.flush()?
+        }
+        pending = len % 4;
+        buf.copy_within(len - pending..len, 0);
+    }
+}
+
+pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
+    let mode = Routing::parse(mode)?;
+    let settings = Settings::load(path)?;
+    let mut tuning = (settings.mixer.tuning(), settings.scene());
+    let dsp = Live::new(tuning.0, rate, tuning.1)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (stop, wait) = mpsc::channel::<()>();
+    thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(move || {
+            use std::os::unix::fs::MetadataExt;
+            let mut last = None;
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(Duration::from_millis(80))
+            {
+                let Ok(meta) = fs::metadata(path) else {
+                    continue;
+                };
+                let version = (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len());
+                if Some(version) == last {
+                    continue;
+                }
+                let Ok(settings) = Settings::load(path) else {
+                    continue;
+                };
+                let next = (settings.mixer.tuning(), settings.scene());
+                if next != tuning {
+                    let Some(fresh) = Mixer::new(rate, next.0, next.1) else {
+                        continue;
+                    };
+                    if tx.try_send(Box::new(fresh)).is_err() {
+                        continue;
+                    }
+                    tuning = next;
+                }
+                last = Some(version);
+            }
+        });
+        let result = pump(io::stdin().lock(), io::stdout().lock(), dsp, mode, &rx);
+        let _ = stop.send(());
+        worker.join().map_err(|_| "Preset worker stopped")?;
+        result
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct ByteReader<'a>(&'a [u8]);
+    impl Read for ByteReader<'_> {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.0.read(&mut b[..1])
+        }
+    }
+    #[test]
+    fn chunks_preserve_channels_and_refuse_truncation() {
+        let (_tx, rx) = mpsc::channel();
+        let bytes = [0, 64, 0, 192].repeat(50);
+        for (routing, channels) in [
+            (Routing::Stereo, 2),
+            (Routing::Split, 3),
+            (Routing::Sub, 1),
+            (Routing::Cabin, 5),
+        ] {
+            let mut output = vec![];
+            pump(
+                ByteReader(&bytes),
+                &mut output,
+                Live::new(Tuning::FLAT, 48000, Scene::FLAT).unwrap(),
+                routing,
+                &rx,
+            )
+            .unwrap();
+            assert_eq!(output.len(), 50 * 2 * channels);
+            if channels >= 2 {
+                assert_eq!(i16::from_le_bytes(output[..2].try_into().unwrap()), 3113);
+                assert_eq!(i16::from_le_bytes(output[2..4].try_into().unwrap()), -3113);
+            } else {
+                assert_eq!(output, vec![0; 100])
+            }
+        }
+        assert!(pump(
+            ByteReader(&bytes[1..]),
+            Vec::new(),
+            Live::new(Tuning::FLAT, 48000, Scene::FLAT).unwrap(),
+            Routing::Stereo,
+            &rx
+        )
+        .is_err());
+    }
+    #[test]
+    fn transition_is_continuous_and_finishes() {
+        let mut dsp = Live::new(Tuning::FLAT, 48000, Scene::FLAT).unwrap();
+        dsp.start(Box::new(
+            Mixer::new(
+                48000,
+                Tuning {
+                    width: 0,
+                    ..Tuning::FLAT
+                },
+                Scene::FLAT,
+            )
+            .unwrap(),
+        ));
+        let mut last = 1.;
+        for _ in 0..1920 {
+            let f = dsp.tick(1., -1.).stereo_pair();
+            assert!(last >= f.left && last - f.left < 0.001);
+            last = f.left;
+        }
+        assert!(dsp.incoming.is_none());
+        assert_eq!(last, 0.);
+    }
+}
