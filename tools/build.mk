@@ -2,7 +2,7 @@
 # Keep the original image read-only and serialize writers of the same reports.
 SHELL := /bin/bash
 .SHELLFLAGS := -eo pipefail -c
-.DEFAULT_GOAL := release
+.DEFAULT_GOAL := receiver
 .DELETE_ON_ERROR:
 .PHONY: release desktop firmware guest compression startup ui apps kernel host arm web bare demo test lint stock tools probe assemble replay bench codec-test audio-test test-binaries panel-test boot-test
 
@@ -15,6 +15,20 @@ LOCAL := tools/bin/unsquashfs tools/bin/mksquashfs tools/bin/binwalk tools/lib/l
   tools/qemu/qemu-system-arm $(addprefix tools/qemu/lib/,libdaxctl.so.1 libfdt.so.1 libibverbs.so.1 \
   librdmacm.so.1 libslirp.so.0 libvdeplug.so.3 libxdp.so.1)
 
+.PHONY: receiver receiver-image home-arm home-host
+# Cross-compile the freestanding display task and the independent host tools.
+# No Linux image, driver build or system VM is needed.
+home-arm:
+	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel
+home-host: host
+	+cargo build --locked --release -p avh-panel --example receiver_capture
+	+cargo test --locked --release -p avh-panel -p avh-state -p avh-controls -p pioneer -p avh-audio --all-features -- --skip module_layout::tests::reference_layout \
+		--skip package::tests::local_stock_if_available --skip package::controller::tests::controller_container_roundtrip_in_memory | tee out/receiver-tests.log
+receiver: home-arm home-host
+	tools/receiver.sh
+receiver-image: receiver stock
+	+cargo test --locked --release -p pioneer package::
+	target/release/pioneer receiver-image
 release: firmware audio-test panel-test boot-test
 	tools/release.sh
 startup: bench

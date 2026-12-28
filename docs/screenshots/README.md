@@ -1,5 +1,7 @@
 # Pioneer and Material side by side
 
+For the new freestanding application see [all 90 Material 06 captures](../receiver/README.md).
+
 [Project home](../../README.md) · [Settings map](../SETTINGS.md) · [Run the interface](../INSTALL.md) · [Install and restore on the bench](../RESTORE.md)
 
 The three images on the left are Pioneer reference images. The right column shows Material 05 running on the virtual ARM receiver. Select any image to inspect it at full size. The 22 Material images in this gallery all use the 840 × 480 panel layout.
@@ -69,7 +71,7 @@ This illustration has no live camera feed. It cannot be used for parking.
 Run the [full build](../BUILD.md) from the source root, then verify the captures.
 
 ```sh
-./build.sh
+./build.sh release
 tools/screenshots.sh --check
 ```
 

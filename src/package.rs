@@ -1,8 +1,9 @@
 //! CVJ2791-G (India, 8.11) container writer. The file table uses unsigned
-//! little-endian word sums. Only the stock Linux filesystem slot and the six
-//! associated block fields are writable. The application, version and all
-//! other partitions must match the pinned Pioneer download byte-for-byte.
+//! little-endian word sums. The Linux experiment changes only its rootfs
+//! slot. The controller build accepts a whole linked board ROM and preserves
+//! every Linux byte. Both preserve product and version metadata.
 //! This is a format test, not validation by a physical updater.
+pub mod controller;
 use crate::{
     check,
     inspect::{half, word},

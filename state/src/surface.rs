@@ -1,5 +1,6 @@
 //! Synchronous display transport for a parent which owns the screen and input.
 //! Only local inherited pipes. It never opens a network socket or accepts paths.
+#[cfg(not(target_os = "none"))]
 use std::io::{self, Read, Write};
 pub const WIDTH: u32 = 840;
 pub const HEIGHT: u32 = 480;
@@ -16,9 +17,11 @@ pub enum Event {
     Resume,
     Close,
 }
+#[cfg(not(target_os = "none"))]
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid panel packet")
 }
+#[cfg(not(target_os = "none"))]
 impl Event {
     pub fn commits_profile(self, dirty: bool) -> bool {
         matches!(self, Self::Up(..) | Self::Close | Self::Resume) || (dirty && self == Self::Poll)
@@ -64,6 +67,7 @@ impl Event {
         }))
     }
 }
+#[cfg(not(target_os = "none"))]
 pub fn reply(mut dst: impl Write, pixels: Option<&[u8]>) -> io::Result<()> {
     let frame = pixels.unwrap_or_default();
     if !frame.is_empty() && frame.len() != FRAME {
@@ -73,6 +77,7 @@ pub fn reply(mut dst: impl Write, pixels: Option<&[u8]>) -> io::Result<()> {
     dst.write_all(frame)?;
     dst.flush()
 }
+#[cfg(not(target_os = "none"))]
 pub fn receive(mut src: impl Read, pixels: &mut [u8]) -> io::Result<bool> {
     let mut bytes = [0u8; 4];
     src.read_exact(&mut bytes)?;

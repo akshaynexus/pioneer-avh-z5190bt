@@ -4,5 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# Keep the long audio delay lines out of the display task's stack.
+delay-buffers = []
+
 [dependencies]
 libm = { version = "0.2.16", default-features = false }

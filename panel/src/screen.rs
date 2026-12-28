@@ -4,8 +4,10 @@
 use crate::{
     draw::{H, W},
     ui::{Act, Frame},
-    Result,
 };
+#[cfg(not(target_os = "none"))]
+use avh_state::Result;
+#[cfg(not(target_os = "none"))]
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -17,6 +19,7 @@ use std::{
     path::Path,
     time::Duration,
 };
+#[cfg(not(target_os = "none"))]
 #[repr(C)]
 #[derive(Default)]
 struct Fixed {
@@ -36,6 +39,7 @@ struct Fixed {
     capabilities: u16,
     reserved: [u16; 2],
 }
+#[cfg(not(target_os = "none"))]
 fn get<T: Default>(file: &File, request: libc::c_ulong) -> io::Result<T> {
     let mut out = T::default();
     // SAFETY: typed wrappers below provide an output buffer for these read-only ioctls.
@@ -46,6 +50,7 @@ fn get<T: Default>(file: &File, request: libc::c_ulong) -> io::Result<T> {
         Ok(out)
     }
 }
+#[cfg(not(target_os = "none"))]
 #[derive(Clone, Copy)]
 struct Screen {
     width: usize,
@@ -57,6 +62,7 @@ struct Screen {
     offsets: [u32; 4],
     bits: [u32; 4],
 }
+#[cfg(not(target_os = "none"))]
 impl Screen {
     fn from_kernel(var: &[u32; 64], fix: &Fixed) -> Result<Self> {
         let width = var[0] as usize;
@@ -156,10 +162,12 @@ impl Screen {
         Ok(())
     }
 }
+#[cfg(not(target_os = "none"))]
 pub struct Display {
     file: File,
     layout: Screen,
 }
+#[cfg(not(target_os = "none"))]
 impl Display {
     pub fn open(path: &str) -> Result<Self> {
         if !path.starts_with("/dev/fb") || !fs::metadata(path)?.file_type().is_char_device() {
@@ -188,6 +196,7 @@ struct Axis {
     max: i32,
 }
 impl Axis {
+    #[cfg(not(target_os = "none"))]
     fn new(file: &File, code: u16) -> Result<(Self, i32)> {
         // EVIOCGABS, Linux generic ioctl layout (24-byte input_absinfo).
         let val: [i32; 6] = get(file, 0x8018_4540 + libc::c_ulong::from(code))?;
@@ -217,6 +226,7 @@ struct Decoder {
     slot: i32,
     reset: bool,
     start: Option<(Act, i32, i32)>,
+    sweep: bool,
     cancelled: bool,
     cal: [i16; 4],
     grid: Option<[[i16; 2]; 16]>,
@@ -250,8 +260,8 @@ fn fine_point(x: i32, y: i32, grid: &[[i16; 2]; 16]) -> (i32, i32) {
         point = (x as f32 + offset(0), y as f32 + offset(1));
     }
     (
-        (point.0.round() as i32).clamp(0, 839),
-        (point.1.round() as i32).clamp(0, 479),
+        (libm::roundf(point.0) as i32).clamp(0, 839),
+        (libm::roundf(point.1) as i32).clamp(0, 479),
     )
 }
 #[test]
@@ -266,6 +276,7 @@ impl Decoder {
     // EV_ABS suppresses unchanged coordinates across close/open. Seed the
     // axes on single-touch panels, never the press. Multitouch coordinates
     // may belong to a different slot so those require a new report.
+    #[cfg(not(target_os = "none"))]
     fn restore_single_touch(&mut self, px: i32, py: i32) {
         if self.x.code == 0 && self.y.code == 1 {
             self.px = Some(self.x.scale(px, W));
@@ -273,9 +284,20 @@ impl Decoder {
         }
     }
     fn drag(&self) -> Option<(Act, i32)> {
-        let (a, _, _) = self.start?;
-        (self.touched && !self.cancelled && !self.reset && a.is_slider())
-            .then_some((a, self.correct_x()?))
+        let (a, _, y) = self.start?;
+        if !self.touched || self.cancelled || self.reset {
+            return None;
+        }
+        let target = self.control(a, y, self.correct_x()?, self.correct_y()?);
+        target.0.is_slider().then_some(target)
+    }
+    fn control(&self, act: Act, old_y: i32, x: i32, y: i32) -> (Act, i32) {
+        if let Act::Band(i) = act {
+            if self.sweep {
+                return (Act::TuneBand(i), old_y - y);
+            }
+        }
+        (act, x)
     }
     fn correct_x(&self) -> Option<i32> {
         if let Some(g) = &self.grid {
@@ -299,6 +321,7 @@ impl Decoder {
             slot: 0,
             reset: false,
             start: None,
+            sweep: false,
             cancelled: false,
             cal: [0; 4],
             grid: None,
@@ -333,7 +356,14 @@ impl Decoder {
                 if let (Some(x), Some(y)) = (self.correct_x(), self.correct_y()) {
                     let target = frame.pick(x, y);
                     if let Some((a, ox, oy)) = self.start {
-                        if a.is_slider() {
+                        if matches!(a, Act::Band(_)) && oy < 201 {
+                            // Lock one frequency for the whole gesture. Tiny
+                            // movements select a band without changing gain.
+                            self.sweep |= (oy - y).abs() >= 8;
+                            if (ox - x).abs() > self.tolerance.min(28) {
+                                self.cancelled = true;
+                            }
+                        } else if a.is_slider() {
                             if (oy - y).abs() > self.tolerance {
                                 self.cancelled = true
                             }
@@ -345,9 +375,11 @@ impl Decoder {
                         }
                         if !self.touched {
                             self.start = None;
-                            return (!std::mem::take(&mut self.cancelled)).then_some((a, x));
+                            return (!core::mem::take(&mut self.cancelled))
+                                .then_some(self.control(a, oy, x, y));
                         }
                     } else if self.touched {
+                        self.sweep = false;
                         if let Some(a) = target {
                             self.start = Some((a, x, y))
                         } else {
@@ -365,6 +397,7 @@ impl Decoder {
         None
     }
 }
+#[cfg(not(target_os = "none"))]
 pub struct Touch {
     file: File,
     pub input: Contact,
@@ -372,9 +405,10 @@ pub struct Touch {
 pub struct Contact {
     decoder: Decoder,
     preview: Option<(Act, i32)>,
-    last: Option<(Act, std::time::Instant)>,
-    debounce: Duration,
+    last: Option<(Act, u32)>,
+    debounce_ms: u32,
 }
+#[cfg(not(target_os = "none"))]
 impl Touch {
     pub fn open(path: &str) -> Result<Self> {
         if !path.starts_with("/dev/input/event")
@@ -446,17 +480,17 @@ impl Contact {
             decoder: Decoder::new(x, y),
             preview: None,
             last: None,
-            debounce: Duration::ZERO,
+            debounce_ms: 0,
         }
     }
     pub fn configure(&mut self, s: &avh_state::Settings, raw: bool) {
         self.decoder.grid = if raw { None } else { s.touch_grid };
         self.decoder.cal = if raw { [0; 4] } else { s.calibration };
         self.decoder.tolerance = 16 + 8 * i32::from(s.value("tolerance"));
-        self.debounce = if raw {
-            Duration::ZERO
+        self.debounce_ms = if raw {
+            0
         } else {
-            Duration::from_millis([0, 80, 150, 250][s.value("debounce") as usize])
+            [0, 80, 150, 250][s.value("debounce") as usize]
         };
     }
     pub fn last_y(&self) -> i32 {
@@ -465,13 +499,44 @@ impl Contact {
     pub fn preview(&self) -> Option<(Act, i32)> {
         self.preview
     }
-    pub fn point(&mut self, x: u16, y: u16, down: bool, frame: &Frame) -> Option<(Act, i32)> {
-        self.feed(3, 0, x.into(), frame);
-        self.feed(3, 1, y.into(), frame);
-        self.feed(1, 330, down.into(), frame);
-        self.feed(0, 0, 0, frame)
+    #[cfg(not(target_os = "none"))]
+    fn now() -> u32 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u32
     }
+    #[cfg(not(target_os = "none"))]
+    pub fn point(&mut self, x: u16, y: u16, down: bool, frame: &Frame) -> Option<(Act, i32)> {
+        self.point_at(x, y, down, frame, Self::now())
+    }
+    /// Use the receiver's monotonic milliseconds. A u32 counter can roll over.
+    pub fn point_at(
+        &mut self,
+        x: u16,
+        y: u16,
+        down: bool,
+        frame: &Frame,
+        ms: u32,
+    ) -> Option<(Act, i32)> {
+        self.feed_at(3, 0, x.into(), frame, ms);
+        self.feed_at(3, 1, y.into(), frame, ms);
+        self.feed_at(1, 330, down.into(), frame, ms);
+        self.feed_at(0, 0, 0, frame, ms)
+    }
+    #[cfg(not(target_os = "none"))]
     fn feed(&mut self, kind: u16, code: u16, value: i32, frame: &Frame) -> Option<(Act, i32)> {
+        self.feed_at(kind, code, value, frame, Self::now())
+    }
+    fn feed_at(
+        &mut self,
+        kind: u16,
+        code: u16,
+        value: i32,
+        frame: &Frame,
+        ms: u32,
+    ) -> Option<(Act, i32)> {
         let action = self.decoder.event(kind, code, value, frame);
         if kind == 0 {
             self.preview = self.decoder.drag()
@@ -480,11 +545,11 @@ impl Contact {
             if !a.is_slider()
                 && self
                     .last
-                    .is_some_and(|(old, t)| a == old && t.elapsed() < self.debounce)
+                    .is_some_and(|(old, t)| a == old && ms.wrapping_sub(t) < self.debounce_ms)
             {
                 return None;
             }
-            self.last = Some((a, std::time::Instant::now()));
+            self.last = Some((a, ms));
         }
         action
     }
@@ -492,6 +557,7 @@ impl Contact {
 
 /// Optional, explicit mapping to a standard backlight class device. The kernel
 /// and platform remain responsible for panel power, limits and thermal control.
+#[cfg(not(target_os = "none"))]
 pub fn set_light(id: &str, request: u8) -> Result<()> {
     if id.is_empty()
         || id.starts_with('.')

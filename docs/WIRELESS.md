@@ -1,5 +1,7 @@
 # Wireless CarPlay and Android Auto
 
+The [Material 06 app](RECEIVER.md) receives phone status through `MATERIAL_PHONE` and can request user admission changes. The existing Linux service and tests below are separate. A working link still requires the board’s phone service and radio stack. The app has no AirPlay casting screen.
+
 ## What is physically known
 
 The India [AVH-Z5190BT manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) describes wired phone projection. The [AVH-Z9190BT manual](https://pioneer-india.in/media/download-center/avh-z9190bt-user-manual.pdf) describes Bluetooth and Wi-Fi pairing. The [India product comparison](https://pioneer-india.in/media/download-center/avh-z9190bt-catalogue.pdf#page=6) also distinguishes the models.

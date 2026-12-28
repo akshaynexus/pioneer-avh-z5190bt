@@ -1,9 +1,14 @@
-//! The desktop preview and the Linux app consume one immutable menu.
+//! The receiver, Linux app and desktop preview consume one immutable menu.
 use crate::Result;
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 use avh_controls::dsp::cabin::{Scene, FIELDS};
 use serde::Deserialize;
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use spin::Once;
 
 pub const JSON: &str = include_str!("../pages.json");
 pub const MAX_PINS: usize = 12;
@@ -92,8 +97,8 @@ impl Row {
     }
 }
 pub fn groups() -> &'static [Category] {
-    static DATA: OnceLock<Vec<Category>> = OnceLock::new();
-    DATA.get_or_init(|| serde_json::from_str(JSON).expect("Embedded menu is tested at build time"))
+    static DATA: Once<Vec<Category>> = Once::new();
+    DATA.call_once(|| serde_json::from_str(JSON).expect("Embedded menu is tested at build time"))
 }
 pub fn pages() -> impl Iterator<Item = &'static Page> {
     groups().iter().flat_map(|g| g.sections.iter())
@@ -102,9 +107,9 @@ pub fn page(id: &str) -> Option<&'static Page> {
     pages().find(|p| p.id == id)
 }
 pub fn item(id: &str) -> Option<&'static Row> {
-    static INDEX: OnceLock<BTreeMap<&'static str, &'static Row>> = OnceLock::new();
+    static INDEX: Once<BTreeMap<&'static str, &'static Row>> = Once::new();
     INDEX
-        .get_or_init(|| {
+        .call_once(|| {
             pages()
                 .flat_map(|p| p.rows.iter())
                 .map(|r| (r.id.as_str(), r))

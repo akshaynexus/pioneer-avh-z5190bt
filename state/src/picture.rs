@@ -4,6 +4,7 @@ use super::{
     catalog::{item, Values},
     Result, Settings,
 };
+use alloc::{format, string::String};
 use avh_controls::DUTY;
 
 pub fn is_control(id: &str) -> bool {

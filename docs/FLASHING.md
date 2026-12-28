@@ -1,8 +1,10 @@
 # Pioneer firmware and the USB updater
 
+**Material 06 is a replacement display application. No bootable Pioneer update has been produced.** Keep `Builds/receiver-latest` and all earlier experimental images off USB. The [board guide](RECEIVER.md) describes the required startup and device code, the complete application assembler and what still needs physical verification.
+
 **Do not copy `out/experimental-container/CVJ2791-G.avh` to a USB drive.** The experimental file shares Pioneer's filename so the tools can check the real package layout. Its contents differ. A successful local test does not establish that the updater will accept it or that the receiver will recover if it fails. The new Linux startup hook opens Material on the virtual receiver. The factory application still owns the physical screen and touch input.
 
-## Run the custom build locally
+## Run the earlier Linux build locally
 
 The [local install and restore guide](RESTORE.md) uses a single launcher for both images. Its target is a regular file on the development computer. It can restore exactly the downloaded India 8.11 Linux image and show that its startup sequence runs. The receiver's updater and the physical display are outside that test. See [the startup test](STARTUP.md) for details.
 
@@ -33,7 +35,7 @@ These steps install **Pioneer's original software**. They do not add the Materia
 
 * Establish a supported development and recovery method for this exact hardware revision. A byte-for-byte stock copy is useful for comparison. It cannot recover a unit that cannot enter its updater.
 * Confirm the storage layout, allowed update version, compression support in the actual boot path, space and updater requirements on a spare authorized bench unit. The lab build retains version 8.11. Acceptance of a changed or same-version container is unknown.
-* Connect the Linux service and GStreamer adapter to the receiver’s actual display owner, touch, Bluetooth and audio interfaces. Verify fallback to stock UI, boot and shutdown, reverse camera priority, hands-free calls, volume, steering controls and power interruption recovery on the bench.
+* Link Material 06 to a real board startup task, display owner, touch, Bluetooth and audio services. The old Linux experiment would separately need the GStreamer adapter. Verify fallback to stock UI, boot and shutdown, reverse camera priority, hands-free calls, volume, steering controls and power interruption recovery on the bench.
 * Require successful cold starts, phone projection, media, touch, reconnect and recovery tests before calling any candidate ready for a vehicle. Record the exact hashes and hardware identity.
 
-There is no validated custom USB-flash procedure for this build. Use [the isolated tests](INSTALL.md) to evaluate the software now.
+There is no validated custom USB-flash procedure for this build. Use the [receiver build](RECEIVER.md) to evaluate the app or the [earlier isolated tests](INSTALL.md) for Linux.

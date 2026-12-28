@@ -5,6 +5,12 @@ use crate::{
     icons::Icon,
     ui::{Act, Frame, Page, Panel},
 };
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use avh_state::{
     catalog::{self, groups, item, page, Kind, Row},
     connection::Mode,
@@ -128,7 +134,7 @@ impl Panel {
             }
             off.push(((target_x - x) as i16, (target_y - y) as i16));
             if self.menu.fine_cal && off.len() == 16 {
-                self.settings.touch_grid = Some(std::array::from_fn(|i| [off[i].0, off[i].1]));
+                self.settings.touch_grid = Some(core::array::from_fn(|i| [off[i].0, off[i].1]));
                 self.settings.calibration = [0; 4];
             } else if !self.menu.fine_cal && off.len() == 4 {
                 self.settings.touch_grid = None;
@@ -331,7 +337,11 @@ impl Frame {
     }
     fn choices(&mut self, m: &Panel, id: Id) {
         self.header(&item(id).unwrap().label, true);
-        let mut entries = options(id);
+        let mut entries = if m.receiver_build && id == "atmos_mode" {
+            vec!["Multichannel", "Stereo only"]
+        } else {
+            options(id)
+        };
         if id == "seat" && m.settings.value("speaker_mode") == 1 {
             entries.pop();
         }
@@ -364,7 +374,11 @@ impl Frame {
         let id = r.id.as_str();
         let v = s.value(id);
         let y = b.cy();
-        let label = if s.value("speaker_mode") == 1 {
+        let label = if m.receiver_build && id == "atmos_mode" {
+            "Decoded input"
+        } else if m.receiver_build && id == "raw_joc" {
+            "Multichannel input"
+        } else if s.value("speaker_mode") == 1 {
             match id {
                 "gain0" | "dist0" | "lag0" => "High left",
                 "gain1" | "dist1" | "lag1" => "High right",
@@ -379,7 +393,11 @@ impl Frame {
             "center_db" | "height_db" | "surround_db" | "joc_layout"
                 if s.value("atmos_mode") == 1 =>
             {
-                Some("Local playback off")
+                Some(if m.receiver_build {
+                    "Stereo only"
+                } else {
+                    "Local playback off"
+                })
             }
             "height_db" if s.value("joc_layout") == 1 => Some("Select 5.1.4"),
             "rear_output" | "fader" if s.value("speaker_mode") == 1 => Some("Standard mode only"),
@@ -425,11 +443,29 @@ impl Frame {
         self.p
             .text(Area(122, y - 25, 390, 50), label, 18, t.text, false, false);
         if r.kind == Kind::Toggle || id == "contrast" {
-            self.switch(778, y, if id == "contrast" { s.contrast } else { v == 1 });
+            self.switch(
+                778,
+                y,
+                if id == "contrast" {
+                    m.sunlight || s.contrast
+                } else {
+                    v == 1
+                },
+            );
             self.cmd(b, Command::Tap(id));
             return;
         }
         let actual = match id {
+            "installed" if m.receiver_build => "Material 06".into(),
+            "lcd" if m.receiver_build => m.refresh_millihz.map_or_else(
+                || "Unverified".into(),
+                |hz| format!("{}.{:03} Hz", hz / 1000, hz % 1000),
+            ),
+            "firmware" if m.receiver_build => "8.11 reference".into(),
+            "raw_joc" if m.receiver_build => "Decoded PCM".into(),
+            "cabin_route" if m.receiver_build => "4.1 or stereo".into(),
+            "cp_fmt" | "aa_fmt" if m.receiver_build => "Unverified".into(),
+            "atmos_mode" if m.receiver_build && v == 0 => "Multichannel".into(),
             "snapshot" => s.sound_status().into(),
             "wallpaper_input" if m.wallpaper.is_some() => "Loaded locally".into(),
             "home_background" | "av_background" if v == 3 && m.wallpaper.is_none() => {
@@ -461,7 +497,7 @@ impl Frame {
             "fine_cal" if s.touch_grid.is_some() => "Saved".into(),
             "calibrate" if s.calibration != [0; 4] => "Saved".into(),
             "load_audio" if !s.has_sound() => "Save first".into(),
-            "slot" => ["A", "B"][s.mixer.slot()].to_owned(),
+            "slot" => ["A", "B"][s.mixer.slot()].to_string(),
             "subwoofer" => {
                 if s.mixer.sub() {
                     format!("{} dB", s.mixer.trim())
@@ -614,6 +650,10 @@ impl Frame {
             Area(116, 428, 696, 39),
             if full {
                 "12 favorites saved. Unpin one to add another."
+            } else if m.receiver_build && id == "info" {
+                "Display processor build. Installed firmware unknown."
+            } else if m.receiver_build && id == "atmos" {
+                "Mixes decoded speaker channels. Requires a source decoder."
             } else {
                 &p.note
             },

@@ -1,5 +1,7 @@
 # Install Material and restore Pioneer 8.11 on the virtual receiver
 
+This guide covers the Linux workbench built with `./build.sh release`. For Material 06 use the [freestanding application guide](RECEIVER.md). The workbench has no physical update or recovery function.
+
 **The target is one local file on an x86-64 Linux computer. Keep both test images away from the vehicle.** No head unit, external drive, phone or root access is required. The installer accepts two names, `material` and `stock`. It has no hardware destination option.
 
 ## Try both without changing your saved selection

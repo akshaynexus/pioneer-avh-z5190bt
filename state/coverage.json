@@ -4,7 +4,7 @@
   ["38",["sources","other_levels"],"Source offsets use FM as the reference. Physical source selection requires the receiver."],
   ["38",["profiles"],"Save and recall one complete sound setup locally. Auto EQ results require microphone integration."],
   ["16, 44–46",["volume"],"Media gain and mute affect local playback. Phone guidance depends on a connected receiver."],
-  ["Added",["atmos","stereo","formats"],"Choose a local JOC render, adjust channel trims, stereo width, ambience and rear delay. Formats describes the signal path."],
+  ["Added",["atmos","stereo","formats"],"Choose the speaker layout and adjust channel trims, stereo width, ambience and rear delay. Formats describes the signal path."],
   ["38–40",["speakers","timing","distances","delayview","filters"],"Adjust levels, crossover and time alignment for local 4.1. The Subwoofer shortcut provides level, polarity, cutoff and bypass."],
   ["38–40",["measure","autoeq"],"Select measurement position or tune manually. No microphone run or Auto EQ result is simulated."],
   ["8, 33, 37–40",["speaker_output","network"],"Store speaker mode, crossover targets and mute preferences. The local monitor uses the standard cabin mix. Network wiring and amplifier routing require the unit."],

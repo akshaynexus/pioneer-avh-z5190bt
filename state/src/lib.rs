@@ -1,6 +1,13 @@
-//! Shared, versioned preferences. Only the desktop and Linux builds use JSON.
+//! Shared, versioned preferences. The receiver supplies storage and local time.
+#![cfg_attr(target_os = "none", no_std)]
+extern crate alloc;
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use avh_controls::{Controls, Curve, Tuning, CROSSOVERS, HZ};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "none"))]
 use std::{
     fs,
     io::{self, Read, Write},
@@ -8,17 +15,23 @@ use std::{
     path::Path,
 };
 
+#[cfg(not(target_os = "none"))]
 pub mod boot;
 pub mod catalog;
 pub mod clock;
 pub mod connection;
 mod picture;
 mod sound;
+pub mod spatial;
 pub mod surface;
+#[cfg(not(target_os = "none"))]
 pub mod transfer;
 pub mod uyvy;
 
+#[cfg(not(target_os = "none"))]
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[cfg(target_os = "none")]
+pub type Result<T> = core::result::Result<T, String>;
 const LIMIT: u64 = 65536;
 const FORMAT: &str = "avh-lab-1";
 
@@ -101,7 +114,7 @@ impl Settings {
         if bytes.len() as u64 > LIMIT {
             return Err("Settings exceed 64 KiB".into());
         }
-        let raw: Serialized = serde_json::from_slice(bytes)?;
+        let raw: Serialized = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut ids = raw.order;
         ids.sort_unstable();
         if raw.format != FORMAT
@@ -186,7 +199,7 @@ impl Settings {
             now,
             levels,
             mode,
-            order: std::array::from_fn(|i| c.source_at(i) as u8),
+            order: core::array::from_fn(|i| c.source_at(i) as u8),
             source: c.active_source(),
             contrast: self.contrast,
             details: self.details.clone(),
@@ -197,8 +210,12 @@ impl Settings {
             pictures: self.pictures.clone(),
             clock_offset: self.clock_offset,
         };
-        Ok(serde_json::to_vec(&raw)?)
+        #[cfg(target_os = "none")]
+        return serde_json::to_vec(&raw).map_err(|e| e.to_string());
+        #[cfg(not(target_os = "none"))]
+        serde_json::to_vec(&raw).map_err(Into::into)
     }
+    #[cfg(not(target_os = "none"))]
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let mut bytes = vec![];
         fs::File::open(path)?
@@ -206,6 +223,7 @@ impl Settings {
             .read_to_end(&mut bytes)?;
         Self::parse(&bytes)
     }
+    #[cfg(not(target_os = "none"))]
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         // The audio worker can only observe a complete snapshot. Use a private
         // file in the same directory to keep rename atomic, including on tmpfs.

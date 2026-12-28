@@ -1,6 +1,15 @@
+mod player;
 use crate::{
     draw::{tint, Area, Canvas, Theme},
     icons::Icon,
+    media::{Now, Transport},
+};
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
 };
 use avh_controls::HZ;
 use avh_state::{
@@ -29,6 +38,7 @@ pub enum Page {
     Sub,
     Light,
     Phone(Mode),
+    Player,
     Settings,
 }
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -46,9 +56,15 @@ pub enum Act {
     Menu(crate::menu::Command),
     Show(Page),
     Source(usize),
+    Media(Transport),
+    OpenSourceSetting(&'static str),
+    Level(i16),
     Arrange,
     Detail(bool),
     Band(usize),
+    /// A vertical sweep, relative to the gain at contact. The numeric
+    /// argument to apply is a displacement in pixels, not an x coordinate.
+    TuneBand(usize),
     Preset(usize),
     Flat,
     Undo,
@@ -59,6 +75,7 @@ pub enum Act {
     Center,
     Night(bool),
     Palette,
+    Sunlight,
     Clock,
     Return,
     Slide(Knob),
@@ -68,6 +85,14 @@ pub enum Act {
 }
 #[derive(Default, Clone)]
 pub struct Panel {
+    pub receiver_build: bool,
+    /// Temporary, never serialized. The owner's measured values are
+    /// independent of the requested backlight and palette.
+    pub sunlight: bool,
+    pub reported_light: Option<u8>,
+    pub refresh_millihz: Option<u32>,
+    pub now: Option<Now>,
+    pub source_settings: bool,
     pub menu: crate::menu::Menu,
     pub settings: Settings,
     pub page: Page,
@@ -76,7 +101,7 @@ pub struct Panel {
     pub band: usize,
     pub arranging: bool,
     pub headlights: Option<bool>,
-    pub wallpaper: Option<std::sync::Arc<[u8]>>,
+    pub wallpaper: Option<Arc<[u8]>>,
     pub first: Option<usize>,
 }
 impl Panel {
@@ -98,17 +123,88 @@ impl Panel {
         self.settings.mixer.set_night(night);
         true
     }
+    pub fn can_use_sunlight(&self) -> bool {
+        self.receiver_build && !self.settings.mixer.night() && self.headlights != Some(true)
+    }
+    pub fn dark(&self) -> bool {
+        !self.sunlight && self.settings.dark()
+    }
+    pub fn light_request(&self) -> u8 {
+        if self.sunlight {
+            100
+        } else {
+            self.settings.request()
+        }
+    }
+    fn step(&self) -> u8 {
+        if self.sunlight {
+            48
+        } else {
+            self.settings.step()
+        }
+    }
     pub fn apply(&mut self, act: Act, x: i32) -> Option<(Mode, bool)> {
+        use crate::menu::Command;
         use Act::*;
+        if self.sunlight {
+            match act {
+                Adjust(Knob::Light, _) => {
+                    self.settings.set_step(48);
+                    self.sunlight = false;
+                }
+                Contrast | Menu(Command::Tap("contrast")) => {
+                    self.settings.contrast = true;
+                    self.sunlight = false;
+                }
+                Palette => {
+                    self.sunlight = false;
+                    self.settings.set("theme_mode", 0);
+                    return None;
+                }
+                Night(_)
+                | Max
+                | Slide(Knob::Light)
+                | Menu(
+                    Command::Choose("theme_mode" | "trigger", _)
+                    | Command::Confirm("reset_screen" | "reset_all" | "reset_picture")
+                    | Command::Slide("picture_step")
+                    | Command::Delta("picture_step", _),
+                ) => self.sunlight = false,
+                _ => (),
+            }
+        }
         let c = &mut self.settings.mixer;
         match act {
-            Menu(cmd) => self.menu_action(cmd, x),
+            Menu(cmd) => {
+                self.menu_action(cmd, x);
+                if self.source_settings && self.menu.current().is_none() {
+                    self.source_settings = false;
+                    let source = self.settings.mixer.active_source();
+                    self.page = if source >= 2 && self.source_enabled(source) {
+                        Page::Player
+                    } else {
+                        Page::Home
+                    };
+                }
+            }
+            OpenSourceSetting(id) => {
+                self.source_settings = self.page == Page::Player;
+                self.page = Page::Settings;
+                self.menu = Default::default();
+                self.menu_action(crate::menu::Command::Open(crate::menu::View::Leaf(id)), x);
+            }
+            Level(delta) => {
+                let db = self.settings.value("monitor_db");
+                self.settings.set("monitor_db", (db + delta).clamp(-60, 0));
+            }
+            Media(_) => (), // Only the board can confirm a playback change.
             Return => {
                 self.page = Page::Settings;
                 self.arranging = false;
                 self.first = None;
             }
             Show(page) => {
+                self.source_settings = false;
                 self.menu = Default::default();
                 self.page = page;
                 self.arranging = false;
@@ -123,9 +219,14 @@ impl Panel {
             }
             Source(i) => {
                 let id = c.source_at(i) as usize;
-                c.choose_source(id);
+                if self.receiver_build && !self.source_enabled(id as u8) {
+                    return self.apply(Act::OpenSourceSetting("input"), x);
+                }
+                self.settings.mixer.choose_source(id);
                 if id < 2 {
                     self.page = Page::Phone(if id == 0 { Mode::Apple } else { Mode::Android })
+                } else if self.receiver_build {
+                    self.page = Page::Player;
                 }
             }
             Arrange => {
@@ -136,6 +237,14 @@ impl Panel {
             Band(i) => {
                 self.band = i.min(12);
                 self.fine = true;
+            }
+            TuneBand(i) => {
+                self.band = i.min(12);
+                self.fine = true;
+                let travel = x.clamp(-96, 96);
+                let delta = travel.signum() * ((travel.abs() + 4) / 8) * 2;
+                let target = (i32::from(c.gain(self.band)) + delta).clamp(-12, 12);
+                c.move_group(self.band, self.band, target);
             }
             Preset(i) => c.select_slot(i),
             Flat => c.flatten(),
@@ -191,13 +300,14 @@ impl Panel {
                 self.settings.manual_light(false);
                 self.settings.set_step(48);
             }
+            Sunlight => self.sunlight = !self.sunlight && self.can_use_sunlight(),
             Contrast => self.settings.contrast = !self.settings.contrast,
             Allow(mode, admit) => return Some((mode, admit)),
         }
         None
     }
     pub fn render(&self) -> Frame {
-        let t = Theme::new(self.settings.dark(), self.settings.contrast).accent(
+        let t = Theme::new(self.dark(), self.sunlight || self.settings.contrast).accent(
             self.settings.value("accent"),
             self.page == Page::Home && self.settings.value("home_background") == 1,
         );
@@ -207,7 +317,7 @@ impl Panel {
         };
         let image = match self.page {
             Page::Home => self.settings.value("home_background") == 3,
-            Page::Phone(_) => self.settings.value("av_background") == 3,
+            Page::Phone(_) | Page::Player => self.settings.value("av_background") == 3,
             _ => false,
         };
         if image && !t.contrast {
@@ -234,6 +344,7 @@ impl Panel {
             Page::Sub => f.sub(self),
             Page::Light => f.light(self),
             Page::Phone(mode) => f.phone(self, mode),
+            Page::Player => f.player(self),
             Page::Settings => f.menu(self),
         }
         f
@@ -248,7 +359,11 @@ impl Panel {
             return self.render();
         }
         let mut next = self.clone();
-        next.apply(a, x);
+        if let (Act::Media(Transport::Seek), Some(now)) = (a, &mut next.now) {
+            now.position_ms = now.position(x);
+        } else {
+            next.apply(a, x);
+        }
         next.render()
     }
 }
@@ -257,7 +372,10 @@ impl Act {
     pub fn is_slider(self) -> bool {
         matches!(
             self,
-            Act::Slide(_) | Act::Menu(crate::menu::Command::Slide(_))
+            Act::Slide(_)
+                | Act::TuneBand(_)
+                | Act::Media(Transport::Seek)
+                | Act::Menu(crate::menu::Command::Slide(_))
         )
     }
 }
@@ -312,7 +430,8 @@ impl Frame {
             } else {
                 (icon, name)
             };
-            let selected = page == m.page || page == Page::Home && matches!(m.page, Page::Phone(_));
+            let selected = page == m.page
+                || page == Page::Home && matches!(m.page, Page::Phone(_) | Page::Player);
             let r = Area(0, 5 + 93 * i as i32, 88, 92);
             if selected {
                 self.p.block(Area(13, r.cy() - 28, 62, 36), 18, t.shade)
@@ -386,13 +505,13 @@ impl Frame {
                     (f32::from(h % 12 * 60 + min) / 720., 9.),
                     (f32::from(min) / 60., 14.),
                 ] {
-                    let a = turns * std::f32::consts::TAU;
+                    let a = turns * core::f32::consts::TAU;
                     self.p.guide_line(
                         &[
                             (492, 42),
                             (
-                                492 + (a.sin() * len).round() as i32,
-                                42 - (a.cos() * len).round() as i32,
+                                492 + libm::roundf(libm::sinf(a) * len) as i32,
+                                42 - libm::roundf(libm::cosf(a) * len) as i32,
                             ),
                         ],
                         2.,
@@ -430,7 +549,7 @@ impl Frame {
             let selected = if m.arranging {
                 Some(i) == m.first
             } else {
-                id == c.active_source()
+                id == c.active_source() && (!m.receiver_build || m.source_enabled(id))
             };
             let accent = [0x137333, 0x1556be, 0x00758e, 0xaf450b, 0x7050a9, 0x555e6e][id as usize];
             let (ink, well) = match (t.contrast, t.night) {
@@ -451,10 +570,24 @@ impl Frame {
             }
             self.p.label(
                 Area(r.0, y + 49, r.2, 36),
-                SOURCES[id as usize],
+                if m.receiver_build && id == 3 && m.settings.value("radio_band") == 3 {
+                    "AM radio"
+                } else {
+                    SOURCES[id as usize]
+                },
                 20,
-                if selected { t.key } else { t.text },
+                if m.receiver_build && !m.source_enabled(id) {
+                    t.hint
+                } else if selected {
+                    t.key
+                } else {
+                    t.text
+                },
             );
+            if m.receiver_build && !m.source_enabled(id) {
+                self.p
+                    .label(Area(r.0, y + 84, r.2, 24), "Off · Set up", 15, t.key);
+            }
             self.add(r, Act::Source(i));
         }
     }
@@ -575,6 +708,14 @@ impl Frame {
         let c = &m.settings.mixer;
         let t = self.p.t;
         self.title("Equalizer");
+        if m.receiver_build {
+            let hint = if m.fine {
+                format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)))
+            } else {
+                "Drag a band to tune".into()
+            };
+            self.p.note(Area(273, 13, 202, 56), &hint, 16);
+        }
         self.presets(m, true);
         let mut pts = [(0, 0); 13];
         for (i, pt) in pts.iter_mut().enumerate() {
@@ -699,6 +840,28 @@ impl Frame {
         let t = self.p.t;
         let c = &m.settings.mixer;
         self.title("Display");
+        if m.can_use_sunlight() {
+            self.text_action(
+                Area(324, 10, 206, 64),
+                if m.sunlight {
+                    "Exit sunlight"
+                } else {
+                    "Sunlight"
+                },
+                Act::Sunlight,
+                m.sunlight,
+            );
+        }
+        if let Some(actual) = m.reported_light {
+            self.p
+                .note(Area(386, 134, 240, 32), "Reported backlight", 16);
+            self.p.left(
+                Area(386, 163, 240, 32),
+                &format!("{actual} / 100"),
+                20,
+                t.text,
+            );
+        }
         self.p.block(Area(556, 15, 256, 54), 27, t.rail);
         for (x, mode, icon, name) in [
             (560, false, Icon::Day, "Day"),
@@ -717,14 +880,14 @@ impl Frame {
         self.p.note(Area(116, 114, 292, 32), "Brightness", 16);
         self.p.text(
             Area(116, 140, 84, 66),
-            &m.settings.step().to_string(),
+            &m.step().to_string(),
             52,
             t.text,
             false,
             false,
         );
         self.p.note(
-            Area(if m.settings.step() > 9 { 180 } else { 151 }, 158, 90, 46),
+            Area(if m.step() > 9 { 180 } else { 151 }, 158, 90, 46),
             "/ 48",
             23,
         );
@@ -732,11 +895,11 @@ impl Frame {
             .note(Area(660, 134, 152, 32), "Backlight request", 16);
         self.p.left(
             Area(660, 163, 152, 32),
-            &format!("{} / 100", m.settings.request()),
+            &format!("{} / 100", m.light_request()),
             20,
             t.key,
         );
-        self.slider(Knob::Light, 247, i32::from(m.settings.step()) - 1, 47, true);
+        self.slider(Knob::Light, 247, i32::from(m.step()) - 1, 47, true);
         self.rule(294);
         self.rule(382);
         self.p.icon(Icon::Contrast, 132, 338, 25, t.hint);
@@ -748,12 +911,16 @@ impl Frame {
             false,
             false,
         );
-        self.switch(782, 338, m.settings.contrast);
+        self.switch(782, 338, m.sunlight || m.settings.contrast);
         self.add(Area(116, 296, 696, 84), Act::Contrast);
         self.p.icon(Icon::Day, 132, 426, 25, t.hint);
         self.p.text(
             Area(164, 394, 425, 64),
-            "Daylight",
+            if m.sunlight {
+                "Temporary daylight mode"
+            } else {
+                "Daylight"
+            },
             20,
             t.text,
             false,

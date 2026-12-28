@@ -1,5 +1,7 @@
 # Install and test the custom software
 
+This guide covers the Linux workbench built with `./build.sh release`. For Material 06 use the [freestanding application guide](RECEIVER.md). The workbench has no physical update or recovery function.
+
 **This build can be tested on a computer. Keep its `.avh` away from the Pioneer USB updater.** The virtual machine boots a separate VExpress kernel with the Linux filesystem taken from the packaged update. It bypasses no receiver protection and does not exercise the Pioneer bootloader, updater or physical display.
 
 ## Install or restore an image locally

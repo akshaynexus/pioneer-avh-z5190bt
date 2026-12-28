@@ -1,6 +1,8 @@
 #![no_std]
 //! Host, WebAssembly and freestanding ARM share this UI model. No hardware I/O.
 //! Tables are validated against the official update by the host-side inspector.
+#[cfg(feature = "delay-buffers")]
+extern crate alloc;
 pub const HZ: [u16; 13] = [
     50, 80, 125, 200, 315, 500, 800, 1250, 2000, 3150, 5000, 8000, 12500,
 ];

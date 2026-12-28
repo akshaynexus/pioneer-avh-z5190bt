@@ -1,15 +1,19 @@
-# Finding settings in Material 05
+# Finding settings in Material
+
+[Browse every settings page from the Material 06 ARM build](receiver/README.md#every-settings-page). The same menu catalog is used by the previous Linux workbench and browser. The freestanding build adds source controls and reports actual capabilities separately.
+
+In the receiver app, **Display → Sunlight** temporarily uses high contrast, a light palette and the highest daytime request. Exit returns to the saved choices. Sunlight is unavailable during the night profile or when headlights are reported on. The display shows hardware feedback only if the owner provides it. A source’s playback controls appear after its service reports support.
 
 **New profiles use Dark at full daytime brightness.** Change the palette under **Settings → Display & touch → Theme & clock → Appearance**. Follow dimmer switches between the light and dark palettes. The sun or moon on Home switches between light and dark colors. This leaves brightness unchanged and overrides Follow dimmer. Open **Display** to choose Day or Night and adjust its brightness. The default daylight request is 48 of 48. The physical backlight has not been measured.
 
 ## Start with sound
 
-1. Open **Settings → Spatial audio → Dolby Atmos**. Select Auto · JOC for a local raw E-AC-3 JOC file, or Off · stereo for conventional playback. Select a 5.1.4 or 5.1 render before starting the next track. Adjust Center and Surrounds while listening. Height mix applies to 5.1.4.
+1. Open **Settings → Spatial audio → Dolby Atmos**. In Material 06 select Multichannel for already decoded speaker PCM, or stereo for two channels. In the separate Linux player select Auto · JOC for a local raw E-AC-3 JOC file, or Off · stereo for conventional playback. Select a 5.1.4 or 5.1 render before starting the next track. Adjust Center and Surrounds while listening. Height mix applies to 5.1.4.
 2. Open **Stereo soundstage** for width, ambience, rear delay and seat. Reset soundstage returns those four controls to their defaults. **Audio formats** describes the available paths. A stereo source has no Atmos objects to recover.
-3. Use the **Equalizer** and **Subwoofer** rail shortcuts. Under **Sound → Equalizer & presets**, compare presets A and B. Copy replaces the other preset, including its bass settings, and selects it. Undo works within the current session. Use **Save & load sound** to keep a full tuning setup for later recall.
+3. Use the **Equalizer** and **Subwoofer** rail shortcuts. In Material 06 drag a frequency up or down, then release for a single undo step. Under **Sound → Equalizer & presets**, compare presets A and B. Copy replaces the other preset, including its bass settings, and selects it. Undo works within the current session. Use **Save & load sound** to keep a full tuning setup for later recall.
 4. Tap a star to pin a detailed page. Reopen it under **Settings → Favorites**. Up to 12 pages fit. Reorder the main sources with **Edit** on the home screen.
 
-The packaged ARM player and the desktop command-line tool render JOC. The browser exports the same preferences and auditions stereo. The desktop sends the cabin mix to two speakers. The physical amplifier and Apple Music over CarPlay and Android Auto remain unverified. See [how to play a local file](INSTALL.md) and [the audio path](ENGINEERING.md).
+The Linux ARM player and the desktop command-line tool render local JOC files. The freestanding controller accepts previously decoded 5.1 and 5.1.4 channels. The browser exports the same preferences and auditions stereo. The desktop sends the cabin mix to two speakers. The physical amplifier and Apple Music over CarPlay and Android Auto remain unverified. See [how to play a local file](INSTALL.md) and [the audio path](ENGINEERING.md).
 
 ## Cross-reference
 
@@ -24,7 +28,7 @@ A saved preference can be edited and recalled even when a source is disconnected
 | 38 | Sound | Source levels · More source levels | Source offsets use FM as the reference. Physical source selection requires the receiver. |
 | 38 | Sound | Save & load sound | Save and recall one complete sound setup locally. Auto EQ results require microphone integration. |
 | 16, 44–46 | Sound | Playback volume | Media gain and mute affect local playback. Phone guidance depends on a connected receiver. |
-| Added | Spatial audio | Dolby Atmos · Stereo soundstage · Audio formats | Choose a local JOC render, adjust channel trims, stereo width, ambience and rear delay. Formats describes the signal path. |
+| Added | Spatial audio | Dolby Atmos · Stereo soundstage · Audio formats | Choose the speaker layout and adjust channel trims, stereo width, ambience and rear delay. Formats describes the signal path. |
 | 38–40 | Speaker setup | Speaker levels · Time alignment · Speaker distances · Calculated delays · Crossover filters | Adjust levels, crossover and time alignment for local 4.1. The Subwoofer shortcut provides level, polarity, cutoff and bypass. |
 | 38–40 | Speaker setup | Auto EQ & time alignment · Auto EQ & measurement | Select measurement position or tune manually. No microphone run or Auto EQ result is simulated. |
 | 8, 33, 37–40 | Speaker setup | Output & muting · Network crossover | Store speaker mode, crossover targets and mute preferences. The local monitor uses the standard cabin mix. Network wiring and amplifier routing require the unit. |

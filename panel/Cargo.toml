@@ -4,9 +4,21 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
+avh-state = { path = "../state" }
+avh-controls = { path = "../controls", features = ["delay-buffers"] }
+libm = { version = "0.2.16", default-features = false }
+spin = { version = "0.9.9", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
 tiny-skia = {version="0.11.4",default-features=false,features=["std","png-format"]}
 ab_glyph = "0.2.32"
-avh-state = { path = "../state" }
-avh-controls = { path = "../controls" }
 libc = "0.2"
+
+[target.'cfg(target_os = "none")'.dependencies]
+tiny-skia = { version = "0.11.4", default-features = false, features = ["no-std-float"] }
+ab_glyph = { version = "0.2.32", default-features = false, features = ["libm", "variable-fonts"] }
+linked_list_allocator = { version = "0.10.5", default-features = false }

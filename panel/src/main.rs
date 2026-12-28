@@ -1,10 +1,6 @@
 //! Native Linux panel and reproducible renderer for the AVH development image.
-mod draw;
-mod icons;
-mod menu;
-mod screen;
 mod surface;
-mod ui;
+use avh_panel::{menu, screen, ui};
 use avh_state::{
     connection::{self, Mode},
     Result, Settings,

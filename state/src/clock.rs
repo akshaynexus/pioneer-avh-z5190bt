@@ -1,6 +1,13 @@
 //! Local display time. No privilege to set the OS, MCU or phone clock is needed.
 //! Store a difference in minutes so the clock keeps running after a restart.
 use super::Settings;
+use alloc::{format, string::String};
+#[cfg(target_os = "none")]
+static LOCAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(not(target_os = "none"))]
+std::thread_local! {
+    static RECEIVER: core::cell::Cell<Option<Date>> = const {core::cell::Cell::new(None)};
+}
 const IDS: [&str; 5] = [
     "time_year",
     "time_month",
@@ -27,7 +34,43 @@ fn days(y: i16, m: i16) -> i16 {
     }
 }
 impl Date {
+    /// Minutes since 1970 in the receiver's local time zone.
+    pub fn from_minutes(minute: u32) -> Option<Self> {
+        if i64::from(minute) > Self([2099, 12, 31, 23, 59]).stamp() {
+            return None;
+        }
+        Some(Self([1970, 1, 1, 0, 0]).advance(i64::from(minute)))
+    }
+    /// Scope the board RTC to a single UI transaction. The ARM app has one UI
+    /// task. Desktop callers can run independently on different threads.
+    pub fn on_receiver<T>(minute: u32, f: impl FnOnce() -> T) -> Option<T> {
+        let date = Self::from_minutes(minute)?;
+        #[cfg(target_os = "none")]
+        {
+            LOCAL.store(date.stamp() as u32, core::sync::atomic::Ordering::Relaxed);
+            Some(f())
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            struct Restore(Option<Date>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    RECEIVER.set(self.0);
+                }
+            }
+            let _restore = Restore(RECEIVER.replace(Some(date)));
+            Some(f())
+        }
+    }
+    #[cfg(target_os = "none")]
     pub fn system() -> Self {
+        Self::from_minutes(LOCAL.load(core::sync::atomic::Ordering::Relaxed)).unwrap()
+    }
+    #[cfg(not(target_os = "none"))]
+    pub fn system() -> Self {
+        if let Some(date) = RECEIVER.get() {
+            return date;
+        }
         // SAFETY: localtime_r uses this private, writable tm. The 32-bit
         // system clock is never asked to convert a user-selected future date.
         let mut t: libc::tm = unsafe { std::mem::zeroed() };

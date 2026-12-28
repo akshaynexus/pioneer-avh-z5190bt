@@ -2,6 +2,7 @@
 //! A fixed packet can only toggle admission of new sessions and read status.
 //! It never carries device identifiers, keys, metadata, or OS commands.
 use super::Result;
+#[cfg(not(target_os = "none"))]
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -16,6 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(not(target_os = "none"))]
 const TIMEOUT: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -52,6 +54,7 @@ impl Status {
     pub fn allowed(self, mode: Mode) -> bool {
         self.allowed & mode.mask() != 0
     }
+    #[cfg(not(target_os = "none"))]
     fn packet(self) -> [u8; 5] {
         [
             1,
@@ -67,7 +70,7 @@ impl Status {
             },
         ]
     }
-    fn decode(bytes: [u8; 5]) -> Result<Self> {
+    pub fn decode(bytes: [u8; 5]) -> Result<Self> {
         let [v, configured, allowed, active, step] = bytes;
         if v != 1
             || configured > 3
@@ -99,6 +102,7 @@ impl Status {
 }
 
 /// Require the local process owner and bound all requests to its private socket.
+#[cfg(not(target_os = "none"))]
 pub fn local(s: &UnixStream) -> io::Result<()> {
     let mut owner = libc::ucred {
         pid: 0,
@@ -125,6 +129,7 @@ pub fn local(s: &UnixStream) -> io::Result<()> {
     s.set_read_timeout(Some(TIMEOUT))?;
     s.set_write_timeout(Some(TIMEOUT))
 }
+#[cfg(not(target_os = "none"))]
 pub fn request(path: &Path, change: Option<(Mode, bool)>) -> Result<Status> {
     let mut s = UnixStream::connect(path)?;
     local(&s)?;
@@ -134,6 +139,7 @@ pub fn request(path: &Path, change: Option<(Mode, bool)>) -> Result<Status> {
     s.read_exact(&mut response)?;
     Status::decode(response)
 }
+#[cfg(not(target_os = "none"))]
 fn serve(mut s: UnixStream, state: &Mutex<Status>) -> Result<()> {
     local(&s)?;
     let mut cmd = [0; 3];
@@ -152,7 +158,9 @@ fn serve(mut s: UnixStream, state: &Mutex<Status>) -> Result<()> {
 }
 
 #[derive(Clone)]
+#[cfg(not(target_os = "none"))]
 pub struct Gateway(Arc<Mutex<Status>>);
+#[cfg(not(target_os = "none"))]
 impl Gateway {
     pub fn new(apple: bool, android: bool) -> Self {
         let mask = u8::from(apple) | u8::from(android) << 1;
@@ -229,10 +237,12 @@ impl Gateway {
     }
 }
 
+#[cfg(not(target_os = "none"))]
 pub struct Socket {
     path: PathBuf,
     inode: u64,
 }
+#[cfg(not(target_os = "none"))]
 impl Drop for Socket {
     fn drop(&mut self) {
         if fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {

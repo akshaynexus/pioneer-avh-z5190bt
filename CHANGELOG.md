@@ -1,5 +1,12 @@
 # Changes · AVH-Z5190BT 8.11
 
+## Material 06 · receiver application
+
+* Changed the default `./build.sh` target to the [ARM receiver application](docs/RECEIVER.md). Use `./build.sh release` for the Linux workbench. Outputs and latest links are separate.
+* Added a freestanding task and C interface for rendering, touch, keys, focus changes, profile storage, playback, tuner commands, source selection, lighting and PCM. The receiver owns device access. Added input cancellation on stale or malformed gestures and full-curve drag and undo.
+* Added a temporary Sunlight mode with automatic cancellation on night or headlight input. Requested brightness and hardware feedback are distinct. Added UYVY, RGBA, BGRA and both 565 output orders with stride checks.
+* Added [90 ARM captures](docs/receiver/README.md), including every detail page. Playback and tuner captures use sample responses. Added repeatable builds and a separate controller assembler requiring an actual board-linked program. No working Pioneer startup link, hardware flash or physical rollback has been demonstrated.
+
 ## Development build 05
 
 * Added a single [local installer](docs/RESTORE.md) for Material and Pioneer India 8.11. It validates a staged image and boots its Linux filesystem before switching the active file. Stock restoration works independently of the custom image.

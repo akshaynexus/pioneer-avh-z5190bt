@@ -1,5 +1,11 @@
 # Build, test and reproduce the package
 
+## Receiver app by default
+
+`./build.sh` and `./build.sh receiver` build the freestanding application and publish `Builds/receiver-latest`. See [the smaller tool list and board contract](RECEIVER.md). The default build runs without Pioneer downloads, a Linux system image or a guest kernel. A complete controller image separately requires a board-linked ELF and ROM. [Board assembly requirements](RECEIVER.md#when-a-complete-board-build-exists)
+
+The remaining sections cover the optional Linux workbench and its tools. A saved Material 05 source archive has its own earlier build script.
+
 ## Host
 
 This build was developed on **x86-64 Arch Linux**, using Rust 1.100.1 and GNU make with grouped targets and a jobserver. Provision the host before using an offline archive.
@@ -27,7 +33,7 @@ if test -f offline-inputs.tar.zst; then
     tar --zstd -xf offline-inputs.tar.zst -C "$where/Pioneer firmware"
 fi
 cd "$where/Pioneer firmware"
-./build.sh
+./build.sh release
 ```
 
 If the offline archive is present, the build checks its contents, points Cargo at the bundled crate sources, uses a project-local Cargo home and disables the download fallback in the fetch scripts. Rust itself and the host tools above remain prerequisites. For the networked workflow, leave out the offline archive. Downloads go through the pinned SHA-256 checks. If an upstream file has changed, stop and review its provenance. No other regional firmware is substituted.
@@ -44,9 +50,10 @@ If the offline archive is present, the build checks its contents, points Cargo a
 ./build.sh compression           # Compare stock ARM XZ output with liblzma
 ./build.sh firmware              # Assemble, check XZ and run both ARM guest tests
 ./build.sh replay                # Run the current packaged runtime again
-./build.sh                       # Build, check audio and package locally
+./build.sh receiver              # Default. Build and check the freestanding application
+./build.sh release               # Build Linux, check audio and package locally
 JOBS=4 ./build.sh ui             # Optional concurrency limit
-OFFLINE_KIT=1 ./build.sh         # Also save local inputs for future builds
+OFFLINE_KIT=1 ./build.sh release # Also save local inputs for future builds
 ```
 
 `./build.sh` defaults to the available processor count reported by `nproc`. GNU make schedules the independent tasks, Kbuild and BlueZ share its jobserver and Cargo compiles the ARM applications in one dependency graph. WebAssembly, bare-metal control code, ARM Linux and host tools have separate build outputs. The stock image is immutable. The file lock rejects overlapping builders in the same directory. Tool and firmware fetches check hashes before use.

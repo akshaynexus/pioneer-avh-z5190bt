@@ -1,5 +1,7 @@
 # Material startup on AVH-Z5190BT 8.11
 
+This guide covers the Linux workbench built with `./build.sh release`. For Material 06 use the [freestanding application guide](RECEIVER.md). The workbench has no physical update or recovery function.
+
 Build 05 puts the ARM interface in the Linux startup sequence. **The first interactive screen in the ARM guest is Material Home.** The Pioneer application on the other processor still controls the physical display. It has not handed that display or real touch events to this software. The custom file has no verified USB installation or recovery path.
 
 ## See the packaged system run

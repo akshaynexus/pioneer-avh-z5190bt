@@ -9,6 +9,18 @@ use libm::{cos, pow, round, sin};
 pub const MIN_RATE: u32 = 32000;
 pub const MAX_RATE: u32 = 192000;
 const DELAY_LEN: usize = 2048;
+#[cfg(feature = "delay-buffers")]
+type History<const N: usize> = alloc::boxed::Box<[f32; N]>;
+#[cfg(not(feature = "delay-buffers"))]
+type History<const N: usize> = [f32; N];
+#[cfg(feature = "delay-buffers")]
+fn history<const N: usize>() -> History<N> {
+    alloc::vec![0.0;N].into_boxed_slice().try_into().unwrap()
+}
+#[cfg(not(feature = "delay-buffers"))]
+fn history<const N: usize>() -> History<N> {
+    [0.; N]
+}
 pub const EQ_Q: f64 = 2.1;
 
 #[derive(Clone, Copy)]
@@ -93,7 +105,7 @@ pub struct Processor {
     width: f64,
     bass: bool,
     sub_gain: f64,
-    delay: [f32; DELAY_LEN],
+    delay: History<DELAY_LEN>,
     lag: usize,
     head: usize,
 }
@@ -117,7 +129,7 @@ impl Processor {
             width: t.width as f64 / 100.,
             bass: t.sub_enabled,
             sub_gain: pow(10., t.sub_db as f64 / 20.) * if t.reversed { -1. } else { 1. },
-            delay: [0.; DELAY_LEN],
+            delay: history(),
             lag,
             head: 0,
         })

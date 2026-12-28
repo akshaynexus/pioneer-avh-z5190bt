@@ -18,7 +18,7 @@ avh-audio joc INPUT.ec3 2.0|5.1|5.1.2|5.1.4|7.1.4 OUTPUT.wav
 avh-audio cabin INPUT.ec3 SETTINGS.json A|B OUTPUT.wav
 avh-audio monitor INPUT.ec3 SETTINGS.json > stereo-s16le-48k.pcm
 Use --features joc for the last three. Output must be a new file.";
-const HEADROOM: f32 = 0.19;
+use avh_state::spatial::HEADROOM;
 fn preset(path: &str, slot: &str) -> Result<(Tuning, Scene)> {
     select(avh_state::Settings::load(path)?, slot)
 }

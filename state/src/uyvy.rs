@@ -1,6 +1,7 @@
 //! BT.601 studio-range 4:2:2 for the 8.11 omx_videosink caps. Each U,V
 //! sample averages the adjacent pair. The UI surface is fully opaque.
 pub const SIZE: usize = super::surface::FRAME / 2;
+#[cfg(not(target_os = "none"))]
 pub fn convert(frame: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
     if frame.len() != SIZE * 2 || dest.len() != SIZE {
         return Err(std::io::Error::new(
@@ -8,6 +9,13 @@ pub fn convert(frame: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
             "Unexpected frame length",
         ));
     }
+    pairs(frame, dest);
+    Ok(())
+}
+/// Convert a checked row of adjacent RGBA pairs to UYVY. Output excludes
+/// padding. The same arithmetic is used by Linux and the ARM controller.
+pub fn pairs(frame: &[u8], dest: &mut [u8]) {
+    debug_assert!(frame.len() == 2 * dest.len() && dest.len().is_multiple_of(4));
     let luma = |r, g, b| (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
     for (src, out) in frame
         .as_chunks::<8>()
@@ -22,9 +30,8 @@ pub fn convert(frame: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
         out[2] = (((112 * r2 - 94 * g2 - 18 * b2 + 256) >> 9) + 128) as u8;
         out[3] = luma(x, y, z);
     }
-    Ok(())
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use super::*;
     #[test]

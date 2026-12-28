@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Unified build for the offline lab. No mounted volumes, USB or flash writes.
+# Receiver application and offline lab. No mounted volumes, USB or flash writes.
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ $# -gt 1 ]];then echo "Usage: $0 [release|firmware|compression|startup|ui|apps|kernel|test|lint|replay]" >&2;exit 2;fi
-goal=${1:-release}
+if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay]" >&2;exit 2;fi
+goal=${1:-receiver}
 case "$goal" in
-    release|firmware|compression|startup|ui|apps|kernel|test|lint|replay) ;;
+    receiver|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay) ;;
     *) echo "Unknown build goal: $goal" >&2;exit 2;;
 esac
 export JOBS=${JOBS:-$(nproc)}
@@ -52,8 +52,12 @@ if [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} && -z ${RUSTFLAGS:-} ]];then
     CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\037';echo "${remaps[*]}")
     export CARGO_ENCODED_RUSTFLAGS
 fi
-if [[ "$goal" == release ]];then
+if [[ "$goal" == release || "$goal" == receiver* ]];then
     tools/source.sh --digest > out/source-before.sha256
+fi
+if [[ "$goal" == receiver* ]];then
+    AVH_HOME_SOURCE=$(cat out/source-before.sha256)
+    export AVH_HOME_SOURCE
 fi
 echo "AVH-Z5190BT 8.11 • $goal • $JOBS parallel jobs • experimental, no device writes"
 exec make --no-print-directory --output-sync=target --jobs="$JOBS" -f tools/build.mk "$goal"

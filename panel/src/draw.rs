@@ -247,12 +247,12 @@ impl Canvas {
         } else {
             r.0 as f32
         };
-        let y = (r.cy() as f32 + (font.ascent() + font.descent()) * 0.5).round();
+        let y = libm::roundf(r.cy() as f32 + (font.ascent() + font.descent()) * 0.5);
         let rgba = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
         let buf = self.pixels.data_mut();
         for ch in label.chars() {
             let mut glyph = font.scaled_glyph(ch);
-            glyph.position = point(x.round(), y);
+            glyph.position = point(libm::roundf(x), y);
             x += font.h_advance(glyph.id);
             if let Some(outline) = font.outline_glyph(glyph) {
                 let bounds = outline.px_bounds();
@@ -261,7 +261,7 @@ impl Canvas {
                     let py = bounds.min.y as i32 + dy as i32;
                     if (px as u32) < W && (py as u32) < H {
                         let start = (py as usize * W as usize + px as usize) * 4;
-                        let coverage = (a * 255.).round().clamp(0., 255.) as u32;
+                        let coverage = libm::roundf(a * 255.).clamp(0., 255.) as u32;
                         for (dest, src) in buf[start..start + 3].iter_mut().zip(rgba) {
                             *dest = ((u32::from(*dest) * (255 - coverage)
                                 + u32::from(src) * coverage
