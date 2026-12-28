@@ -63,6 +63,12 @@ A full build now requires a [successful switch in both directions](RESTORE.md). 
 
 The launcher `./bench-update.sh` in `Builds/latest` runs independently of a source checkout. Find the test record in `reports/boot-tests.log` and the local installation status in `BUILD.json`. The [gallery](screenshots/README.md) documents the extra screenshot comparison.
 
+## Comparing builds from different computers
+
+On a first build with an empty Cargo home, the script fetches the locked `libc` dependency before compiling. This creates Cargo’s registry directory so Rust can replace local source paths in the executables. Offline builds use the bundled source directory instead. Use the same compiler and targets and leave `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` unset to reproduce the default build.
+
+Compare `source_tree_sha256`, `container_sha256` and `base_sha256` in `BUILD.json`, then compare `headunit.html` and the files in `out/boot/`. The whole release fingerprint includes test logs and two native clock previews that vary with the run. An offline input archive and optional wireless report can also change the list of packaged files.
+
 ## Extra checks and reports
 
 ```sh

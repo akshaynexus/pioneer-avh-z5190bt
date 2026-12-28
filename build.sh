@@ -39,7 +39,14 @@ fi
 # The unit separator keeps a project path with spaces a single rustc argument.
 if [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} && -z ${RUSTFLAGS:-} ]];then
     remaps=("--remap-path-prefix=$(rustc --print sysroot)=/rust" "--remap-path-prefix=$PWD=/avh")
-    for path in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/* "$PWD/offline/vendor";do
+    registry=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}/registry/src")
+    # With an empty Cargo home the registry directory does not exist yet.
+    # Resolve the shared libc dependency using the small codec lockfile so
+    # rustc can strip host paths even on the very first compilation.
+    if [[ $goal != kernel && ! -d offline/vendor ]] && ! compgen -G "$registry/index.crates.io-*" >/dev/null;then
+        cargo fetch --locked --manifest-path third_party/livi/Cargo.toml
+    fi
+    for path in "$registry"/* "$PWD/offline/vendor";do
         [[ ! -d "$path" ]] || remaps+=("--remap-path-prefix=$path=/crates")
     done
     CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\037';echo "${remaps[*]}")
