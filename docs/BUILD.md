@@ -53,6 +53,8 @@ OFFLINE_KIT=1 ./build.sh         # Also save local inputs for future builds
 
 The installer embeds the finished ARM binaries. Twelve independent jobs compare the candidate's XZ streams with liblzma under the same jobserver. Each uses the ARM routines from the pinned Pioneer kernel. Packaging waits for compilation, the XZ report, startup and integration tests, the live GStreamer session and host/ARM audio comparison. The source fingerprint must stay the same until publication. Use the top-level script for complete builds. Lower-level `cargo run` commands are for single-stage development. A failed job does not designate a new `Builds/latest`.
 
+The initial driver build downloads a 78 MB Linux archive. Its downloader allows up to 30 minutes per attempt on slow networks. It retries transfers that stay below 1 KiB/s for 90 seconds. Parallel tasks share the verified archive. A checksum mismatch stops the build before extraction.
+
 To supply specific downloads, set `AVH_CACHE` to a directory containing the original pinned filenames from the download lists, the driver SHA-256 manifests, `CVJ2791-G.zip` and both Pioneer PDFs. A first build without a local archive needs network access to Cargo and the listed download sites. Creating an offline archive additionally needs the sources for every target in Cargo.lock. `cargo fetch --locked` can prefetch these. The optional wireless comparison images are separate from the build inputs.
 
 ## Local installation and rollback
