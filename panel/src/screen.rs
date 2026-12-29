@@ -536,8 +536,18 @@ impl Contact {
     pub fn set_native(&mut self, native: bool) {
         self.decoder.native = native;
     }
+    pub fn last_x(&self) -> i32 {
+        self.decoder.correct_x().unwrap_or(0)
+    }
     pub fn last_y(&self) -> i32 {
         self.decoder.correct_y().unwrap_or(0)
+    }
+    pub fn pressed_act(&self) -> Option<Act> {
+        let (a, _, _) = self.decoder.start?;
+        if !self.decoder.touched || self.decoder.cancelled || self.decoder.reset {
+            return None;
+        }
+        Some(a)
     }
     pub fn preview(&self) -> Option<(Act, i32)> {
         self.preview

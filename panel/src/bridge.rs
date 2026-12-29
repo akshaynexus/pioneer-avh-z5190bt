@@ -85,6 +85,7 @@ pub const AVH_ACT_DIMMER_PERSIST: u32 = 36;
 pub const AVH_ACT_FOLDER_STEP: u32 = 37;
 pub const AVH_ACT_DISC_OPEN: u32 = 38;
 pub const AVH_ACT_MEDIA_LIST: u32 = 39;
+pub const AVH_ACT_DAP_SYNC: u32 = 40;
 
 pub const LOG_CAP: usize = 32;
 pub const ACTION_CAP: usize = 64;

@@ -15,6 +15,15 @@
 /.avh-download.*/
 /.avh-inputs.*/
 /third_party/atkinson/
+/linux-dap/build/
+/linux-dap/*.so
+/linux-dap/*.o
+/linux-dap/*.core
+/linux-dap/avh-dap-ctl
+/linux-dap/test_dap
+/linux-dap/test_bridge
+/linux-dap/test_wrap
+/linux-dap/test_wrap_target
 
 # Local input images, test installations, profiles and private exports
 *.avh

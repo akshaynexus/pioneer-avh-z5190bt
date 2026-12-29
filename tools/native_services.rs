@@ -377,6 +377,8 @@ const PERSIST_OK: u32 = 0x202e_44b8;
 const DIMMER_PROFILE: u32 = 0x205d_526c;
 const DIMMER_PERSIST: u32 = 0x203e_79a4;
 const WIN_OPEN: u32 = 0x2042_4fbc;
+const ISC_SEND: u32 = 0x2013_eddc;
+const LINUX_VERSION: u32 = 0xa01b_991c;
 
 // Replace an external boundary only in this board's volatile guest image.
 fn return_byte(d: &Cpu, vma: u32, value: u8) {
@@ -388,6 +390,7 @@ fn return_byte(d: &Cpu, vma: u32, value: u8) {
 #[derive(Debug, PartialEq)]
 enum NativeCall {
     Audio(u32, u32),
+    Isc(u32, u32, u32, Vec<u8>, u32),
     Window(u32, u32, u32, u32),
     Persist(u32, u32, u32),
 }
@@ -463,6 +466,42 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
             action(36, 1, 24, &[]);
         }
         return_byte(d, PERSIST_OK, 1);
+
+        // AVH_ACT_DAP_SYNC. The fifth ARM argument (callback) is at SP.
+        return_byte(d, ISC_SEND, 0);
+        d.with_code_hook(
+            ISC_SEND,
+            ISC_SEND,
+            |_| {
+                calls.borrow_mut().push(Isc(
+                    d.reg(R0),
+                    d.reg(R0 + 1),
+                    d.reg(R0 + 2),
+                    d.bytes(d.reg(R0 + 3), 16),
+                    d.get(d.reg(SP)),
+                ));
+            },
+            || {
+                let flags = 1 | (5 << 1) | (4 << 4) | (3 << 7) | (1 << 10) | (2 << 11) | (1 << 13);
+                d.put(LINUX_VERSION, 820);
+                action(40, flags, 150, &[]);
+                d.put(LINUX_VERSION, 821);
+                for invalid in [6 << 1, 6 << 4, 3 << 11, 3 << 13] {
+                    action(40, invalid, 100, &[]);
+                }
+                for width in [-1, 49, 151, 306] {
+                    action(40, flags, width, &[]);
+                }
+                // Golden DAP1 frames include sequence and CRC16-CCITT LE
+                // (crc_hqx over the first 14 bytes with initial value 0xffff).
+                let first = [b'D', b'A', b'P', b'1', 1, 5, 4, 3, 0, 1, 2, 150, 1, 0, 0x2a, 0xdc];
+                action(40, flags, 150, &[Isc(0, 0xd4, 16, first.to_vec(), 0)]);
+                d.put(LINUX_VERSION, 822);
+                let second = [b'D', b'A', b'P', b'1', 0, 0, 5, 0, 1, 0, 0, 50, 2, 1, 0x45, 0x7d];
+                let flags = (5 << 4) | (1 << 9) | (2 << 13);
+                action(40, flags, 50, &[Isc(0, 0xd4, 16, second.to_vec(), 0)]);
+            },
+        );
 
         // Exercise the real UI producer, including a held drag. Only the
         // final release and explicit preset may persist a value.
@@ -555,7 +594,7 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
             )
         },
     );
-    "Rear Out 67/68, Auto EQ 11/12, TA window 63, guarded Day/Night writes and no Sunlight persistence passed.".into()
+    "Rear Out 67/68, Auto EQ 11/12, TA window 63, guarded Day/Night writes, no Sunlight persistence and Linux-gated DAP1 frames passed.".into()
 }
 
 // A changed telemetry snapshot may repaint Display before the independent

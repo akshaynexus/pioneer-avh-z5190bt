@@ -128,6 +128,8 @@ pub struct Panel {
     pub band: usize,
     /// Transient native EQ band held on DOWN before release/commit (never serialized).
     pub held_band: Option<usize>,
+    /// Transient Material 3 pressed control hit area on DOWN (never serialized).
+    pub pressed_area: Option<Area>,
     /// Session-only live stock stage availability bitflags (never serialized; 0 = unseeded).
     pub native_stage: u8,
     /// A supported sub slope was read or explicitly selected during this grant.
@@ -273,6 +275,7 @@ impl Panel {
                 }
             }
             OpenSourceSetting(id) => {
+                self.pressed_area = None;
                 self.source_settings = self.page == Page::Player;
                 self.page = Page::Settings;
                 self.menu = Default::default();
@@ -284,11 +287,13 @@ impl Panel {
             }
             Media(_) => (), // Only the board can confirm a playback change.
             Return => {
+                self.pressed_area = None;
                 self.page = Page::Settings;
                 self.arranging = false;
                 self.first = None;
             }
             Show(page) => {
+                self.pressed_area = None;
                 self.source_settings = false;
                 self.disc_view = false;
                 self.menu = Default::default();
@@ -305,6 +310,7 @@ impl Panel {
             }
             Source(i) => {
                 let id = c.source_at(i) as usize;
+                self.pressed_area = None;
                 self.disc_view = false;
                 if self.receiver_build && !self.source_enabled(id as u8) {
                     return self.apply(Act::OpenSourceSetting("input"), x);
@@ -380,6 +386,7 @@ impl Panel {
             }
             Pioneer => return None, // The owner consumes this request.
             Clock => {
+                self.pressed_area = None;
                 self.page = Page::Settings;
                 self.menu = Default::default();
                 self.menu_action(
@@ -463,6 +470,9 @@ impl Panel {
             Page::Phone(mode) => f.phone(self, mode),
             Page::Player => f.player(self),
             Page::Settings => f.menu(self),
+        }
+        if let Some(area) = self.pressed_area {
+            f.pressed_ring(area);
         }
         if self.vol_hud_active {
             f.volume_hud(self);
@@ -847,12 +857,43 @@ impl Frame {
             let radius = if m.factory_home { 36. } else { 40. };
             let icon_size = if m.factory_home { 40 } else { 44 };
             let badge = if m.factory_home { 26 } else { 28 };
+            let live_playing = !m.arranging
+                && selected
+                && m.now.as_ref().is_some_and(|v| {
+                    v.state == crate::media::PLAYING && v.source == u32::from(id)
+                });
+            if live_playing {
+                self.p.dot(x, y, radius + 4., tint(ink, t.canvas, 18));
+            }
             self.p.dot(x, y, radius, well);
             self.p.icon(Icon::Source(id), x, y, icon_size, ink);
             if selected {
                 self.p.dot(x + badge, y + badge, 15., t.canvas);
                 self.p.dot(x + badge, y + badge, 12., t.key);
                 self.p.icon(Icon::Check, x + badge, y + badge, 18, t.on_key)
+            }
+            if live_playing {
+                const MINI_EQ: [[i32; 3]; 8] = [
+                    [6, 12, 8],
+                    [10, 14, 6],
+                    [13, 9, 11],
+                    [9, 6, 14],
+                    [6, 11, 10],
+                    [12, 14, 7],
+                    [14, 8, 12],
+                    [8, 10, 14],
+                ];
+                let tick = m
+                    .now
+                    .as_ref()
+                    .map_or(0, |v| ((v.position_ms / 250) as usize) & 7);
+                let pill = Area(x + badge + 18, y + badge - 11, 28, 22);
+                self.p.block(pill, 11, t.shade);
+                for (bar_i, h) in MINI_EQ[tick].into_iter().enumerate() {
+                    let bx = pill.0 + 7 + bar_i as i32 * 6;
+                    let by = pill.1 + 18 - h;
+                    self.p.block(Area(bx, by, 3, h), 1, t.on_shade);
+                }
             }
             let label_y = if m.factory_home { y + 43 } else { y + 49 };
             self.p.label(
@@ -1356,14 +1397,41 @@ impl Frame {
             .label(Area(634, 392, 178, 68), "Set maximum", 17, t.on_key);
         self.add(Area(628, 392, 184, 68), Act::Max);
     }
+    fn pressed_ring(&mut self, area: Area) {
+        let t = self.p.t;
+        let r = Area(
+            area.0 + 2,
+            area.1 + 2,
+            (area.2 - 4).max(0),
+            (area.3 - 4).max(0),
+        );
+        let corner = (r.2.min(r.3) / 2).min(28);
+        let (fill_a, ring_a) = if t.contrast { (46, 165) } else { (30, 118) };
+        self.p.state_layer(r, corner, t.key, fill_a, ring_a);
+    }
     fn volume_hud(&mut self, m: &Panel) {
         use crate::bridge::{AVH_MUTE_ATT, AVH_MUTE_MUTED};
         let t = self.p.t;
-        self.p.block(Area(228, 6, 384, 60), 28, t.key);
-        self.p.block(Area(230, 8, 380, 56), 26, t.rail);
-        let title = if m.mute_mode == AVH_MUTE_MUTED {
+        let muted = m.mute_mode == AVH_MUTE_MUTED;
+        let is_att = m.mute_mode == AVH_MUTE_ATT;
+        // Soft Material You outer tonal halo + crisp accent border + pill surface (all y < 66).
+        self.p
+            .block(Area(222, 2, 396, 64), 30, tint(t.key, t.canvas, 22));
+        self.p
+            .block(Area(226, 5, 388, 58), 28, tint(t.key, t.rail, 58));
+        self.p.block(Area(228, 7, 384, 54), 26, t.rail);
+        self.p
+            .dot(250, 23, 12., if muted { t.track } else { t.shade });
+        self.p.icon(
+            Icon::Symbol('\u{e050}'),
+            250,
+            23,
+            16,
+            if muted { t.hint } else { t.on_shade },
+        );
+        let title = if muted {
             "Muted".into()
-        } else if m.mute_mode == AVH_MUTE_ATT {
+        } else if is_att {
             match m.master_vol {
                 Some(v) => format!("ATT  ·  Volume {v} / 40"),
                 None => "ATT (-20 dB)".into(),
@@ -1373,14 +1441,30 @@ impl Frame {
         } else {
             "Master Volume".into()
         };
-        self.p.label(Area(246, 11, 348, 28), &title, 18, t.text);
+        self.p.label(
+            Area(266, 10, 326, 26),
+            &title,
+            18,
+            if muted || is_att { t.key } else { t.text },
+        );
         let track = Area(254, 44, 332, 10);
         self.p.block(track, 5, t.track);
-        if m.mute_mode != AVH_MUTE_MUTED {
+        // Subtle quarter-scale tick dividers along the track (avoiding x=270 / x=570).
+        for frac in [1, 2, 3] {
+            let tx = track.0 + (track.2 * frac) / 4;
+            self.p
+                .block(Area(tx, track.1 + 2, 2, track.3 - 4), 1, tint(t.rail, t.track, 55));
+        }
+        if !muted {
             let vol = i32::from(m.master_vol.unwrap_or(0).min(40));
             let fill = (track.2 * vol + 20) / 40;
             if fill > 0 {
                 self.p.block(Area(track.0, track.1, fill, track.3), 5, t.key);
+                if fill >= 10 && fill <= track.2 - 6 {
+                    let tip_x = track.0 + fill;
+                    self.p.dot(tip_x, track.1 + 5, 6.5, t.key);
+                    self.p.dot(tip_x, track.1 + 5, 2.8, t.on_key);
+                }
             }
         }
     }

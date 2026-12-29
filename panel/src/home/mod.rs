@@ -6,8 +6,8 @@ use crate::{
         ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUTOANSWER,
         AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_AUDIO_EN, AVH_ACT_BT_CLEAR_MEM, AVH_ACT_BT_CONNECT,
         AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_OPEN_MENU, AVH_ACT_BT_SELECT_DEV,
-        AVH_ACT_BT_VISIBILITY, AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DIMMER_PERSIST,
-        AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
+        AVH_ACT_BT_VISIBILITY, AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
+        AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
         AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST, AVH_ACT_MUTE_TOGGLE,
         AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST, AVH_ACT_REAR_OUT,
         AVH_ACT_SAVE_SOUND, AVH_ACT_SLA, AVH_ACT_SMARTPHONE_MODE, AVH_ACT_SOURCE_OFF,
@@ -380,6 +380,28 @@ impl Home {
         }
         self.native_actions.push_back((op, arg0, arg1));
     }
+    pub(crate) fn queue_dap_sync(&mut self) {
+        let s = &self.panel.settings;
+        let enabled = u32::from(s.value("dolby_enable") != 0);
+        let profile = (s.value("dolby_profile").clamp(0, 5)) as u32;
+        let ieq = (s.value("dolby_ieq").clamp(0, 5)) as u32;
+        let dialogue = (s.value("dolby_dialogue").clamp(0, 3)) as u32;
+        let bass = u32::from(s.value("dolby_bass") != 0);
+        let leveler = u32::from(s.value("dolby_leveler") != 0);
+        let virt = (s.value("dolby_virtualizer").clamp(0, 2)) as u32;
+        let space = (s.value("space").clamp(0, 2)) as u32;
+        let width = s.value("stereo_width").clamp(50, 150) as i32;
+        let packed = enabled
+            | (profile << 1)
+            | (ieq << 4)
+            | (dialogue << 7)
+            | (bass << 9)
+            | (leveler << 10)
+            | (virt << 11)
+            | (space << 13);
+        self.native_actions.retain(|&(op, _, _)| op != AVH_ACT_DAP_SYNC);
+        self.queue_native_action(AVH_ACT_DAP_SYNC, packed as i32, width);
+    }
     pub fn status(&self) -> StatusReport {
         let s = &self.panel.settings;
         StatusReport {
@@ -455,7 +477,7 @@ impl Home {
         // Reuse the existing 840x480 Pixmap buffer in place to avoid 1.61 MiB
         // alloc/free churn and double-fill on every touch or redraw.
         let prev = self.frame.take().map(|f| f.p.pixels);
-        self.preview_visible = self.touch.preview().is_some();
+        self.preview_visible = self.touch.preview().is_some() || self.panel.pressed_area.is_some();
         self.frame = Date::on_receiver(self.local, || {
             self.panel.preview_into(prev, self.touch.preview())
         });
@@ -465,6 +487,7 @@ impl Home {
     fn cancel(&mut self) {
         self.touch = Contact::surface();
         self.pressed = None;
+        self.panel.pressed_area = None;
         self.blocked_sound_edits = 0;
         self.tone_intent = 0;
     }
@@ -951,6 +974,7 @@ impl Home {
                 self.dsp_base_tone = None;
                 self.dsp_active = false;
                 self.standalone_virtualizer = false;
+                self.queue_dap_sync();
             }
             if tone.is_some() {
                 self.dsp_base_tone = None;
@@ -1097,6 +1121,7 @@ impl Home {
                     }
                     self.dsp_active = false;
                 }
+                self.queue_dap_sync();
             }
             self.emit_native_setting_actions(&before);
             if is_restore_space && before.value("seat") == 0 {
@@ -1433,6 +1458,7 @@ impl Home {
         self.touch.configure(&self.panel.settings, raw);
         self.touch.set_native(self.panel.factory_home);
         let last = self.touch.preview();
+        let prev_pressed = self.panel.pressed_area;
         let commit = self.touch.point_at(
             x,
             y,
@@ -1440,9 +1466,37 @@ impl Home {
             self.frame.as_ref().ok_or(STATE)?,
             ms,
         );
+        let next_pressed = if self.panel.factory_home {
+            self.touch.pressed_act().and_then(|act| {
+                if act.is_slider() || matches!(act, Act::Band(_)) {
+                    return None;
+                }
+                let frame = self.frame.as_ref()?;
+                let (cx, cy) = (self.touch.last_x(), self.touch.last_y());
+                frame
+                    .hits
+                    .iter()
+                    .find(|(r, a)| *a == act && r.has(cx, cy) && !(r.0 == 0 && r.2 == 88))
+                    .or_else(|| {
+                        frame
+                            .hits
+                            .iter()
+                            .find(|(r, a)| *a == act && !(r.0 == 0 && r.2 == 88))
+                    })
+                    .map(|(r, _)| *r)
+            })
+        } else {
+            None
+        };
+        self.panel.pressed_area = next_pressed;
         let flags = if let Some((act, x)) = commit {
-            self.apply(act, x, self.touch.last_y())
-        } else if self.touch.preview() != last {
+            let f = self.apply(act, x, self.touch.last_y());
+            if f == 0 && prev_pressed.is_some() {
+                self.paint()
+            } else {
+                f
+            }
+        } else if self.touch.preview() != last || next_pressed != prev_pressed {
             self.paint()
         } else {
             0

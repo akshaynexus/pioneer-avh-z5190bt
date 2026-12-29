@@ -30,7 +30,7 @@ vm vm-test: stock host out/native/controller-vm
 out/native/controller-vm: $(NATIVE_CHECK_DEPS) tools/controller_vm.rs tools/controller-window.c panel/port/material_home.h
 	mkdir -p out/native
 	cc -std=c11 -Wall -Wextra -Werror $$(sdl2-config --cflags) -c tools/controller-window.c -o out/native/window.o
-	rustc --edition=2021 -O -D warnings --cfg controller_vm tools/native-check.rs -C link-arg=out/native/window.o -l SDL2 -o $@
+	rustc --edition=2021 -O -D warnings --cfg controller_vm -L tools/lib tools/native-check.rs -C link-arg=out/native/window.o -l SDL2 -o $@
 
 home-arm:
 	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel

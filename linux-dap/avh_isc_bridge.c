@@ -1,0 +1,168 @@
+/*
+ * avh_isc_bridge.c - funcmng LD_PRELOAD ISC bridge (libavh_isc_bridge.so).
+ *
+ * Loaded ONLY into Pioneer's funcmng process. Interposes:
+ *   int ISC_read(int ch, void *buf, int len)
+ *
+ * Behavior:
+ *   - Constructor immediately strips libavh_isc_bridge.so from LD_PRELOAD so
+ *     funcmng's fork/execv children NEVER inherit this library.
+ *   - Resolves real ISC_read via dlsym(RTLD_NEXT, "ISC_read") with fallback
+ *     dlopen("libisc.so", RTLD_LAZY | RTLD_NOLOAD) -> RTLD_LAZY | RTLD_LOCAL.
+ *   - On ch == 1 and real_rc >= 24, checks for private 24-byte DAP1 frame:
+ *       [0..7]   header = { 0x5a, 0xa5, 0x00, 0x00, 0xd4, 0x00, 0x18, 0x00 }
+ *       [8..11]  magic  = { 'D', 'A', 'P', '1' }
+ *       [12]     enabled        (0..1)
+ *       [13]     profile        (0..5)
+ *       [14]     ieq            (0..5)
+ *       [15]     dialogue       (0..3)
+ *       [16]     bass_enhancer  (0..1)
+ *       [17]     volume_leveler (0..1)
+ *       [18]     virtualizer    (0..2)
+ *       [19]     stereo_width   (50..150)
+ *       [20]     space          (0..2)
+ *       [21]     seq            (0..255)
+ *       [22..23] CRC16-CCITT LE (init 0xFFFF, poly 0x1021) over bytes [8..21]
+ *   - If ALL checks and bounds pass: writes /run/avh-dap.bin (or $AVH_DAP_CFG_PATH)
+ *     via avh_dap_cfg_write() and loops to call real ISC_read() again so funcmng
+ *     never sees the private 0xd4 frame.
+ *   - Any non-matching frame, error (real_rc <= 0), or ch != 1 is returned
+ *     immediately and verbatim with exact errno and buffer bytes untouched.
+ */
+#include "avh_dap_cfg.h"
+
+typedef int (*fn_ISC_read_t)(int ch, void *buf, int len);
+
+AVH_EXPORT int ISC_read(int ch, void *buf, int len);
+
+static avh_spinlock_t              g_isc_lock = 0u;
+static _Atomic(fn_ISC_read_t)      g_real_isc_read = NULL;
+static void                       *g_isc_handle = NULL;
+
+__attribute__((constructor))
+static void avh_isc_bridge_ctor(void) {
+    avh_strip_ld_preload("libavh_isc_bridge.so");
+}
+
+static fn_ISC_read_t ensure_isc_read(void) {
+    fn_ISC_read_t fn = atomic_load_explicit(&g_real_isc_read, memory_order_acquire);
+    if (AVH_LIKELY(fn != NULL)) {
+        return fn;
+    }
+
+    int saved_errno = errno;
+    avh_spin_lock(&g_isc_lock);
+    fn = atomic_load_explicit(&g_real_isc_read, memory_order_relaxed);
+    if (!fn) {
+        const void *self_ptr = (const void *)(uintptr_t)&ISC_read;
+        void *p = dlsym(RTLD_NEXT, "ISC_read");
+        if (!p || p == self_ptr) {
+            if (!g_isc_handle) {
+                g_isc_handle = dlopen("libisc.so", RTLD_LAZY | RTLD_NOLOAD);
+                if (!g_isc_handle) {
+                    g_isc_handle = dlopen("libisc.so", RTLD_LAZY | RTLD_LOCAL);
+                }
+            }
+            if (g_isc_handle) {
+                p = dlsym(g_isc_handle, "ISC_read");
+            }
+        }
+        if (p && p != self_ptr) {
+            fn = (fn_ISC_read_t)(uintptr_t)p;
+            atomic_store_explicit(&g_real_isc_read, fn, memory_order_release);
+        }
+    }
+    avh_spin_unlock(&g_isc_lock);
+    errno = saved_errno;
+    return fn;
+}
+
+static uint16_t crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; ++b) {
+            if (crc & 0x8000u) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021u);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static bool parse_dap1_frame(const uint8_t *p, avh_dap_cfg_t *out_cfg) {
+    static const uint8_t HDR[8] = { 0x5au, 0xa5u, 0x00u, 0x00u, 0xd4u, 0x00u, 0x18u, 0x00u };
+    if (memcmp(p, HDR, sizeof(HDR)) != 0) {
+        return false;
+    }
+    if (p[8] != (uint8_t)'D' || p[9] != (uint8_t)'A' ||
+        p[10] != (uint8_t)'P' || p[11] != (uint8_t)'1') {
+        return false;
+    }
+
+    uint16_t calc_crc = crc16_ccitt(p + 8u, 14u);
+    uint16_t rx_crc   = (uint16_t)p[22] | (uint16_t)((uint16_t)p[23] << 8);
+    if (calc_crc != rx_crc) {
+        return false;
+    }
+
+    uint8_t enabled        = p[12];
+    uint8_t profile        = p[13];
+    uint8_t ieq            = p[14];
+    uint8_t dialogue       = p[15];
+    uint8_t bass_enhancer  = p[16];
+    uint8_t volume_leveler = p[17];
+    uint8_t virtualizer    = p[18];
+    uint8_t stereo_width   = p[19];
+    uint8_t space          = p[20];
+    /* p[21] is seq (0..255), always in range. */
+
+    if (enabled > 1u ||
+        profile > 5u ||
+        ieq > 5u ||
+        dialogue > 3u ||
+        bass_enhancer > 1u ||
+        volume_leveler > 1u ||
+        virtualizer > 2u ||
+        stereo_width < 50u || stereo_width > 150u ||
+        space > 2u) {
+        return false;
+    }
+
+    out_cfg->enabled        = enabled;
+    out_cfg->profile        = profile;
+    out_cfg->ieq            = ieq;
+    out_cfg->dialogue       = dialogue;
+    out_cfg->bass_enhancer  = bass_enhancer;
+    out_cfg->volume_leveler = volume_leveler;
+    out_cfg->virtualizer    = virtualizer;
+    out_cfg->stereo_width   = stereo_width;
+    out_cfg->space          = space;
+    return true;
+}
+
+AVH_EXPORT int ISC_read(int ch, void *buf, int len) {
+    fn_ISC_read_t real_read = ensure_isc_read();
+    if (AVH_UNLIKELY(!real_read)) {
+        errno = ENOSYS;
+        return -1;
+    }
+
+    for (;;) {
+        int real_rc = real_read(ch, buf, len);
+        if (ch != 1 || real_rc < 24 || !buf || len < 24) {
+            return real_rc;
+        }
+
+        avh_dap_cfg_t cfg;
+        if (!parse_dap1_frame((const uint8_t *)buf, &cfg)) {
+            return real_rc;
+        }
+
+        int saved_errno = errno;
+        (void)avh_dap_cfg_write(&cfg);
+        errno = saved_errno;
+    }
+}

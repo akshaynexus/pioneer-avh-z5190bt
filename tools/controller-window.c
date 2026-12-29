@@ -18,7 +18,9 @@ void window_open(int test) {
                               SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               MATERIAL_WIDTH, MATERIAL_HEIGHT, test ? SDL_WINDOW_HIDDEN : 0);
     if (!window) fail();
-    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    renderer = test ? NULL : SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    if (!renderer)
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) fail();
     texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
                                 MATERIAL_WIDTH, MATERIAL_HEIGHT);
@@ -67,8 +69,18 @@ int window_input(int *x, int *y) {
             return 1;
         }
         if (e.type == SDL_MOUSEMOTION && held) {
-            *x = e.motion.x;
-            *y = e.motion.y;
+            int mx = e.motion.x;
+            int my = e.motion.y;
+            /* Coalesce queued mouse-motion events so dragging never builds a multi-second backlog. */
+            SDL_Event next;
+            while (SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) > 0 &&
+                   next.type == SDL_MOUSEMOTION) {
+                SDL_PeepEvents(&next, 1, SDL_GETEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+                mx = next.motion.x;
+                my = next.motion.y;
+            }
+            *x = mx;
+            *y = my;
             return 0;
         }
         if ((e.type == SDL_MOUSEBUTTONDOWN || (held && e.type == SDL_MOUSEBUTTONUP))

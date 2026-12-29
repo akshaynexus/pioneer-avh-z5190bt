@@ -485,3 +485,174 @@ fn pack(tmp: &str, lab: bool) -> Result<()> {
     );
     Ok(())
 }
+
+/// Repack stock `analysis/resources/rootfs.squashfs` (128 KiB XZ) with the
+/// native ARMv7 hard-float real-time ALSA PCM Spatial/Dolby library
+/// (`libavh_dap.so`), `funcmng` ISC bridge (`libavh_isc_bridge.so`), CLI tool
+/// (`avh-dap-ctl`), and five same-basename `execve` wrappers while keeping
+/// every stock binary byte-identical under `/usr/lib/avh/real/<name>`.
+pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
+    const WRAPPED: [&str; 5] = [
+        "airplayclient",
+        "aap_manager",
+        "bluetooth",
+        "mediaplay",
+        "funcmng",
+    ];
+    let artifacts: [(&str, &str); 8] = [
+        ("usr/lib/avh/libavh_dap.so", "linux-dap/build/arm/libavh_dap.so"),
+        (
+            "usr/lib/avh/libavh_isc_bridge.so",
+            "linux-dap/build/arm/libavh_isc_bridge.so",
+        ),
+        ("usr/lib/avh/avh-dap-ctl", "linux-dap/build/arm/avh-dap-ctl"),
+        (
+            "usr/bin/airplayclient",
+            "linux-dap/build/arm/wrap/airplayclient",
+        ),
+        (
+            "usr/bin/aap_manager",
+            "linux-dap/build/arm/wrap/aap_manager",
+        ),
+        ("usr/bin/bluetooth", "linux-dap/build/arm/wrap/bluetooth"),
+        ("usr/bin/mediaplay", "linux-dap/build/arm/wrap/mediaplay"),
+        ("usr/bin/funcmng", "linux-dap/build/arm/wrap/funcmng"),
+    ];
+    for (_, src) in artifacts {
+        check(
+            Path::new(src).is_file(),
+            &format!("Missing ARMv7 Linux DAP artifact {src} (run make -C linux-dap arm)"),
+        )?;
+    }
+
+    let tmp = format!("out/staging-dap-{}", std::process::id());
+    if Path::new(&tmp).exists() {
+        fs::remove_dir_all(&tmp)?;
+    }
+    fs::create_dir_all(&tmp)?;
+    let result = (|| -> Result<Vec<u8>> {
+        let orig_pf = format!("{tmp}/original.pf");
+        let original = snapshot(ROOTFS, &orig_pf)?;
+        check(original.len() == 1072, "Unexpected original file count")?;
+
+        let raw_pf = fs::read(&orig_pf)?;
+        const SEP: &[u8] = b"#\n# START OF DATA - DO NOT MODIFY\n#\n";
+        let sep_pos = raw_pf
+            .windows(SEP.len())
+            .position(|s| s == SEP)
+            .ok_or("Missing SquashFS pseudo-file marker")?;
+        let header = std::str::from_utf8(&raw_pf[..sep_pos])?;
+        let mut relocated = 0usize;
+        let mut new_header = String::with_capacity(header.len() + 256);
+        for line in header.lines() {
+            let mut matched = false;
+            for name in WRAPPED {
+                let prefix = format!("usr/bin/{name} ");
+                if let Some(rest) = line.strip_prefix(&prefix) {
+                    new_header.push_str(&format!("usr/lib/avh/real/{name} {rest}\n"));
+                    relocated += 1;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                new_header.push_str(line);
+                new_header.push('\n');
+            }
+        }
+        check(
+            relocated == WRAPPED.len(),
+            "Expected to relocate all 5 stock audio/supervisor binaries",
+        )?;
+
+        let mut mod_pf_bytes = Vec::with_capacity(new_header.len() + raw_pf.len() - sep_pos);
+        mod_pf_bytes.extend_from_slice(new_header.as_bytes());
+        mod_pf_bytes.extend_from_slice(&raw_pf[sep_pos..]);
+        let mod_pf = format!("{tmp}/relocated.pf");
+        fs::write(&mod_pf, mod_pf_bytes)?;
+
+        let empty = format!("{tmp}/empty");
+        fs::create_dir(&empty)?;
+        let candidate = format!("{tmp}/dap.squashfs");
+        let workers = std::env::var("JOBS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+            .to_string();
+        let mut builder = Command::new("tools/bin/mksquashfs");
+        builder.arg(&empty).args([
+            &candidate,
+            "-root-time",
+            "1542219835",
+            "-root-mode",
+            "0775",
+            "-root-uid",
+            "0",
+            "-root-gid",
+            "0",
+            "-noappend",
+            "-no-xattrs",
+            "-comp",
+            "xz",
+            "-Xdict-size",
+            "131072",
+            "-b",
+            "131072",
+            "-processors",
+            &workers,
+            "-mkfs-time",
+            "1542223442",
+            "-no-progress",
+            "-pf",
+            &mod_pf,
+            "-p",
+            "usr/lib/avh D 1542223442 755 0 0",
+            "-p",
+            "usr/lib/avh/real D 1542223442 755 0 0",
+        ]);
+        for (dst, src) in artifacts {
+            builder.args(["-p", &format!("{dst} F 1542223442 755 0 0 cat {src}")]);
+        }
+        run(&mut builder)?;
+
+        // Verify exact readback of all 5 relocated stock ELFs and all 8 new ARMv7 binaries.
+        let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
+        check(
+            built.len() == original.len() + 10, // 2 dirs + 3 libs/tools + 5 wrappers (all 5 stock ELFs relocated)
+            &format!(
+                "Unexpected Linux DAP rootfs entry count: {} vs expected {}",
+                built.len(),
+                original.len() + 10
+            ),
+        )?;
+        for name in WRAPPED {
+            let orig_bytes = inspect::squash(&["-cat", ROOTFS, &format!("usr/bin/{name}")])?;
+            let real_bytes =
+                inspect::squash(&["-cat", &candidate, &format!("usr/lib/avh/real/{name}")])?;
+            check(
+                orig_bytes == real_bytes,
+                &format!("Relocated stock binary usr/lib/avh/real/{name} mismatch"),
+            )?;
+        }
+        for (dst, src) in artifacts {
+            let got = inspect::squash(&["-cat", &candidate, dst])?;
+            check(
+                got == fs::read(src)?,
+                &format!("Added ARMv7 binary {dst} failed readback"),
+            )?;
+        }
+        let actual = fs::read(&candidate)?;
+        let span = 0x354b400 - 0x225f400;
+        check(
+            inspect::word(&actual, 12) == 131072
+                && inspect::half(&actual, 20) == 4
+                && actual.len() <= span
+                && actual.len() <= crate::board::ROOT_BUDGET,
+            "Linux DAP SquashFS exceeds Z5190BT size budget or format",
+        )?;
+        Ok(actual)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}

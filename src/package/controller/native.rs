@@ -795,6 +795,67 @@ pub fn export_stock_version() -> Result<()> {
     Ok(())
 }
 
+/// Export Material 07 Part 0 (`MM.mm`) combined with the Part 1 Linux
+/// real-time ALSA PCM Spatial/Dolby rootfs (`part1_ver`, e.g. `821`).
+pub fn export_linux_dap() -> Result<()> {
+    let ver_str = env::args()
+        .nth(2)
+        .ok_or("Usage: pioneer native-export-linux-dap <MM.mm> <P1_VER> <out.avh>")?;
+    let p1_str = env::args()
+        .nth(3)
+        .ok_or("Usage: pioneer native-export-linux-dap <MM.mm> <P1_VER> <out.avh>")?;
+    let out_arg = env::args_os()
+        .nth(4)
+        .ok_or("Usage: pioneer native-export-linux-dap <MM.mm> <P1_VER> <out.avh>")?;
+    check(
+        env::args_os().nth(5).is_none(),
+        "Unexpected extra arguments to native-export-linux-dap",
+    )?;
+    let (major, minor) = crate::package::parse_version(&ver_str)?;
+    let p1_ver: u32 = p1_str.parse()?;
+    let builds = Path::new("Builds");
+    let link = builds.join("native-latest");
+    check(
+        fs::symlink_metadata(&link)?.file_type().is_symlink(),
+        "Expected Builds/native-latest symlink to a published native bundle",
+    )?;
+    let target = fs::read_link(&link)?;
+    let mut comps = target.components();
+    let name = match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) => name,
+        _ => return Err("Refusing out-of-tree Builds/native-latest target".into()),
+    };
+    let bundle = builds.join(name);
+    let manifest: Value = serde_json::from_slice(&file(&bundle.join("image.json"), 2, 1024 * 1024)?)?;
+    let expected_sha = json_str(&manifest, &["sha256"])?;
+    let expected_len = json_u64(&manifest, &["bytes"])?;
+    let candidate = file(&bundle.join(CANDIDATE), expected_len, expected_len)?;
+    check(
+        sha(&candidate) == expected_sha,
+        "Builds/native-latest candidate SHA-256 disagrees with image.json",
+    )?;
+    let dap_rootfs = crate::stage::build_linux_dap_rootfs()?;
+    let combined =
+        crate::package::compose_dual_version(&candidate, &dap_rootfs, major, minor, p1_ver)?;
+    let out_path = Path::new(&out_arg);
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    save(out_path, &combined)?;
+    let readback = file(out_path, combined.len() as u64, combined.len() as u64)?;
+    crate::package::verify_versions(&readback, major, minor, p1_ver)?;
+    let digest = sha(&readback);
+    let free = (0x354b400usize - 0x225f400usize) - dap_rootfs.len();
+    println!(
+        "Exported Material 07 Part 0 {major:02}.{minor:02} ({}) + Part 1 Linux DAP ({p1_ver}, XZ rootfs {} B, {} B free) to {}. SHA-256 {digest}. All 37 block sums verified.",
+        u32::from(major) * 100 + u32::from(minor),
+        dap_rootfs.len(),
+        free,
+        out_path.display()
+    );
+    Ok(())
+}
+
 pub fn build() -> Result<()> {
     let arg = env::args_os()
         .nth(2)

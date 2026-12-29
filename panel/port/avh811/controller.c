@@ -162,6 +162,7 @@ static struct {
     struct log_entry logs[LOG_CAP];
     uint32_t export_ms, volume_hud_ms;
     uint8_t export_sent, volume_key;
+    uint8_t dap_seq;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -1078,9 +1079,19 @@ static uint32_t perform_bt_action(uint32_t op, uint32_t arg) {
     }
 }
 
+static uint16_t dap_crc16(const uint8_t *data, unsigned len) {
+    uint16_t crc = 0xffffu;
+    for (unsigned i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000u) ? 0x1021u : 0u));
+    }
+    return crc;
+}
+
 /* Execute only explicit native requests. All arguments originate in the
  * shared ABI and are checked before narrowing to the stock command widths. */
-static uint32_t perform_action(uint32_t op, int32_t a, int32_t b) {
+static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_action) {
     uint32_t arg = (uint32_t)a;
     switch (op) {
     case AVH_ACT_VOL_UP: return stock_audio_cmd(0, 0);
@@ -1138,6 +1149,33 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b) {
     case AVH_ACT_FOLDER_STEP: return avh_folder_step(a);
     case AVH_ACT_DISC_OPEN: return avh_disc_open();
     case AVH_ACT_MEDIA_LIST: return avh_media_list();
+    case AVH_ACT_DAP_SYNC: {
+        /* Normal Linux version from ISC startup (0x202ea040). Stock 820
+         * must never receive the private SYSTEM opcode. */
+        if (word(0xa01b991cu) < 821u) return 0;
+        uint8_t enabled = arg & 1u;
+        uint8_t profile = (arg >> 1) & 7u;
+        uint8_t ieq = (arg >> 4) & 7u;
+        uint8_t dialogue = (arg >> 7) & 3u;
+        uint8_t bass = (arg >> 9) & 1u;
+        uint8_t leveler = (arg >> 10) & 1u;
+        uint8_t virtualizer = (arg >> 11) & 3u;
+        uint8_t space = (arg >> 13) & 3u;
+        uint32_t width = (uint32_t)b;
+        if (profile > 5 || ieq > 5 || dialogue > 3 || virtualizer > 2 ||
+            space > 2 || width < 50 || width > 150) return 0;
+
+        /* linux-dap/avh_isc_bridge.c: width precedes space, CRC is LE. */
+        uint8_t payload[16] = {
+            'D', 'A', 'P', '1', enabled, profile, ieq, dialogue, bass, leveler,
+            virtualizer, (uint8_t)width, space, state.dap_seq++
+        };
+        uint16_t crc = dap_crc16(payload, 14);
+        payload[14] = (uint8_t)crc;
+        payload[15] = (uint8_t)(crc >> 8);
+        *log_sys_action = 1;
+        return stock_isc_send(0, 0xd4, 16, payload, 0);
+    }
     case AVH_ACT_PIC_ADJUST: return avh_picture_once(arg, b);
     case AVH_ACT_BT_AUDIO_EN:
         if (arg > 1) return 0;
@@ -1218,8 +1256,9 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     store(&state.selecting, 1);
     leave();
 
-    /* ISC alone reports success as zero. A preempted export must not
-     * appear as a successful submission in the log. */
+    /* ISC reports success as zero. Log DAP only for actual send attempts
+     * and keep a preempted export from appearing successful. */
+    int log_sys_action = action.op != AVH_ACT_DAP_SYNC;
     uint32_t rc = action.op == AVH_ACT_EXPORT_LOGS ? 0xffu : 0u;
     if (grant_live(root) && load(&state.focus) == focus && owner() == root) {
         if (selecting)
@@ -1227,7 +1266,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         else if (transport)
             rc = avh_source_transport(source, cmd, arg);
         else if (!avh_source_interrupt_blocked(stock_front_source()))
-            rc = perform_action(action.op, action.a, action.b);
+            rc = perform_action(action.op, action.a, action.b, &log_sys_action);
     }
     if (!enter()) {
         store(&state.selecting, 0);
@@ -1247,7 +1286,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     } else if (action.op <= AVH_ACT_AUTOEQ || action.op == AVH_ACT_EQ_PRESET ||
                (action.op >= AVH_ACT_AUTOEQ_MEASURE && action.op <= AVH_ACT_LOAD_SOUND)) {
         log_event(now, AVH_LOG_SOUND_CMD, action.op, action.a, action.b);
-    } else {
+    } else if (log_sys_action) {
         log_event(now, AVH_LOG_SYS_ACTION, action.op, action.a, rc);
     }
     if (ready() && load(&state.focus) == focus) {

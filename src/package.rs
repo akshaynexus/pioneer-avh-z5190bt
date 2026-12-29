@@ -70,6 +70,9 @@ const PART0_OUTER_VER: usize = 0x1d0;
 const PART0_INNER_VER: usize = APP + 0x103c;
 const PART0_META_VER: usize = LINUX - 0xd7;
 const PART0_BLOCK30_SUM: usize = APP + 0x58 + 30 * 4;
+const PART1_OUTER_VER: usize = 0x1f0;
+const PART1_INNER_VER: usize = LINUX + 0x103c;
+const PART1_FLAGS: usize = LINUX + 0x1040;
 
 pub(crate) fn parse_version(spec: &str) -> Result<(u8, u8)> {
     let (maj, min) = spec
@@ -88,7 +91,7 @@ pub(crate) fn parse_version(spec: &str) -> Result<(u8, u8)> {
     Ok((major, minor))
 }
 
-fn structure_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
+fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
     let part0_ver = usize::from(major) * 100 + usize::from(minor);
     let ver_str = format!("GERDAVER:{major:02}.{minor:02}");
     check(
@@ -96,7 +99,11 @@ fn structure_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
         "Invalid file or section mask",
     )?;
     for (i, p) in PARTS.iter().enumerate() {
-        let kind = if i == 0 { part0_ver } else { p.kind };
+        let kind = if i == 0 {
+            part0_ver
+        } else {
+            part1_ver as usize
+        };
         let table = 0x1c8 + 32 * i;
         check(
             word(data, table) == p.start
@@ -115,6 +122,10 @@ fn structure_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
             "Inner section identity changed",
         )?;
     }
+    check(
+        word(data, PART1_FLAGS) == 0,
+        "Part 1 info-block flags at 0x1f02a40 must remain zero",
+    )?;
     check(
         word(data, APP + 0x1000) == 0x89abcdef && word(data, MAP) == 0x01234567,
         "Bad section markers",
@@ -171,10 +182,10 @@ fn structure_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
     )
 }
 fn structure(data: &[u8]) -> Result<()> {
-    structure_version(data, 8, 11)
+    structure_versions(data, 8, 11, PARTS[1].kind as u32)
 }
-pub(crate) fn verify_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
-    structure_version(data, major, minor)?;
+pub(crate) fn verify_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
+    structure_versions(data, major, minor, part1_ver)?;
     for p in PARTS {
         let mut count = 0;
         for (i, value) in sums(data, p).enumerate() {
@@ -186,6 +197,51 @@ pub(crate) fn verify_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
         check(count == p.blocks, "Block count mismatch")?;
     }
     Ok(())
+}
+pub(crate) fn verify_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
+    verify_versions(data, major, minor, PARTS[1].kind as u32)
+}
+/// Compose a dual-part versioned container (Part 0 `MM.mm` + Part 1 `part1_ver`
+/// with a replacement SquashFS rootfs), keeping kernel, DTB, trailing `0x80800`
+/// payload, and `0x1f02a40 = 0` untouched, and recalculating all 37 block sums.
+pub(crate) fn compose_dual_version(
+    base: &[u8],
+    fs: &[u8],
+    major: u8,
+    minor: u8,
+    part1_ver: u32,
+) -> Result<Vec<u8>> {
+    verify(base)?;
+    check(
+        part1_ver > PARTS[1].kind as u32 && part1_ver <= 9999,
+        "Part 1 version must be strictly newer than 820 (e.g. 821)",
+    )?;
+    check(
+        (96..=TAIL - ROOT).contains(&fs.len()),
+        "Root filesystem is too small or large",
+    )?;
+    let mut out = bump_part0_version(base, major, minor)?;
+    out[PART1_OUTER_VER..PART1_OUTER_VER + 4].copy_from_slice(&part1_ver.to_le_bytes());
+    out[PART1_INNER_VER..PART1_INNER_VER + 4].copy_from_slice(&part1_ver.to_le_bytes());
+    out[ROOT..TAIL].fill(0);
+    out[ROOT..ROOT + fs.len()].copy_from_slice(fs);
+    let values = sums(&out, PARTS[1]).collect::<Vec<_>>();
+    for (entry, value) in out[SUMS..SUMS + CHECKS * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(values)
+    {
+        entry.copy_from_slice(&value.to_le_bytes());
+    }
+    verify_versions(&out, major, minor, part1_ver)?;
+    check(
+        out[SUMS + CHECKS * 4..PART1_INNER_VER] == base[SUMS + CHECKS * 4..PART1_INNER_VER]
+            && out[PART1_INNER_VER + 4..ROOT] == base[PART1_INNER_VER + 4..ROOT]
+            && out[TAIL..] == base[TAIL..],
+        "Unexpected bytes changed outside Part 1 version/sums/rootfs",
+    )?;
+    Ok(out)
 }
 fn verify(data: &[u8]) -> Result<()> {
     verify_version(data, 8, 11)

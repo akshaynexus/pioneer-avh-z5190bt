@@ -2233,7 +2233,11 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     ms += 30;
     assert_eq!(
         m.native_actions.drain(..).collect::<Vec<_>>(),
-        vec![(AVH_ACT_SAVE_SOUND, 0, 0), (AVH_ACT_LOAD_SOUND, 0, 0)]
+        vec![
+            (AVH_ACT_SAVE_SOUND, 0, 0),
+            (AVH_ACT_DAP_SYNC, 0, 100),
+            (AVH_ACT_LOAD_SOUND, 0, 0),
+        ]
     );
 
     // Item 6: USB Player Folder - / Browse / Folder + and Disc Now Playing launch & view.
@@ -2423,7 +2427,11 @@ fn dolby_preserves_bass_enhancer_toggle_and_stereo_soundstage_bridges_pioneer_ds
     assert_eq!(m.panel.settings.mixer.curve(), [0; 13]);
     assert_eq!(m.panel.settings.value("retriever"), 0);
     let reset_acts: Vec<_> = m.native_actions.drain(..).collect();
-    assert_eq!(reset_acts, vec![(AVH_ACT_LISTEN_POS, 0, 0)]);
+    assert!(reset_acts.contains(&(AVH_ACT_LISTEN_POS, 0, 0)));
+    assert!(
+        reset_acts.iter().any(|&(op, _, w)| op == AVH_ACT_DAP_SYNC && w == 100),
+        "expected coalesced AVH_ACT_DAP_SYNC on soundstage reset: {reset_acts:?}"
+    );
 
     // 8. Custom EQ does NOT accumulate on repeated edits, and Dolby Off restores exact base EQ & tone.
     hit(&mut m, Act::Menu(Command::Back), 850);
@@ -2452,6 +2460,7 @@ fn dolby_preserves_bass_enhancer_toggle_and_stereo_soundstage_bridges_pioneer_ds
     assert_eq!(m.panel.settings.mixer.curve(), base_t.gains);
     assert_eq!(m.panel.settings.value("boost"), 2);
     assert_eq!(m.panel.settings.value("leveler"), 0);
+    m.native_actions.clear();
 
     // Also verify seat emits cleanly from Sound -> Fader & balance (stage) page.
     hit(&mut m, Act::Show(Page::Settings), 870);
@@ -2603,4 +2612,112 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         let f = p.frame.as_ref().unwrap();
         assert_eq!(f.center(Act::Level(1)), Some((314, 438)));
     }
+}
+
+#[test]
+fn tactile_touch_down_feedback_and_4hz_now_playing_motion() {
+    use crate::media::{Now, PLAYBACK, PLAYING, SKIP, SEEK};
+
+    // 1. Touch-down press feedback highlights cleanly on native controls and clears
+    //    completely on cancel, drift-off, or release without mutating profile state.
+    let mut m = native_opened();
+    let f = m.focus;
+    let baseline = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    let base_rev = m.revision;
+    let base_profile = m.snapshot().unwrap();
+
+    // Press Home Bluetooth tile (index 2) -> immediate Material 3 pressed ring (FRAME).
+    let (bx, by) = m.frame.as_ref().unwrap().center(Act::Source(2)).unwrap();
+    assert_eq!(m.input(f, Input::Down(bx as u16, by as u16), 40), Ok(FRAME));
+    assert!(m.panel.pressed_area.is_some());
+    assert_ne!(m.frame.as_ref().unwrap().p.pixels.data(), baseline.as_slice());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-tile-down");
+    assert_eq!((m.revision, m.snapshot().unwrap()), (base_rev, base_profile.clone()));
+
+    // Small in-bounds jitter does not trigger redundant repaints.
+    assert_eq!(m.input(f, Input::Move((bx + 4) as u16, (by + 3) as u16), 90), Ok(0));
+
+    // Cancel clears pressed_area and restores exact resting frame pixels.
+    assert_eq!(m.input(f, Input::Cancel, 120), Ok(FRAME));
+    assert!(m.panel.pressed_area.is_none());
+    assert_eq!(m.frame.as_ref().unwrap().p.pixels.data(), baseline.as_slice());
+    assert_eq!(m.input(f, Input::Cancel, 140), Ok(0));
+
+    // Drift off Pioneer button clears the pressed highlight on Move and leaves Up a no-op.
+    assert_eq!(m.input(f, Input::Down(545, 42), 180), Ok(FRAME));
+    assert!(m.panel.pressed_area.is_some());
+    assert_eq!(m.input(f, Input::Move(615, 42), 210), Ok(FRAME));
+    assert!(m.panel.pressed_area.is_none());
+    assert_eq!(m.frame.as_ref().unwrap().p.pixels.data(), baseline.as_slice());
+    assert_eq!(m.input(f, Input::Up(615, 42), 240), Ok(0));
+
+    // Releasing a valid tap clears pressed_area and transitions cleanly into Bluetooth Player.
+    assert_eq!(m.input(f, Input::Down(bx as u16, by as u16), 300), Ok(FRAME));
+    assert!(m.panel.pressed_area.is_some());
+    let up_flags = m.input(f, Input::Up(bx as u16, by as u16), 330).unwrap();
+    assert_ne!(up_flags & FRAME, 0);
+    assert!(m.panel.pressed_area.is_none());
+    assert_eq!(m.panel.page, Page::Player);
+
+    // 2. Now Playing 250 ms phase ticks visibly animate album art visualizer, orbiting
+    //    vinyl specular highlight, and active Pause FAB breathing halo.
+    let mut track = Now {
+        session: m.status().session,
+        source: 2,
+        item: 1,
+        state: PLAYING,
+        caps: PLAYBACK | SKIP | SEEK,
+        modes: 0,
+        position_ms: 10_000,
+        duration_ms: 200_000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    track.title[..11].copy_from_slice(b"Night Drive");
+    track.artist[..9].copy_from_slice(b"Neon Echo");
+    assert_eq!(m.playback(f, track), Ok(FRAME));
+    let frame_t0 = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "player-4hz-t0");
+
+    // Advance by 250 ms (same whole second 0:10, next 4 Hz phase tick!).
+    track.position_ms = 10_250;
+    assert_eq!(m.playback(f, track), Ok(FRAME));
+    let frame_t1 = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "player-4hz-t1");
+
+    // Verify album-art region (x=124..344, y=96..308) visibly animated between 250 ms ticks.
+    let art_differs = (96..308usize).any(|y| {
+        (124..344usize).any(|x| {
+            let idx = (y * 840 + x) * 4;
+            frame_t0[idx..idx + 4] != frame_t1[idx..idx + 4]
+        })
+    });
+    assert!(art_differs, "expected 250 ms tick to animate album art visualizer/vinyl highlight");
+
+    // Verify Pause FAB breathing halo ring (x=492..692, y=260..364) also visibly changed.
+    let fab_differs = (260..364usize).any(|y| {
+        (492..692usize).any(|x| {
+            let idx = (y * 840 + x) * 4;
+            frame_t0[idx..idx + 4] != frame_t1[idx..idx + 4]
+        })
+    });
+    assert!(fab_differs, "expected 250 ms tick to breathe Pause FAB halo");
+
+    // 3. Home source live 3-bar playing indicator renders cleanly when returning to Home.
+    hit(&mut m, Act::Show(Page::Home), 400);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-live-playing-bars");
+    let home_live = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_ne!(home_live, baseline);
+
+    // 4. Polished Volume HUD stays strictly inside rows y < 66.
+    m.panel.master_vol = Some(18);
+    m.panel.mute_mode = crate::bridge::AVH_MUTE_CLEAR;
+    m.panel.vol_hud_active = true;
+    m.paint();
+    let hud_px = m.frame.as_ref().unwrap().p.pixels.data();
+    assert_eq!(&hud_px[66 * 840 * 4..], &home_live[66 * 840 * 4..]);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-polished-vol-hud");
 }

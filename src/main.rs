@@ -297,6 +297,7 @@ fn main() -> Result<()> {
         Some("native-assemble")=>{verify()?;package::controller::native::build()},
         Some("native-original")=>package::controller::native::original(),
         Some("native-export-version")=>package::controller::native::export_version(),
+        Some("native-export-linux-dap")=>package::controller::native::export_linux_dap(),
         Some("stock-export-version")=>{verify()?;package::controller::native::export_stock_version()},
         Some("receiver-image")=>{verify()?;package::controller::build()},
         Some("pack")=>{verify()?;stage::stage()?;package::create()},

@@ -891,6 +891,10 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         let (_, calls) = f.intercept(None, || {
             f.b.touch(ms, 0, TILE_AUX.0, TILE_AUX.1);
             assert_eq!(f.b.s(PRESSED), 1);
+            if f.b.s(DIRTY) != 0 {
+                f.b.present(site, true);
+                site = 1 - site;
+            }
             f.b.tick(ms + 3001);
             assert_eq!(f.b.s(PRESSED), 0);
             f.b.touch(ms + 3040, 1, TILE_AUX.0, TILE_AUX.1);

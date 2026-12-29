@@ -255,7 +255,7 @@ impl Frame {
     }
 
     /// Expanded 244x284 Material You Dynamic Album Art Card on the left column
-    /// (`x = 112..356, y = 84..368`).
+    /// (`x = 112..356, y = 84..368`). `phase_tick` advances at 4 Hz (`position_ms / 250`).
     fn draw_album_art(
         &mut self,
         src: u8,
@@ -263,8 +263,47 @@ impl Frame {
         artist: &str,
         chip: &str,
         playing: bool,
-        phase_sec: u32,
+        phase_tick: u32,
     ) {
+        // 16-angle integer (dx, dy) lookup table at radius 50 px along the vinyl groove
+        // (zero soft-float sinf/cosf).
+        const VINYL_ORBIT: [(i32, i32); 16] = [
+            (50, 0),
+            (46, 19),
+            (35, 35),
+            (19, 46),
+            (0, 50),
+            (-19, 46),
+            (-35, 35),
+            (-46, 19),
+            (-50, 0),
+            (-46, -19),
+            (-35, -35),
+            (-19, -46),
+            (0, -50),
+            (19, -46),
+            (35, -35),
+            (46, -19),
+        ];
+        // Smooth 16-step 4-bar audio visualizer with varied wave harmonics (4 Hz = 4.0 s cycle).
+        const EQ_WAVE: [[i32; 4]; 16] = [
+            [12, 22, 16, 26],
+            [16, 27, 21, 22],
+            [21, 30, 26, 17],
+            [26, 28, 31, 13],
+            [29, 23, 28, 11],
+            [27, 17, 23, 15],
+            [22, 13, 17, 21],
+            [16, 11, 13, 27],
+            [11, 14, 15, 31],
+            [10, 20, 21, 28],
+            [14, 26, 27, 23],
+            [20, 31, 30, 18],
+            [25, 29, 26, 14],
+            [28, 24, 20, 12],
+            [23, 18, 14, 18],
+            [17, 15, 12, 24],
+        ];
         let t = self.p.t;
         let [bg, mid, ring, accent] = album_palette(src, title, artist, t.night, t.contrast, t);
         let card = Area(112, 84, 244, 284);
@@ -278,6 +317,28 @@ impl Frame {
         self.p.dot(cx, cy, 68., ring);
         self.p.dot(cx, cy, 56., tint(bg, ring, 74));
         self.p.dot(cx, cy, 52., ring);
+        if playing {
+            // Subtle orbiting vinyl specular highlight gliding along the groove at 4 Hz.
+            let idx = (phase_tick as usize) & 15;
+            let (ox, oy) = VINYL_ORBIT[idx];
+            let (tx, ty) = VINYL_ORBIT[(idx + 15) & 15];
+            self.p
+                .dot(cx + tx, cy + ty, 3.5, tint(accent, ring, 38));
+            self.p
+                .dot(cx - ox, cy - oy, 3.0, tint(accent, ring, 32));
+            self.p
+                .dot(cx + ox, cy + oy, 6.5, tint(accent, ring, 48));
+            self.p.dot(
+                cx + ox,
+                cy + oy,
+                3.5,
+                if t.contrast {
+                    accent
+                } else {
+                    tint(accent, 0xffffff, 72)
+                },
+            );
+        }
         self.p.dot(cx, cy, 38., tint(bg, ring, 55));
         self.p.dot(cx, cy, 29., accent);
         let icon = if src == 6 {
@@ -287,16 +348,9 @@ impl Frame {
         };
         self.p.icon(icon, cx, cy, 30, bg);
 
-        // Live equalizer bars in top-right corner of cover art
+        // Smooth 4 Hz live equalizer bars in top-right corner of cover art
         let base_h: [i32; 4] = if playing {
-            let step = (phase_sec as usize) % 4;
-            let pattern = [14, 26, 18, 30, 12, 24, 28, 16];
-            [
-                pattern[step],
-                pattern[step + 1],
-                pattern[step + 2],
-                pattern[step + 3],
-            ]
+            EQ_WAVE[(phase_tick as usize) & 15]
         } else {
             [7, 10, 8, 6]
         };
@@ -838,6 +892,25 @@ impl Frame {
         let toggle = if play { Pause } else { Play };
         let fab = Area(500, y, 184, h);
         if n.command(toggle, 0).is_some() {
+            if play {
+                // Subtle tonal outer halo ring around the active Pause FAB so the deck breathes.
+                let grow = [0i32, 1, 2, 3, 2, 1, 0, 1][((n.position_ms / 250) as usize) & 7];
+                let halo_w = fab.2 + 4 + grow * 2;
+                let halo_h = (fab_h + 4 + grow * 2).min(h + 2);
+                let halo_r = Area(
+                    fab.cx() - halo_w / 2,
+                    fab.cy() - halo_h / 2,
+                    halo_w,
+                    halo_h,
+                );
+                let blend = if t.contrast {
+                    28
+                } else {
+                    18 + (grow as u32) * 4
+                };
+                self.p
+                    .block(halo_r, halo_h / 2, tint(t.key, t.canvas, blend));
+            }
             self.p
                 .block(Area(fab.0, fab.cy() - fab_h / 2, fab.2, fab_h), 36, t.key);
             if play {
@@ -955,7 +1028,7 @@ impl Frame {
                 "Ready"
             }
         );
-        self.draw_album_art(src, title, caption, &chip, play, n.position_ms / 1000);
+        self.draw_album_art(src, title, caption, &chip, play, n.position_ms / 250);
 
         self.p
             .left(Area(372, 84, 440, 42), &short(title, 26), 28, t.text);
@@ -1009,7 +1082,7 @@ impl Frame {
         } else {
             "USB · Audio"
         };
-        self.draw_album_art(4, title, &artist, chip, play, n.position_ms / 1000);
+        self.draw_album_art(4, title, &artist, chip, play, n.position_ms / 250);
 
         self.p
             .left(Area(372, 84, 440, 42), &short(title, 26), 28, t.text);
@@ -1064,7 +1137,7 @@ impl Frame {
             if src == 2 { "Bluetooth" } else { "USB" },
             if play { "Playing" } else { "Pioneer" }
         );
-        self.draw_album_art(src, title, &subtitle, &chip, play, n.position_ms / 1000);
+        self.draw_album_art(src, title, &subtitle, &chip, play, n.position_ms / 250);
 
         self.p
             .left(Area(372, 92, 440, 42), &short(title, 26), 28, t.text);
@@ -1191,7 +1264,12 @@ impl Frame {
         };
         let freq = frequency(n.khz);
         let chip = format!("{band} · {freq} {unit}");
-        self.draw_album_art(3, n.title(), &freq, &chip, n.state == media::PLAYING, 1);
+        let tick = if n.position_ms != 0 {
+            n.position_ms / 250
+        } else {
+            1
+        };
+        self.draw_album_art(3, n.title(), &freq, &chip, n.state == media::PLAYING, tick);
 
         self.p
             .text(Area(372, 92, 440, 32), &station, 19, t.hint, false, false);
@@ -1216,7 +1294,12 @@ impl Frame {
         };
         let freq = frequency(n.khz);
         let chip = format!("{band} · {freq} {unit}");
-        self.draw_album_art(3, n.title(), &freq, &chip, n.state == media::PLAYING, 1);
+        let tick = if n.position_ms != 0 {
+            n.position_ms / 250
+        } else {
+            1
+        };
+        self.draw_album_art(3, n.title(), &freq, &chip, n.state == media::PLAYING, tick);
 
         // Station + large frequency + big Step - / Step + buttons (y = 84..190)
         self.p

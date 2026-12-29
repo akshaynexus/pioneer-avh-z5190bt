@@ -418,6 +418,97 @@ impl Canvas {
             }
         }
     }
+    /// Fast zero-alloc, zero-soft-float Material 3 translucent state layer + 2 px
+    /// rounded perimeter ring blended directly over existing pixels inside `r`.
+    pub fn state_layer(&mut self, r: Area, corner: i32, c: Ink, fill_alpha: u32, ring_alpha: u32) {
+        if r.2 <= 4 || r.3 <= 4 {
+            return;
+        }
+        let x0 = r.0;
+        let y0 = r.1;
+        let x1 = r.0 + r.2;
+        let y1 = r.1 + r.3;
+        if x1 <= 0 || y1 <= 0 || x0 >= W as i32 || y0 >= H as i32 {
+            return;
+        }
+        let rad = corner.max(0).min(r.2 / 2).min(r.3 / 2);
+        let px = ink_rgba(c);
+        let rgb3 = [px[0], px[1], px[2]];
+        let buf = self.pixels.data_mut();
+
+        let blend_span = |buf: &mut [u8], y: i32, sx0: i32, sx1: i32, alpha: u32| {
+            if alpha == 0 || y < 0 || y >= H as i32 {
+                return;
+            }
+            let a = sx0.max(0) as usize;
+            let b = sx1.min(W as i32) as usize;
+            if a >= b {
+                return;
+            }
+            let row = y as usize * W as usize;
+            for x in a..b {
+                let off = (row + x) * 4;
+                blend_px(&mut buf[off..off + 3], rgb3, alpha);
+            }
+        };
+
+        let r_out = rad as u32;
+        let r_out_sq = (r_out * 2) * (r_out * 2);
+        let ring = 2i32;
+
+        for row in 0..rad {
+            let dy2 = (2 * (rad - row) - 1) as u32;
+            let dy2_sq = dy2 * dy2;
+            let dx2 = if r_out_sq > dy2_sq {
+                isqrt_u32(r_out_sq - dy2_sq)
+            } else {
+                0
+            };
+            let full = (dx2 >> 1) as i32;
+            let inset = rad - full;
+            let span_l = x0 + inset;
+            let span_r = x1 - inset;
+
+            let inner_inset = if row < ring {
+                span_r - span_l
+            } else {
+                let inner_rad = (rad - ring).max(0) as u32;
+                let ir2 = (inner_rad * 2) * (inner_rad * 2);
+                let idx2 = if ir2 > dy2_sq {
+                    isqrt_u32(ir2 - dy2_sq)
+                } else {
+                    0
+                };
+                rad - (idx2 >> 1) as i32
+            };
+
+            for y in [y0 + row, y1 - 1 - row] {
+                if row < ring {
+                    blend_span(buf, y, span_l, span_r, ring_alpha);
+                } else {
+                    let in_l = (x0 + inner_inset).clamp(span_l, span_r);
+                    let in_r = (x1 - inner_inset).clamp(in_l, span_r);
+                    blend_span(buf, y, span_l, in_l, ring_alpha);
+                    blend_span(buf, y, in_l, in_r, fill_alpha);
+                    blend_span(buf, y, in_r, span_r, ring_alpha);
+                }
+            }
+        }
+
+        let mid_y0 = (y0 + rad).max(0);
+        let mid_y1 = (y1 - rad).min(H as i32);
+        let in_l = (x0 + ring).min(x1);
+        let in_r = (x1 - ring).max(in_l);
+        for y in mid_y0..mid_y1 {
+            if y < y0 + ring || y >= y1 - ring {
+                blend_span(buf, y, x0, x1, ring_alpha);
+            } else {
+                blend_span(buf, y, x0, in_l, ring_alpha);
+                blend_span(buf, y, in_l, in_r, fill_alpha);
+                blend_span(buf, y, in_r, x1, ring_alpha);
+            }
+        }
+    }
     pub fn dot(&mut self, cx: i32, cy: i32, r: f32, c: Ink) {
         if r <= 0.0 {
             return;

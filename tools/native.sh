@@ -159,7 +159,8 @@ if [[ $# == 1 ]]; then
     consistent
     state_addr=$(jq -er '.application.symbols.state | tostring' "$image_json")
     cp "$scratch/controller.su" out/native/controller.su
-    out/native/controller-vm "$candidate" "$1" "$state_addr"
+    LD_LIBRARY_PATH="tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        out/native/controller-vm "$candidate" "$1" "$state_addr"
     exit 0
 fi
 

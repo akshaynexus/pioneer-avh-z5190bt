@@ -113,7 +113,8 @@ enum avh_native_action {
     AVH_ACT_DIMMER_PERSIST = 36,  /* arg0=0(Day:6)/1(Night:7), arg1=step(1..48) -> 0x203e79a4 */
     AVH_ACT_FOLDER_STEP = 37,     /* arg0=+1(Next)/-1(Prev) -> USB 10/11 or Disc 8/9 */
     AVH_ACT_DISC_OPEN = 38,       /* guarded stock_select_source(6, 0) if disc_avail */
-    AVH_ACT_MEDIA_LIST = 39       /* USB list request (0x2038aa3c) / open stock browse */
+    AVH_ACT_MEDIA_LIST = 39,      /* USB list request (0x2038aa3c) / open stock browse */
+    AVH_ACT_DAP_SYNC = 40         /* arg0=packed DAP flags, arg1=width(50..150) -> ISC SYSTEM 0xd4 when Linux>=821 */
 };
 
 /* Exact 384-byte live hardware telemetry snapshot (matches NativeTelemetry in
