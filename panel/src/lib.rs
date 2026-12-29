@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "none", no_std)]
 extern crate alloc;
 
+pub mod bridge;
 pub mod draw;
 #[cfg(target_os = "none")]
 mod heap;

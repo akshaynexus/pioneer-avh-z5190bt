@@ -171,6 +171,18 @@ extern int32_t material_native_stage(uint32_t revision, uint32_t sound_revision,
                                      struct avh_stage_snap *dest, size_t bytes);
 extern int32_t material_native_stage_seed(const struct avh_stage_seed *src, size_t bytes);
 
+extern int32_t stock_spk_level_fl(void);
+extern int32_t stock_spk_level_fr(void);
+extern int32_t stock_spk_level_rl(void);
+extern int32_t stock_spk_level_rr(void);
+extern uint32_t stock_listen_pos(void);
+extern uint32_t stock_ta_mode(void);
+extern int32_t stock_sla_level(void);
+extern uint32_t stock_autoeq_enabled(void);
+extern uint32_t stock_autoeq_mic(void);
+extern uint32_t stock_autoeq_measured(void);
+extern uint32_t stock_autoeq_status(void);
+extern uint32_t stock_parking_brake(void);
 extern uint32_t stock_audio_value(uint8_t sub_id, uint8_t len, const uint8_t *payload,
                                   uint8_t flag);
 extern uint32_t stock_audio_cmd(uint8_t cmd_id, uint8_t flag);
@@ -228,6 +240,7 @@ enum {
     AVH_VAL_GEQ_13BAND = 1u,
     AVH_VAL_CROSSOVER = 2u,
     AVH_VAL_SPEAKER_STEP = 3u,
+    AVH_VAL_SLA = 6u,
     AVH_VAL_BASS_BOOST = 7u,
 
     /* Verified stock readback constants. */
@@ -1627,4 +1640,39 @@ static int avh_sound_sync(uint32_t now_ms) {
 }
 
 #undef AVH_SOUND_LOOP
+
+/* Explicit one-shot requests use the same stock guards and wire encoding
+ * as the existing subwoofer bridge. Never reinterpret a rear channel as sub. */
+static inline uint32_t avh_speaker_step(uint32_t channel, int32_t delta) {
+    uint32_t mode = stock_speaker_mode();
+    if (channel > 3 || (delta != -1 && delta != 1) ||
+        (mode != AVH_MODE_STANDARD && mode != AVH_MODE_NETWORK) ||
+        (mode == AVH_MODE_STANDARD && channel >= 2 && stock_rear_out() != AVH_REAR_OUT_FULL) ||
+        stock_audio_level_blocked())
+        return 0;
+    int32_t current = channel == 0 ? stock_spk_level_fl() :
+                      channel == 1 ? stock_spk_level_fr() :
+                      channel == 2 ? stock_spk_level_rl() : stock_spk_level_rr();
+    if (current < -24 || current > 10 || current + delta < -24 || current + delta > 10)
+        return 0;
+    uint8_t payload[3] = {1, (uint8_t)(mode - 1), (uint8_t)(channel * 2 + (delta > 0))};
+    return stock_audio_value(AVH_VAL_SPEAKER_STEP, sizeof payload, payload, 0);
+}
+
+static inline uint32_t avh_high_pass(uint32_t channel, uint32_t encoded) {
+    if (channel > 1 || encoded > 0x1ff || (encoded & 31) > 10 ||
+        ((encoded >> 5) & 7) > 1 || stock_speaker_mode() != AVH_MODE_STANDARD ||
+        (channel == 1 && stock_rear_out() != AVH_REAR_OUT_FULL))
+        return 0;
+    /* Selector 0 sets frequency/slope, selector 1 controls the HP switch. */
+    /* hp_order encodes 12/24 dB per octave as 0/1. Stock steps by 6 dB. */
+    unsigned slope = (encoded & 0x20) ? 4 : 2;
+    uint8_t payload[3] = {(uint8_t)channel, 0, (uint8_t)((encoded & 31) | (slope << 5))};
+    if ((encoded & 0x100) && stock_audio_value(AVH_VAL_CROSSOVER, 3, payload, 0) != 1)
+        return 0;
+    payload[1] = 1;
+    payload[2] = (uint8_t)(encoded >> 8);
+    return stock_audio_value(AVH_VAL_CROSSOVER, 3, payload, 0);
+}
+
 #endif /* AVH811_SOUND_H */

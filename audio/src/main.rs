@@ -109,8 +109,9 @@ fn main() -> Result<()> {
         ["cabin", input, settings, slot, output] => {
             let s = avh_state::Settings::load(settings)?;
             let layout = spatial::layout(&s)?;
+            let dolby = spatial::dolby_config(&s);
             let profile = spatial::Profile::new(&s, select(s.clone(), slot)?);
-            spatial::decode(input, layout, Some(profile), output)
+            spatial::decode_with_dolby(input, layout, Some(profile), dolby, output)
         }
         #[cfg(feature = "joc")]
         ["monitor", input, settings] => spatial::monitor(input, settings, std::io::stdout().lock()),

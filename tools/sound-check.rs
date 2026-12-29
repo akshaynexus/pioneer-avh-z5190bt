@@ -1116,21 +1116,22 @@ mod home {{
         use super::{{token, Home, Reply, SoundIntent, BUSY, INVALID, STALE, STATE}};
         use crate::Mutex;
 
-        pub struct SpinLike(Mutex<Option<Home>>);
+        pub struct SpinLike(Mutex<Option<Box<Home>>>);
         impl SpinLike {{
             pub const fn new() -> Self {{ Self(Mutex::new(None)) }}
-            pub fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Option<Home>>> {{
+            pub fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Option<Box<Home>>>> {{
                 self.0.try_lock().ok()
             }}
-            pub fn lock(&self) -> std::sync::MutexGuard<'_, Option<Home>> {{
+            pub fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<Home>>> {{
                 self.0.lock().unwrap()
             }}
         }}
         pub static APP: SpinLike = SpinLike::new();
+        pub static TEST_APP_LOCK: Mutex<()> = Mutex::new(());
 
         pub fn with(f: impl FnOnce(&mut Home) -> Reply<i32>) -> i32 {{
             let Some(mut guard) = APP.try_lock() else {{ return BUSY; }};
-            let Some(home) = guard.as_mut() else {{ return STATE; }};
+            let Some(home) = guard.as_deref_mut() else {{ return STATE; }};
             f(home).unwrap_or_else(|e| e)
         }}
 

@@ -1,4 +1,4 @@
-/* Native source-selection and read-only playback feedback binding for the
+/* Native source-selection and playback binding for the
  * AVH-Z5190BT CVJ2791-G India 8.11 cooperative Home controller.
  *
  * Call only from the UI task (task 31) on its stock stack, never from an
@@ -14,6 +14,7 @@
 #define AVH811_SOURCES_H
 
 #include "../material_home.h"
+#include "bridge.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,7 +25,8 @@ _Static_assert(sizeof(uintptr_t) == 4 && sizeof(struct material_now) == 256, "AR
 enum avh_source_result {
     AVH_SOURCE_UNAVAILABLE = 0,
     /* Stock UI request submitted; does not confirm on-device transition. */
-    AVH_SOURCE_DISPATCHED = 1
+    AVH_SOURCE_DISPATCHED = 1,
+    AVH_SOURCE_STAY_IN_MATERIAL = 2
 };
 
 enum avh_stock_ids {
@@ -51,6 +53,7 @@ enum avh_stock_ids {
 
     AVH_SYS_MIN = 1,
     AVH_SYS_RADIO = 2,
+    AVH_SYS_DISC = 6,
     AVH_SYS_TEL_INTERRUPT = 7,
     AVH_SYS_AUX = 14,
     AVH_SYS_USB = 16,
@@ -58,6 +61,7 @@ enum avh_stock_ids {
     AVH_SYS_MAX = 34,
 
     AVH_REQ_RADIO = 5,
+    AVH_REQ_DISC = 6,
     AVH_REQ_AUX = 10,
     AVH_REQ_USB = 11,
     AVH_REQ_BTAUDIO = 15,
@@ -67,7 +71,6 @@ enum avh_stock_ids {
     AVH_EXT_AAP = 4,
     AVH_EXT_MAX = 4,
 
-    AVH_USB_DEV_AAP = 3,
     AVH_USB_DEV_MAX = 4,
     AVH_BT_AUDIO_ENABLED = 2,
     AVH_SOURCE_SLOTS = 18
@@ -104,6 +107,40 @@ extern const uint8_t *stock_bt_title(void);
 extern const uint8_t *stock_bt_artist(void);
 extern uint32_t stock_usb_media_type(void);
 extern uint32_t stock_usb_play_state(uint32_t media_type);
+
+extern int32_t stock_bt_elapsed(void);
+extern int32_t stock_bt_total(void);
+extern uint32_t stock_bt_repeat(void);
+extern uint32_t stock_bt_shuffle(void);
+extern uint32_t stock_btaudio_cmd(uint32_t op);
+extern uint32_t stock_radio_cmd(uint32_t op, uint32_t arg);
+extern void stock_radio_presets(uint8_t *buf);
+extern uint32_t stock_usb_cmd(uint32_t op, uint32_t arg);
+extern const uint8_t *stock_usb_elapsed_min(uint32_t type);
+extern const uint8_t *stock_usb_elapsed_sec(uint32_t type);
+extern const uint8_t *stock_usb_total_min(uint32_t type);
+extern const uint8_t *stock_usb_total_sec(uint32_t type);
+
+/* The shared Disc/USB text bank uses 74-byte rows, unlike AVRCP. */
+struct stock_text {
+    uint8_t state, charset, reserved;
+    uint8_t text[64], tail[7];
+};
+_Static_assert(sizeof(struct stock_text) == 74, "stock text row");
+extern const struct stock_text *stock_usb_title(void);
+extern const struct stock_text *stock_usb_artist(void);
+extern const struct stock_text *stock_usb_album(void);
+extern const struct stock_text *stock_usb_folder(void);
+extern const struct stock_text *stock_usb_filename(void);
+extern uint32_t stock_usb_repeat(uint32_t type);
+extern uint32_t stock_usb_shuffle(uint32_t type);
+extern uint32_t stock_usb_list_req(void);
+extern uint32_t stock_disc_form(void);
+extern uint32_t stock_disc_state(void);
+extern const struct stock_text *stock_disc_text(uint32_t form, uint32_t row);
+extern uint32_t stock_disc_cmd(uint32_t op, uint32_t arg);
+extern uint32_t stock_disc_repeat(void);
+extern uint32_t stock_disc_shuffle(void);
 
 static inline void avh_zero_bytes(uint8_t *dst, size_t len) {
     for (size_t i = 0; i < len; ++i)
@@ -195,19 +232,19 @@ static inline int avh_source_interrupt_blocked(uint32_t cur) {
 }
 
 /* Validate wired projection flags and external-mode consistency. Rejects
- * uninitialized (e.g. carplay_active == 3), out-of-domain, dual-active, or
- * stale contradictory external-mode states (fail closed). */
+ * out-of-domain, dual-active, or contradictory external-mode states. */
 static inline int avh_projection_state(int *cp_out, int *aa_out) {
     *cp_out = 0;
     *aa_out = 0;
     uint32_t cp = stock_carplay_active();
     uint32_t aa = stock_aap_connected();
     uint32_t ext = stock_ext_mode();
-    if (cp > 1u || aa > 1u || ext > AVH_EXT_MAX)
+    /* CarPlay starts at 3 and passes through 2 during teardown. */
+    if (cp > 3u || aa > 1u || ext > AVH_EXT_MAX)
         return 0;
     if (cp == 1u && aa == 1u)
         return 0;
-    if (ext == AVH_EXT_CARPLAY && cp == 0u)
+    if (ext == AVH_EXT_CARPLAY && cp != 1u)
         return 0;
     if (ext == AVH_EXT_AAP && aa == 0u)
         return 0;
@@ -235,7 +272,8 @@ static inline int avh_source_eligible(uint32_t source) {
 
     int cp = 0;
     int aa = 0;
-    if (!avh_projection_state(&cp, &aa))
+    if ((source == MATERIAL_CARPLAY || source == MATERIAL_ANDROID_AUTO) &&
+        !avh_projection_state(&cp, &aa))
         return 0;
 
     switch (source) {
@@ -254,7 +292,6 @@ static inline int avh_source_eligible(uint32_t source) {
         uint32_t udev = stock_usb_device_type();
         return avh_source_configured(AVH_SYS_USB) &&
                udev <= AVH_USB_DEV_MAX &&
-               !(udev == AVH_USB_DEV_AAP && aa) &&
                ((avail[1] >> 1) & 1u) != 0u;
     }
     case MATERIAL_AUX:
@@ -316,10 +353,13 @@ static inline int avh_overlay_state(void) {
  * never performs unsolicited overlay teardown: stock handles its own
  * transitions and busy/superseded rejections. Returning AVH_SOURCE_DISPATCHED
  * confirms only request submission, not on-device switch completion. */
-static inline int avh_source_select(uint32_t source) {
-    if (stock_window() != AVH_WIN_HOME || !avh_source_eligible(source))
+static inline int avh_select_target(uint32_t source, int pioneer) {
+    if (stock_window() != AVH_WIN_HOME)
         return AVH_SOURCE_UNAVAILABLE;
 
+    if ((source == MATERIAL_CARPLAY || source == MATERIAL_ANDROID_AUTO) &&
+        !avh_source_eligible(source))
+        return AVH_SOURCE_UNAVAILABLE;
     if (source == MATERIAL_CARPLAY) {
         stock_win_open(AVH_WIN_CARPLAY, AVH_WIN_EMPTY, 0u, 0u);
         return AVH_SOURCE_DISPATCHED;
@@ -352,6 +392,21 @@ static inline int avh_source_select(uint32_t source) {
         return AVH_SOURCE_UNAVAILABLE;
     }
 
+    /* The current source can disappear from the selectable mask. Staying
+     * on it needs no switch request, but still honors every interrupt. */
+    if (stock_front_source() == target_sys) {
+        if (avh_source_interrupt_blocked(target_sys))
+            return AVH_SOURCE_UNAVAILABLE;
+        if (!pioneer)
+            return AVH_SOURCE_STAY_IN_MATERIAL;
+    } else if (!avh_source_eligible(source)) {
+        return AVH_SOURCE_UNAVAILABLE;
+    }
+    if (!pioneer) {
+        stock_select_source(req_code, 0u);
+        return AVH_SOURCE_STAY_IN_MATERIAL;
+    }
+
     int win_st = avh_source_window_state(source);
     int ov_st = avh_overlay_state();
     if (win_st < 0 || ov_st < 0)
@@ -368,6 +423,91 @@ static inline int avh_source_select(uint32_t source) {
 
     stock_select_source(req_code, 0u);
     return AVH_SOURCE_DISPATCHED;
+}
+
+static inline int avh_source_select(uint32_t source) {
+    return avh_select_target(source, 0);
+}
+
+static inline int avh_source_open_pioneer(uint32_t source) {
+    return avh_select_target(source, 1);
+}
+
+/* Native actions already passed Home and interrupt checks in dispatch. */
+static inline uint32_t avh_disc_open(void) {
+    uint32_t cur;
+    uint8_t avail[4], alt[4];
+    if (!avh_source_initialized(&cur, avail, alt) || !(avail[0] & 1)) return 0;
+    stock_select_source(AVH_REQ_DISC, 0);
+    return AVH_SOURCE_DISPATCHED;
+}
+
+static inline uint32_t avh_folder_step(int32_t step) {
+    if (step != 1 && step != -1) return 0;
+    switch (stock_front_source()) {
+    case AVH_SYS_USB: return stock_usb_cmd(step > 0 ? 10 : 11, 0);
+    case AVH_SYS_DISC: return stock_disc_cmd(step > 0 ? 8 : 9, 0);
+    default: return 0;
+    }
+}
+
+static inline uint32_t avh_media_list(void) {
+    switch (stock_front_source()) {
+    case AVH_SYS_USB: return stock_usb_list_req();
+    case AVH_SYS_DISC:
+        if (avh_overlay_state() != 0) return 0;
+        stock_win_close(AVH_WIN_HOME, 0);
+        return AVH_SOURCE_DISPATCHED;
+    default: return 0;
+    }
+}
+
+/* Commands are scoped to the current front source. A late tap must never
+ * control another source or override a call, speech or priority window. */
+static inline int avh_source_transport(uint32_t source, uint32_t cmd, uint32_t arg) {
+    uint32_t cur = stock_front_source(), op;
+    if (stock_window() != AVH_WIN_HOME || avh_source_interrupt_blocked(cur))
+        return 0;
+    if (source == MATERIAL_RADIO && cur == AVH_SYS_RADIO) {
+        switch (cmd) {
+        case MATERIAL_STEP_DOWN: op = 1; break;
+        case MATERIAL_STEP_UP: op = 0; break;
+        case MATERIAL_SCAN_DOWN: op = 3; break;
+        case MATERIAL_SCAN_UP: op = 2; break;
+        case MATERIAL_BAND:
+            if (arg > 3) return 0;
+            op = arg == 3 ? 10 : 9;
+            break;
+        case MATERIAL_RECALL:
+            if (arg >= 6) return 0;
+            op = 12 + arg;
+            break;
+        default: return 0;
+        }
+        return stock_radio_cmd(op, 1) == 1;
+    }
+    int bt = source == MATERIAL_BLUETOOTH && cur == AVH_SYS_BTAUDIO;
+    /* Disc shares the existing Material USB media player ABI. */
+    int disc = source == MATERIAL_USB && cur == AVH_SYS_DISC;
+    int usb = source == MATERIAL_USB && cur == AVH_SYS_USB;
+    if (!usb && !disc && !(bt && stock_bt_connected() == 1)) return 0;
+    switch (cmd) {
+    case MATERIAL_NEXT: op = 0; break;
+    case MATERIAL_PREVIOUS: op = 1; break;
+    case MATERIAL_PLAY: op = disc ? 3 : 2; break;
+    case MATERIAL_PAUSE: op = bt ? 4 : disc ? 2 : 3; break;
+    case MATERIAL_REPEAT:
+    case MATERIAL_SHUFFLE:
+        if (arg > 1) return 0;
+        if (bt)
+            op = (cmd == MATERIAL_REPEAT ? 11u : 14u) - arg;
+        else
+            op = cmd == MATERIAL_REPEAT ? 5 : disc ? 6 : 9;
+        break;
+    default: return 0;
+    }
+    if (bt) return stock_btaudio_cmd(op) == 1;
+    return (disc ? stock_disc_cmd(op, 0) : stock_usb_cmd(op, 0)) == 1;
 }
 
 /* Copy bounded printable ASCII from src into dst, stripping trailing spaces.
@@ -457,14 +597,95 @@ static inline void avh_copy_utf8(uint8_t *dst, size_t dst_cap, const uint8_t *sr
     dst[out] = 0;
 }
 
-static inline void avh_copy_bt_record(uint8_t dst[96], const uint8_t *rec) {
-    if (!rec || rec[0] != 2u)
-        return;
-    uint8_t charset = rec[1];
+/* Records can be unaligned. A BOM takes precedence over the first
+ * ASCII-range unit, with native little endian as the fallback. */
+static inline uint32_t avh_utf16_unit(const uint8_t *s, int be) {
+    return ((uint32_t)s[!be] << 8) | s[be];
+}
+
+static inline void avh_copy_utf16(uint8_t *dst, size_t cap, const uint8_t *s, size_t bytes) {
+    size_t i = 0, out = 0;
+    uint32_t first = avh_utf16_unit(s, 0);
+    int be = first == 0xfffe;
+    if (be || first == 0xfeff)
+        i = 2;
+    else {
+        for (size_t j = 0; j + 1 < bytes && (s[j] || s[j + 1]); j += 2) {
+            if (!s[j] || !s[j + 1]) {
+                be = !s[j];
+                break;
+            }
+        }
+    }
+    while (i + 1 < bytes) {
+        uint32_t c = avh_utf16_unit(s + i, be);
+        i += 2;
+        if (!c) break;
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < bytes) {
+            uint32_t low = avh_utf16_unit(s + i, be);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+                i += 2;
+            }
+        }
+        if ((c >= 0xd800 && c <= 0xdfff) || c < 32 || (c >= 0x7f && c <= 0x9f))
+            c = 0xfffd;
+        unsigned len = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (out + len >= cap) break;
+        for (unsigned k = len - 1; k; --k) {
+            dst[out + k] = 0x80 | (c & 63);
+            c >>= 6;
+        }
+        dst[out] = (uint8_t)(c | (len == 1 ? 0 : len == 2 ? 0xc0 : len == 3 ? 0xe0 : 0xf0));
+        out += len;
+    }
+    dst[out] = 0;
+}
+
+static inline void avh_decode_text(uint8_t *dst, size_t cap, uint8_t charset,
+                                   const uint8_t *text, size_t bytes) {
     if (charset == 9u || charset == 10u)
-        avh_copy_utf8(dst, 96u, rec + 2, 66u);
+        avh_copy_utf8(dst, cap, text, bytes);
+    else if (charset == 8u)
+        avh_copy_utf16(dst, cap, text, bytes);
     else if (charset >= 1u && charset <= 7u)
-        avh_copy_ascii(dst, 96u, rec + 2, 66u);
+        avh_copy_ascii(dst, cap, text, bytes);
+}
+
+static inline void avh_copy_bt_record(uint8_t dst[96], const uint8_t *rec) {
+    if (rec && rec[0] == 2u)
+        avh_decode_text(dst, 96, rec[1], rec + 2, 66);
+}
+
+static inline void avh_copy_media_text(uint8_t *dst, size_t cap, const struct stock_text *rec) {
+    if (rec && rec->state == 2)
+        avh_decode_text(dst, cap, rec->charset, rec->text, sizeof rec->text);
+}
+
+enum avh_disc_row {
+    AVH_DISC_ALBUM = 0, AVH_DISC_ARTIST = 1, AVH_DISC_TITLE = 2,
+    AVH_DISC_FILENAME = 3, AVH_DISC_FOLDER = 4
+};
+
+static inline void avh_media_telemetry(struct avh_telemetry *t) {
+    t->disc_avail = t->avail_mask[0] & 1;
+    t->disc_form = stock_disc_form();
+    t->disc_state = stock_disc_state();
+    if (t->front_source == AVH_SYS_USB) {
+        uint32_t type = stock_usb_media_type();
+        if (!type || type > 3) return;
+        t->media_repeat = stock_usb_repeat(type);
+        t->media_shuffle = stock_usb_shuffle(type);
+        avh_copy_media_text(t->media_folder, sizeof t->media_folder, stock_usb_folder());
+    } else if (t->front_source == AVH_SYS_DISC) {
+        t->media_repeat = stock_disc_repeat();
+        t->media_shuffle = stock_disc_shuffle();
+        avh_copy_media_text(t->media_folder, sizeof t->media_folder,
+                            stock_disc_text(t->disc_form, AVH_DISC_FOLDER));
+        if (!t->media_folder[0])
+            avh_copy_media_text(t->media_folder, sizeof t->media_folder,
+                                stock_disc_text(t->disc_form, AVH_DISC_ALBUM));
+    }
 }
 
 static inline uint32_t avh_parse_radio_khz(const uint8_t digits[6], uint8_t dot_pos, int is_fm) {
@@ -506,9 +727,48 @@ static inline uint32_t avh_parse_radio_khz(const uint8_t digits[6], uint8_t dot_
     return (khz >= 60000u && khz <= 110000u) ? khz : 0u;
 }
 
-/* Populate a schema-valid, read-only material_now snapshot for playback feedback
- * (caps = 0; transport commands remain unbound). Returns 1 if out is valid to
- * pass to material_playback(), or 0 if session/source/out is invalid. */
+/* The stock preset reader writes aligned words. Its 0x16b4-byte workspace
+ * is needed only while sampling radio. The stock renderer at 0x20544df0
+ * reads six digits at +8 and the decimal point at +0x14 in each row. */
+__attribute__((noinline))
+static void avh_radio_presets(struct material_now *out, int fm) {
+    _Alignas(4) uint8_t buf[0x16b4];
+    buf[0x70] = 0;
+    stock_radio_presets(buf);
+    if (buf[0x70] != 2) return;
+    for (unsigned i = 0; i < 6; ++i) {
+        const uint8_t *row = buf + 0x284 + 0x110 * i;
+        if (row[0] == 1 || row[0] == 3)
+            out->presets[i] = avh_parse_radio_khz(row + 8, row[0x14], fm);
+    }
+}
+
+/* Stock USB time fields are pointers to unpacked decimal digits, with
+ * 0xf padding. They are not aligned integers. */
+static inline int32_t avh_usb_seconds(const uint8_t *min, const uint8_t *sec) {
+    if (!min || !sec) return 0;
+    unsigned m = 0, s = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned digit = i < 4 ? min[i] : sec[i - 4];
+        if (digit == 15) continue;
+        if (digit > 9) return 0;
+        if (i < 4) m = m * 10 + digit;
+        else s = s * 10 + digit;
+    }
+    return s < 60 ? (int32_t)(60 * m + s) : 0;
+}
+
+static inline uint32_t avh_time_ms(int32_t seconds) {
+    return (uint32_t)seconds <= UINT32_MAX / 1000u ? (uint32_t)seconds * 1000u : 0;
+}
+
+static inline void avh_times(struct material_now *out, int32_t elapsed, int32_t total) {
+    out->duration_ms = avh_time_ms(total);
+    out->position_ms = avh_time_ms(elapsed);
+    if (out->duration_ms && out->position_ms > out->duration_ms)
+        out->position_ms = out->duration_ms;
+}
+
 static inline int avh_source_playback(uint32_t session, uint32_t source,
                                       struct material_now *out) {
     if (!out || session == 0u || source < MATERIAL_BLUETOOTH || source > MATERIAL_AUX)
@@ -518,10 +778,9 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
     out->source = source;
     out->state = MATERIAL_UNAVAILABLE;
 
-    if (!avh_source_eligible(source))
-        return 1;
-
     uint32_t cur = stock_front_source();
+    if (avh_source_interrupt_blocked(cur))
+        return 1;
     uint32_t hash = 2166136261u;
     hash = avh_fnv1a_u32(hash, source);
 
@@ -556,6 +815,8 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
         avh_copy_ascii(out->title, sizeof out->title, ps, sizeof ps);
         out->band = band;
         out->khz = khz;
+        avh_radio_presets(out, is_fm);
+        out->caps = MATERIAL_CAN_STEP | MATERIAL_CAN_SCAN | MATERIAL_CAN_BAND | MATERIAL_CAN_RECALL;
         out->state = MATERIAL_PLAYING;
         hash = avh_fnv1a_u32(hash, band);
         hash = avh_fnv1a_u32(hash, khz);
@@ -578,6 +839,36 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
             out->state = MATERIAL_READY;
         avh_copy_bt_record(out->title, stock_bt_title());
         avh_copy_bt_record(out->artist, stock_bt_artist());
+        avh_times(out, stock_bt_elapsed(), stock_bt_total());
+        out->caps = MATERIAL_CAN_PLAY | MATERIAL_CAN_SKIP | MATERIAL_CAN_REPEAT | MATERIAL_CAN_SHUFFLE;
+        /* Stock toggle handlers 0x2058a0e4 and 0x2058a170. */
+        if (stock_bt_repeat() == 7) out->modes |= MATERIAL_CAN_REPEAT;
+        if (stock_bt_shuffle() == 1) out->modes |= MATERIAL_CAN_SHUFFLE;
+        hash = avh_fnv1a_text(hash, out->title, sizeof out->title);
+        hash = avh_fnv1a_text(hash, out->artist, sizeof out->artist);
+        out->item = hash ? hash : 1u;
+        return 1;
+    }
+
+    if (source == MATERIAL_USB && cur == AVH_SYS_DISC) {
+        uint32_t form = stock_disc_form(), st = stock_disc_state();
+        if (!form || form > 18 || st > 19) return 1;
+        /* Stock play/pause handlers 0x204931f4 and 0x20595be4 send Pause
+         * in states 3, 6 and 13, Resume in the other states. */
+        out->state = st == 3 || st == 6 || st == 13 ? MATERIAL_PLAYING :
+                     st == 7 ? MATERIAL_PAUSED : MATERIAL_READY;
+        avh_copy_media_text(out->title, sizeof out->title, stock_disc_text(form, AVH_DISC_TITLE));
+        if (!out->title[0])
+            avh_copy_media_text(out->title, sizeof out->title, stock_disc_text(form, AVH_DISC_FILENAME));
+        avh_copy_media_text(out->artist, sizeof out->artist, stock_disc_text(form, AVH_DISC_ARTIST));
+        if (!out->artist[0])
+            avh_copy_media_text(out->artist, sizeof out->artist, stock_disc_text(form, AVH_DISC_ALBUM));
+        out->caps = MATERIAL_CAN_PLAY | MATERIAL_CAN_SKIP | MATERIAL_CAN_REPEAT | MATERIAL_CAN_SHUFFLE;
+        uint32_t repeat = stock_disc_repeat();
+        if (repeat >= 2 && repeat <= 6) out->modes |= MATERIAL_CAN_REPEAT;
+        if (stock_disc_shuffle() == 2) out->modes |= MATERIAL_CAN_SHUFFLE;
+        hash = avh_fnv1a_u32(hash, cur);
+        hash = avh_fnv1a_u32(hash, form);
         hash = avh_fnv1a_text(hash, out->title, sizeof out->title);
         hash = avh_fnv1a_text(hash, out->artist, sizeof out->artist);
         out->item = hash ? hash : 1u;
@@ -600,7 +891,22 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
             out->state = MATERIAL_PLAYING;
         else
             out->state = MATERIAL_READY;
+        avh_times(out, avh_usb_seconds(stock_usb_elapsed_min(mtype), stock_usb_elapsed_sec(mtype)),
+                  avh_usb_seconds(stock_usb_total_min(mtype), stock_usb_total_sec(mtype)));
+        avh_copy_media_text(out->title, sizeof out->title, stock_usb_title());
+        if (!out->title[0])
+            avh_copy_media_text(out->title, sizeof out->title, stock_usb_filename());
+        avh_copy_media_text(out->artist, sizeof out->artist, stock_usb_artist());
+        if (!out->artist[0])
+            avh_copy_media_text(out->artist, sizeof out->artist, stock_usb_album());
+        out->caps = MATERIAL_CAN_PLAY | MATERIAL_CAN_SKIP | MATERIAL_CAN_REPEAT | MATERIAL_CAN_SHUFFLE;
+        uint32_t repeat = stock_usb_repeat(mtype);
+        if (repeat == 3 || repeat == 4) out->modes |= MATERIAL_CAN_REPEAT;
+        if (stock_usb_shuffle(mtype) == 2) out->modes |= MATERIAL_CAN_SHUFFLE;
+        hash = avh_fnv1a_text(hash, out->title, sizeof out->title);
+        hash = avh_fnv1a_text(hash, out->artist, sizeof out->artist);
         hash = avh_fnv1a_u32(hash, mtype);
+        hash = avh_fnv1a_u32(hash, out->duration_ms);
         out->item = hash ? hash : 1u;
         return 1;
     }

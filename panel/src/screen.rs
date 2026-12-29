@@ -383,10 +383,12 @@ impl Decoder {
                         } else if a.is_slider() {
                             let dy = (oy - y).abs();
                             let dx = (ox - x).abs();
-                            let y_limit = if self.native
-                                && a == Act::Slide(crate::ui::Knob::Light)
-                                && self.tolerance >= 32
-                            {
+                            let wide_slider = !matches!(
+                                a,
+                                Act::Slide(crate::ui::Knob::Equalize(_, _) | crate::ui::Knob::Band)
+                                    | Act::TuneBand(_)
+                            );
+                            let y_limit = if self.native && wide_slider && self.tolerance >= 32 {
                                 if dx >= 48 && (dy <= self.tolerance || dx >= 2 * dy) {
                                     self.lateral = true;
                                 }
@@ -401,7 +403,8 @@ impl Decoder {
                             if dy > y_limit {
                                 self.cancelled = true
                             }
-                        } else if Some(a) != target
+                        } else if (Some(a) != target
+                            && !(self.native && !self.touched && frame.near_area(a, x, y, 10)))
                             || (ox - x).abs() > self.tolerance
                             || (oy - y).abs() > self.tolerance
                         {

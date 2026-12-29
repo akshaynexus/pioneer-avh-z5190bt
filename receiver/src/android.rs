@@ -109,7 +109,7 @@ pub fn project<B: Read + Write + AsRawFd>(
     port: u8,
 ) -> Result<aoa::Counts> {
     let phone = accept(ap, bt)?;
-    aoa::Port::attach(port)?.project(phone)
+    aoa::Port::attach(port)?.project_monitored(phone, || ap.healthy())
 }
 
 #[cfg(test)]

@@ -361,6 +361,70 @@
         "id": "atmos",
         "title": "Dolby Atmos",
         "icon": "e01d",
+        "note": "Evolution X Dolby Atmos DSP. Drives real 13-band EQ, tone and PCM processing.",
+        "rows": [
+          {
+            "id": "dolby_enable",
+            "label": "Dolby Atmos DSP",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "dolby_profile",
+            "label": "Atmos profile",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Dynamic",
+              "Movie",
+              "Music",
+              "Voice",
+              "Custom"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "dolby_ieq",
+            "label": "Intelligent EQ",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Detailed",
+              "Balanced",
+              "Warm"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "dolby_dialogue",
+            "label": "Dialogue enhancer",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Low",
+              "Mid",
+              "High"
+            ],
+            "initial": 0
+          },
+          {
+            "id": "dolby_bass",
+            "label": "Bass enhancer",
+            "kind": "toggle",
+            "initial": 0
+          },
+          {
+            "id": "dolby_leveler",
+            "label": "Volume leveler",
+            "kind": "toggle",
+            "initial": 0
+          }
+        ]
+      },
+      {
+        "id": "joc_render",
+        "title": "JOC speaker render",
+        "icon": "e01d",
         "note": "For local E-AC-3 JOC files. Playback mode and layout apply on the next track.",
         "rows": [
           {
@@ -421,6 +485,17 @@
         "icon": "e429",
         "note": "100% preserves stereo. Increase width for more separation or add rear delay.",
         "rows": [
+          {
+            "id": "dolby_virtualizer",
+            "label": "Surround virtualizer",
+            "kind": "choice",
+            "options": [
+              "Off",
+              "Studio",
+              "Wide"
+            ],
+            "initial": 0
+          },
           {
             "id": "stereo_width",
             "label": "Stereo width",
@@ -2888,6 +2963,64 @@
             "label": "Assign or reset buttons",
             "kind": "read",
             "caption": "Receiver required"
+          }
+        ]
+      },
+      {
+        "id": "diagnostics",
+        "title": "Hardware & radio test",
+        "icon": "e869",
+        "note": "Live Pioneer 8.11 hardware telemetry, radio probes and USB log export.",
+        "rows": [
+          {
+            "id": "diag_fw",
+            "label": "Firmware versions",
+            "kind": "read",
+            "caption": "Waiting"
+          },
+          {
+            "id": "diag_bt",
+            "label": "Bluetooth controller",
+            "kind": "read",
+            "caption": "Waiting"
+          },
+          {
+            "id": "diag_wifi",
+            "label": "Wi-Fi & modem",
+            "kind": "read",
+            "caption": "Waiting"
+          },
+          {
+            "id": "diag_proj",
+            "label": "CarPlay / AA / USB",
+            "kind": "read",
+            "caption": "Waiting"
+          },
+          {
+            "id": "diag_hw",
+            "label": "DSP / Vol / Thermal",
+            "kind": "read",
+            "caption": "Waiting"
+          },
+          {
+            "id": "export_logs",
+            "label": "Export logs to USB",
+            "kind": "action",
+            "caption": "USB"
+          }
+        ]
+      },
+      {
+        "id": "debug_log",
+        "title": "Debug log",
+        "icon": "e868",
+        "note": "Live controller event ring buffer (up to 32 timestamped entries).",
+        "rows": [
+          {
+            "id": "log_clear",
+            "label": "Clear log",
+            "kind": "action",
+            "caption": ""
           }
         ]
       }

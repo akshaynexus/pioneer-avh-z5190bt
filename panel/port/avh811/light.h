@@ -6,7 +6,7 @@
  * Constraints:
  * - Call only from UI task 31 (avh_drain), never from graphics task 30
  *   (avh_present), interrupts, or inside avh_call.
- * - Never writes PWM, GPIO, LCD clock, flash, NVRAM, or thermal cap memory.
+ * - Never writes PWM, GPIO, LCD clock, flash, NVRAM, or thermal caps directly.
  * - All brightness changes go through stock_picture_adjust(4, step, 2), which
  *   validates 1..48, maps via the stock 4..100 curve, enforces the active
  *   thermal zone cap, and ramps the sub-MCU via the stock 20 ms timer task.
@@ -30,6 +30,9 @@ extern "C" {
 extern uint32_t stock_picture_adjust(uint32_t kind, int32_t value, uint32_t condition);
 extern uint32_t stock_backlight_duty(void);
 extern uint32_t stock_dimmer_mode(void);
+extern uint32_t stock_dimmer_persist_ok(void);
+extern uint32_t stock_dimmer_profile(void);
+extern void stock_dimmer_persist(uint32_t profile, uint32_t field, int32_t step);
 
 #define AVH_LIGHT_UNKNOWN 0xffffffffu
 /* Read-only stock state addresses in CVJ2791-G 8.11 RAM. */
@@ -55,6 +58,20 @@ enum {
     AVH_LIGHT_CTX_BOOT_DONE = 0x19,   /* uint8_t: 1 after boot dimmer init */
     AVH_LIGHT_CTX_CAPS = 0xc8         /* 8 x {int16_t cap, int16_t ramp} */
 };
+
+/* Only the explicit Day/Night release action reaches this path. Runtime
+ * brightness (including Sunlight) never implies a persistent change.
+ * 0x205d9268 passes profile, field and a sign-extended step in r0..r2.
+ * The stock jump table accepts 0..13, including Disc profile 0. */
+static inline uint32_t avh_dimmer_persist(uint32_t night, int32_t step) {
+    if (night > 1 || stock_dimmer_persist_ok() != 1) return 0;
+    uint32_t profile = stock_dimmer_profile();
+    if (profile > 13) return 0;
+    if (step < AVH_LIGHT_STEP_MIN) step = AVH_LIGHT_STEP_MIN;
+    if (step > AVH_LIGHT_STEP_MAX) step = AVH_LIGHT_STEP_MAX;
+    stock_dimmer_persist(profile, 6 + night, step);
+    return 1;
+}
 
 enum avh_light_result {
     AVH_LIGHT_OK = 0,
@@ -201,6 +218,22 @@ static inline uint32_t avh_light_report(uint32_t *limit) {
 static inline uint32_t avh_light_readback(void) {
     uint32_t limit;
     return avh_light_report(&limit);
+}
+
+/* Last applied stock bank, populated by 0x20462858..0x20462964.
+ * The fifth signed byte is temperature (kind 5), not the dimmer step. */
+static inline void avh_picture_values(int8_t out[5]) {
+    for (unsigned i = 0; i < 5; ++i)
+        out[i] = (int8_t)avh_light_rd8(0xa0d86c0fu + i);
+}
+
+static inline uint32_t avh_picture_once(uint32_t kind, int32_t value) {
+    if (kind > 5 || !avh_light_ready()) return 0;
+    int32_t bound = kind == 5 ? 3 : 24;
+    if (kind == AVH_LIGHT_KIND_DIMMER ? (value < 1 || value > 48) :
+        (value < -bound || value > bound))
+        return 0;
+    return stock_picture_adjust(kind, value, AVH_LIGHT_COND_RUNTIME);
 }
 
 /* Apply a bounded stock dimmer step (1..48) through stock_picture_adjust.

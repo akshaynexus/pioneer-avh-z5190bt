@@ -165,7 +165,7 @@ fn every_category_and_choice_uses_actual_touch_hitboxes() {
             hit(&mut m, Act::Menu(Command::Back), 140);
         }
     }
-    assert_eq!((pages, choices), (61, 72));
+    assert_eq!((pages, choices), (64, 76));
 }
 #[test]
 fn bad_input_cancels_the_visible_preview_without_changing_eq() {
@@ -336,7 +336,7 @@ fn board_can_read_every_editable_catalog_value_with_one_revision() {
             assert_eq!(actual, Err(INVALID), "{}", row.id);
         }
     }
-    assert_eq!(seen.len(), 145);
+    assert_eq!(seen.len(), 152);
     assert_eq!(
         m.setting(rev, "time_year"),
         Ok(avh_state::clock::Date::from_minutes(NOW).unwrap().0[0])
@@ -525,7 +525,7 @@ fn native_all_61_settings_pages_keep_tile_centers_and_compact_bounds() {
             ms += 30;
         }
     }
-    assert_eq!(visited, 61);
+    assert_eq!(visited, 64);
     // Favorites tile at its existing center
     tap_xy(&mut m, 44, 423, ms);
     ms += 30;
@@ -727,16 +727,29 @@ fn native_spatial_atmos_is_discoverable_at_leaf_8_without_fake_toggle() {
     assert_eq!(m.status().detail, 8);
     {
         let f = m.frame.as_ref().unwrap();
-        // No fake active Atmos toggle on native controller; local mix controls stay available.
+        // Evolution X Dolby Atmos DSP controls live directly on atmos (leaf 8).
+        assert!(f.center(Act::Menu(Command::Tap("dolby_enable"))).is_some());
+        assert!(f.center(Act::Menu(Command::Tap("dolby_profile"))).is_some());
+        assert!(f.center(Act::Menu(Command::Tap("dolby_ieq"))).is_some());
+        assert!(f.center(Act::Menu(Command::Tap("dolby_dialogue"))).is_some());
+        assert!(f.center(Act::Menu(Command::Tap("dolby_bass"))).is_some());
+        assert!(f.center(Act::Menu(Command::Tap("dolby_leveler"))).is_some());
+        assert_compact_frame_clean(f, "native-atmos");
+    }
+    hit(&mut m, Act::Menu(Command::Back), 100);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("joc_render"))), 130);
+    {
+        let f = m.frame.as_ref().unwrap();
+        // No fake active JOC Atmos decoder toggle on native controller; local mix controls stay available.
         assert!(f.center(Act::Menu(Command::Tap("atmos_mode"))).is_none());
         assert!(f.center(Act::Menu(Command::Tap("joc_layout"))).is_some());
         assert!(f.center(Act::Menu(Command::Slide("center_db"))).is_some());
         assert!(f.center(Act::Menu(Command::Slide("height_db"))).is_some());
         assert!(f.center(Act::Menu(Command::Slide("surround_db"))).is_some());
-        assert_compact_frame_clean(f, "native-atmos");
+        assert_compact_frame_clean(f, "native-joc-render");
     }
-    hit(&mut m, Act::Menu(Command::Back), 100);
-    hit(&mut m, Act::Menu(Command::Open(View::Leaf("formats"))), 130);
+    hit(&mut m, Act::Menu(Command::Back), 160);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("formats"))), 190);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "native-formats");
 }
 
@@ -1100,10 +1113,10 @@ fn native_menu_distinguishes_usb_sessions_from_unmeasured_status() {
             assert_eq!(read(&m.panel, id), "Not measured");
         }
     }
-    assert_eq!(read(&m.panel, "version"), "Check in Pioneer");
+    assert_eq!(read(&m.panel, "version"), "Waiting for telemetry");
     assert_eq!(read(&m.panel, "custom_ready"), "Not supported");
-    assert_eq!(read(&m.panel, "bt_store"), "Check in Pioneer");
-    assert_eq!(read(&m.panel, "run_measure"), "Use Pioneer");
+    assert_eq!(read(&m.panel, "bt_store"), "Waiting for BT");
+    assert_eq!(read(&m.panel, "run_measure"), "Parked + Pioneer mic");
 }
 
 #[test]
@@ -1759,4 +1772,524 @@ fn native_display_slider_has_64px_touch_height_without_overlap() {
         .map(|(r, _)| *r)
         .unwrap();
     assert_eq!(p_rect, crate::draw::Area(176, 219, 576, 56));
+}
+
+#[test]
+fn evolution_x_dolby_atmos_generates_hardware_eq_and_tone_intents() {
+    let mut m = native_opened();
+    // Grant all 4 tone fields valid & editable (boost, loudness, leveler, retriever).
+    m.panel.native_tone_valid = 0x0f;
+    m.panel.native_tone_editable = 0x0f;
+
+    let spatial = catalog::groups()
+        .iter()
+        .position(|g| g.id == "spatial")
+        .unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(spatial))), 40);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("atmos"))), 70);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), 100);
+
+    // Choose Movie profile (index 2) -> enables Dolby, composes hardware 13-band GEQ + tone.
+    let flags = hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 2)), 130);
+    assert_ne!(flags & SOUND, 0);
+    assert_eq!(m.panel.settings.value("dolby_enable"), 1);
+    assert_eq!(m.panel.settings.value("dolby_profile"), 2);
+
+    let cfg = audio::dolby_config(&m.panel.settings);
+    let expected = avh_controls::compose_hardware_dsp(cfg, [0; 13]);
+    assert!(expected.apply_bands);
+    assert_eq!(m.panel.settings.mixer.curve(), expected.bands);
+    assert_eq!(m.sound_intent.eq_mask, 0x1fff);
+    assert_ne!(m.sound_intent.flags & INTENT_EQ_BULK, 0);
+    assert_eq!(m.panel.settings.value("boost"), i16::from(expected.bass_boost));
+    assert_eq!(m.panel.settings.value("loudness"), i16::from(expected.loudness));
+    assert_eq!(m.panel.settings.value("leveler"), i16::from(expected.leveler));
+    assert_eq!(m.panel.settings.value("retriever"), i16::from(expected.retriever));
+    assert_ne!(m.tone_intent, 0);
+    assert_eq!(m.tone_edit_revision, m.sound_revision);
+
+    // MixerState prepares cleanly with Dolby active.
+    let mut pcm_engine =
+        audio::MixerState::prepare(&m.panel.settings, m.sound_revision, 48000, 2, 2).unwrap();
+    let input = [4000i16; 64];
+    let mut output = [0i16; 64];
+    assert_eq!(pcm_engine.process(&input, &mut output).unwrap(), 64);
+}
+
+#[test]
+fn oneshot_brightness_preset_pills_emit_light_immediately() {
+    let mut m = native_opened();
+    hit(&mut m, Act::Show(Page::Light), 10);
+    let mut ms = 40;
+    for step in [6u8, 13, 25, 37, 48] {
+        let flags = hit(&mut m, Act::LightStep(step), ms);
+        ms += 40;
+        assert_eq!(flags & (FRAME | LIGHT), FRAME | LIGHT, "step {step}");
+        assert_eq!(m.panel.settings.step(), step);
+        assert_eq!(
+            m.native_actions.pop_front(),
+            Some((AVH_ACT_DIMMER_PERSIST, 0, i32::from(step)))
+        );
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("light-step-{step}"));
+    }
+    // Re-tapping already-active 100% (step 48) still emits one-shot LIGHT and persists Day step 48.
+    let repeat_flags = hit(&mut m, Act::LightStep(48), ms);
+    assert_eq!(repeat_flags & (FRAME | LIGHT), FRAME | LIGHT);
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_DIMMER_PERSIST, 0, 48))
+    );
+
+    // Night mode persists with arg0 = 1.
+    hit(&mut m, Act::Night(true), ms + 20);
+    hit(&mut m, Act::LightStep(13), ms + 40);
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_DIMMER_PERSIST, 1, 13))
+    );
+    hit(&mut m, Act::Night(false), ms + 60);
+
+    // Sunlight MUST NEVER emit AVH_ACT_DIMMER_PERSIST!
+    m.native_actions.clear();
+    hit(&mut m, Act::Sunlight, ms + 80);
+    assert!(m.panel.sunlight);
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, Act::Sunlight, ms + 100);
+    assert!(!m.panel.sunlight);
+    assert!(m.native_actions.is_empty());
+
+    // Screen off button queues AVH_ACT_DISPLAY_OFF.
+    hit(&mut m, Act::DisplayOff, ms + 120);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_DISPLAY_OFF, 0, 0)));
+}
+
+#[test]
+fn native_interactive_player_master_volume_and_floating_hud() {
+    use crate::bridge::{AVH_MUTE_ATT, AVH_MUTE_CLEAR, AVH_MUTE_MUTED};
+    use crate::media::{Now, PLAYBACK, PLAYING, REPEAT, SEEK, SHUFFLE, SKIP};
+
+    let mut m = native_opened();
+    let focus = m.focus;
+    hit(&mut m, Act::Source(2), 10);
+    let mut live = Now {
+        session: m.status().session,
+        source: 2,
+        item: 7,
+        state: PLAYING,
+        caps: PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT,
+        modes: SHUFFLE,
+        position_ms: 42_000,
+        duration_ms: 210_000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    live.title[..10].copy_from_slice(b"Atmos Demo");
+    live.artist[..7].copy_from_slice(b"Pioneer");
+    assert_eq!(m.playback(focus, live), Ok(FRAME));
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Media(crate::media::Transport::Pause)).is_some());
+        assert!(f.center(Act::Media(crate::media::Transport::Next)).is_some());
+        assert!(f.center(Act::OpenPioneerSource).is_some());
+        assert!(f.center(Act::MasterVol(-1)).is_some());
+        assert!(f.center(Act::MasterVol(1)).is_some());
+        assert!(f.center(Act::MasterMute).is_some());
+        assert_compact_frame_clean(f, "native-live-player");
+    }
+
+    // Master Volume buttons & Pioneer header button queue exact AVH_ACT_* actions.
+    hit(&mut m, Act::MasterVol(1), 50);
+    hit(&mut m, Act::MasterVol(-1), 90);
+    hit(&mut m, Act::MasterMute, 130);
+    hit(&mut m, Act::OpenPioneerSource, 170);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_VOL_UP, 0, 0)));
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_VOL_DOWN, 0, 0)));
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_MUTE_TOGGLE, 0, 0)));
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_OPEN_PIONEER_SRC, 2, 0))
+    );
+
+    // Floating Volume HUD draws cleanly over any page and changes top-center pixels.
+    let without_hud = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    m.panel.master_vol = Some(22);
+    m.panel.mute_mode = AVH_MUTE_CLEAR;
+    m.panel.vol_hud_active = true;
+    m.paint();
+    assert_ne!(m.frame.as_ref().unwrap().p.pixels.data(), without_hud.as_slice());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "player-vol-hud");
+
+    for mute in [AVH_MUTE_MUTED, AVH_MUTE_ATT] {
+        m.panel.mute_mode = mute;
+        m.paint();
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("player-hud-mute-{mute}"));
+    }
+}
+
+#[test]
+fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
+    use crate::bridge::{NativeTelemetry, AVH_WIFI_AP_READY};
+
+    let mut m = native_opened();
+    let mut tel = NativeTelemetry::default();
+    tel.fw_main[..4].copy_from_slice(b"8.11");
+    tel.fw_bt[..5].copy_from_slice(b"01.20");
+    tel.fw_mecha[..4].copy_from_slice(b"03.0");
+    tel.bt_device[..8].copy_from_slice(b"Pixel 9P");
+    tel.bt_connected = 1;
+    tel.bt_audio_en = 2;
+    tel.bt_active_slot = 1;
+    tel.bt_paired_count = 2;
+    tel.bt_names[0][..8].copy_from_slice(b"Pixel 9P");
+    tel.bt_names[1][..9].copy_from_slice(b"iPhone 16");
+    tel.wifi_state = AVH_WIFI_AP_READY;
+    tel.master_vol = 18;
+    tel.thermal_zone = 2;
+    tel.thermal_cap = 100;
+    tel.stock_heap_free = 131_072;
+    tel.speaker_mode = 1;
+    tel.front_source = 1;
+    tel.ext_mode = 0;
+    m.panel.telemetry = Some(tel);
+
+    // 1. Diagnostics page displays live telemetry and queues AVH_ACT_EXPORT_LOGS.
+    let system = catalog::groups()
+        .iter()
+        .position(|g| g.id == "system")
+        .unwrap();
+    let phones = catalog::groups()
+        .iter()
+        .position(|g| g.id == "phones")
+        .unwrap();
+    let camera = catalog::groups()
+        .iter()
+        .position(|g| g.id == "camera")
+        .unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(system))), 25);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("diagnostics"))), 40);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "diagnostics-live");
+    assert_eq!(
+        m.panel.menu_readout(catalog::item("diag_wifi").unwrap(), 0),
+        "5 GHz AP ready"
+    );
+    assert!(m
+        .panel
+        .menu_readout(catalog::item("diag_fw").unwrap(), 0)
+        .contains("M:8.11"));
+    assert!(m
+        .panel
+        .menu_readout(catalog::item("diag_bt").unwrap(), 0)
+        .contains("Pixel 9P"));
+    hit(&mut m, Act::Menu(Command::Tap("export_logs")), 70);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_EXPORT_LOGS, 0, 0)));
+
+    // 2. Debug Log viewer renders entries, scrolls, exports, and clears cleanly.
+    for i in 0..15 {
+        m.panel.debug_log.push_back(format!("[00:{i:02}.0] DIAG a={i} b=0 v=1"));
+    }
+    hit(&mut m, Act::Menu(Command::Back), 100);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("debug_log"))), 130);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "debug-log-live");
+    hit(&mut m, Act::LogScroll(4), 160);
+    assert_eq!(m.panel.log_scroll, 4);
+    hit(&mut m, Act::Menu(Command::Tap("log_clear")), 190);
+    assert!(m.panel.debug_log.is_empty());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "debug-log-empty");
+
+    // 3. Paired BT devices page renders clickable paired slots + Search/Pioneer BT/Phone.
+    hit(&mut m, Act::Show(Page::Settings), 210);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(phones))), 230);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("paired"))), 250);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "paired-bt-live");
+    hit(&mut m, Act::BtSelectDevice(2), 280);
+    hit(&mut m, Act::BtOpenMenu(2), 310);
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_BT_SELECT_DEV, 2, 0))
+    );
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_BT_OPEN_MENU, 2, 0))
+    );
+
+    // 4. Camera view exposes Live view button (AVH_ACT_OPEN_CAMERA) + settings bridge actions.
+    hit(&mut m, Act::Show(Page::Settings), 330);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(camera))), 350);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("camera_view"))), 370);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "camera-view-live");
+    hit(&mut m, Act::OpenCamera, 400);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_OPEN_CAMERA, 0, 0)));
+
+    // 5. Settings bridge queues actions for gain, seat, TA, HPF, SLA, rear_out, picture, toggles.
+    m.apply(Act::Menu(Command::Delta("gain0", 1)), 0, 0);
+    m.apply(Act::Menu(Command::Choose("seat", 2)), 0, 0);
+    m.apply(Act::Menu(Command::Tap("time_align")), 0, 0);
+    m.apply(Act::Menu(Command::Choose("front_hp", 5)), 0, 0);
+    m.apply(Act::Menu(Command::Delta("src2", 1)), 0, 0);
+    m.apply(Act::Menu(Command::Choose("rear_output", 1)), 0, 0);
+    m.apply(Act::Menu(Command::Delta("temp", 1)), 0, 0);
+    m.apply(Act::Menu(Command::Tap("bt_audio")), 0, 0);
+    m.apply(Act::Menu(Command::Tap("aux")), 0, 0);
+    m.apply(Act::Menu(Command::Tap("camera_input")), 0, 0);
+
+    let drained: Vec<_> = m.native_actions.drain(..).collect();
+    assert_eq!(
+        drained,
+        vec![
+            (AVH_ACT_SPK_LEVEL, 0, 1),
+            (AVH_ACT_LISTEN_POS, 2, 0),
+            (AVH_ACT_TA_MODE, 0, 0),
+            (AVH_ACT_CROSSOVER_HP, 0, (1 << 8) | (1 << 5) | 5),
+            (AVH_ACT_SLA, 1, 0),
+            (AVH_ACT_REAR_OUT, 1, 0),
+            (AVH_ACT_PIC_ADJUST, 5, 1),
+            (AVH_ACT_BT_AUDIO_EN, 0, 0),
+            (AVH_ACT_AUX_EN, 0, 0),
+            (AVH_ACT_CAM_EN, 1, 0),
+        ]
+    );
+}
+
+#[test]
+fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
+    use crate::bridge::{
+        NativeTelemetry, AVH_BT_CAP_AUDIO, AVH_BT_CAP_HFP, AVH_PROJ_AA_MEDIA, AVH_PROJ_AA_NAV,
+    };
+    use crate::media::{Now, PLAYBACK, PLAYING, SKIP};
+
+    let mut m = native_opened();
+    let mut tel = NativeTelemetry::default();
+    tel.bt_local_mac[..17].copy_from_slice(b"AA:BB:CC:DD:EE:FF");
+    tel.bt_connected = 1;
+    tel.bt_active_slot = 1;
+    tel.bt_paired_count = 2;
+    tel.bt_names[0][..8].copy_from_slice(b"Pixel 9P");
+    tel.bt_names[1][..9].copy_from_slice(b"iPhone 16");
+    tel.bt_slot_caps[0] = AVH_BT_CAP_AUDIO | AVH_BT_CAP_HFP;
+    tel.bt_slot_caps[1] = AVH_BT_CAP_AUDIO;
+    tel.bt_hfp_state = 1;
+    tel.bt_hfp_slot = 1;
+    tel.smartphone_mode = 3;
+    tel.usb_mtp_mode = 2;
+    tel.proj_audio_focus = AVH_PROJ_AA_MEDIA | AVH_PROJ_AA_NAV;
+    tel.proj_phone_name[..8].copy_from_slice(b"Pixel 9P");
+    tel.media_folder[..11].copy_from_slice(b"Roadtrip 99");
+    tel.media_repeat = 4;
+    tel.media_shuffle = 2;
+    tel.disc_avail = 1;
+    tel.disc_form = 2; // CD-DA
+    tel.disc_state = 3; // Playing
+    tel.speaker_mode = 1; // Standard
+    tel.front_source = 16; // USB active (NOT Source OFF)
+    tel.autoeq_mic = 2; // Connected
+    tel.autoeq_measured = 2; // Measured
+    tel.autoeq_en = 1; // Off
+    tel.parking_brake = 2; // Applied
+    m.panel.telemetry = Some(tel);
+    m.panel.smartphone_mode = 3;
+    m.panel.autoeq_en = 1;
+    m.paint();
+
+    let open_leaf = |m: &mut Home, cat_id: &str, leaf_id: &'static str, ms: &mut u32| {
+        let cat_idx = catalog::groups()
+            .iter()
+            .position(|g| g.id == cat_id)
+            .unwrap();
+        hit(m, Act::Show(Page::Settings), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Category(cat_idx))), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Leaf(leaf_id))), *ms);
+        *ms += 30;
+    };
+    let mut ms = 10u32;
+
+    // Item 2: Real BT local MAC on device & diagnostics; direct Connect/Disconnect/Delete on paired;
+    // Clear BT memory; Auto-Connect / Visibility / Auto-Answer toggles.
+    open_leaf(&mut m, "phones", "device", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "device-v2");
+    assert_eq!(
+        m.panel.menu_readout(catalog::item("bt_address").unwrap(), 0),
+        "AA:BB:CC:DD:EE:FF"
+    );
+    open_leaf(&mut m, "phones", "paired", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "paired-v2");
+    hit(&mut m, Act::BtDisconnect(1), ms);
+    ms += 30;
+    hit(&mut m, Act::BtConnect(2), ms);
+    ms += 30;
+    hit(&mut m, Act::BtDelete(2), ms);
+    ms += 30;
+    open_leaf(&mut m, "phones", "bt_clear", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "bt-clear-v2");
+    hit(&mut m, Act::Menu(Command::Tap("bt_purge")), ms);
+    ms += 30;
+    open_leaf(&mut m, "phones", "bluetooth", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("auto_connect")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Tap("visible")), ms);
+    ms += 30;
+    open_leaf(&mut m, "phones", "calls", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("answer")), ms);
+    ms += 30;
+    let bt_acts: Vec<_> = m.native_actions.drain(..).collect();
+    assert_eq!(
+        bt_acts,
+        vec![
+            (AVH_ACT_BT_DISCONNECT, 1, 0),
+            (AVH_ACT_BT_CONNECT, 2, 0),
+            (AVH_ACT_BT_DELETE, 2, 0),
+            (AVH_ACT_BT_CLEAR_MEM, 0, 0),
+            (AVH_ACT_BT_AUTOCONN, 0, 0),
+            (AVH_ACT_BT_VISIBILITY, 1, 0),
+            (AVH_ACT_BT_AUTOANSWER, 1, 0),
+        ]
+    );
+
+    // Item 3: Projection view smartphone setup + USB MTP + live phone/focus display.
+    open_leaf(&mut m, "phones", "projection", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "projection-v2");
+    hit(&mut m, Act::SmartphoneMode(2), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Tap("usb_mtp")), ms);
+    ms += 30;
+    assert_eq!(
+        m.native_actions.drain(..).collect::<Vec<_>>(),
+        vec![(AVH_ACT_SMARTPHONE_MODE, 2, 0), (AVH_ACT_USB_MTP, 1, 0)]
+    );
+
+    // Item 8: Speaker Mode strictly read-only; Rear Output blocked unless Standard + Source OFF;
+    // TA opens window 63 (arg0=0); Auto EQ toggle & measure guarded by brake + Source OFF + mic.
+    open_leaf(&mut m, "tuning", "speaker_output", &mut ms);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(f, "speaker-output-locked");
+        assert!(f.center(Act::Menu(Command::Tap("speaker_mode"))).is_none());
+        assert!(f.center(Act::Menu(Command::Tap("rear_output"))).is_none());
+        assert!(f.center(Act::SourceOff).is_some());
+    }
+    // Programmatic attempt to change speaker_mode or rear_output while source != OFF must fail closed.
+    m.apply(Act::Menu(Command::Choose("speaker_mode", 1)), 0, 0);
+    m.apply(Act::Menu(Command::Choose("rear_output", 1)), 0, 0);
+    assert_eq!(m.panel.settings.value("speaker_mode"), 0);
+    assert_eq!(m.panel.settings.value("rear_output"), 0);
+    assert!(m.native_actions.is_empty());
+
+    // Measure blocked while front_source != 1 (Source OFF).
+    open_leaf(&mut m, "tuning", "measure", &mut ms);
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Tap("run_measure")))
+        .is_none());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "measure-src-on");
+
+    // Turn Source OFF (front_source = 1) -> Rear Output & Auto EQ measurement unlock!
+    m.panel.telemetry.as_mut().unwrap().front_source = 1;
+    m.paint();
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Tap("run_measure")))
+        .is_some());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "measure-ready");
+    hit(&mut m, Act::Menu(Command::Tap("run_measure")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Tap("autoeq_load")), ms);
+    ms += 30;
+    open_leaf(&mut m, "tuning", "autoeq", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "autoeq-v2");
+    hit(&mut m, Act::Menu(Command::Tap("automatic")), ms);
+    ms += 30;
+    open_leaf(&mut m, "tuning", "timing", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "timing-v2");
+    hit(&mut m, Act::Menu(Command::Tap("time_align")), ms);
+    ms += 30;
+    assert_eq!(
+        m.native_actions.drain(..).collect::<Vec<_>>(),
+        vec![
+            (AVH_ACT_AUTOEQ_MEASURE, 0, 0),
+            (AVH_ACT_LOAD_SOUND, 1, 0),
+            (AVH_ACT_AUTOEQ, 1, 0),
+            (AVH_ACT_TA_MODE, 0, 0),
+        ]
+    );
+
+    // Item 10: Save & Load sound settings emit AVH_ACT_SAVE_SOUND and AVH_ACT_LOAD_SOUND(0).
+    open_leaf(&mut m, "sound", "profiles", &mut ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "profiles-v2");
+    hit(&mut m, Act::Menu(Command::Tap("save_audio")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Tap("load_audio")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Confirm("load_audio")), ms);
+    ms += 30;
+    assert_eq!(
+        m.native_actions.drain(..).collect::<Vec<_>>(),
+        vec![(AVH_ACT_SAVE_SOUND, 0, 0), (AVH_ACT_LOAD_SOUND, 0, 0)]
+    );
+
+    // Item 6: USB Player Folder - / Browse / Folder + and Disc Now Playing launch & view.
+    hit(&mut m, Act::Show(Page::Home), ms);
+    ms += 30;
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-disc-ready");
+    assert!(m.frame.as_ref().unwrap().center(Act::DiscOpen).is_some());
+    hit(&mut m, Act::Source(4), ms);
+    ms += 30;
+    let usb_live = Now {
+        session: m.status().session,
+        source: 4,
+        item: 11,
+        state: PLAYING,
+        caps: PLAYBACK | SKIP,
+        modes: 0,
+        position_ms: 12_000,
+        duration_ms: 180_000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    let focus = m.focus;
+    assert_eq!(m.playback(focus, usb_live), Ok(FRAME));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "usb-player-v2");
+    hit(&mut m, Act::FolderStep(-1), ms);
+    ms += 30;
+    hit(&mut m, Act::MediaList, ms);
+    ms += 30;
+    hit(&mut m, Act::FolderStep(1), ms);
+    ms += 30;
+    assert_eq!(
+        m.native_actions.drain(..).collect::<Vec<_>>(),
+        vec![
+            (AVH_ACT_FOLDER_STEP, -1, 0),
+            (AVH_ACT_MEDIA_LIST, 0, 0),
+            (AVH_ACT_FOLDER_STEP, 1, 0),
+        ]
+    );
+
+    // Launch Disc from Home pill -> queues AVH_ACT_DISC_OPEN and shows Disc Now Playing view.
+    hit(&mut m, Act::Show(Page::Home), ms);
+    ms += 30;
+    hit(&mut m, Act::DiscOpen, ms);
+    ms += 30;
+    assert_eq!(m.panel.page, Page::Player);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "disc-player-v2");
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_DISC_OPEN, 0, 0))
+    );
+    hit(&mut m, Act::FolderStep(1), ms);
+    assert_eq!(
+        m.native_actions.pop_front(),
+        Some((AVH_ACT_FOLDER_STEP, 1, 0))
+    );
 }

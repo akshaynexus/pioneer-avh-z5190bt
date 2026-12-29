@@ -2,11 +2,22 @@
 //! RTC and storage. This application owns navigation, hit testing, rendering,
 //! touch filtering and the settings profile. It needs no Linux process.
 use crate::{
+    bridge::{
+        ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUTOANSWER,
+        AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_AUDIO_EN, AVH_ACT_BT_CLEAR_MEM, AVH_ACT_BT_CONNECT,
+        AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_OPEN_MENU, AVH_ACT_BT_SELECT_DEV,
+        AVH_ACT_BT_VISIBILITY, AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DIMMER_PERSIST,
+        AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
+        AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST, AVH_ACT_MUTE_TOGGLE,
+        AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST, AVH_ACT_REAR_OUT,
+        AVH_ACT_SAVE_SOUND, AVH_ACT_SLA, AVH_ACT_SMARTPHONE_MODE, AVH_ACT_SOURCE_OFF,
+        AVH_ACT_SPK_LEVEL, AVH_ACT_TA_MODE, AVH_ACT_USB_MTP, AVH_ACT_VOL_DOWN, AVH_ACT_VOL_UP,
+    },
     menu::{Command, View},
     screen::Contact,
     ui::{Act, Frame, Page, Panel},
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use avh_state::{
     clock::Date,
     connection::{Mode, Status},
@@ -226,6 +237,7 @@ pub struct Home {
     tone_intent: u8,
     tone_edit_revision: u32,
     blocked_sound_edits: u8,
+    native_actions: VecDeque<(u32, i32, i32)>,
     session: u32,
     command: (u32, u32),
 }
@@ -262,11 +274,18 @@ impl Home {
             tone_intent: 0,
             tone_edit_revision: 0,
             blocked_sound_edits: 0,
+            native_actions: VecDeque::new(),
             session: 0,
             command: (0, 0),
         };
         result.environment();
         Ok(result)
+    }
+    pub(crate) fn queue_native_action(&mut self, op: u32, arg0: i32, arg1: i32) {
+        if self.native_actions.len() >= ACTION_CAP {
+            self.native_actions.pop_front();
+        }
+        self.native_actions.push_back((op, arg0, arg1));
     }
     pub fn status(&self) -> StatusReport {
         let s = &self.panel.settings;
@@ -340,10 +359,13 @@ impl Home {
         if self.focus == 0 {
             return 0;
         }
-        // Drop the previous offscreen surface before allocating the next.
-        self.frame = None;
+        // Reuse the existing 840x480 Pixmap buffer in place to avoid 1.61 MiB
+        // alloc/free churn and double-fill on every touch or redraw.
+        let prev = self.frame.take().map(|f| f.p.pixels);
         self.preview_visible = self.touch.preview().is_some();
-        self.frame = Date::on_receiver(self.local, || self.panel.preview(self.touch.preview()));
+        self.frame = Date::on_receiver(self.local, || {
+            self.panel.preview_into(prev, self.touch.preview())
+        });
         self.generation = token();
         FRAME
     }
@@ -389,6 +411,14 @@ impl Home {
         self.stage_intent = 0;
         self.panel.native_tone_valid = 0;
         self.panel.native_tone_editable = 0;
+        self.panel.master_vol = None;
+        self.panel.mute_mode = 0;
+        self.panel.vol_hud_active = false;
+        self.panel.telemetry = None;
+        self.panel.smartphone_mode = 0;
+        self.panel.autoeq_en = 0;
+        self.panel.disc_view = false;
+        self.native_actions.clear();
         self.cancel();
         Ok(0)
     }
@@ -640,6 +670,139 @@ impl Home {
         if act == Act::Pioneer && self.panel.factory_home {
             return FACTORY;
         }
+        if self.panel.factory_home {
+            match act {
+                Act::MasterVol(-1) => {
+                    self.queue_native_action(AVH_ACT_VOL_DOWN, 0, 0);
+                    return self.paint();
+                }
+                Act::MasterVol(1) => {
+                    self.queue_native_action(AVH_ACT_VOL_UP, 0, 0);
+                    return self.paint();
+                }
+                Act::MasterMute => {
+                    self.queue_native_action(AVH_ACT_MUTE_TOGGLE, 0, 0);
+                    return self.paint();
+                }
+                Act::OpenPioneerSource => {
+                    let src = i32::from(self.panel.settings.mixer.active_source());
+                    self.queue_native_action(AVH_ACT_OPEN_PIONEER_SRC, src, 0);
+                    return self.paint();
+                }
+                Act::OpenCamera => {
+                    self.queue_native_action(AVH_ACT_OPEN_CAMERA, 0, 0);
+                    return self.paint();
+                }
+                Act::DisplayOff => {
+                    self.queue_native_action(AVH_ACT_DISPLAY_OFF, 0, 0);
+                    return self.paint();
+                }
+                Act::BtSelectDevice(slot) if (1..=5).contains(&slot) => {
+                    self.queue_native_action(AVH_ACT_BT_SELECT_DEV, i32::from(slot), 0);
+                    return self.paint();
+                }
+                Act::BtConnect(slot) if (1..=5).contains(&slot) => {
+                    self.queue_native_action(AVH_ACT_BT_CONNECT, i32::from(slot), 0);
+                    return self.paint();
+                }
+                Act::BtDisconnect(slot) if (1..=5).contains(&slot) => {
+                    self.queue_native_action(AVH_ACT_BT_DISCONNECT, i32::from(slot), 0);
+                    return self.paint();
+                }
+                Act::BtDelete(slot) if (1..=5).contains(&slot) => {
+                    self.queue_native_action(AVH_ACT_BT_DELETE, i32::from(slot), 0);
+                    return self.paint();
+                }
+                Act::BtClearMem | Act::Menu(Command::Tap("bt_purge")) => {
+                    self.queue_native_action(AVH_ACT_BT_CLEAR_MEM, 0, 0);
+                    return self.paint();
+                }
+                Act::BtOpenMenu(kind) if (1..=3).contains(&kind) => {
+                    self.queue_native_action(AVH_ACT_BT_OPEN_MENU, i32::from(kind), 0);
+                    return self.paint();
+                }
+                Act::SmartphoneMode(mode) if (2..=4).contains(&mode) => {
+                    self.panel.smartphone_mode = mode;
+                    self.queue_native_action(AVH_ACT_SMARTPHONE_MODE, i32::from(mode), 0);
+                    return self.paint();
+                }
+                Act::FolderStep(dir) if dir == -1 || dir == 1 => {
+                    self.queue_native_action(AVH_ACT_FOLDER_STEP, i32::from(dir), 0);
+                    return self.paint();
+                }
+                Act::DiscOpen => {
+                    let Some(tel) = self.panel.telemetry else {
+                        return 0;
+                    };
+                    if tel.disc_avail == 0 && tel.front_source != 6 {
+                        return 0;
+                    }
+                    if tel.disc_avail != 0 && tel.front_source != 6 {
+                        self.queue_native_action(AVH_ACT_DISC_OPEN, 0, 0);
+                    }
+                    self.panel.disc_view = true;
+                    self.panel.page = Page::Player;
+                    self.panel.source_settings = false;
+                    self.panel.menu = Default::default();
+                    return self.paint();
+                }
+                Act::MediaList => {
+                    self.queue_native_action(AVH_ACT_MEDIA_LIST, 0, 0);
+                    return self.paint();
+                }
+                Act::SourceOff => {
+                    self.queue_native_action(AVH_ACT_SOURCE_OFF, 0, 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Tap("time_align")) => {
+                    // Open Pioneer TA setup window 63; NEVER emit a bogus 55/56 toggle.
+                    self.queue_native_action(AVH_ACT_TA_MODE, 0, 0);
+                    return self.paint();
+                }
+                Act::AutoEqToggle | Act::Menu(Command::Tap("automatic")) => {
+                    if !self.panel.autoeq_toggle_allowed() {
+                        return 0;
+                    }
+                    let next_on = !self.panel.autoeq_is_on();
+                    self.panel.autoeq_en = if next_on { 2 } else { 1 };
+                    self.queue_native_action(AVH_ACT_AUTOEQ, i32::from(next_on), 0);
+                    return self.paint();
+                }
+                Act::AutoEqMeasure | Act::Menu(Command::Tap("run_measure")) => {
+                    if !self.panel.autoeq_measure_allowed() {
+                        return 0;
+                    }
+                    self.queue_native_action(AVH_ACT_AUTOEQ_MEASURE, 0, 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Tap("autoeq_load")) => {
+                    if !self
+                        .panel
+                        .telemetry
+                        .as_ref()
+                        .is_some_and(|t| t.autoeq_measured == 2)
+                    {
+                        return 0;
+                    }
+                    self.queue_native_action(AVH_ACT_LOAD_SOUND, 1, 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Tap("export_logs")) => {
+                    self.panel.export_requested = true;
+                    self.queue_native_action(AVH_ACT_EXPORT_LOGS, 0, 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Tap("bt_scan")) => {
+                    self.queue_native_action(AVH_ACT_BT_OPEN_MENU, 2, 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Tap("bt_connect" | "bt_remove")) => {
+                    self.queue_native_action(AVH_ACT_BT_OPEN_MENU, 1, 0);
+                    return self.paint();
+                }
+                _ => (),
+            }
+        }
         let was_sun = self.panel.sunlight;
         let before = self.panel.settings.clone();
         let select = match act {
@@ -660,6 +823,61 @@ impl Home {
         let mut intent = SoundIntent::for_action(act);
         if matches!(act, Act::Menu(cmd) if self.panel.preserve_native_slope(cmd)) {
             intent.flags &= !INTENT_SUB_SLOPE;
+        }
+        // Evolution X Dolby Atmos DSP -> real Pioneer 13-band GEQ + permitted tone registers.
+        let mut dolby_tone_bits = 0u8;
+        let mut dolby_applied_eq = false;
+        if self.panel.factory_home {
+            let dolby_changed = [
+                "dolby_enable",
+                "dolby_profile",
+                "dolby_ieq",
+                "dolby_dialogue",
+                "dolby_bass",
+                "dolby_leveler",
+                "dolby_virtualizer",
+            ]
+            .iter()
+            .any(|id| self.panel.settings.value(id) != before.value(id));
+            if dolby_changed {
+                let cfg = audio::dolby_config(&self.panel.settings);
+                let target =
+                    avh_controls::compose_hardware_dsp(cfg, self.panel.settings.mixer.curve());
+                if target.apply_bands {
+                    let mut t = self.panel.settings.mixer.tuning();
+                    t.gains = target.bands;
+                    self.panel.settings.mixer.apply(t);
+                    intent.eq_mask = 0x1fff;
+                    intent.flags |= INTENT_EQ_BULK;
+                    dolby_applied_eq = true;
+                }
+                let permitted = self.panel.native_tone_valid & self.panel.native_tone_editable;
+                for (i, (id, val)) in [
+                    ("boost", target.bass_boost),
+                    ("loudness", target.loudness),
+                    ("leveler", target.leveler),
+                    ("retriever", target.retriever),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bit = 1u8 << i;
+                    if (permitted & bit) != 0
+                        && self.panel.settings.value(id) != i16::from(val)
+                    {
+                        self.panel.settings.set(id, i16::from(val));
+                        dolby_tone_bits |= bit;
+                    }
+                }
+            }
+            self.emit_native_setting_actions(&before);
+            if matches!(act, Act::Menu(Command::Confirm("save_audio")))
+                || (matches!(act, Act::Menu(Command::Tap("save_audio"))) && !before.has_sound())
+            {
+                self.queue_native_action(AVH_ACT_SAVE_SOUND, 0, 0);
+            } else if matches!(act, Act::Menu(Command::Confirm("load_audio"))) {
+                self.queue_native_action(AVH_ACT_LOAD_SOUND, 0, 0);
+            }
         }
         let stage_act = if self.panel.factory_home {
             use crate::menu::{
@@ -716,6 +934,7 @@ impl Home {
         let explicit_light = self.panel.factory_home
             && match act {
                 Act::Max
+                | Act::LightStep(_)
                 | Act::Slide(crate::ui::Knob::Light)
                 | Act::Adjust(crate::ui::Knob::Light, _) => true,
                 Act::Menu(Command::Choose("trigger", 1)) => !self.panel.time_unset,
@@ -725,15 +944,34 @@ impl Home {
         if was_sun != self.panel.sunlight || explicit_light {
             flags |= LIGHT;
         }
+        // Coalesced Day/Night dimmer persistence on release/preset press — NEVER for Sunlight!
+        let persist_dimmer = self.panel.factory_home
+            && !self.panel.sunlight
+            && matches!(
+                act,
+                Act::Max
+                    | Act::LightStep(_)
+                    | Act::Slide(crate::ui::Knob::Light)
+                    | Act::Adjust(crate::ui::Knob::Light, _)
+                    | Act::Menu(
+                        Command::Slide("picture_step") | Command::Delta("picture_step", _)
+                    )
+            );
+        if persist_dimmer {
+            let night = i32::from(self.panel.settings.mixer.night());
+            let step = i32::from(self.panel.settings.step().clamp(1, 48));
+            self.queue_native_action(AVH_ACT_DIMMER_PERSIST, night, step);
+        }
         let fresh_intent = self.sound_captured_rev == self.sound_revision;
         let fresh_stage = self.stage_captured_rev == self.sound_revision;
         let mut effects = self.changes(&before);
         if self.panel.factory_home {
             if intent.flags != 0 {
-                let explicit_force = matches!(
-                    act,
-                    Act::Flat | Act::Menu(Command::Choose("recipe" | "lp_order", _))
-                );
+                let explicit_force = dolby_applied_eq
+                    || matches!(
+                        act,
+                        Act::Flat | Act::Menu(Command::Choose("recipe" | "lp_order", _))
+                    );
                 if (effects & SOUND) == 0 && explicit_force {
                     self.revision = token();
                     self.sound_revision = token();
@@ -752,6 +990,10 @@ impl Home {
                         self.tone_edit_revision = self.sound_revision;
                     }
                 }
+                if dolby_tone_bits != 0 {
+                    self.tone_intent |= dolby_tone_bits;
+                    self.tone_edit_revision = self.sound_revision;
+                }
                 if intent.flags != 0 {
                     self.record_sound_intent(fresh_intent, intent);
                 } else if fresh_intent {
@@ -767,6 +1009,117 @@ impl Home {
             }
         }
         flags | effects | self.paint()
+    }
+    fn emit_native_setting_actions(&mut self, before: &Settings) {
+        let new = &self.panel.settings;
+        if new == before {
+            return;
+        }
+        let actions = &mut self.native_actions;
+        let mut push = |op: u32, arg0: i32, arg1: i32| {
+            if actions.len() >= ACTION_CAP {
+                actions.pop_front();
+            }
+            actions.push_back((op, arg0, arg1));
+        };
+        for (ch, id) in ["gain0", "gain1", "gain2", "gain3"].into_iter().enumerate() {
+            let old_v = before.value(id);
+            let new_v = new.value(id);
+            if new_v != old_v {
+                let diff = new_v - old_v;
+                let step = i32::from(diff.signum());
+                for _ in 0..diff.abs().min(34) {
+                    push(AVH_ACT_SPK_LEVEL, ch as i32, step);
+                }
+            }
+        }
+        if new.value("seat") != before.value("seat") {
+            push(AVH_ACT_LISTEN_POS, i32::from(new.value("seat")), 0);
+        }
+        let hp_changed = new.value("front_hp") != before.value("front_hp")
+            || new.value("rear_hp") != before.value("rear_hp")
+            || new.value("hp_order") != before.value("hp_order");
+        if hp_changed {
+            let slope = i32::from(new.value("hp_order").clamp(0, 1));
+            let encode_hp = |v: i16| -> i32 {
+                let (on, cut) = match v {
+                    1 => (0, 0),
+                    0 => {
+                        if new.mixer.sub() {
+                            (1, i32::from(new.mixer.cutoff()))
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    n => (1, i32::from(n.clamp(2, 10))),
+                };
+                (on << 8) | (slope << 5) | cut
+            };
+            if new.value("front_hp") != before.value("front_hp")
+                || new.value("hp_order") != before.value("hp_order")
+            {
+                push(AVH_ACT_CROSSOVER_HP, 0, encode_hp(new.value("front_hp")));
+            }
+            if new.value("rear_hp") != before.value("rear_hp")
+                || new.value("hp_order") != before.value("hp_order")
+            {
+                push(AVH_ACT_CROSSOVER_HP, 1, encode_hp(new.value("rear_hp")));
+            }
+        }
+        for id in [
+            "src0", "src1", "src2", "src4", "src5", "src_am", "src_disc", "src_av", "src_app",
+        ] {
+            let v = new.value(id);
+            if v != before.value(id) {
+                push(AVH_ACT_SLA, i32::from(v), 0);
+            }
+        }
+        if new.value("rear_output") != before.value("rear_output")
+            && self.panel.rear_output_allowed()
+        {
+            push(AVH_ACT_REAR_OUT, i32::from(new.value("rear_output")), 0);
+        }
+        for (id, kind) in [
+            ("black", 0i32),
+            ("picture_contrast", 1),
+            ("chroma", 2),
+            ("hue", 3),
+            ("temp", 5),
+        ] {
+            let v = new.value(id);
+            if v != before.value(id) {
+                push(AVH_ACT_PIC_ADJUST, kind, i32::from(v));
+            }
+        }
+        if new.value("bt_audio") != before.value("bt_audio") {
+            push(AVH_ACT_BT_AUDIO_EN, i32::from(new.value("bt_audio")), 0);
+        }
+        if new.value("auto_connect") != before.value("auto_connect") {
+            push(AVH_ACT_BT_AUTOCONN, i32::from(new.value("auto_connect")), 0);
+        }
+        if new.value("visible") != before.value("visible") {
+            push(AVH_ACT_BT_VISIBILITY, i32::from(new.value("visible")), 0);
+        }
+        if new.value("answer") != before.value("answer") {
+            push(
+                AVH_ACT_BT_AUTOANSWER,
+                i32::from(new.value("answer")),
+                0,
+            );
+        }
+        if new.value("usb_mtp") != before.value("usb_mtp") {
+            push(
+                AVH_ACT_USB_MTP,
+                if new.value("usb_mtp") != 0 { 2 } else { 1 },
+                0,
+            );
+        }
+        if new.value("aux") != before.value("aux") {
+            push(AVH_ACT_AUX_EN, i32::from(new.value("aux")), 0);
+        }
+        if new.value("camera_input") != before.value("camera_input") {
+            push(AVH_ACT_CAM_EN, i32::from(new.value("camera_input")), 0);
+        }
     }
     /// Logical media keys routed by the owner (front panel or steering).
     /// Keep tuning active even while another app page has the user's focus.

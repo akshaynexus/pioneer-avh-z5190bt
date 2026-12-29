@@ -410,7 +410,7 @@ fn main() {
         t.tap(132, 39);
         println!("ARM  {} / {} detailed pages", g.title, g.sections.len());
     }
-    assert_eq!(t.pages.len(), 61);
+    assert_eq!(t.pages.len(), 64);
     t.tile(9, 10);
     t.capture("favorites");
     t.tile(0, 1);

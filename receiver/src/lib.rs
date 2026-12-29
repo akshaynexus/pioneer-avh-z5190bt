@@ -16,4 +16,5 @@ pub mod bluetooth;
 pub mod bonjour;
 pub mod carplay;
 pub mod onboard;
+pub mod radio;
 pub mod wifi;

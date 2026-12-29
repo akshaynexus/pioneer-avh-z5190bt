@@ -26,7 +26,7 @@ const COMPACT_ARENA: u32 = 0x1c_0000;
 const MIN_HEADROOM: u32 = 64 * 1024;
 const MAX_PEAK: u32 = COMPACT_ARENA - MIN_HEADROOM;
 const MAX_STACK: u32 = 40 * 1024;
-const REQUIRED_PAGES: usize = 61;
+const REQUIRED_PAGES: usize = 64;
 const TONE_FIELDS: [&str; 4] = ["boost", "loudness", "leveler", "retriever"];
 
 // Stage UI bitflags matching panel/src/menu.rs (STAGE_UI_*).
@@ -1025,7 +1025,7 @@ fn run_stress(elf: &Path) {
 
     for (cat_idx, page_id, row_id) in [
         (2, "speaker_output", "speaker_mode"),
-        (1, "atmos", "joc_layout"),
+        (1, "joc_render", "joc_layout"),
         (3, "touch", "debounce"),
         (3, "touch", "tolerance"),
     ] {
@@ -1326,9 +1326,10 @@ fn run_stress(elf: &Path) {
     }
 
     let (peak, stack, renders, frame_checks) = r.finish();
-    // The factory receiver disables atmos_mode (no decoder). Every other
-    // choice row, including repeated controls on different pages, must open.
-    assert_eq!(visited_choices, 71, "missing native choice lists");
+    // The factory receiver disables atmos_mode (no decoder), keeps speaker_mode
+    // read-only for speaker safety, opens Pioneer TA window 63 for time_align,
+    // and replaces the generic projection choice list with native_projection_view.
+    assert_eq!(visited_choices, 72, "missing native choice lists");
     assert_eq!(pinned, catalog::MAX_PINS);
     assert!(frame_checks >= 12, "missing frame verification checks");
     assert!(
@@ -1421,7 +1422,7 @@ fn run_gallery(elf: &Path, dir: &Path) {
     );
 
     println!(
-        "ARM compact gallery: {} pages, {} PNGs (61 leaves + home-with-clock), {} renders, peak heap {} bytes (non-surface {} bytes, margin {} bytes), stack {} bytes",
+        "ARM compact gallery: {} pages, {} PNGs (64 leaves + home-with-clock), {} renders, peak heap {} bytes (non-surface {} bytes, margin {} bytes), stack {} bytes",
         visited_pages,
         captures,
         renders,

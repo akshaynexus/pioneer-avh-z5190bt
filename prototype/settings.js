@@ -130,7 +130,7 @@ function menu(){
     if(id==='keys')demo='<canvas id="sample" width="580" height="35" aria-label="Custom key color"></canvas>';
     if(id==='picture'||id==='guide')demo='<canvas id="sample" width="580" height="240" aria-label="'+(id==='picture'?'Picture adjustment test strip':'Parking guide illustration')+'"></canvas>';
     const name=id==='picture'?'Picture · '+pictureName()+' · '+(c.night()?'Night':'Day'):p.title;
-    const note=id==='wallpaper'?'Images stay in this browser. They are excluded from exported settings.':id==='atmos'?'Export these settings to use with the native player. Browser audio is stereo.':p.note;
+    const note=id==='wallpaper'?'Images stay in this browser. They are excluded from exported settings.':id==='atmos'||id==='joc_render'?'Export these settings to use with the native player. Browser audio is stereo.':p.note;
     return frame(name,`<div class="pref-list ${id}">${demo}<div class="preferences">${p.rows.map(prefRow).join('')}</div></div>`,top,full?'12 favorites saved. Unpin one to add another.':note);
   }
   if(type==='choose'){

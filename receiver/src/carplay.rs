@@ -321,7 +321,7 @@ pub fn run<B: Read + Write + AsRawFd>(
     mut connected: impl FnMut(),
 ) -> Result<()> {
     device.validate()?;
-    let addr = wifi::link_local(wifi::IFACE)?;
+    let addr = wifi::link_local(ap.interface())?;
     let port = device.handoff.port();
     let existing = socket_state(port, addr, false)?;
     match device.handoff {
@@ -363,7 +363,8 @@ pub fn run<B: Read + Write + AsRawFd>(
                                     // Only the authenticated Wi-Fi request transitions us to
                                     // Invited. Launch before issuing the ephemeral network data.
                                     if phase == Phase::Invited && controller.is_none() {
-                                        controller = Some(PioneerServer::launch(peer)?);
+                                        controller =
+                                            Some(PioneerServer::launch_on(peer, ap.interface())?);
                                     }
                                 }
                                 link.send(CONTROL_SESSION_ID, response, ticks());

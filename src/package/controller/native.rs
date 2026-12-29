@@ -39,7 +39,7 @@ const CALLS: [(usize, usize, &str); 4] = [
     (0x231080, 0x22c784, "avh_present"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 72] = [
+const SERVICES: [(&str, usize); 156] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -112,6 +112,90 @@ const SERVICES: [(&str, usize); 72] = [
     ("stock_bt_artist", 0x2e2e48),
     ("stock_usb_media_type", 0x28ab28),
     ("stock_usb_play_state", 0x28a9a0),
+    ("stock_master_vol", 0x285ed4),
+    ("stock_main_mute", 0x285f54),
+    ("stock_btaudio_cmd", 0x2e2ef8),
+    ("stock_bt_elapsed", 0x2e2fc8),
+    ("stock_bt_total", 0x2e2fb0),
+    ("stock_bt_repeat", 0x2e2f70),
+    ("stock_bt_shuffle", 0x2e2f48),
+    ("stock_bt_paired_list", 0x26ffe0),
+    ("stock_bt_active_slot", 0x26d148),
+    ("stock_bt_select_device", 0x26f4c0),
+    ("stock_bt_audio_set", 0x28d63c),
+    ("stock_bt_audio_server", 0x26e438),
+    ("stock_bt_open_menu", 0x37bcd4),
+    ("stock_phone_open", 0x35faf4),
+    ("stock_radio_cmd", 0x2849ac),
+    ("stock_radio_presets", 0x2e6cc8),
+    ("stock_usb_cmd", 0x28bccc),
+    ("stock_usb_elapsed_min", 0x28b030),
+    ("stock_usb_elapsed_sec", 0x28afbc),
+    ("stock_usb_total_min", 0x28aab4),
+    ("stock_usb_total_sec", 0x28aa40),
+    ("stock_spk_level_fl", 0x2857b8),
+    ("stock_spk_level_fr", 0x2857a0),
+    ("stock_spk_level_rl", 0x285788),
+    ("stock_spk_level_rr", 0x285770),
+    ("stock_listen_pos", 0x285a10),
+    ("stock_ta_mode", 0x285db4),
+    ("stock_sla_level", 0x285c1c),
+    ("stock_aux_setting", 0x284b64),
+    ("stock_aux_set", 0x28d650),
+    ("stock_cam_setting", 0x284b74),
+    ("stock_cam_set", 0x28d664),
+    ("stock_fw_version_buf", 0x29b97c),
+    ("stock_mecha_version", 0x274448),
+    ("stock_isc_send", 0x0407dc),
+    ("stock_autoeq_enabled", 0x285dcc),
+    ("stock_autoeq_mic", 0x285de4),
+    ("stock_autoeq_measured", 0x285dfc),
+    ("stock_autoeq_status", 0x285e14),
+    ("stock_parking_brake", 0x275ef4),
+    ("stock_dimmer_persist_ok", 0x1e5eb8),
+    ("stock_dimmer_profile", 0x4d6c6c),
+    ("stock_dimmer_persist", 0x2e93a4),
+    ("stock_smartphone_mode", 0x273e2c),
+    ("stock_smartphone_mode_set", 0x274ebc),
+    ("stock_usb_mtp_mode", 0x28d26c),
+    ("stock_usb_mtp_set", 0x28d8e4),
+    ("stock_carplay_audio_req", 0x271510),
+    ("stock_carplay_dev_id", 0x271554),
+    ("stock_aap_media_focus", 0x2dfed4),
+    ("stock_aap_nav_audio", 0x2dfefc),
+    ("stock_aap_video_focus", 0x2dff74),
+    ("stock_aap_media_title", 0x2dfe60),
+    ("stock_aap_call_active", 0x3652dc),
+    ("stock_bt_hfp_state", 0x26d890),
+    ("stock_bt_info_bank", 0x29ba04),
+    ("stock_bt_connect", 0x26fa7c),
+    ("stock_bt_disconnect", 0x26f8f4),
+    ("stock_bt_delete", 0x27085c),
+    ("stock_bt_cmd", 0x26fcf4),
+    ("stock_bt_clear_mem", 0x26fe34),
+    ("stock_bt_autoconn", 0x26d0d4),
+    ("stock_bt_visibility", 0x26d0c4),
+    ("stock_bt_autoanswer", 0x26d860),
+    ("stock_bt_hfp_slot", 0x26d198),
+    ("stock_bt_ready", 0x26d0f4),
+    ("stock_bt_busy1", 0x26d0e4),
+    ("stock_bt_busy2", 0x26d090),
+    ("stock_bt_del_ready", 0x26ce5c),
+    ("stock_bt_connect_busy", 0x27af4c),
+    ("stock_usb_title", 0x28c908),
+    ("stock_usb_artist", 0x28c928),
+    ("stock_usb_album", 0x28c96c),
+    ("stock_usb_folder", 0x28c8c8),
+    ("stock_usb_filename", 0x28c8e8),
+    ("stock_usb_repeat", 0x28b11c),
+    ("stock_usb_shuffle", 0x28b0a4),
+    ("stock_usb_list_req", 0x28c43c),
+    ("stock_disc_form", 0x2e510c),
+    ("stock_disc_state", 0x2e512c),
+    ("stock_disc_text", 0x2e5288),
+    ("stock_disc_cmd", 0x2e542c),
+    ("stock_disc_repeat", 0x2e48b0),
+    ("stock_disc_shuffle", 0x2e47d0),
 ];
 
 struct Application {
@@ -246,6 +330,10 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         "material_resume",
         "material_suspend",
         "material_native_display_report",
+        "material_native_volume",
+        "material_native_telemetry",
+        "material_native_log",
+        "material_native_action_take",
         "MATERIAL_SOURCE",
         "state",
     ] {
@@ -612,6 +700,101 @@ pub fn original() -> Result<()> {
     Ok(())
 }
 
+fn write_versioned(base: &[u8], major: u8, minor: u8, out_path: &Path) -> Result<String> {
+    let bumped = crate::package::bump_part0_version(base, major, minor)?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = out_path.with_extension(format!("avh.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        save(&tmp, &bumped)?;
+        let readback = file(&tmp, bumped.len() as u64, bumped.len() as u64)?;
+        check(readback == bumped, "Versioned AVH readback mismatch")?;
+        crate::package::verify_version(&readback, major, minor)?;
+        fs::rename(&tmp, out_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(sha(&bumped))
+}
+
+/// Export Builds/native-latest/CVJ2791-G.avh.candidate with a strictly newer
+/// Part 0 version (e.g. 8.12) so Pioneer's USB updater (`0x202e9224`) accepts
+/// it on a bench receiver already running 8.11.
+pub fn export_version() -> Result<()> {
+    let ver_str = env::args()
+        .nth(2)
+        .ok_or("Usage: pioneer native-export-version <MM.mm> <out.avh>")?;
+    let out_arg = env::args_os()
+        .nth(3)
+        .ok_or("Usage: pioneer native-export-version <MM.mm> <out.avh>")?;
+    check(
+        env::args_os().nth(4).is_none(),
+        "Unexpected extra arguments to native-export-version",
+    )?;
+    let (major, minor) = crate::package::parse_version(&ver_str)?;
+    let builds = Path::new("Builds");
+    let link = builds.join("native-latest");
+    check(
+        fs::symlink_metadata(&link)?.file_type().is_symlink(),
+        "Expected Builds/native-latest symlink to a published native bundle",
+    )?;
+    let target = fs::read_link(&link)?;
+    let mut comps = target.components();
+    let name = match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) => name,
+        _ => return Err("Refusing out-of-tree Builds/native-latest target".into()),
+    };
+    let bundle = builds.join(name);
+    let manifest: Value = serde_json::from_slice(&file(&bundle.join("image.json"), 2, 1024 * 1024)?)?;
+    let expected_sha = json_str(&manifest, &["sha256"])?;
+    let expected_len = json_u64(&manifest, &["bytes"])?;
+    let candidate = file(&bundle.join(CANDIDATE), expected_len, expected_len)?;
+    check(
+        sha(&candidate) == expected_sha,
+        "Builds/native-latest candidate SHA-256 disagrees with image.json",
+    )?;
+    let out_path = Path::new(&out_arg);
+    let digest = write_versioned(&candidate, major, minor, out_path)?;
+    println!(
+        "Exported Material 07 Part 0 version {major:02}.{minor:02} ({}) to {}. SHA-256 {digest}. All 37 block sums verified.",
+        u32::from(major) * 100 + u32::from(minor),
+        out_path.display()
+    );
+    Ok(())
+}
+
+/// Export unmodified stock 8.11 controller code with a strictly newer Part 0
+/// version (e.g. 8.13) for bench return-to-stock over USB when a unit already
+/// reports 8.12+.
+pub fn export_stock_version() -> Result<()> {
+    let ver_str = env::args()
+        .nth(2)
+        .ok_or("Usage: pioneer stock-export-version <MM.mm> <out.avh>")?;
+    let out_arg = env::args_os()
+        .nth(3)
+        .ok_or("Usage: pioneer stock-export-version <MM.mm> <out.avh>")?;
+    check(
+        env::args_os().nth(4).is_none(),
+        "Unexpected extra arguments to stock-export-version",
+    )?;
+    let (major, minor) = crate::package::parse_version(&ver_str)?;
+    let stock = crate::checked_image()?;
+    let out_path = Path::new(&out_arg);
+    let digest = write_versioned(&stock, major, minor, out_path)?;
+    println!(
+        "Exported unmodified stock controller code with Part 0 version {major:02}.{minor:02} ({}) to {}. SHA-256 {digest}. All 37 block sums verified.",
+        u32::from(major) * 100 + u32::from(minor),
+        out_path.display()
+    );
+    Ok(())
+}
+
 pub fn build() -> Result<()> {
     let arg = env::args_os()
         .nth(2)
@@ -675,7 +858,7 @@ pub fn build() -> Result<()> {
         "updater_acceptance":null,"real_unit_support":null,
         "wireless_carplay_verified":false,"wireless_android_auto_verified":false,
         "wired_usb_projection_handoff_bound":true,"stock_source_routing_bound":true,
-        "stock_transport_control_bound":false,
+        "stock_transport_control_bound":true,
         "stock_eq_subwoofer_connected":true,"stock_sound_readback_bound":true,
         "stock_stage_balance_fader_bound":true,"stock_tone_bound":true,
         "stock_tone_controls":["bass_boost","loudness","auto_level","sound_retriever"],
@@ -713,8 +896,8 @@ mod tests {
         const DATA_LEN: usize = 16;
         const BSS_LEN: usize = 32;
         const SYMS_OFF: usize = 0x400;
-        const STR_OFF: usize = 0xc00;
-        const SHDR_OFF: usize = 0x1800;
+        const STR_OFF: usize = 0x1800;
+        const SHDR_OFF: usize = 0x3800;
 
         let text_va = XIP as u32;
         let rodata_va = (XIP + TEXT_LEN) as u32;
@@ -824,6 +1007,10 @@ mod tests {
             "material_resume",
             "material_suspend",
             "material_native_display_report",
+            "material_native_volume",
+            "material_native_telemetry",
+            "material_native_log",
+            "material_native_action_take",
         ];
         assert!(funcs.len() * 4 <= TEXT_LEN);
         for (i, name) in funcs.into_iter().enumerate() {
@@ -914,7 +1101,7 @@ mod tests {
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
         assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 72);
+        assert_eq!(SERVICES.len(), 156);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -987,6 +1174,73 @@ mod tests {
             ("stock_bt_artist", 0x203e_1448),
             ("stock_usb_media_type", 0x2038_9128),
             ("stock_usb_play_state", 0x2038_8fa0),
+            ("stock_master_vol", 0x2038_44d4),
+            ("stock_main_mute", 0x2038_4554),
+            ("stock_btaudio_cmd", 0x203e_14f8),
+            ("stock_bt_elapsed", 0x203e_15c8),
+            ("stock_bt_total", 0x203e_15b0),
+            ("stock_bt_repeat", 0x203e_1570),
+            ("stock_bt_shuffle", 0x203e_1548),
+            ("stock_bt_paired_list", 0x2036_e5e0),
+            ("stock_bt_active_slot", 0x2036_b748),
+            ("stock_bt_select_device", 0x2036_dac0),
+            ("stock_bt_audio_set", 0x2038_bc3c),
+            ("stock_bt_audio_server", 0x2036_ca38),
+            ("stock_bt_open_menu", 0x2047_a2d4),
+            ("stock_phone_open", 0x2045_e0f4),
+            ("stock_radio_cmd", 0x2038_2fac),
+            ("stock_radio_presets", 0x203e_52c8),
+            ("stock_usb_cmd", 0x2038_a2cc),
+            ("stock_usb_elapsed_min", 0x2038_9630),
+            ("stock_usb_elapsed_sec", 0x2038_95bc),
+            ("stock_usb_total_min", 0x2038_90b4),
+            ("stock_usb_total_sec", 0x2038_9040),
+            ("stock_spk_level_fl", 0x2038_3db8),
+            ("stock_spk_level_fr", 0x2038_3da0),
+            ("stock_spk_level_rl", 0x2038_3d88),
+            ("stock_spk_level_rr", 0x2038_3d70),
+            ("stock_listen_pos", 0x2038_4010),
+            ("stock_ta_mode", 0x2038_43b4),
+            ("stock_sla_level", 0x2038_421c),
+            ("stock_autoeq_enabled", 0x2038_43cc),
+            ("stock_autoeq_mic", 0x2038_43e4),
+            ("stock_autoeq_measured", 0x2038_43fc),
+            ("stock_autoeq_status", 0x2038_4414),
+            ("stock_parking_brake", 0x2037_44f4),
+            ("stock_dimmer_persist_ok", 0x202e_44b8),
+            ("stock_dimmer_profile", 0x205d_526c),
+            ("stock_dimmer_persist", 0x203e_79a4),
+            ("stock_smartphone_mode", 0x2037_242c),
+            ("stock_smartphone_mode_set", 0x2037_34bc),
+            ("stock_usb_mtp_mode", 0x2038_b86c),
+            ("stock_usb_mtp_set", 0x2038_bee4),
+            ("stock_bt_info_bank", 0x2039_a004),
+            ("stock_bt_connect", 0x2036_e07c),
+            ("stock_bt_disconnect", 0x2036_def4),
+            ("stock_bt_delete", 0x2036_ee5c),
+            ("stock_bt_cmd", 0x2036_e2f4),
+            ("stock_bt_clear_mem", 0x2036_e434),
+            ("stock_usb_title", 0x2038_af08),
+            ("stock_usb_artist", 0x2038_af28),
+            ("stock_usb_album", 0x2038_af6c),
+            ("stock_usb_folder", 0x2038_aec8),
+            ("stock_usb_filename", 0x2038_aee8),
+            ("stock_usb_repeat", 0x2038_971c),
+            ("stock_usb_shuffle", 0x2038_96a4),
+            ("stock_usb_list_req", 0x2038_aa3c),
+            ("stock_disc_form", 0x203e_370c),
+            ("stock_disc_state", 0x203e_372c),
+            ("stock_disc_text", 0x203e_3888),
+            ("stock_disc_cmd", 0x203e_3a2c),
+            ("stock_disc_repeat", 0x203e_2eb0),
+            ("stock_disc_shuffle", 0x203e_2dd0),
+            ("stock_aux_setting", 0x2038_3164),
+            ("stock_aux_set", 0x2038_bc50),
+            ("stock_cam_setting", 0x2038_3174),
+            ("stock_cam_set", 0x2038_bc64),
+            ("stock_fw_version_buf", 0x2039_9f7c),
+            ("stock_mecha_version", 0x2037_2a48),
+            ("stock_isc_send", 0x2013_eddc),
         ] {
             assert_eq!(app.symbols[name], expected_vma, "VMA mismatch for {name}");
         }
@@ -1001,6 +1255,11 @@ mod tests {
         assert_eq!(app.symbols["material_native_tone"], XIP + 17 * 4);
         assert_eq!(app.symbols["material_native_tone_seed"], XIP + 18 * 4);
         assert_eq!(app.symbols["material_native_display_report"], XIP + 22 * 4);
+
+        assert_eq!(app.symbols["material_native_volume"], XIP + 23 * 4);
+        assert_eq!(app.symbols["material_native_telemetry"], XIP + 24 * 4);
+        assert_eq!(app.symbols["material_native_log"], XIP + 25 * 4);
+        assert_eq!(app.symbols["material_native_action_take"], XIP + 26 * 4);
 
         // Source digest mismatches must be rejected.
         assert!(application(&valid, &"b1".repeat(32)).is_err());
@@ -1080,6 +1339,10 @@ mod tests {
             "material_native_tone",
             "material_native_tone_seed",
             "material_native_display_report",
+            "material_native_volume",
+            "material_native_telemetry",
+            "material_native_log",
+            "material_native_action_take",
         ] {
             let off = sym_offset(name);
             let mut thumb_export = valid.clone();

@@ -45,7 +45,7 @@ const screen=pathToFileURL(path.join(root,'headunit.html')).href;
       await open('tuning','speakers');assert.match(await tab.locator('.preferences').textContent(),/High left.*Mid right/);
       await tap('move gain0 1');
       await open('tuning','speaker_output');await pick('speaker_mode',0);
-      await open('spatial','atmos');await tap('move height_db 1');await tap('move center_db -1');await layout();
+      await open('spatial','joc_render');await tap('move height_db 1');await tap('move center_db -1');await layout();
       await pick('joc_layout',1);assert.match(await tab.locator('.preferences').textContent(),/Select 5\.1\.4/);
       await pick('joc_layout',0);await pick('atmos_mode',1);await layout();
       assert.equal(await tab.locator('#opt-height_db').count(),0);

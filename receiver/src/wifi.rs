@@ -1,6 +1,9 @@
 //! One private, dedicated 5 GHz access point. No Internet forwarding. No
 //! changes to an already configured interface, regulatory domain or RF power.
-use super::{require, Result};
+use super::{
+    radio::{RadioBackend, RadioTransport},
+    require, Result,
+};
 use livi_setup_codecs::nl80211;
 use std::{
     fs::{self, File},
@@ -84,10 +87,10 @@ fn private(path: &Path, data: &str) -> Result<()> {
     f.write_all(data.as_bytes())?;
     Ok(())
 }
-fn ifconfig(args: &[&str]) -> Result<()> {
+fn ifconfig(interface: &str, args: &[&str]) -> Result<()> {
     require(
         Command::new("/sbin/ifconfig")
-            .arg(IFACE)
+            .arg(interface)
             .args(args)
             .status()?
             .success(),
@@ -112,7 +115,28 @@ pub fn link_local(interface: &str) -> Result<Ipv6Addr> {
     }
     Err("No usable IPv6 link-local address".into())
 }
+fn program(setting: &str, default: &str) -> Result<Command> {
+    let path = std::env::var_os(setting)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default));
+    require(
+        path.is_absolute(),
+        "AP helper requires an absolute executable path",
+    )?;
+    Ok(Command::new(path))
+}
+
+fn process_running(child: &mut Option<Child>, name: &str) -> Result<()> {
+    if let Some(code) = child.as_mut().ok_or("Missing AP process")?.try_wait()? {
+        return Err(
+            format!("{name} exited unexpectedly ({code}). Check funcmng and helper paths").into(),
+        );
+    }
+    Ok(())
+}
+
 pub struct AccessPoint {
+    radio: RadioBackend,
     pub network: Network,
     root: PathBuf,
     wpa: Option<Child>,
@@ -121,23 +145,16 @@ pub struct AccessPoint {
 }
 impl AccessPoint {
     pub fn start(ssid: &str, channel: u8) -> Result<Self> {
-        let wlan = Path::new("/sys/class/net/wlan0");
-        let flags = fs::read_to_string(wlan.join("flags"))?;
-        require(
-            u64::from_str_radix(flags.trim().trim_start_matches("0x"), 16)? & 1 == 0,
-            "wlan0 must be a dedicated, unused interface",
-        )?;
-        let phy = fs::canonicalize(wlan.join("phy80211"))?;
-        let phy = phy
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("No physical radio index")?;
-        require(
-            nl80211::ap_channels(phy)?.contains(&u32::from(channel)),
-            "This radio or regulatory domain cannot start an AP on the requested channel",
-        )?;
-        let mac = fs::read_to_string(wlan.join("address"))?;
-        let network = Network::create(ssid, mac.trim(), channel)?;
+        let radio =
+            RadioBackend::inspect(Path::new("/sys"), IFACE, RadioTransport::ExistingInterface)?;
+        Self::start_on(radio, ssid, channel)
+    }
+    pub fn interface(&self) -> &str {
+        &self.radio.interface
+    }
+    pub fn start_on(radio: RadioBackend, ssid: &str, channel: u8) -> Result<Self> {
+        radio.available(Path::new("/sys"), channel, &nl80211::ap_channels)?;
+        let network = Network::create(ssid, &radio.mac, channel)?;
         require(
             fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() == "0",
             "Use a private receiver with packet forwarding disabled",
@@ -145,6 +162,7 @@ impl AccessPoint {
         let root = PathBuf::from(format!("/tmp/avh-ap-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let mut ap = Self {
+            radio,
             network,
             root,
             wpa: None,
@@ -155,13 +173,19 @@ impl AccessPoint {
         Ok(ap)
     }
     fn activate(&mut self) -> Result<()> {
+        let iface = &self.radio.interface;
         let ctrl = self.root.join("control");
         fs::create_dir(&ctrl)?;
         let config = self.root.join("access.conf");
-        private(&config, &self.network.configuration(ctrl.to_str().unwrap()))?;
+        private(
+            &config,
+            &self
+                .network
+                .configuration(ctrl.to_str().ok_or("Invalid AP path")?),
+        )?;
         self.wpa = Some(
-            Command::new("/usr/sbin/wpa_supplicant")
-                .args(["-Dnl80211", "-i", IFACE, "-c"])
+            program("AVH_WPA_SUPPLICANT", "/usr/sbin/wpa_supplicant")?
+                .args(["-Dnl80211", "-i", iface, "-c"])
                 .arg(&config)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -173,13 +197,12 @@ impl AccessPoint {
         let mode = format!("freq={}", self.network.frequency());
         let id = format!("ssid={}", self.network.ssid);
         for _ in 0..120 {
-            if self.wpa.as_mut().unwrap().try_wait()?.is_some() {
-                return Err("AP startup failed".into());
-            }
-            let status = Command::new("/usr/sbin/wpa_cli")
+            self.check_device()?;
+            process_running(&mut self.wpa, "wpa_supplicant")?;
+            let status = program("AVH_WPA_CLI", "/usr/sbin/wpa_cli")?
                 .arg("-p")
                 .arg(&ctrl)
-                .args(["-i", IFACE, "status"])
+                .args(["-i", iface, "status"])
                 .output()?;
             let text = String::from_utf8_lossy(&status.stdout);
             if status.status.success()
@@ -201,13 +224,14 @@ impl AccessPoint {
         }
         require(ok, "Access point did not enter the requested secure mode")?;
         fs::remove_file(config)?;
-        ifconfig(&[IP, "netmask", "255.255.255.0", "up"])?;
+        self.check_device()?;
+        ifconfig(iface, &[IP, "netmask", "255.255.255.0", "up"])?;
         let conf = self.root.join("lease.conf");
         let path = self.root.display();
         private(&self.root.join("leases"), "")?;
-        private(&conf,&format!("start 192.168.50.2\nend 192.168.50.15\nmax_leases 14\ninterface wlan0\nlease_file {path}/leases\npidfile {path}/udhcpd.pid\noption subnet 255.255.255.0\noption lease 3600\n"))?;
+        private(&conf,&format!("start 192.168.50.2\nend 192.168.50.15\nmax_leases 14\ninterface {iface}\nlease_file {path}/leases\npidfile {path}/udhcpd.pid\noption subnet 255.255.255.0\noption lease 3600\n"))?;
         self.dhcp = Some(
-            Command::new("/usr/sbin/udhcpd")
+            program("AVH_UDHCPD", "/usr/sbin/udhcpd")?
                 .arg("-f")
                 .arg(conf)
                 .stdin(Stdio::null())
@@ -218,18 +242,17 @@ impl AccessPoint {
         thread::sleep(Duration::from_millis(120));
         self.healthy()
     }
-    pub fn healthy(&mut self) -> Result<()> {
-        for process in [&mut self.wpa, &mut self.dhcp] {
-            require(
-                process
-                    .as_mut()
-                    .ok_or("Missing AP process")?
-                    .try_wait()?
-                    .is_none(),
-                "AP service exited",
-            )?;
-        }
+    fn check_device(&self) -> Result<()> {
+        require(
+            self.radio.unchanged(Path::new("/sys")),
+            "Wireless interface removed or replaced",
+        )?;
         Ok(())
+    }
+    pub fn healthy(&mut self) -> Result<()> {
+        self.check_device()?;
+        process_running(&mut self.wpa, "wpa_supplicant")?;
+        process_running(&mut self.dhcp, "udhcpd")
     }
     /// First active session has exclusive use of this freshly provisioned AP.
     pub fn accepts(peer: Ipv4Addr) -> bool {
@@ -243,8 +266,8 @@ impl Drop for AccessPoint {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if self.raised {
-            let _ = ifconfig(&["0.0.0.0", "down"]);
+        if self.raised && self.check_device().is_ok() {
+            let _ = ifconfig(self.interface(), &["0.0.0.0", "down"]);
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -253,6 +276,16 @@ impl Drop for AccessPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn killed_helper_is_reported_by_name() {
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = process_running(&mut Some(child), "udhcpd")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("udhcpd") && error.contains("funcmng"));
+    }
     #[test]
     fn config_is_bounded_and_per_session() {
         let mac = "02:00:00:00:00:01";

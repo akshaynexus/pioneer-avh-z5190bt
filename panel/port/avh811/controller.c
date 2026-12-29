@@ -3,6 +3,7 @@
  * flash, interrupt, watchdog, GPIO, LCD clock or backlight register writes.
  * Absolute function addresses live in controller.ld. */
 #include "../material_home.h"
+#include "bridge.h"
 #include "light.h"
 #include "clock.h"
 #include "sound.h"
@@ -27,11 +28,16 @@ enum {
     GUARD = 0xabc75192u,
     HOME_ID = 43,
     STOCK_GRACE_MS = 2000,
+    FAST_GRACE_MS = 250,
+    RETURN_TO_HOME = 1u,
+    RETURN_FAST_REENTRY = 2u,
     PRESENT_TIMEOUT_MS = 3000,
     LIGHT_POLL_MS = 250,
     LIGHT_MAX_RETRIES = 4,
     CLOCK_POLL_MS = 1000,
     SOURCE_POLL_MS = 250,
+    VOLUME_POLL_MS = 150,
+    TELEMETRY_POLL_MS = 1000,
     IDLE_SPINS = 64
 };
 _Static_assert(ARENA == 0x1c0000u && ARENA >= PIXELS * 4u, "arena must hold 840x480 RGBA surface");
@@ -43,6 +49,50 @@ struct event {
     uint32_t kind, target;
     int32_t x, y;
 };
+extern uint32_t stock_master_vol(void);
+extern uint32_t stock_main_mute(void);
+extern const uint8_t *stock_fw_version_buf(void);
+extern const uint8_t *stock_mecha_version(void);
+extern void stock_bt_paired_list(uint8_t *list);
+extern uint32_t stock_bt_active_slot(void);
+extern const uint8_t *stock_bt_info_bank(void);
+extern uint32_t stock_bt_autoconn(void);
+extern uint32_t stock_bt_visibility(void);
+extern uint32_t stock_bt_autoanswer(void);
+extern uint32_t stock_bt_hfp_slot(void);
+extern uint32_t stock_bt_hfp_state(void);
+extern uint32_t stock_bt_ready(void);
+extern uint32_t stock_bt_busy1(void);
+extern uint32_t stock_bt_busy2(void);
+extern uint32_t stock_bt_del_ready(void);
+extern uint32_t stock_bt_connect_busy(void);
+extern int stock_bt_connect(uint32_t slot, uint32_t service);
+extern int stock_bt_disconnect(uint32_t slot, uint32_t service);
+extern int stock_bt_delete(uint32_t slot);
+extern int stock_bt_cmd(uint32_t cmd, uint32_t argbyte);
+extern int stock_bt_clear_mem(void);
+extern uint32_t stock_smartphone_mode(void);
+extern void stock_smartphone_mode_set(uint32_t mode);
+extern uint32_t stock_usb_mtp_mode(void);
+extern void stock_usb_mtp_set(uint32_t mode);
+extern uint32_t stock_carplay_audio_req(void);
+extern const uint8_t *stock_carplay_dev_id(void);
+extern uint32_t stock_aap_media_focus(void);
+extern uint32_t stock_aap_nav_audio(void);
+extern uint32_t stock_aap_video_focus(void);
+extern const uint8_t *stock_aap_media_title(void);
+extern uint32_t stock_aap_call_active(void);
+extern void stock_bt_select_device(uint32_t slot, uint32_t connect);
+extern void stock_bt_audio_set(uint32_t mode);
+extern uint32_t stock_bt_audio_server(uint32_t enabled);
+extern void stock_bt_open_menu(uint32_t menu);
+extern void stock_phone_open(uint32_t mode, uint32_t param);
+extern uint32_t stock_aux_setting(void);
+extern uint32_t stock_cam_setting(void);
+extern void stock_aux_set(uint32_t mode);
+extern void stock_cam_set(uint32_t mode);
+extern uint32_t stock_isc_send(uint32_t service, uint32_t op, uint32_t length,
+                               const uint8_t *data, uint32_t callback);
 extern void stock_constructor(void);
 extern void *stock_morecore(uint32_t);
 extern uint32_t stock_dispatch(uint32_t, const struct event *);
@@ -68,7 +118,15 @@ static inline void store(uint32_t *v, uint32_t x) { __atomic_store_n(v, x, __ATO
  * owns the input queue. An in-progress display flip never needs to wait
  * for a UI event or a new allocation. Keep the first 24 words and existing
  * offsets through the touch queue stable. */
-enum { CONTACTS = 8 };
+enum { CONTACTS = 8, LOG_CAP = 4 };
+struct log_entry {
+    uint32_t ms, value;
+    uint8_t tag, a, b;
+};
+struct native_action {
+    uint32_t op;
+    int32_t a, b;
+};
 static struct {
     uint32_t cookie, busy, disabled, visible, lost, repaint;
     uint32_t started, tracking, pressed, origin, focus, frame, root, pending, since;
@@ -94,6 +152,12 @@ static struct {
     struct avh_clock_state clock;
     uint32_t local, clock_sampled, clock_sample_ms;
     uint32_t sound_blocked;
+    uint32_t pioneer_mode, pioneer_left_home, want_transport, transport_cmd, transport_arg;
+    uint32_t vol_last_packed, telemetry_ms, osd_active, volume_ms, last_fb_detail;
+    uint32_t transport_source, transport_session;
+    uint8_t log_head, log_count, last_bt, telemetry_valid;
+    uint32_t initial_grant_shown;
+    struct log_entry logs[LOG_CAP];
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -112,6 +176,16 @@ static int reserved(void) {
 static int ready(void) { return reserved() && !load(&state.disabled); }
 static int enter(void) { return !__atomic_exchange_n(&state.busy, 1, __ATOMIC_ACQUIRE); }
 static void leave(void) { store(&state.busy, 0); }
+
+/* Task 31 only. Retain events across suspend until Rust has a live grant. */
+static void log_event(uint32_t ms, uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
+    unsigned slot = (state.log_head + state.log_count) % LOG_CAP;
+    state.logs[slot] = (struct log_entry){ms, value, tag, a, b};
+    if (state.log_count < LOG_CAP)
+        ++state.log_count;
+    else
+        state.log_head = (state.log_head + 1) % LOG_CAP;
+}
 
 /* The controller has already zeroed its BSS and copied its data. Claim both
  * local RAM (64 KiB) and the measured 0x1c0000 arena in one stock_morecore()
@@ -135,6 +209,7 @@ void avh_construct(void) {
         *out = 0;
     avh_light_reset(&state.light);
     *__stack_floor = GUARD;
+    log_event(0, AVH_LOG_BOOT, 0, 0, RESERVED_END);
     store(&state.cookie, COOKIE);
 }
 
@@ -162,6 +237,57 @@ static uint32_t owner(void) {
     if (root < 0xa0005000 || root >= 0xa0d923a8 || (root & 3))
         return 0;
     return word(0xa018b228 + 4 * count) == root ? root : 0;
+}
+
+static uint32_t avh_vol_osd_flags(void) {
+    uint32_t volume = byte(0xa0557b60) && word(0xa0557b70);
+    uint32_t mute = byte(0xa0557b50) && word(0xa0557b54);
+    return volume | (mute << 1);
+}
+
+/* A verified OSD may retain an existing grant, never create one. Check all
+ * logical windows above Home and every graphics object above its saved root. */
+static uint32_t owner_continuity(uint32_t *osd_out) {
+    uint32_t root = owner();
+    if (osd_out) *osd_out = 0;
+    if (root) return root;
+    root = load(&state.root);
+    if (!load(&state.focus) || !load(&state.ever_visible) || !root ||
+        word(0xa018b194) || word(0xa0530834) != root)
+        return 0;
+    uint32_t osd = avh_vol_osd_flags();
+    if (!osd) return 0;
+    uint32_t top = stock_window();
+    if (top != HOME_ID && !(top == 31 && (osd & 1)) && !(top == 24 && (osd & 2)))
+        return 0;
+    for (unsigned cat = 7; cat <= 21; ++cat) {
+        unsigned n = byte(0xa0515910 + cat);
+        if (n > 4 || (cat == 7 && !n) || (cat != 7 && cat != 15 && n))
+            return 0;
+        for (unsigned i = cat == 7 ? n - 1 : 0; i < n; ++i) {
+            uintptr_t entry = 0xa0515910 + 64 * cat + 16 * i;
+            uint32_t win = word(entry + 0x44);
+            if (byte(entry + 0x48)) return 0;
+            if (cat == 7 ? win != HOME_ID :
+                !((win == 31 && (osd & 1)) || (win == 24 && (osd & 2))))
+                return 0;
+        }
+    }
+    uint32_t count = word(0xa018b2ac);
+    if (count > 32) return 0;
+    while (count) {
+        uint32_t object = word(0xa018b228 + 4 * count--);
+        if (object == root) {
+            /* A short OSD can come and go between Task 31 drains. */
+            if (load(&state.pressed)) store(&state.cancel, 1);
+            if (osd_out) *osd_out = osd;
+            return root;
+        }
+        if (!object || !(((osd & 1) && object == word(0xa0557b70)) ||
+                         ((osd & 2) && object == word(0xa0557b54))))
+            return 0;
+    }
+    return 0;
 }
 
 /* Descriptor 9 on both normal slots is the only supported 32-bit scanout path.
@@ -195,6 +321,10 @@ static void deactivate_services(void) {
     state.clock_sampled = 0;
     state.want_select = 0;
     state.select_source = 0;
+    state.want_transport = 0;
+    state.vol_last_packed = 0;
+    state.osd_active = 0;
+    state.telemetry_valid = 0;
     state.want_query = 0;
     state.proj_packed = 0;
     state.source_sampled = 0;
@@ -228,8 +358,7 @@ static void abandon(void) {
 
 struct request {
     uint32_t op, ms, value, local;
-    const struct material_now *now;
-    const struct avh_sound_seed *seed;
+    const void *payload;
     uint16_t x, y;
 };
 enum {
@@ -239,7 +368,8 @@ enum {
     REPORT = 103,
     PLAYBACK = 104,
     PROJECTION = 105,
-    SEED = 106
+    SEED = 106,
+    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION
 };
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
@@ -271,16 +401,16 @@ static int32_t application(void *arg) {
             state.local = r->local;
         }
         flags = material_resume();
-        if (flags >= 0 && state.return_home) {
+        if (flags >= 0 && (state.return_home & RETURN_TO_HOME)) {
             struct material_info tmp;
             if (material_status(&tmp, sizeof tmp) || !tmp.focus)
                 return MATERIAL_STATE;
             int32_t hflags = material_event(tmp.focus, MATERIAL_HOME, 0, 0, r->ms);
             if (hflags < 0)
                 return hflags;
-            state.return_home = 0;
             flags |= hflags;
         }
+        if (flags >= 0) state.return_home = 0;
     } else if (r->op == HIDE) {
         return material_suspend(load(&state.focus));
     } else if (r->op == CLOCK) {
@@ -291,9 +421,9 @@ static int32_t application(void *arg) {
         flags = material_native_display_report(load(&state.focus), r->value,
                                                state.light.reported_limit);
     } else if (r->op == PLAYBACK) {
-        if (!r->now)
+        if (!r->payload)
             return MATERIAL_INVALID;
-        flags = material_playback(load(&state.focus), r->now, sizeof *r->now);
+        flags = material_playback(load(&state.focus), r->payload, sizeof(struct material_now));
         if (flags == MATERIAL_STALE)
             return 0;
     } else if (r->op == PROJECTION) {
@@ -302,9 +432,28 @@ static int32_t application(void *arg) {
                                     (uint8_t)((r->value >> 16) & 0xffu),
                                     (uint8_t)((r->value >> 24) & 0xffu));
     } else if (r->op == SEED) {
-        if (!r->seed)
+        if (!r->payload)
             return MATERIAL_INVALID;
-        flags = avh_sound_seed(r->seed);
+        flags = avh_sound_seed(r->payload);
+    } else if (r->op == VOLUME) {
+        flags = material_native_volume(load(&state.focus), (uint8_t)r->value,
+                                       (uint8_t)(r->value >> 8), (uint8_t)(r->value >> 16));
+    } else if (r->op == TELEMETRY) {
+        flags = material_native_telemetry(load(&state.focus), r->payload, sizeof(struct avh_telemetry));
+    } else if (r->op == FLUSH_LOG) {
+        flags = 0;
+        while (state.log_count) {
+            const struct log_entry *e = &state.logs[state.log_head];
+            int32_t rc = material_native_log(e->ms, e->tag, e->a, e->b, e->value);
+            if (rc < 0) return rc;
+            flags |= rc;
+            state.log_head = (state.log_head + 1) % LOG_CAP;
+            --state.log_count;
+        }
+    } else if (r->op == TAKE_ACTION) {
+        struct native_action *a = (struct native_action *)r->payload;
+        int32_t rc = material_native_action_take(load(&state.focus), &a->op, &a->a, &a->b);
+        return rc < 0 ? rc : 0; /* A dequeued action is not a frame. */
     } else {
         if (r->op == MATERIAL_UP && state.sound_blocked) {
             /* Rust is still pressed: report the common lock before applying
@@ -332,20 +481,32 @@ static int32_t application(void *arg) {
     state.brightness = s.brightness;
     state.source = s.source;
     state.session = s.session;
+    if (flags & MATERIAL_TRANSPORT) {
+        state.want_transport = 1;
+        state.transport_source = s.source;
+        state.transport_session = s.session;
+        state.transport_cmd = s.transport;
+        state.transport_arg = s.argument;
+    }
     if (avh_sound_capture(s.revision, s.sound_revision) < 0)
         avh_sound_cancel();
     state.pixels = material_native_pixels(s.focus, s.frame);
     return state.pixels == state.arena ? flags : MATERIAL_STATE;
 }
+static void enter_pioneer_mode(uint32_t now);
 static int32_t run_request(const struct request *r) {
     if (*__stack_floor != GUARD) {
         abandon();
         return MATERIAL_STATE;
     }
     int32_t result = avh_call(application, (void *)r);
-    if (*__stack_floor != GUARD || result < 0 || (result & MATERIAL_FACTORY)) {
+    if (*__stack_floor != GUARD || result < 0) {
         abandon();
         return MATERIAL_STATE;
+    }
+    if (result & MATERIAL_FACTORY) {
+        enter_pioneer_mode(r->ms);
+        return result;
     }
     if (result & MATERIAL_FRAME) {
         if (!state.pending) {
@@ -359,21 +520,21 @@ static int32_t run_request(const struct request *r) {
     }
     return result;
 }
-static int32_t issue(uint32_t op, uint32_t ms, uint32_t value, const struct material_now *now,
+static int32_t issue(uint32_t op, uint32_t ms, uint32_t value, const void *payload,
                      uint16_t x, uint16_t y) {
-    struct request r = {op, ms, value, 0, now, 0, x, y};
+    struct request r = {op, ms, value, 0, payload, x, y};
     return run_request(&r);
 }
 static int32_t issue_open(uint32_t ms, uint32_t lights, uint32_t local) {
-    struct request r = {OPEN, ms, lights, local, 0, 0, 0, 0};
+    struct request r = {OPEN, ms, lights, local, 0, 0, 0};
     return run_request(&r);
 }
 static int32_t issue_clock(uint32_t ms, uint32_t local, uint32_t lights) {
-    struct request r = {CLOCK, ms, lights, local, 0, 0, 0, 0};
+    struct request r = {CLOCK, ms, lights, local, 0, 0, 0};
     return run_request(&r);
 }
 static int32_t issue_seed(uint32_t ms, const struct avh_sound_seed *seed) {
-    struct request r = {SEED, ms, 0, 0, 0, seed, 0, 0};
+    struct request r = {SEED, ms, 0, 0, seed, 0, 0};
     return run_request(&r);
 }
 
@@ -397,6 +558,13 @@ static int sync_sound_seed(uint32_t now, uint32_t root, int allow_pending) {
 }
 
 static void release(void) {
+    if (load(&state.focus)) {
+        uint32_t now = stock_tick();
+        if (state.osd_active)
+            log_event(now, AVH_LOG_VOLUME_OSD, (uint8_t)state.vol_last_packed,
+                      (uint8_t)(state.vol_last_packed >> 8), 0);
+        log_event(now, AVH_LOG_RELEASE, state.page, state.source, load(&state.focus));
+    }
     store(&state.visible, 0);
     store(&state.ever_visible, 0);
     deactivate_services();
@@ -409,6 +577,24 @@ static void release(void) {
     store(&state.cancel, 0);
     state.frame = state.tracking = state.pending = state.pending_report_only = state.ignoring = 0;
     state.pixels = 0;
+}
+
+static void enter_pioneer_mode(uint32_t now) {
+    state.pioneer_mode = 1;
+    state.pioneer_left_home = 0;
+    release();
+    invalidate();
+    log_event(now, AVH_LOG_PIONEER_ENTER, 0, 0, 0);
+}
+
+static void cancel_contact(uint32_t now) {
+    store(&state.cancel, 0);
+    state.ignoring = state.claimed;
+    state.ignore_ms = now;
+    if (load(&state.pressed)) {
+        store(&state.pressed, 0);
+        issue(MATERIAL_CANCEL, now, 0, 0, 0, 0);
+    }
 }
 
 /* On Task 31 under visible ownership, check the shared Stage/tone gate
@@ -436,6 +622,10 @@ static void dispatch_contacts(uint32_t ms) {
             load(&state.bypass) || !load(&state.visible))
             return;
         if (ms - now > 3000 || owner() != root || !back()) {
+            if (ms - now <= 3000 && owner_continuity(0) == root && back()) {
+                cancel_contact(ms);
+                return;
+            }
             store(&state.visible, 0);
             store(&state.lost, 1);
             return;
@@ -493,7 +683,7 @@ static void dispatch_contacts(uint32_t ms) {
                 store(&state.pressed, op != MATERIAL_UP);
                 state.last = now;
                 int32_t flags = issue(op, now, 0, 0, (uint16_t)msg->x, (uint16_t)msg->y);
-                if (flags < 0)
+                if (flags < 0 || (flags & MATERIAL_FACTORY))
                     return;
                 if (flags & MATERIAL_LIGHT) {
                     state.light_armed = 1;
@@ -511,10 +701,12 @@ static void dispatch_contacts(uint32_t ms) {
     }
 }
 
-static void apply_light_once(void) {
+static void apply_light_once(uint32_t now) {
     if (!state.light_armed || !state.light_dirty)
         return;
     int32_t rc = avh_light_sync(&state.light, state.brightness);
+    if (rc == AVH_LIGHT_OK)
+        log_event(now, AVH_LOG_LIGHT, state.light.applied_step, state.light.applied_duty, state.light.reported_limit);
     if (rc == AVH_LIGHT_OK || rc == AVH_LIGHT_UNCHANGED) {
         state.light_dirty = 0;
         state.light_retries = 0;
@@ -559,10 +751,17 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
     if (sess != 0u && src >= MATERIAL_BLUETOOTH && src <= MATERIAL_AUX) {
         struct material_now fb;
         if (avh_source_playback(sess, src, &fb)) {
-            if (sess != state.last_fb_session || src != state.last_fb_source ||
+            uint32_t detail = avh_fnv1a_u32(2166136261u, fb.position_ms);
+            detail = avh_fnv1a_u32(detail, fb.duration_ms);
+            detail = avh_fnv1a_u32(detail, fb.caps);
+            detail = avh_fnv1a_u32(detail, fb.modes);
+            for (unsigned i = 0; i < 6; ++i)
+                detail = avh_fnv1a_u32(detail, fb.presets[i]);
+            if (detail != state.last_fb_detail || sess != state.last_fb_session || src != state.last_fb_source ||
                 fb.state != state.last_fb_state || fb.item != state.last_fb_item) {
                 if (issue(PLAYBACK, now, 0, &fb, 0, 0) < 0)
                     return;
+                state.last_fb_detail = detail;
                 state.last_fb_session = sess;
                 state.last_fb_source = src;
                 state.last_fb_state = fb.state;
@@ -572,17 +771,187 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
     }
 }
 
+static int grant_live(uint32_t root) {
+    return root && ready() && !load(&state.lost) && !load(&state.bypass) &&
+           load(&state.focus) && load(&state.visible) && load(&state.root) == root && back();
+}
+
+static int sync_volume(uint32_t now, uint32_t osd) {
+    if (!osd && !state.osd_active && state.vol_last_packed &&
+        now - state.volume_ms < VOLUME_POLL_MS)
+        return 1;
+    state.volume_ms = now;
+    uint32_t vol = stock_master_vol(), mute = stock_main_mute();
+    if (vol > 40) vol = 0xff;
+    if (mute > AVH_MUTE_ATT) mute = AVH_MUTE_UNKNOWN;
+    /* The high bit distinguishes an unsampled grant from volume zero. */
+    uint32_t packed = 0x80000000u | vol | (mute << 8) | ((osd != 0u) << 16);
+    if (osd != state.osd_active)
+        log_event(now, AVH_LOG_VOLUME_OSD, vol, mute, osd);
+    state.osd_active = osd;
+    if (packed != state.vol_last_packed) {
+        if (issue(VOLUME, now, packed, 0, 0, 0) < 0) return 0;
+        state.vol_last_packed = packed;
+    }
+    return 1;
+}
+
+__attribute__((noinline))
+static uint32_t read_bt_devices(struct avh_telemetry *t) {
+    _Alignas(4) uint8_t list[0x284];
+    avh_zero_bytes(list, sizeof list);
+    stock_bt_paired_list(list);
+    uint32_t occupied = 0;
+    uint32_t slot = t ? stock_bt_active_slot() : 0;
+    if (t) t->bt_active_slot = slot <= 5 ? slot : 0;
+    /* Stock paired-device enumeration at 0x20534b10 uses the name field
+     * within each 128-byte record. Preserve holes for 1-based selection. */
+    for (unsigned i = 0; i < 5; ++i) {
+        const uint8_t *name = list + 0x2d + 0x80 * i;
+        if (!*name) continue;
+        occupied |= 1u << i;
+        if (!t) continue;
+        t->bt_slot_caps[i] = list[0x06 + 0x80 * i];
+        ++t->bt_paired_count;
+        avh_copy_utf8(t->bt_names[i], sizeof t->bt_names[i], name, 0x80 - 0x2d);
+        if (t->bt_connected && slot == i + 1)
+            avh_copy_utf8(t->bt_device, sizeof t->bt_device, name, 0x80 - 0x2d);
+    }
+    return occupied;
+}
+
+static void read_bt_mac(uint8_t mac[18]) {
+    const uint8_t *bank = stock_bt_info_bank();
+    if (!bank) return;
+    unsigned n = 0;
+    for (unsigned i = 0; i < 12; ++i) {
+        uint8_t c = bank[0x1c5ad + i];
+        if (c >= 'a' && c <= 'f') c -= 'a' - 'A';
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+            avh_zero_bytes(mac, 18);
+            return;
+        }
+        if (i && !(i & 1)) mac[n++] = ':';
+        mac[n++] = c;
+    }
+    mac[n] = 0;
+}
+
+static void read_projection(struct avh_telemetry *t) {
+    t->smartphone_mode = stock_smartphone_mode();
+    t->usb_mtp_mode = stock_usb_mtp_mode();
+    const uint8_t *label = 0;
+    if (t->carplay_raw == 1) {
+        if (stock_carplay_audio_req() == 1) t->proj_audio_focus |= AVH_PROJ_CP_AUDIO;
+        label = stock_carplay_dev_id();
+    } else if (t->aap_connected == 1) {
+        if (stock_aap_media_focus() == 1) t->proj_audio_focus |= AVH_PROJ_AA_MEDIA;
+        if (stock_aap_nav_audio() == 1) t->proj_audio_focus |= AVH_PROJ_AA_NAV;
+        /* 0x2045e548 routes 1 to Home and 2 to stock_aap_show. */
+        if (stock_aap_video_focus() == 2) t->proj_audio_focus |= AVH_PROJ_AA_VIDEO;
+        if (stock_aap_call_active() == 1) t->proj_audio_focus |= AVH_PROJ_AA_CALL;
+        label = stock_aap_media_title();
+    }
+    if (label) avh_copy_utf8(t->proj_phone_name, sizeof t->proj_phone_name, label, 64);
+}
+
+__attribute__((noinline))
+static void sync_telemetry(uint32_t now, uint32_t root) {
+    if (load(&state.pressed) ||
+        (state.telemetry_valid && now - state.telemetry_ms < TELEMETRY_POLL_MS))
+        return;
+    struct avh_telemetry t;
+    avh_zero_bytes((uint8_t *)&t, sizeof t);
+    const uint8_t *fw = stock_fw_version_buf();
+    if (fw) {
+        avh_copy_ascii(t.fw_main, sizeof t.fw_main, fw + 0x12, 5);
+        avh_copy_ascii(t.fw_bt, sizeof t.fw_bt, fw + 0x59, 11);
+    }
+    avh_copy_ascii(t.fw_mecha, sizeof t.fw_mecha, stock_mecha_version(), 12);
+    t.bt_connected = stock_bt_connected() == 1;
+    t.bt_audio_en = stock_bt_audio_setting();
+    t.bt_play_state = stock_bt_play_state();
+    read_bt_devices(&t);
+    read_bt_mac(t.bt_local_mac);
+    uint32_t autoconn = stock_bt_autoconn(), visibility = stock_bt_visibility();
+    t.bt_autoconn = autoconn <= 1 ? autoconn : 0xff;
+    t.bt_visibility = visibility <= 1 ? visibility : 0xff;
+    t.bt_autoanswer = stock_bt_autoanswer();
+    t.bt_hfp_state = stock_bt_hfp_state();
+    uint32_t hfp = stock_bt_hfp_slot();
+    t.bt_hfp_slot = hfp <= 5 ? hfp : 0;
+    t.front_source = stock_front_source();
+    t.carplay_raw = stock_carplay_active();
+    t.aap_connected = stock_aap_connected();
+    t.aap_allowed = stock_aap_allowed();
+    t.ext_mode = stock_ext_mode();
+    t.usb_dev_type = stock_usb_device_type();
+    read_projection(&t);
+    t.speaker_mode = stock_speaker_mode();
+    t.rear_out = stock_rear_out();
+    t.master_vol = (uint8_t)state.vol_last_packed;
+    t.mute_state = (uint8_t)(state.vol_last_packed >> 8);
+    struct avh_light_cap cap;
+    t.thermal_zone = t.thermal_cap = 0xff;
+    if (avh_light_sample_cap(&cap)) {
+        t.thermal_zone = cap.zone;
+        t.thermal_cap = cap.duty;
+    }
+    t.backlight_duty = (uint8_t)avh_light_readback();
+    t.top_window = stock_window();
+    t.vol_osd_active = state.osd_active;
+    _Alignas(4) uint8_t alt[4];
+    if (stock_source_masks(t.avail_mask, alt) != 2)
+        avh_zero_bytes(t.avail_mask, sizeof t.avail_mask);
+    avh_media_telemetry(&t);
+    t.aux_en = stock_aux_setting();
+    t.cam_en = stock_cam_setting();
+    t.listen_pos = stock_listen_pos();
+    t.ta_mode = stock_ta_mode();
+    t.sla_db = stock_sla_level();
+    t.autoeq_en = stock_autoeq_enabled();
+    t.autoeq_mic = stock_autoeq_mic();
+    t.autoeq_measured = stock_autoeq_measured();
+    t.autoeq_status = stock_autoeq_status();
+    t.parking_brake = stock_parking_brake();
+    t.wifi_state = AVH_WIFI_STOCK_NONE;
+    uint32_t brk = word(0xa06481c8);
+    if (brk >= RESERVED_END && brk <= LIMIT)
+        t.stock_heap_free = LIMIT + 1u - brk;
+    t.mat_heap_peak = state.peak;
+    t.spk_levels[0] = stock_spk_level_fl();
+    t.spk_levels[1] = stock_spk_level_fr();
+    t.spk_levels[2] = stock_spk_level_rl();
+    t.spk_levels[3] = stock_spk_level_rr();
+    avh_picture_values(t.pic_vals);
+    if (!grant_live(root) || owner_continuity(0) != root) return;
+    uint8_t bt = t.bt_active_slot | (t.bt_connected << 3) | (t.bt_play_state << 4);
+    if (state.last_bt != bt)
+        log_event(now, AVH_LOG_BT_EVENT, t.bt_active_slot, t.bt_connected, t.bt_play_state);
+    state.last_bt = bt;
+    state.telemetry_ms = now;
+    state.telemetry_valid = 1;
+    issue(TELEMETRY, now, 0, &t, 0, 0);
+}
+
 /* Task-31 service bridge. Runs only outside avh_call() while Material Home
  * holds a live, visible, validated Home grant. Never overrides factory
  * illumination or sound before explicit user edits, and never fights a later
  * stock override once a one-shot light request has been applied. */
 static void sync_services(uint32_t now) {
     uint32_t root = load(&state.root);
-    if (load(&state.disabled) || load(&state.lost) || load(&state.bypass) ||
-        !load(&state.focus) || !load(&state.visible) || owner() != root || !back())
+    uint32_t osd;
+    if (!grant_live(root) || owner_continuity(&osd) != root || !sync_volume(now, osd))
         return;
+    if (state.log_count && issue(FLUSH_LOG, now, 0, 0, 0, 0) < 0)
+        return;
+    sync_telemetry(now, root);
+    if (osd || !grant_live(root) || owner() != root)
+        return;
+    /* Consume the most recent LIGHT from this batch, including MOVE while
+     * pressed and the final UP. A pending repaint must not stall a drag. */
     if (state.light_armed && state.light_dirty && state.light_retries == 0)
-        apply_light_once();
+        apply_light_once(now);
     if (!load(&state.pressed) && !state.pending) {
         int do_clock = !state.clock_sampled || now - state.clock_sample_ms >= CLOCK_POLL_MS;
         int do_light = !state.light_sampled || now - state.light_sample_ms >= LIGHT_POLL_MS;
@@ -616,7 +985,7 @@ static void sync_services(uint32_t now) {
                 return;
             if (do_light) {
                 if (state.light_armed && state.light_dirty)
-                    apply_light_once();
+                    apply_light_once(now);
                 if (!state.pending) {
                     uint32_t limit;
                     uint32_t actual = avh_light_report(&limit);
@@ -631,7 +1000,7 @@ static void sync_services(uint32_t now) {
             }
         }
     }
-    if (!state.want_select)
+    if (!state.want_select && !state.want_transport)
         sync_source_feedback(now, root);
     if (!load(&state.disabled) && !load(&state.lost) && !load(&state.bypass) &&
         load(&state.focus) && load(&state.visible) && owner() == root && back()) {
@@ -642,6 +1011,222 @@ static void sync_services(uint32_t now) {
         if (!load(&state.pressed) && !state.ignoring && !avh_sound_pending())
             sync_sound_seed(now, root, 0);
     }
+}
+
+static uint32_t perform_bt_action(uint32_t op, uint32_t arg) {
+    if (!stock_bt_ready() || stock_bt_hfp_state() >= 2) return 0;
+    uint32_t busy1 = stock_bt_busy1(), busy2 = stock_bt_busy2();
+    if (busy1 == 1 || busy1 == 2 || busy2 == 1 || busy2 == 3) return 0;
+    switch (op) {
+    case AVH_ACT_BT_CONNECT:
+    case AVH_ACT_BT_DISCONNECT:
+    case AVH_ACT_BT_DELETE:
+        if (arg < 1 || arg > 5) return 0;
+        if (op == AVH_ACT_BT_CONNECT)
+            return stock_bt_connect_busy() == 1 ? 0 : stock_bt_connect(arg, 0);
+        if (op == AVH_ACT_BT_DISCONNECT)
+            return stock_bt_disconnect(arg, 255);
+        if (stock_bt_del_ready() != 1 || !(read_bt_devices(0) & (1u << (arg - 1))))
+            return 0;
+        return stock_bt_delete(arg);
+    case AVH_ACT_BT_CLEAR_MEM:
+        return stock_bt_clear_mem();
+    case AVH_ACT_BT_AUTOCONN: {
+        if (arg > 1) return 0;
+        /* This is a toggle. Never invert an unknown or already correct value. */
+        uint32_t current = stock_bt_autoconn();
+        return current <= 1 && current != arg ? stock_bt_cmd(2, 0) : 0;
+    }
+    case AVH_ACT_BT_VISIBILITY:
+        return arg <= 1 ? stock_bt_cmd(arg ? 24 : 25, 0) : 0;
+    case AVH_ACT_BT_AUTOANSWER:
+        return arg <= 1 ? stock_bt_cmd(arg ? 18 : 19, 0) : 0;
+    default: return 0;
+    }
+}
+
+/* Execute only explicit native requests. All arguments originate in the
+ * shared ABI and are checked before narrowing to the stock command widths. */
+static uint32_t perform_action(uint32_t op, int32_t a, int32_t b) {
+    uint32_t arg = (uint32_t)a;
+    switch (op) {
+    case AVH_ACT_VOL_UP: return stock_audio_cmd(0, 0);
+    case AVH_ACT_VOL_DOWN: return stock_audio_cmd(1, 0);
+    case AVH_ACT_MUTE_TOGGLE: return stock_audio_cmd(5, 0);
+    case AVH_ACT_ATT_TOGGLE: return stock_audio_cmd(4, 0);
+    case AVH_ACT_SPK_LEVEL: return avh_speaker_step(arg, b);
+    case AVH_ACT_LISTEN_POS:
+        return arg <= 4 ? stock_audio_cmd(49 + arg, 0) : 0;
+    case AVH_ACT_SLA: {
+        if (a < -4 || a > 4) return 0;
+        uint8_t db = (uint8_t)a;
+        return stock_audio_value(AVH_VAL_SLA, 1, &db, 0);
+    }
+    case AVH_ACT_TA_MODE:
+        stock_win_open(63, AVH_WIN_EMPTY, 0, 0);
+        break;
+    case AVH_ACT_CROSSOVER_HP: return avh_high_pass(arg, (uint32_t)b);
+    case AVH_ACT_REAR_OUT:
+        if (arg > 1 || stock_ext_mode() != 0 || stock_front_source() != 1 ||
+            stock_speaker_mode() != AVH_MODE_STANDARD) return 0;
+        return stock_audio_cmd(arg ? 68 : 67, 0);
+    case AVH_ACT_AUTOEQ:
+        if (arg > 1 || (arg && stock_autoeq_measured() != 2)) return 0;
+        return stock_audio_cmd(arg ? 11 : 12, 0);
+    case AVH_ACT_AUTOEQ_MEASURE:
+        if (stock_parking_brake() != 2 || stock_front_source() != 1 ||
+            stock_autoeq_mic() != 2) return 0;
+        stock_win_open(45, AVH_WIN_EMPTY, 0, 0);
+        break;
+    case AVH_ACT_SAVE_SOUND: return stock_audio_cmd(54, 0);
+    case AVH_ACT_LOAD_SOUND: return arg <= 2 ? stock_audio_cmd(55 + arg, 0) : 0;
+    case AVH_ACT_DIMMER_PERSIST: return avh_dimmer_persist(arg, b);
+    case AVH_ACT_SMARTPHONE_MODE:
+        if (arg < 2 || arg > 4) return 0;
+        stock_smartphone_mode_set(arg);
+        break;
+    case AVH_ACT_USB_MTP:
+        if (arg < 1 || arg > 2) return 0;
+        stock_usb_mtp_set(arg);
+        break;
+    case AVH_ACT_BT_CONNECT:
+    case AVH_ACT_BT_DISCONNECT:
+    case AVH_ACT_BT_DELETE:
+    case AVH_ACT_BT_CLEAR_MEM:
+    case AVH_ACT_BT_AUTOCONN:
+    case AVH_ACT_BT_VISIBILITY:
+    case AVH_ACT_BT_AUTOANSWER:
+        return perform_bt_action(op, arg);
+    case AVH_ACT_FOLDER_STEP: return avh_folder_step(a);
+    case AVH_ACT_DISC_OPEN: return avh_disc_open();
+    case AVH_ACT_MEDIA_LIST: return avh_media_list();
+    case AVH_ACT_PIC_ADJUST: return avh_picture_once(arg, b);
+    case AVH_ACT_BT_AUDIO_EN:
+        if (arg > 1) return 0;
+        stock_bt_audio_set(1 + arg);
+        return stock_bt_audio_server(arg);
+    case AVH_ACT_BT_SELECT_DEV:
+        if (arg < 1 || arg > 5) return 0;
+        stock_bt_select_device(arg, 1);
+        break;
+    case AVH_ACT_BT_OPEN_MENU:
+        if (arg == 3) stock_phone_open(1, 0);
+        else if (arg == 1 || arg == 2) stock_bt_open_menu(arg);
+        else return 0;
+        break;
+    case AVH_ACT_AUX_EN:
+        if (arg > 1) return 0;
+        stock_aux_set(1 + arg);
+        break;
+    case AVH_ACT_CAM_EN:
+        if (arg > 1) return 0;
+        stock_cam_set(1 + arg);
+        break;
+    case AVH_ACT_OPEN_CAMERA:
+        stock_win_open(AVH_WIN_CAMERA, AVH_WIN_EMPTY, 0, 0);
+        break;
+    case AVH_ACT_DISPLAY_OFF:
+        stock_win_open(28, AVH_WIN_EMPTY, 0, 0);
+        break;
+    case AVH_ACT_OPEN_PIONEER_SRC:
+        return avh_source_open_pioneer(arg);
+    case AVH_ACT_EXPORT_LOGS:
+        /* ISC SYSTEM request, no payload and no asynchronous callback.
+         * Return the stock queue status, not a claim of successful export. */
+        return stock_isc_send(0, 0xd1, 0, 0, 0);
+    case AVH_ACT_SOURCE_OFF:
+        stock_select_source(1, 0);
+        break;
+    case AVH_ACT_EQ_PRESET:
+        return arg >= 36 && arg <= 48 && stock_audio_can_eq() == 1 ?
+               stock_audio_cmd(arg, 0) : 0;
+    default: return 0;
+    }
+    return 1;
+}
+
+/* Called with the lease. Dequeue on the private stack, then drop the lease
+ * around every stock command, including nested window transitions. Returns
+ * with no lease. One command per drain bounds work and preserves queue order. */
+__attribute__((noinline))
+static void dispatch_native_actions(uint32_t now, uint32_t root) {
+    struct native_action action = {0};
+    if (load(&state.selecting) || !grant_live(root) || owner() != root) {
+        leave();
+        return;
+    }
+    uint32_t selecting = state.want_select, source = state.select_source;
+    uint32_t transport = state.want_transport && !selecting &&
+                         state.transport_session == state.session &&
+                         state.transport_source == state.source;
+    uint32_t cmd = state.transport_cmd, arg = state.transport_arg;
+    state.want_select = state.want_transport = 0;
+    if (transport) source = state.source;
+    if (!selecting && !transport &&
+        (issue(TAKE_ACTION, now, 0, &action, 0, 0) < 0 || !action.op)) {
+        leave();
+        return;
+    }
+    uint32_t focus = load(&state.focus);
+    store(&state.selecting, 1);
+    leave();
+
+    /* ISC alone reports success as zero. A preempted export must not
+     * appear as a successful submission in the log. */
+    uint32_t rc = action.op == AVH_ACT_EXPORT_LOGS ? 0xffu : 0u;
+    if (grant_live(root) && load(&state.focus) == focus && owner() == root) {
+        if (selecting)
+            rc = avh_source_select(source);
+        else if (transport)
+            rc = avh_source_transport(source, cmd, arg);
+        else if (!avh_source_interrupt_blocked(stock_front_source()))
+            rc = perform_action(action.op, action.a, action.b);
+    }
+    if (!enter()) {
+        store(&state.selecting, 0);
+        return;
+    }
+    store(&state.selecting, 0);
+    if (selecting) {
+        log_event(now, rc ? AVH_LOG_SOURCE_SELECT : AVH_LOG_SOURCE_REJECT,
+                  source, rc, stock_front_source());
+    } else if (transport) {
+        log_event(now, AVH_LOG_TRANSPORT, cmd, source, arg);
+    } else if (action.op <= AVH_ACT_ATT_TOGGLE) {
+        log_event(now, AVH_LOG_VOLUME_CMD, action.op, rc, state.vol_last_packed & 0xff);
+        state.volume_ms = now - VOLUME_POLL_MS;
+    } else if (action.op == AVH_ACT_EXPORT_LOGS) {
+        log_event(now, AVH_LOG_ISC_LOG_EXPORT, rc == 0, rc, 0);
+    } else if (action.op <= AVH_ACT_AUTOEQ || action.op == AVH_ACT_EQ_PRESET ||
+               (action.op >= AVH_ACT_AUTOEQ_MEASURE && action.op <= AVH_ACT_LOAD_SOUND)) {
+        log_event(now, AVH_LOG_SOUND_CMD, action.op, action.a, action.b);
+    } else {
+        log_event(now, AVH_LOG_SYS_ACTION, action.op, action.a, rc);
+    }
+    if (ready() && load(&state.focus) == focus) {
+        int handoff = selecting || action.op == AVH_ACT_OPEN_PIONEER_SRC ||
+                      action.op == AVH_ACT_MEDIA_LIST;
+        int dialog = action.op == AVH_ACT_AUTOEQ_MEASURE || action.op == AVH_ACT_TA_MODE;
+        if ((handoff || dialog) && rc == AVH_SOURCE_DISPATCHED) {
+            /* Stock dialogs resume their settings page. Projection and source
+             * handoffs return to Home after a shorter stable ownership check. */
+            state.return_home = RETURN_FAST_REENTRY | (handoff ? RETURN_TO_HOME : 0);
+            store(&state.visible, 0);
+            if (owner() != root || !back()) {
+                store(&state.lost, 0);
+                invalidate();
+                release();
+            } else {
+                store(&state.lost, 1);
+            }
+        } else if (selecting || transport || action.op == AVH_ACT_SOURCE_OFF ||
+                   action.op == AVH_ACT_FOLDER_STEP || action.op == AVH_ACT_DISC_OPEN) {
+            /* A Disc selection, like USB, keeps the Material player active. */
+            state.want_query = 1;
+            sync_source_feedback(stock_tick(), root);
+        }
+    }
+    leave();
 }
 
 /* Called on task 31 after each ordinary message. The original event drain
@@ -658,11 +1243,13 @@ uint32_t avh_drain(void) {
     }
     if (!enter())
         return result;
-    uint32_t root = owner();
+    uint32_t osd, root = owner_continuity(&osd);
     uint32_t now = stock_tick();
     uint32_t focus = load(&state.focus);
     if (load(&state.bypass)) {
         abandon();
+    } else if (state.pioneer_mode) {
+        if (!root) state.pioneer_left_home = 1;
     } else if (load(&state.lost) || !root || !back() || (focus && load(&state.root) != root)) {
         uint32_t tainted = load(&state.tainted);
         uint32_t was_lost = load(&state.lost);
@@ -705,7 +1292,8 @@ uint32_t avh_drain(void) {
                 store(&state.root, root);
                 state.tracking = 1;
                 state.origin = now;
-            } else if (now - state.origin >= STOCK_GRACE_MS) {
+            } else if (now - state.origin >=
+                       ((state.return_home & RETURN_FAST_REENTRY) ? FAST_GRACE_MS : STOCK_GRACE_MS)) {
                 if (!state.arena) {
                     /* Arena [STACK_TOP, RESERVED_END) was reserved once in
                      * avh_construct() before any task started; never call the
@@ -728,6 +1316,7 @@ uint32_t avh_drain(void) {
                         state.clock_sampled = 1;
                         state.clock_sample_ms = now;
                         avh_sound_request_seed();
+                        log_event(now, AVH_LOG_OPEN, state.page, state.source, load(&state.focus));
                     }
                 }
             }
@@ -735,13 +1324,9 @@ uint32_t avh_drain(void) {
     } else if (state.pending && now - state.since >= PRESENT_TIMEOUT_MS) {
         abandon();
     } else {
-        if (load(&state.cancel)) {
-            store(&state.cancel, 0);
-            state.ignoring = 0;
-            if (load(&state.pressed)) {
-                store(&state.pressed, 0);
-                issue(MATERIAL_CANCEL, now, 0, 0, 0, 0);
-            }
+        if (osd || load(&state.cancel)) {
+            cancel_contact(now);
+            state.queued = 0;
         }
         if (!load(&state.disabled) && state.queued)
             dispatch_contacts(now);
@@ -766,68 +1351,32 @@ uint32_t avh_drain(void) {
         if (load(&state.bypass)) {
             abandon();
         } else if (load(&state.focus) &&
-                   (load(&state.lost) || owner() != load(&state.root) || !back())) {
+                   (load(&state.lost) || owner_continuity(0) != load(&state.root) || !back())) {
             store(&state.lost, 0);
             invalidate();
             release();
         }
     }
-    int do_select = 0;
-    uint32_t select_target = 0;
-    uint32_t select_root = 0;
-    if (!load(&state.disabled) && !load(&state.lost) && !load(&state.bypass) &&
-        load(&state.focus) && load(&state.visible) && state.want_select && !state.selecting) {
-        uint32_t cur_root = owner();
-        if (cur_root && cur_root == load(&state.root) && back()) {
-            do_select = 1;
-            select_target = state.select_source;
-            select_root = cur_root;
-            state.selecting = 1;
-        }
-        state.want_select = 0;
-    }
     state.queued = 0;
-    leave();
-
-    /* Dispatch explicit source switch on Task 31's stock stack with NO lock
-     * held so stock window/source transitions can run cleanly without deadlock. */
-    if (do_select) {
-        int ok = AVH_SOURCE_UNAVAILABLE;
-        if (ready() && !load(&state.bypass) && !load(&state.lost) &&
-            load(&state.visible) && owner() == select_root && back()) {
-            ok = avh_source_select(select_target);
-        }
-        if (enter()) {
-            state.selecting = 0;
-            if (ok == AVH_SOURCE_DISPATCHED) {
-                state.return_home = 1;
-                store(&state.visible, 0);
-                if (!load(&state.disabled) && load(&state.focus)) {
-                    if (owner() != select_root || !back()) {
-                        store(&state.lost, 0);
-                        invalidate();
-                        release();
-                    } else {
-                        store(&state.lost, 1);
-                    }
-                }
-            } else if (!load(&state.disabled) && !load(&state.bypass) &&
-                       !load(&state.lost) && load(&state.focus) &&
-                       load(&state.visible) && owner() == select_root && back()) {
-                state.want_query = 1;
-                sync_source_feedback(stock_tick(), select_root);
-            }
-            leave();
-        } else {
-            state.selecting = 0;
-        }
-    }
+    dispatch_native_actions(now, root);
     return result;
 }
 
 /* The stock 16-byte message already includes the compact panel's +20 X
  * correction. Forward hardware keys, timers, calls and all service messages. */
 uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
+    if (msg && msg->kind == 5 && msg->x == 14 && ready() && state.pioneer_mode) {
+        uint32_t home = owner();
+        if (home) {
+            uint32_t now = stock_tick();
+            state.pioneer_mode = 0;
+            state.tracking = 1;
+            store(&state.root, home);
+            state.origin = now - STOCK_GRACE_MS;
+            log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, 0, home);
+            return 0;
+        }
+    }
     if (ctx || !msg || msg->target || msg->kind > 2 || !reserved())
         return stock_dispatch(ctx, msg);
     uint32_t kind = msg->kind;
@@ -867,6 +1416,10 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         }
         return 0;
     }
+    if (focus && root != sroot && owner_continuity(0) == sroot) {
+        store(&state.cancel, 1);
+        return continuation ? 0 : stock_dispatch(ctx, msg);
+    }
     if (focus && root != sroot) {
         store(&state.visible, 0);
         store(&state.lost, 1);
@@ -877,9 +1430,9 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         return 0;
     }
     /* Keep Pioneer for this boot on deliberate touch while its own Home is
-     * visible before a real visible Material grant (or after focus release).
+     * visible before the first Material grant.
      * Avoid permanent bypass on transient contention after a visible grant. */
-    if (root && kind == 0 && !visible && (!focus || !load(&state.ever_visible)))
+    if (!state.pioneer_mode && root && kind == 0 && !visible && !load(&state.initial_grant_shown))
         store(&state.bypass, 1);
     return stock_dispatch(ctx, msg);
 }

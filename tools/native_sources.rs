@@ -9,8 +9,8 @@
 //! Scope: CPU-only software fixture. Synthetic stock RAM and intercepted
 //! service boundaries never constitute a real phone, USB, or in-car test.
 use super::{
-    Board, BACK_SLOT, BUSY, CLAIMED, DESC_BASE, DIRTY, DISABLED, FLOOR, FOCUS, LOST, PAGE,
-    PRESSED, REDRAW_INHIBIT, ROOT, STACK_TOP, SURFACE, TOP, UI_TCB, VISIBLE, WINDOW, WM_DEPTH,
+    Board, BACK_SLOT, BUSY, CLAIMED, DESC_BASE, DIRTY, DISABLED, FLOOR, FOCUS, LOST, PAGE, PRESSED,
+    R0, REDRAW_INHIBIT, ROOT, SP, STACK_TOP, SURFACE, TOP, UI_TCB, VISIBLE, WINDOW, WM_DEPTH,
     WM_STACK_BASE,
 };
 
@@ -94,6 +94,7 @@ const TILE_RADIO: (u32, u32) = (220, 348);
 const TILE_USB: (u32, u32) = (456, 348);
 const TILE_AUX: (u32, u32) = (692, 348);
 
+const PLAYER_PIONEER: (u32, u32) = (543, 42);
 const RAIL_HOME: (u32, u32) = (44, 51);
 const HOME_EDIT: (u32, u32) = (758, 42);
 
@@ -306,6 +307,14 @@ impl SourceFixture {
         d.write(STSMNG_DISP + 0x1f70a, ps);
     }
 
+    fn assert_player(&self, focus: u32) {
+        assert_ne!(focus, 0);
+        assert_eq!(self.b.s(FOCUS), focus);
+        assert_eq!((self.b.s(VISIBLE), self.b.s(PAGE)), (1, 7));
+        assert_eq!((self.b.s(DISABLED), self.b.s(LOST)), (0, 0));
+        assert_eq!(self.b.d.get(TOP), 43);
+    }
+
     fn flush_if_dirty(&self, site: &mut usize) -> Option<Vec<u8>> {
         if self.b.s(DIRTY) != 0 {
             let (frame, calls) = self.intercept(None, || self.b.present(*site, true));
@@ -318,6 +327,16 @@ impl SourceFixture {
         } else {
             None
         }
+    }
+
+    // Telemetry may paint first, deferring a due source poll by one drain.
+    fn poll_frame(&self, ms: u32, site: &mut usize) -> Vec<u8> {
+        self.b.tick(ms);
+        let first = self.flush_if_dirty(site);
+        self.b.tick(ms + 17);
+        self.flush_if_dirty(site)
+            .or(first)
+            .expect("missing feedback frame")
     }
 
     fn tap_raw(
@@ -346,17 +365,20 @@ impl SourceFixture {
         *site = 1 - *site;
     }
 
-    fn reenter_home_after_release(&self, ms: &mut u32, site: &mut usize) -> Vec<u8> {
+    fn reenter_home_after_release(&self, ms: &mut u32, site: &mut usize, grace: u32) -> Vec<u8> {
         assert_eq!(self.b.s(FOCUS), 0, "expected focus released before Home reentry");
         assert_eq!(self.b.s(VISIBLE), 0);
         assert_eq!(self.b.s(SURFACE), 0);
         self.b.d.put(TOP, 43);
         let t0 = *ms;
-        *ms += 2400;
+        *ms += grace + 400;
         let (frame, calls) = self.intercept(None, || {
             self.b.tick(t0);
-            self.b.tick(t0 + 2000);
-            assert_ne!(self.b.s(FOCUS), 0, "Home did not re-open after 2000ms grace");
+            self.b.tick(t0 + grace - 1);
+            assert_eq!(self.b.s(FOCUS), 0, "Home reopened before {grace} ms");
+            assert_eq!(self.b.s(VISIBLE), 0);
+            self.b.tick(t0 + grace);
+            assert_ne!(self.b.s(FOCUS), 0, "Home did not re-open after {grace} ms");
             assert_eq!(
                 self.b.s(PAGE),
                 0,
@@ -364,7 +386,7 @@ impl SourceFixture {
             );
             let frame = self.b.present(*site, true);
             // Extra idle tick past SOURCE_POLL_MS must produce zero unsolicited switches.
-            self.b.tick(t0 + 2300);
+            self.b.tick(t0 + grace + 300);
             frame
         });
         assert!(
@@ -388,6 +410,10 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
         assert_eq!(f.b.s(PAGE), 0);
         let mut site = 1usize;
         let mut ms = 3300u32;
+
+        // Settle the first telemetry seed before testing projection-only changes.
+        f.b.tick(3050);
+        let _ = f.flush_if_dirty(&mut site);
 
         // 0. Explicit uninitialized/zero stock RAM negative test:
         //    even if carplay_active==1, uninitialized disp_sel/front_source==0 must fail closed
@@ -418,12 +444,8 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
         f.set_stock_av(1, AVAIL_ALL, 2);
         f.set_carplay(true, false);
         ms += 300;
-        let (_, calls) = f.intercept(None, || f.b.tick(ms));
-        assert!(calls.is_empty(), "CarPlay projection poll triggered switch: {calls:?}");
+        let home_cp = f.poll_frame(ms, &mut site);
         assert_eq!(f.b.s(PAGE), 0);
-        let home_cp = f
-            .flush_if_dirty(&mut site)
-            .expect("CarPlay availability feedback did not repaint Home");
         assert!(home_cp != home_idle, "Home pixels unchanged after CarPlay connected feedback");
         ms += 300;
 
@@ -438,7 +460,7 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
         ms += 300;
 
         // Ambiguous dual CarPlay + Android Auto fails closed to disconnected feedback
-        // AND blocks taps on CarPlay / Android Auto / AV sources with 0 switches.
+        // and blocks both projection taps independently of AV eligibility.
         f.set_carplay(true, false);
         let (_, calls) = f.intercept(None, || f.b.tick(ms));
         assert!(calls.is_empty(), "dual projection poll triggered switch: {calls:?}");
@@ -447,7 +469,7 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
             .expect("ambiguous dual projection did not repaint Home back to idle");
         assert!(home_dual == home_idle, "ambiguous dual projection did not fail closed");
         ms += 300;
-        for tile in [TILE_CARPLAY, TILE_ANDROID_AUTO, TILE_RADIO] {
+        for tile in [TILE_CARPLAY, TILE_ANDROID_AUTO] {
             let calls = f.tap_raw(&mut ms, tile, None);
             assert!(calls.is_empty(), "ambiguous dual projection dispatched: {calls:?}");
             f.return_to_home_rail(&mut ms, &mut site);
@@ -457,7 +479,7 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
         f.set_carplay(false, false);
         f.set_android_auto(false, true, false);
         f.set_ext_mode(3);
-        let calls = f.tap_raw(&mut ms, TILE_RADIO, None);
+        let calls = f.tap_raw(&mut ms, TILE_CARPLAY, None);
         assert!(calls.is_empty(), "contradictory ext_mode dispatched: {calls:?}");
         f.return_to_home_rail(&mut ms, &mut site);
         f.set_ext_mode(0);
@@ -520,8 +542,8 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
         assert!(radio_unavail != home_idle);
         f.return_to_home_rail(&mut ms, &mut site);
 
-        // (5) USB occupied by wired Android Auto
-        f.set_stock_av(1, AVAIL_ALL, 2);
+        // (5) Stock clears the USB bit while Android Auto owns the port.
+        f.set_stock_av(1, [AVAIL_RADIO, AVAIL_AUX, AVAIL_BT, 0], 2);
         f.set_android_auto(true, true, false);
         f.set_usb_aap_occupied(true);
         let calls = f.tap_raw(&mut ms, TILE_USB, None);
@@ -582,11 +604,7 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
         f.set_stock_av(2, AVAIL_ALL, 2);
         f.set_radio_playing(2, [0x0f, 0x0f, 9, 3, 5, 0], 4, b"RED FM  ");
         ms += 300;
-        let (_, calls) = f.intercept(None, || f.b.tick(ms));
-        assert!(calls.is_empty(), "read-only playback poll triggered stock switch: {calls:?}");
-        let radio_live = f
-            .flush_if_dirty(&mut site)
-            .expect("live read-only Radio playback feedback did not repaint Player");
+        let radio_live = f.poll_frame(ms, &mut site);
         assert!(
             radio_live != radio_unavail2,
             "live Radio playback pixels matched unavailable screen"
@@ -611,7 +629,7 @@ fn unavailable_and_feedback(image: &[u8], state: u32) -> usize {
     })
 }
 
-fn valid_handoffs_and_reentry(image: &[u8], state: u32) -> usize {
+pub(super) fn valid_handoffs_and_reentry(image: &[u8], state: u32) -> usize {
     SourceFixture::new(image, state).run_scoped(|f| {
         f.reset_stock();
         let (_, boot_calls) = f.intercept(None, || {
@@ -637,7 +655,7 @@ fn valid_handoffs_and_reentry(image: &[u8], state: u32) -> usize {
         assert!(idle_calls.is_empty());
         site = 1 - site;
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         // 2. USB-connected Android Auto -> stock_aap_show(0), synchronous handoff.
         f.set_carplay(false, false);
@@ -646,90 +664,98 @@ fn valid_handoffs_and_reentry(image: &[u8], state: u32) -> usize {
         assert_eq!(calls, vec![Handoff::AapShow(0)]);
         assert_eq!(f.b.s(FOCUS), 0);
         assert_eq!(f.b.s(VISIBLE), 0);
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
         f.set_android_auto(false, true, false);
         let (_, calls) = f.intercept(None, || f.b.tick(ms + 300));
         assert!(calls.is_empty());
         let _ = f.flush_if_dirty(&mut site);
         ms += 400;
 
-        // 3. Bluetooth -> stock_select_source(15, 0), synchronous handoff.
-        f.set_stock_av(1, AVAIL_ALL, 2);
-        let calls = f.tap_raw(&mut ms, TILE_BLUETOOTH, Some(6));
-        assert_eq!(calls, vec![Handoff::SelectSource(15, 0)]);
-        assert_eq!(f.b.s(FOCUS), 0);
-        f.reenter_home_after_release(&mut ms, &mut site);
+        // AV selection submits a stock request while retaining Material ownership.
+        // Only the explicit Pioneer header may expose the active stock window.
+        for (tile, req, front, win) in [
+            (TILE_BLUETOOTH, 15, 22, 6),
+            (TILE_RADIO, 5, 2, 81),
+            (TILE_USB, 11, 16, 91),
+            (TILE_AUX, 10, 14, 3),
+        ] {
+            f.set_stock_av(1, AVAIL_ALL, 2);
+            f.b.d.write(STSMNG_COMMON + 0x8d5, &[3]);
+            let focus = f.b.s(FOCUS);
+            let calls = f.tap_raw(&mut ms, tile, None);
+            assert_eq!(calls, [Handoff::SelectSource(req, 0)]);
+            f.assert_player(focus);
+            let waiting = f.flush_if_dirty(&mut site).expect("missing Player frame");
 
-        // 4. Radio with active CarPlay + Navi overlays -> delegates ONLY to
-        //    stock_select_source(5, 0) with ZERO unsolicited overlay closes, exercising
-        //    asynchronous handoff (TOP stays 43 until next drain).
-        f.set_stock_av(1, AVAIL_ALL, 2);
+            f.set_stock_av(front, AVAIL_ALL, 2);
+            f.set_underlay_windows(2, &[win]);
+            match front {
+                22 => {
+                    f.b.d.write(STSMNG_COMMON + 0x486, &[1]);
+                    f.b.d.write(STSMNG_DISP + 0x1f6fc, &[3]);
+                }
+                2 => f.set_radio_playing(2, [15, 15, 9, 3, 5, 0], 4, b"RED FM  "),
+                16 => {
+                    f.b.d.write(STSMNG_DISP + 3, &[3]);
+                    f.b.d.write(STSMNG_DISP + 0x1f6fc, &[4]);
+                }
+                _ => (),
+            }
+            ms += 300;
+            assert!(f.poll_frame(ms, &mut site) != waiting);
+            f.assert_player(focus);
+            ms += 100;
+            f.return_to_home_rail(&mut ms, &mut site);
+            assert!(
+                f.tap_raw(&mut ms, tile, None).is_empty(),
+                "active source reselected"
+            );
+            f.assert_player(focus);
+            f.flush_if_dirty(&mut site).expect("missing active Player");
+            if tile == TILE_AUX {
+                f.return_to_home_rail(&mut ms, &mut site);
+            } else {
+                let calls = f.tap_raw(&mut ms, PLAYER_PIONEER, Some(win));
+                assert_eq!(calls, [Handoff::WinClose(43, 0)]);
+                assert_eq!((f.b.s(FOCUS), f.b.s(VISIBLE), f.b.s(DISABLED)), (0, 0, 0));
+                assert_eq!(f.b.d.get(TOP), win);
+                f.reenter_home_after_release(&mut ms, &mut site, 250);
+            }
+            f.set_underlay_windows(2, &[]);
+        }
+
+        // A navigation overlay beneath Home must be left for Pioneer to mediate.
+        f.set_stock_av(2, AVAIL_ALL, 2);
+        f.set_radio_playing(2, [15, 15, 9, 3, 5, 0], 4, b"RED FM  ");
         f.set_carplay(true, false);
-        f.set_ext_mode(3); // AVH_EXT_CARPLAY (consistent with carplay_active == 1)
+        f.set_ext_mode(3);
+        f.set_underlay_windows(2, &[81]);
         f.set_underlay_windows(7, &[20, 5]);
-        let calls = f.tap_raw(&mut ms, TILE_RADIO, None);
-        assert_eq!(calls, vec![Handoff::SelectSource(5, 0)]);
-        assert_eq!(f.b.s(VISIBLE), 0, "async handoff left Material visible");
-        assert_eq!(f.b.s(LOST), 1, "async handoff did not mark LOST for release");
-        let (_, pcalls) = f.intercept(None, || f.b.present(site, false));
-        assert!(pcalls.is_empty());
+        let focus = f.b.s(FOCUS);
+        assert!(f.tap_raw(&mut ms, TILE_RADIO, None).is_empty());
+        f.assert_player(focus);
+        f.flush_if_dirty(&mut site).expect("missing Radio player");
+        let calls = f.tap_raw(&mut ms, PLAYER_PIONEER, None);
+        assert_eq!(calls, [Handoff::SelectSource(5, 0)]);
+        assert_eq!((f.b.s(VISIBLE), f.b.s(LOST)), (0, 1));
+        f.b.present(site, false);
         site = 1 - site;
         f.b.d.put(TOP, 81);
-        let (_, rcalls) = f.intercept(None, || f.b.tick(ms));
-        assert!(rcalls.is_empty(), "deferred release after async handoff re-dispatched");
-        assert_eq!(f.b.s(FOCUS), 0);
-        assert_eq!(f.b.s(LOST), 0);
+        f.b.tick(ms);
+        assert_eq!((f.b.s(FOCUS), f.b.s(LOST)), (0, 0));
         ms += 100;
         f.set_carplay(false, false);
         f.set_ext_mode(0);
-        f.set_underlay_windows(7, &[]);
-        f.reenter_home_after_release(&mut ms, &mut site);
-
-        // 4b. Retap Radio while Radio is already front source with window 81 open underneath
-        //     Home and NO projection/navigation overlay -> dismiss Home directly (43), no select_source.
-        f.set_stock_av(2, AVAIL_ALL, 2);
-        f.set_underlay_windows(2, &[81]);
-        let calls = f.tap_raw(&mut ms, TILE_RADIO, Some(81));
-        assert_eq!(calls, vec![Handoff::WinClose(43, 0)]);
-        assert_eq!(f.b.s(FOCUS), 0);
-        f.reenter_home_after_release(&mut ms, &mut site);
-
-        // 4c. Retap Radio while already front source with window 81 open AND a CarPlay overlay
-        //     present -> delegates to stock_select_source(5, 0) with zero overlay closes.
-        f.set_underlay_windows(7, &[20]);
-        let calls = f.tap_raw(&mut ms, TILE_RADIO, Some(81));
-        assert_eq!(calls, vec![Handoff::SelectSource(5, 0)]);
-        assert_eq!(f.b.s(FOCUS), 0);
         f.set_underlay_windows(2, &[]);
         f.set_underlay_windows(7, &[]);
-        f.reenter_home_after_release(&mut ms, &mut site);
-
-        // 5. USB -> stock_select_source(11, 0), synchronous handoff.
-        f.set_stock_av(1, AVAIL_ALL, 2);
-        f.set_usb_aap_occupied(false);
-        let calls = f.tap_raw(&mut ms, TILE_USB, Some(91));
-        assert_eq!(calls, vec![Handoff::SelectSource(11, 0)]);
-        assert_eq!(f.b.s(FOCUS), 0);
-        f.reenter_home_after_release(&mut ms, &mut site);
-
-        // 6. AUX -> stock_select_source(10, 0), synchronous handoff, then retap same source after reentry.
-        f.set_stock_av(1, AVAIL_ALL, 2);
-        let calls = f.tap_raw(&mut ms, TILE_AUX, Some(3));
-        assert_eq!(calls, vec![Handoff::SelectSource(10, 0)]);
-        assert_eq!(f.b.s(FOCUS), 0);
-        f.reenter_home_after_release(&mut ms, &mut site);
-
-        let retap_calls = f.tap_raw(&mut ms, TILE_AUX, Some(3));
-        assert_eq!(retap_calls, vec![Handoff::SelectSource(10, 0)]);
-        assert_eq!(f.b.s(FOCUS), 0);
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         f.b.check_uninitialized_bindings_untouched();
         f.b.check_stack()
     })
 }
 
-fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
+pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
     SourceFixture::new(image, state).run_scoped(|f| {
         f.reset_stock();
         f.set_stock_av(1, AVAIL_ALL, 2);
@@ -806,7 +832,7 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert!(calls.is_empty(), "queued Radio tap dispatched after camera takeover: {calls:?}");
         assert_eq!(f.b.s(FOCUS), 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 2000);
 
         let (_, calls) = f.intercept(None, || {
             f.b.dispatch_swallowed(ms, 0, TILE_CARPLAY.0, TILE_CARPLAY.1);
@@ -820,7 +846,7 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         f.b.d.put(WM_DEPTH, 1);
         f.b.d.put(WM_STACK_BASE + 4, 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 2000);
 
         let (_, calls) = f.intercept(None, || {
             f.b.dispatch_swallowed(ms, 0, TILE_USB.0, TILE_USB.1);
@@ -832,7 +858,7 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert_eq!(f.b.s(FOCUS), 0);
         f.b.d.put(REDRAW_INHIBIT, 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 2000);
 
         // Popup arriving between DOWN and UP suppresses continuation UP with 0 switches.
         let (_, calls) = f.intercept(None, || {
@@ -847,7 +873,7 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         });
         assert!(calls.is_empty(), "interrupted tap UP dispatched source switch: {calls:?}");
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 2000);
 
         // 6. Gesture cancel (out-of-bounds MOVE, stale >3000ms press), wrong format, and explicit LOST.
         let (_, calls) = f.intercept(None, || {
@@ -886,7 +912,7 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert_eq!(f.b.s(FOCUS), 0);
         f.b.d.put(desc + 4, orig_fmt);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 2000);
 
         let (_, calls) = f.intercept(None, || {
             f.b.dispatch_swallowed(ms, 0, TILE_RADIO.0, TILE_RADIO.1);
@@ -897,10 +923,11 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert!(calls.is_empty(), "explicit LOST state still dispatched source switch: {calls:?}");
         assert_eq!(f.b.s(FOCUS), 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.reenter_home_after_release(&mut ms, &mut site, 2000);
 
         // 7. No dispatch while holding controller busy lease; clean dispatch after release.
-        let (_, held_calls) = f.intercept(Some(81), || {
+        let focus = f.b.s(FOCUS);
+        let (_, held_calls) = f.intercept(None, || {
             f.b.set_s(BUSY, 1);
             f.b.dispatch_swallowed(ms, 0, TILE_RADIO.0, TILE_RADIO.1);
             f.b.dispatch_swallowed(ms + 40, 1, TILE_RADIO.0, TILE_RADIO.1);
@@ -912,25 +939,113 @@ fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         );
         assert_eq!(f.b.s(BUSY), 1);
 
-        let (_, post_calls) = f.intercept(Some(81), || {
+        let (_, post_calls) = f.intercept(None, || {
             f.b.set_s(BUSY, 0);
             f.b.tick(ms + 80);
         });
         assert_eq!(post_calls, vec![Handoff::SelectSource(5, 0)]);
         assert_eq!(f.b.s(BUSY), 0);
-        assert_eq!(f.b.s(FOCUS), 0);
-        ms += 120;
-        f.reenter_home_after_release(&mut ms, &mut site);
+        f.assert_player(focus);
+        f.flush_if_dirty(&mut site)
+            .expect("queued Radio tap did not repaint");
 
         f.b.check_uninitialized_bindings_untouched();
         f.b.check_stack()
     })
 }
 
+pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
+    SourceFixture::new(image, state).run_scoped(|f| {
+        f.reset_stock();
+        f.set_stock_av(1, AVAIL_ALL, 2);
+        let d = &f.b.d;
+        d.write(STSMNG_COMMON + 0x8d5, &[3, 0]);
+        // Execute stock_btaudio_cmd; intercept only its IPC submission in guest memory.
+        const BT_CMD: u32 = 0x203e_14f8;
+        const AV_IPC: u32 = 0x2036_b270;
+        d.put(AV_IPC, 0xe12f_ff1e); // bx lr
+        d.flush_tb();
+        f.b.start();
+        f.b.present(0, true);
+        let focus = f.b.s(FOCUS);
+        let mut ms = 3300;
+        let mut site = 1;
+        assert_eq!(
+            f.tap_raw(&mut ms, TILE_BLUETOOTH, None),
+            [Handoff::SelectSource(15, 0)]
+        );
+        f.assert_player(focus);
+        let waiting = f.flush_if_dirty(&mut site).unwrap();
+        d.write(STSMNG_DISP, &[22]);
+        d.write(STSMNG_COMMON + 0x486, &[1]);
+        d.write(STSMNG_DISP + 0x1f6fc, &[3]);
+        d.put(STSMNG_DISP + 0x1f700, 42);
+        d.put(STSMNG_DISP + 0x1f704, 210);
+        d.write(STSMNG_DISP + 0x1f709, &[7, 1]);
+        for (offset, text) in [(4, "Night Drive"), (72, "Café Artist")] {
+            let mut rec = vec![2, 8];
+            rec.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            d.write(STSMNG_TEXT + offset, &rec);
+        }
+        ms += 300;
+        let raw = f.b.sample_payload(avh_call, 104, 256, ms);
+        let word = |off| super::read_u32(&raw, off);
+        assert_ne!(word(0), 0);
+        assert_ne!(word(8), 0);
+        assert_eq!((word(4), word(12), word(16), word(20)), (2, 2, 27, 24));
+        assert_eq!((word(24), word(28)), (42000, 210000));
+        assert!(raw[64..160].starts_with(b"Night Drive\0"));
+        assert!(raw[160..].starts_with("Café Artist\0".as_bytes()));
+        let playing = f
+            .flush_if_dirty(&mut site)
+            .expect("BT metadata not painted");
+        assert!(playing != waiting);
+        f.assert_player(focus);
+
+        for (x, op, next_state) in [(464, 4, 2), (464, 2, 3), (619, 0, 3), (309, 1, 3)] {
+            ms += 100;
+            let mut commands = Vec::new();
+            let mut messages = Vec::new();
+            let calls = d.with_code_hook(
+                BT_CMD,
+                BT_CMD,
+                |_| {
+                    commands.push((d.reg(R0), f.b.s(BUSY), d.get(UI_TCB), d.reg(SP)));
+                },
+                || {
+                    d.with_code_hook(
+                        AV_IPC,
+                        AV_IPC,
+                        |_| {
+                            messages.push(d.bytes(d.reg(R0), 4));
+                        },
+                        || f.tap_raw(&mut ms, (x, 325), None),
+                    )
+                },
+            );
+            assert!(calls.is_empty());
+            assert_eq!(commands.len(), 1);
+            let (actual, busy, task, sp) = commands[0];
+            assert_eq!((actual, busy, task), (op, 0, f.b.ui));
+            assert!(!(FLOOR..=STACK_TOP).contains(&sp));
+            assert_eq!(messages, [vec![16, 0, 38, op as u8]]);
+            f.assert_player(focus);
+            let _ = f.flush_if_dirty(&mut site);
+            d.write(STSMNG_DISP + 0x1f6fc, &[next_state]);
+            ms += 300;
+            f.b.tick(ms);
+            let _ = f.flush_if_dirty(&mut site);
+            ms += 300;
+            f.b.tick(ms);
+            let _ = f.flush_if_dirty(&mut site);
+            f.assert_player(focus);
+        }
+        f.b.check_stack();
+    });
+    "CarPlay state 3, UTF-16 Bluetooth Now Playing, live capabilities and pause/play/next/previous through stock_btaudio_cmd and the IPC boundary passed.".into()
+}
+
 pub(super) fn sources(image: &[u8], state: u32) -> String {
-    let s1 = unavailable_and_feedback(image, state);
-    let s2 = valid_handoffs_and_reentry(image, state);
-    let s3 = lockouts_cancel_and_lease(image, state);
-    let _max_stack = s1.max(s2).max(s3);
-    "6 Home source taps (CarPlay, Android Auto, Bluetooth, Radio, USB, AUX) valid/unavailable handoffs, availability feedback, query-only/lockout/cancel/lease guards, and reentry/retap passed (synthetic CPU-only fixture; not a physical phone or in-car test).".into()
+    let used = unavailable_and_feedback(image, state);
+    format!("Six Home source tiles, availability, playback readback and query-only resume passed. Stack {used} B.")
 }

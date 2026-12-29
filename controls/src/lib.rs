@@ -11,6 +11,10 @@ pub const DUTY: [u8; 48] = [
     48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 84, 86, 88, 92, 96, 100,
 ];
 pub mod dsp;
+pub use dsp::dolby::{
+    compose_hardware_dsp, DapProcessor, DialogueFilter, DolbyConfig, DolbyIeq, DolbyProfile,
+    HardwareDspTarget,
+};
 pub type Curve = [i8; 13];
 /// Test chart only. Approximate picture controls in YIQ so hue and saturation
 /// don't change neutral grays. Never modify the framebuffer's electrical drive.

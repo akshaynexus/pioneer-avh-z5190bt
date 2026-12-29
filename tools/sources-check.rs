@@ -1,13 +1,13 @@
 //! CPU-only ARMv7-A verification harness for panel/port/avh811/sources.h.
 //!
 //! Clearly separates three verification tiers in output:
-//! 1. [BUILD] Freestanding ARM32 C11 compile, exact 28-symbol link interface,
+//! 1. [BUILD] Freestanding ARM32 C11 compile, exact 54-symbol link interface,
 //!    and clean-object hygiene (no host paths or extracted stock strings).
 //! 2. [STUBBED] Unicorn ARM32 execution against deterministic mock stubs for
 //!    guards, priority UI, ambiguous/stale/uninitialized states, zero
 //!    unsolicited overlay closes, invalid metadata, and playback/projection.
 //! 3. [EMULATED-8.11] When given `--firmware <path-to-CVJ2791-G.avh>`, links
-//!    sources.h directly against the 28 India 8.11 ARM VMAs and executes real
+//!    sources.h directly against the 54 India 8.11 ARM VMAs and executes real
 //!    read-only getters and real stock switch dispatchers with OS/IPC service
 //!    boundaries intercepted in guest memory (never modifying the image).
 //! 4. [UNVERIFIED] Explicitly marks live receiver and vehicle behavior untested.
@@ -22,41 +22,11 @@ include!("arm_cpu.rs");
 
 const XIP_BASE: u32 = 0x20e0_0000;
 const RAM_BASE: u32 = 0xa11b_0f00;
-const TEST_STACK: u32 = 0xe0_0e00;
+// The stock radio preset reader alone needs a 0x16b4-byte workspace.
+const TEST_STACK: u32 = OUT + 0x7000;
 const NOW_BUF: u32 = 0xe0_0100;
 const PROJ_BUF: u32 = 0xe0_0280;
 const LDR_PC_PC_MINUS_4: u32 = 0xe51f_f004;
-
-const EXPECTED_IMPORTS: &[&str] = &[
-    "stock_aap_allowed",
-    "stock_aap_connected",
-    "stock_aap_interrupt",
-    "stock_aap_show",
-    "stock_bt_artist",
-    "stock_bt_audio_setting",
-    "stock_bt_connected",
-    "stock_bt_play_state",
-    "stock_bt_title",
-    "stock_carplay_active",
-    "stock_carplay_interrupt",
-    "stock_ext_mode",
-    "stock_front_source",
-    "stock_idl_state",
-    "stock_radio_band_type",
-    "stock_radio_freq",
-    "stock_radio_ps",
-    "stock_radio_subband",
-    "stock_select_source",
-    "stock_source_list",
-    "stock_source_masks",
-    "stock_usb_device_type",
-    "stock_usb_media_type",
-    "stock_usb_play_state",
-    "stock_win_close",
-    "stock_win_exists",
-    "stock_win_open",
-    "stock_window",
-];
 
 const STOCK_VMAS: &[(&str, u32)] = &[
     ("stock_window", 0x2042_43c8),
@@ -87,11 +57,38 @@ const STOCK_VMAS: &[(&str, u32)] = &[
     ("stock_bt_artist", 0x203e_1448),
     ("stock_usb_media_type", 0x2038_9128),
     ("stock_usb_play_state", 0x2038_8fa0),
+    ("stock_bt_elapsed", 0x203e_15c8),
+    ("stock_bt_repeat", 0x203e_1570),
+    ("stock_bt_shuffle", 0x203e_1548),
+    ("stock_bt_total", 0x203e_15b0),
+    ("stock_btaudio_cmd", 0x203e_14f8),
+    ("stock_radio_cmd", 0x2038_2fac),
+    ("stock_radio_presets", 0x203e_52c8),
+    ("stock_usb_cmd", 0x2038_a2cc),
+    ("stock_usb_elapsed_min", 0x2038_9630),
+    ("stock_usb_elapsed_sec", 0x2038_95bc),
+    ("stock_usb_total_min", 0x2038_90b4),
+    ("stock_usb_total_sec", 0x2038_9040),
+    ("stock_usb_title", 0x2038_af08),
+    ("stock_usb_artist", 0x2038_af28),
+    ("stock_usb_album", 0x2038_af6c),
+    ("stock_usb_folder", 0x2038_aec8),
+    ("stock_usb_filename", 0x2038_aee8),
+    ("stock_usb_repeat", 0x2038_971c),
+    ("stock_usb_shuffle", 0x2038_96a4),
+    ("stock_usb_list_req", 0x2038_aa3c),
+    ("stock_disc_form", 0x203e_370c),
+    ("stock_disc_state", 0x203e_372c),
+    ("stock_disc_text", 0x203e_3888),
+    ("stock_disc_cmd", 0x203e_3a2c),
+    ("stock_disc_repeat", 0x203e_2eb0),
+    ("stock_disc_shuffle", 0x203e_2dd0),
 ];
 
 /// Intercepted OS/IPC/UI-queue service boundaries inside India 8.11 firmware.
 /// Patched only inside Unicorn's volatile guest RAM copy (never on disk).
 const SERVICE_BOUNDARIES: &[(&str, u32, &str)] = &[
+    ("av_command_ipc", 0x2036_b270, "trap_av_command"),
     ("ui_event_post", 0x202c_ff58, "trap_ui_event"),
     ("carplay_ipc_send", 0x2037_0f4c, "trap_cp_ipc"),
     ("av_notify_primary", 0x2037_32a4, "trap_av_notify"),
@@ -208,61 +205,82 @@ fn load_elf_segments(cpu: &Cpu, elf: &Path) {
     }
 }
 
-/// Exact mirror of panel/src/media.rs Now::valid() invariants.
-fn validate_material_now(raw: &[u8]) {
+// Use the receiver's actual validation rules on independently decoded ARM32 fields.
+#[allow(dead_code)]
+#[path = "../panel/src/media.rs"]
+mod media;
+
+fn validate_material_now(raw: &[u8]) -> media::Now {
     assert_eq!(raw.len(), 256);
     let u = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-    let session = u(0);
-    let source = u(4);
-    let item = u(8);
-    let state = u(12);
-    let caps = u(16);
-    let modes = u(20);
-    let pos = u(24);
-    let dur = u(28);
-    let band = u(32);
-    let khz = u(36);
-    let presets: [u32; 6] = [u(40), u(44), u(48), u(52), u(56), u(60)];
-    let title = &raw[64..160];
-    let artist = &raw[160..256];
-
-    let check_text = |buf: &[u8]| {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let s = std::str::from_utf8(&buf[..end]).expect("invalid UTF-8 in material_now");
-        assert!(
-            !s.chars().any(char::is_control),
-            "control character in material_now text: {s:?}"
-        );
+    let now = media::Now {
+        session: u(0),
+        source: u(4),
+        item: u(8),
+        state: u(12),
+        caps: u(16),
+        modes: u(20),
+        position_ms: u(24),
+        duration_ms: u(28),
+        band: u(32),
+        khz: u(36),
+        presets: std::array::from_fn(|i| u(40 + 4 * i)),
+        title: raw[64..160].try_into().unwrap(),
+        artist: raw[160..256].try_into().unwrap(),
     };
-    check_text(title);
-    check_text(artist);
-    assert!(session != 0, "session must be nonzero");
-    assert!((2..=5).contains(&source), "invalid source {source}");
-    assert!(state <= 3, "invalid play state {state}");
-    assert_eq!(caps, 0, "read-only binding must keep caps == 0");
-    assert_eq!(modes, 0, "modes must be 0");
-    assert_eq!(pos, 0);
-    assert_eq!(dur, 0);
-    if state != 0 {
-        assert!(item != 0, "active playback state must have nonzero item");
-    }
-    if source == 3 && state != 0 {
-        assert!(band <= 3, "invalid tuner band {band}");
-        let valid_f = |f: u32| {
-            if band == 3 {
-                (100..=30000).contains(&f)
-            } else {
-                (60000..=110000).contains(&f)
-            }
-        };
-        assert!(valid_f(khz), "invalid tuner frequency {khz} for band {band}");
-        for p in presets {
-            assert!(p == 0 || valid_f(p), "invalid preset {p}");
-        }
-    } else {
-        assert_eq!((band, khz, presets), (0, 0, [0; 6]));
-    }
+    assert!(now.valid(), "invalid material_now: {now:?}");
+    now
 }
+
+fn utf16_record(text: &str, big_endian: bool) -> [u8; 68] {
+    let mut rec = [0; 68];
+    rec[..2].copy_from_slice(&[2, 8]);
+    for (i, unit) in text.encode_utf16().enumerate() {
+        let pair = if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        };
+        rec[2 + i * 2..4 + i * 2].copy_from_slice(&pair);
+    }
+    rec
+}
+
+// Material source, command, argument, expected Pioneer operation.
+const TRANSPORT: &[(u32, u32, u32, u32)] = &[
+    (2, 1, 0, 1),
+    (2, 2, 0, 2),
+    (2, 3, 0, 4),
+    (2, 4, 0, 0),
+    (2, 6, 0, 14),
+    (2, 6, 1, 13),
+    (2, 7, 0, 11),
+    (2, 7, 1, 10),
+    (3, 8, 0, 1),
+    (3, 9, 0, 0),
+    (3, 10, 0, 3),
+    (3, 11, 0, 2),
+    (3, 12, 2, 9),
+    (3, 12, 3, 10),
+    (3, 13, 0, 12),
+    (3, 13, 5, 17),
+    (4, 1, 0, 1),
+    (4, 2, 0, 2),
+    (4, 3, 0, 3),
+    (4, 4, 0, 0),
+    (4, 6, 1, 9),
+    (4, 7, 0, 5),
+];
+// Disc uses the USB player ABI, with distinct play, pause and shuffle operations.
+const DISC_TRANSPORT: &[(u32, u32, u32)] = &[
+    (1, 0, 1),
+    (2, 0, 3),
+    (3, 0, 2),
+    (4, 0, 0),
+    (6, 1, 6),
+    (7, 0, 5),
+];
+const FRONT: [u8; 6] = [0, 0, 22, 2, 16, 14];
 
 fn c_text(buf: &[u8]) -> &str {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -273,15 +291,29 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+const MEDIA_WRAPPERS: &str = r#"
+#include "sources.h"
+int entry_disc_open(void) { return avh_disc_open(); }
+int entry_folder(int32_t step) { return avh_folder_step(step); }
+int entry_list(void) { return avh_media_list(); }
+void entry_media(struct avh_telemetry *t) {
+    t->front_source = stock_front_source();
+    avh_media_telemetry(t);
+}
+"#;
+
 fn check_freestanding_imports(work: &Path, include_dir: &Path) {
     let smoke_c = work.join("smoke.c");
     let smoke_o = work.join("smoke.o");
     fs::write(
         &smoke_c,
-        r#"
-#include "sources.h"
+        [
+            MEDIA_WRAPPERS,
+            r#"
 int wrap_eligible(uint32_t s) { return avh_source_eligible(s); }
 int wrap_select(uint32_t s) { return avh_source_select(s); }
+int wrap_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
+int wrap_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
 int wrap_playback(uint32_t sess, uint32_t s, struct material_now *n) {
     return avh_source_playback(sess, s, n);
 }
@@ -289,6 +321,8 @@ void wrap_projection(uint8_t *c, uint8_t *al, uint8_t *ac, uint8_t *st) {
     avh_source_projection(c, al, ac, st);
 }
 "#,
+        ]
+        .concat(),
     )
     .unwrap();
     let work_abs = fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
@@ -299,6 +333,7 @@ void wrap_projection(uint8_t *c, uint8_t *al, uint8_t *ac, uint8_t *st) {
             "--target=armv7a-none-eabi",
             "-std=c11",
             "-marm",
+            "-mno-unaligned-access",
             "-mfloat-abi=soft",
             "-ffreestanding",
             "-fno-builtin",
@@ -328,7 +363,8 @@ void wrap_projection(uint8_t *c, uint8_t *al, uint8_t *ac, uint8_t *st) {
         .lines()
         .filter_map(|l| l.split_ascii_whitespace().last().map(str::to_string))
         .collect();
-    let expected: BTreeSet<String> = EXPECTED_IMPORTS.iter().map(|s| s.to_string()).collect();
+    let expected: BTreeSet<_> = STOCK_VMAS.iter().map(|&(name, _)| name.to_owned()).collect();
+    assert_eq!(expected.len(), 54, "expected 54 distinct source imports");
     assert_eq!(got, expected, "unexpected freestanding imports");
 
     // Clean-output hygiene: ensure no private host paths or extracted stock strings leak into .o.
@@ -369,8 +405,9 @@ fn check_mock_execution(work: &Path, include_dir: &Path) {
 
     fs::write(
         &harness_c,
-        r#"
-#include "sources.h"
+        [
+            MEDIA_WRAPPERS,
+            r#"
 
 struct mock_env {
     uint32_t window;
@@ -404,9 +441,26 @@ struct mock_env {
     uint32_t usb_play_state;
     uint32_t log_count;
     uint32_t log[16][4];
+    uint32_t disc_form, disc_state;
+    struct stock_text rows[5];
 };
+_Static_assert(sizeof(struct mock_env) == 1020, "mock offsets");
 
 volatile struct mock_env env;
+const struct stock_text *stock_usb_title(void) { return (const struct stock_text *)&env.rows[2]; }
+const struct stock_text *stock_usb_artist(void) { return (const struct stock_text *)&env.rows[1]; }
+const struct stock_text *stock_usb_album(void) { return (const struct stock_text *)&env.rows[0]; }
+const struct stock_text *stock_usb_folder(void) { return (const struct stock_text *)&env.rows[4]; }
+const struct stock_text *stock_usb_filename(void) { return (const struct stock_text *)&env.rows[3]; }
+uint32_t stock_usb_repeat(uint32_t type) { return type == 1 ? 4 : 0; }
+uint32_t stock_usb_shuffle(uint32_t type) { return type == 1 ? 2 : 0; }
+uint32_t stock_disc_form(void) { return env.disc_form; }
+uint32_t stock_disc_state(void) { return env.disc_state; }
+uint32_t stock_disc_repeat(void) { return 6; }
+uint32_t stock_disc_shuffle(void) { return 2; }
+const struct stock_text *stock_disc_text(uint32_t form, uint32_t row) {
+    return form == env.disc_form && row < 5 ? (const struct stock_text *)&env.rows[row] : 0;
+}
 
 static void record(uint32_t tag, uint32_t a0, uint32_t a1, uint32_t a2) {
     uint32_t i = env.log_count;
@@ -468,8 +522,33 @@ uint32_t stock_usb_play_state(uint32_t media_type) {
     return media_type == env.usb_media_type ? env.usb_play_state : 0u;
 }
 
+int32_t stock_bt_elapsed(void) { return 62; }
+int32_t stock_bt_total(void) { return 193; }
+uint32_t stock_bt_repeat(void) { return 7; }
+uint32_t stock_bt_shuffle(void) { return 1; }
+uint32_t stock_btaudio_cmd(uint32_t op) { record(5, op, 0, 0); return 1; }
+uint32_t stock_radio_cmd(uint32_t op, uint32_t arg) { record(6, op, arg, 0); return 1; }
+uint32_t stock_usb_cmd(uint32_t op, uint32_t arg) { record(7, op, arg, 0); return 1; }
+uint32_t stock_usb_list_req(void) { record(8, 0, 0, 0); return 1; }
+uint32_t stock_disc_cmd(uint32_t op, uint32_t arg) { record(9, op, arg, 0); return 1; }
+void stock_radio_presets(uint8_t *buf) {
+    buf[0x70] = 2;
+    for (unsigned i = 0; i < 6; ++i) {
+        uint8_t *row = buf + 0x284 + i * 0x110;
+        row[0] = i == 0 ? 1 : i == 5 ? 3 : 0;
+        stock_radio_freq(row + 8, row + 0x14, row + 0x15);
+    }
+}
+static const uint8_t times[] = {15, 15, 0, 1, 0, 2, 15, 15, 0, 3, 1, 3};
+const uint8_t *stock_usb_elapsed_min(uint32_t t) { return t == 1 ? times : 0; }
+const uint8_t *stock_usb_elapsed_sec(uint32_t t) { return t == 1 ? times + 4 : 0; }
+const uint8_t *stock_usb_total_min(uint32_t t) { return t == 1 ? times + 6 : 0; }
+const uint8_t *stock_usb_total_sec(uint32_t t) { return t == 1 ? times + 10 : 0; }
+
 int entry_eligible(uint32_t s) { return avh_source_eligible(s); }
 int entry_select(uint32_t s) { return avh_source_select(s); }
+int entry_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
+int entry_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
 int entry_playback(uint32_t sess, uint32_t s, struct material_now *n) {
     return avh_source_playback(sess, s, n);
 }
@@ -477,6 +556,8 @@ void entry_projection(uint8_t *out4) {
     avh_source_projection(out4, out4 + 1, out4 + 2, out4 + 3);
 }
 "#,
+        ]
+        .concat(),
     )
     .unwrap();
 
@@ -506,6 +587,7 @@ SECTIONS {{
             "--target=armv7a-none-eabi",
             "-std=c11",
             "-marm",
+            "-mno-unaligned-access",
             "-mfloat-abi=soft",
             "-ffreestanding",
             "-fno-builtin",
@@ -533,9 +615,12 @@ SECTIONS {{
     });
 
     let cpu = Cpu::new(false);
+    cpu.map(OUT + 4096, 0x6000, 3);
     load_elf_segments(&cpu, &harness_elf);
     let env_addr = sym_addr(&harness_elf, "env");
     let fn_eligible = sym_addr(&harness_elf, "entry_eligible");
+    let fn_pioneer = sym_addr(&harness_elf, "entry_pioneer");
+    let fn_transport = sym_addr(&harness_elf, "entry_transport");
     let fn_select = sym_addr(&harness_elf, "entry_select");
     let fn_playback = sym_addr(&harness_elf, "entry_playback");
     let fn_proj = sym_addr(&harness_elf, "entry_projection");
@@ -568,13 +653,19 @@ SECTIONS {{
     const O_USB_ST: u32 = 376;
     const O_LOG_CNT: u32 = 380;
     const O_LOG: u32 = 384;
+    const O_DISC_FORM: u32 = 640;
+    const O_DISC_STATE: u32 = 644;
+    const O_ROWS: u32 = 648;
 
     let reset_env = || {
-        cpu.write(env_addr, &[0u8; 640]);
+        cpu.write(env_addr, &[0u8; 1020]);
         cpu.write_u32(env_addr + O_WINDOW, 43);
         cpu.write_u32(env_addr + O_FRONT, 1); // Source OFF (valid initialized)
         cpu.write_u32(env_addr + O_MASKS_RC, 2);
-        cpu.write(env_addr + O_AVAIL, &[1 << 6, (1 << 1) | (1 << 3), 1 << 4, 0]);
+        cpu.write(
+            env_addr + O_AVAIL,
+            &[1 << 6, (1 << 1) | (1 << 3), 1 << 4, 0],
+        );
         cpu.write(env_addr + O_LIST, &[2, 16, 22, 14, 1, 0]);
         cpu.write_u32(env_addr + O_BT_SET, 2);
     };
@@ -595,7 +686,7 @@ SECTIONS {{
     for &(mat_src, expected_req) in &[(2u32, 15u32), (3, 5), (4, 11), (5, 10)] {
         reset_env();
         assert_eq!(cpu.call(fn_eligible, &[mat_src]), 1);
-        assert_eq!(cpu.call(fn_select, &[mat_src]), 1);
+        assert_eq!(cpu.call(fn_select, &[mat_src]), 2);
         assert_eq!(read_log(), vec![(1, expected_req, 0, 0)]);
     }
     reset_env();
@@ -603,10 +694,10 @@ SECTIONS {{
     cpu.write_u32(env_addr + O_EXT_MODE, 3);
     set_win(20, 1);
     set_win(5, 1);
-    assert_eq!(cpu.call(fn_select, &[3]), 1);
+    assert_eq!(cpu.call(fn_select, &[3]), 2);
     assert_eq!(read_log(), vec![(1, 5, 0, 0)]); // zero unsolicited win_close
 
-    // 2. Already-active AV source: closes Home (43) ONLY when no overlay is open.
+    // 2. Explicit Pioneer request for an already-active AV source: closes Home (43) ONLY when no overlay is open.
     //    When any overlay is open, delegates to stock_select_source (zero win_close).
     for &(mat_src, sys_src, win_id, req_code) in &[
         (2u32, 22u32, 6u32, 15u32),
@@ -618,7 +709,10 @@ SECTIONS {{
         reset_env();
         cpu.write_u32(env_addr + O_FRONT, sys_src);
         set_win(win_id, 1);
-        assert_eq!(cpu.call(fn_select, &[mat_src]), 1);
+        cpu.write(env_addr + O_AVAIL, &[0; 4]); // current source absent from selectable mask
+        assert_eq!(cpu.call(fn_select, &[mat_src]), 2);
+        assert!(read_log().is_empty());
+        assert_eq!(cpu.call(fn_pioneer, &[mat_src]), 1);
         assert_eq!(read_log(), vec![(3, 43, 0, 0)]);
 
         for &ov in &[0u32, 4, 5, 20] {
@@ -626,7 +720,7 @@ SECTIONS {{
             cpu.write_u32(env_addr + O_FRONT, sys_src);
             set_win(win_id, 1);
             set_win(ov, 1);
-            assert_eq!(cpu.call(fn_select, &[mat_src]), 1);
+            assert_eq!(cpu.call(fn_pioneer, &[mat_src]), 1);
             assert_eq!(read_log(), vec![(1, req_code, 0, 0)]);
         }
 
@@ -634,14 +728,14 @@ SECTIONS {{
         reset_env();
         cpu.write_u32(env_addr + O_FRONT, sys_src);
         set_win(win_id, 2);
-        assert_eq!(cpu.call(fn_select, &[mat_src]), 0);
+        assert_eq!(cpu.call(fn_pioneer, &[mat_src]), 0);
         assert!(read_log().is_empty());
 
         reset_env();
         cpu.write_u32(env_addr + O_FRONT, sys_src);
         set_win(win_id, 1);
         set_win(20, 2);
-        assert_eq!(cpu.call(fn_select, &[mat_src]), 0);
+        assert_eq!(cpu.call(fn_pioneer, &[mat_src]), 0);
         assert!(read_log().is_empty());
     }
 
@@ -668,12 +762,33 @@ SECTIONS {{
             cpu.write_u32(env_addr + O_CP_ACT, cp);
             cpu.write_u32(env_addr + O_AA_CONN, aa);
             cpu.write_u32(env_addr + O_AA_ALLOW, aa);
+            cpu.write_u32(env_addr + O_FRONT, 22);
+            cpu.write_u32(env_addr + O_BT_CONN, 1);
+            cpu.write_u32(env_addr + O_BT_ST, 3);
             setup();
+            assert_eq!(cpu.call(fn_transport, &[2, 4, 0]), 0);
+            assert_eq!(cpu.call(fn_playback, &[11, 2, NOW_BUF]), 1);
+            assert_eq!(
+                validate_material_now(&cpu.read_bytes(NOW_BUF, 256)).state,
+                0
+            );
             for s in 0..=5 {
-                assert_eq!(cpu.call(fn_eligible, &[s]), 0, "source {s} should be blocked");
-                assert_eq!(cpu.call(fn_select, &[s]), 0, "select {s} should fail closed");
+                assert_eq!(
+                    cpu.call(fn_eligible, &[s]),
+                    0,
+                    "source {s} should be blocked"
+                );
+                assert_eq!(cpu.call(fn_pioneer, &[s]), 0);
+                assert_eq!(
+                    cpu.call(fn_select, &[s]),
+                    0,
+                    "select {s} should fail closed"
+                );
             }
-            assert!(read_log().is_empty(), "blocked select must issue 0 stock calls");
+            assert!(
+                read_log().is_empty(),
+                "blocked select must issue 0 stock calls"
+            );
         }
     };
 
@@ -709,7 +824,7 @@ SECTIONS {{
     cpu.call(fn_proj, &[PROJ_BUF]);
     assert_eq!(cpu.read_bytes(PROJ_BUF, 4), [2, 0, 2, 3]);
 
-    // 5. Ambiguous, stale, and uninitialized/out-of-domain responses fail closed completely.
+    // 5. Invalid display state blocks all switch requests from Source OFF.
     let assert_fail_closed_all = |setup: &dyn Fn()| {
         reset_env();
         setup();
@@ -726,23 +841,38 @@ SECTIONS {{
     assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_FRONT, 0)); // stsmng_disp NULL
     assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_FRONT, 35)); // out-of-range front
     assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_MASKS_RC, 0)); // masks uninit
-    assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_CP_ACT, 3)); // stsmng NULL sentinel
-    assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_AA_CONN, 2)); // corrupt aap_connected
-    assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_EXT_MODE, 5)); // corrupt ext_mode
+
+    // Projection ambiguity blocks projection requests independently of AV eligibility.
+    let assert_projection_blocked = |setup: &dyn Fn()| {
+        reset_env();
+        setup();
+        for s in 0..=1 {
+            assert_eq!(cpu.call(fn_eligible, &[s]), 0);
+            assert_eq!(cpu.call(fn_select, &[s]), 0);
+            assert_eq!(cpu.call(fn_pioneer, &[s]), 0);
+        }
+        cpu.call(fn_proj, &[PROJ_BUF]);
+        assert_eq!(cpu.read_bytes(PROJ_BUF, 4), [0; 4]);
+        assert!(read_log().is_empty());
+    };
+    assert_projection_blocked(&|| cpu.write_u32(env_addr + O_CP_ACT, 4)); // invalid CarPlay state
+    assert_projection_blocked(&|| cpu.write_u32(env_addr + O_AA_CONN, 2)); // corrupt aap_connected
+    assert_projection_blocked(&|| cpu.write_u32(env_addr + O_EXT_MODE, 5)); // corrupt ext_mode
+
     // Ambiguous dual projection
-    assert_fail_closed_all(&|| {
+    assert_projection_blocked(&|| {
         cpu.write_u32(env_addr + O_CP_ACT, 1);
         cpu.write_u32(env_addr + O_AA_CONN, 1);
         cpu.write_u32(env_addr + O_AA_ALLOW, 1);
     });
     // Stale / contradictory external mode
-    assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_EXT_MODE, 3)); // stale CarPlay ext
-    assert_fail_closed_all(&|| cpu.write_u32(env_addr + O_EXT_MODE, 4)); // stale AAP ext
-    assert_fail_closed_all(&|| {
+    assert_projection_blocked(&|| cpu.write_u32(env_addr + O_EXT_MODE, 3)); // stale CarPlay ext
+    assert_projection_blocked(&|| cpu.write_u32(env_addr + O_EXT_MODE, 4)); // stale AAP ext
+    assert_projection_blocked(&|| {
         cpu.write_u32(env_addr + O_CP_ACT, 1);
         cpu.write_u32(env_addr + O_EXT_MODE, 4);
     });
-    assert_fail_closed_all(&|| {
+    assert_projection_blocked(&|| {
         cpu.write_u32(env_addr + O_AA_CONN, 1);
         cpu.write_u32(env_addr + O_EXT_MODE, 3);
     });
@@ -755,7 +885,7 @@ SECTIONS {{
     cpu.call(fn_proj, &[PROJ_BUF]);
     assert_eq!(cpu.read_bytes(PROJ_BUF, 4), [0, 0, 0, 0]);
 
-    // Non-Home top window, BT setting disabled, USB occupied by AAP, corrupt usb_dev_type, invalid IDs
+    // Non-Home top window, BT setting disabled, USB mask during AAP, corrupt usb_dev_type, invalid IDs
     reset_env();
     cpu.write_u32(env_addr + O_WINDOW, 17);
     assert_eq!(cpu.call(fn_select, &[3]), 0);
@@ -766,6 +896,8 @@ SECTIONS {{
     reset_env();
     cpu.write_u32(env_addr + O_USB_DEV, 3);
     cpu.write_u32(env_addr + O_AA_CONN, 1);
+    assert_eq!(cpu.call(fn_eligible, &[4]), 1);
+    cpu.write(env_addr + O_AVAIL + 1, &[1 << 3]);
     assert_eq!(cpu.call(fn_eligible, &[4]), 0);
     reset_env();
     cpu.write_u32(env_addr + O_USB_DEV, 5); // out-of-domain usb_device_type
@@ -774,7 +906,72 @@ SECTIONS {{
     assert_eq!(cpu.call(fn_select, &[6]), 0);
     assert_eq!(cpu.call(fn_select, &[0xffff_ffff]), 0);
 
-    // 6. Read-only playback feedback + invalid/stale metadata checks.
+    for cp in [3, 2] {
+        reset_env();
+        cpu.write_u32(env_addr + O_CP_ACT, cp);
+        cpu.write_u32(env_addr + O_BT_CONN, 1);
+        cpu.write_u32(env_addr + O_BT_ST, 3);
+        cpu.write(env_addr + O_BT_TITLE, &utf16_record("Café 🎵", false));
+        cpu.write(env_addr + O_BT_ARTIST, &utf16_record("\u{feff}東京", true));
+        cpu.write_u32(env_addr + O_R_BTYPE, 1);
+        cpu.write_u32(env_addr + O_R_SUB, 1);
+        cpu.write(env_addr + O_R_DIG, &[15, 15, 9, 8, 3, 0]);
+        cpu.write(env_addr + O_R_DOT, &[4]);
+        cpu.write_u32(env_addr + O_USB_MTYPE, 1);
+        cpu.write_u32(env_addr + O_USB_ST, 4);
+        assert_eq!(cpu.call(fn_eligible, &[0]), 0);
+        for src in 2..=5 {
+            assert_eq!(cpu.call(fn_eligible, &[src]), 1);
+            cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
+            assert_eq!(cpu.call(fn_select, &[src]), 2);
+            assert_eq!(cpu.call(fn_playback, &[7, src, NOW_BUF]), 1);
+            let n = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+            assert_eq!(
+                (n.session, n.source, n.state),
+                (7, src, if src == 5 { 1 } else { 2 })
+            );
+            assert_eq!(n.caps, [0, 0, 27, 480, 27, 0][src as usize]);
+            if src == 2 {
+                assert_eq!((n.title(), n.artist(), n.modes), ("Café 🎵", "東京", 24));
+            }
+            if src == 2 || src == 4 {
+                assert_eq!((n.position_ms, n.duration_ms), (62000, 193000));
+            }
+            if src == 3 {
+                assert_eq!(n.presets, [98300, 0, 0, 0, 0, 98300]);
+            }
+        }
+        assert!(read_log().is_empty());
+    }
+    reset_env();
+    cpu.write_u32(env_addr + O_BT_CONN, 1);
+    for &(src, cmd, arg, op) in TRANSPORT {
+        cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
+        assert_eq!(cpu.call(fn_transport, &[src, cmd, arg]), 1);
+        assert_eq!(read_log(), [(src + 3, op, u32::from(src == 3), 0)]);
+        cpu.write_u32(env_addr + O_LOG_CNT, 0);
+    }
+    for (src, cmd, arg) in [
+        (2, 5, 0),
+        (2, 6, 2),
+        (3, 12, 4),
+        (3, 13, 6),
+        (4, 7, 2),
+        (5, 2, 0),
+    ] {
+        cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
+        assert_eq!(cpu.call(fn_transport, &[src, cmd, arg]), 0);
+    }
+    cpu.write_u32(env_addr + O_FRONT, 22);
+    assert_eq!(cpu.call(fn_transport, &[4, 2, 0]), 0);
+    cpu.write_u32(env_addr + O_BT_CONN, 0);
+    assert_eq!(cpu.call(fn_transport, &[2, 2, 0]), 0);
+    cpu.write_u32(env_addr + O_BT_CONN, 1);
+    cpu.write_u32(env_addr + O_WINDOW, 31);
+    assert_eq!(cpu.call(fn_transport, &[2, 2, 0]), 0);
+    assert!(read_log().is_empty());
+
+    // 6. Playback feedback and invalid/stale metadata checks.
     // Valid Radio FM1 98.30 MHz + RDS PS
     reset_env();
     cpu.write_u32(env_addr + O_FRONT, 2);
@@ -835,18 +1032,17 @@ SECTIONS {{
     cpu.write(env_addr + O_BT_TITLE, &rec_ok);
 
     let bad_records: &[&[u8]] = &[
-        &[1, 9, b'A', 0],                     // rec[0] != 2
-        &[2, 8, b'A', 0],                     // UTF-16 rejected
-        &[2, 0, b'A', 0],                     // charset 0 uninit
-        &[2, 11, b'A', 0],                    // unknown charset
-        &[2, 9, 0xc0, 0xaf, 0],               // overlong 2-byte UTF-8
-        &[2, 9, 0xe0, 0x80, 0xaf, 0],         // overlong 3-byte UTF-8
-        &[2, 9, 0xed, 0xa0, 0x80, 0],         // UTF-16 surrogate
-        &[2, 9, 0xf4, 0x90, 0x80, 0x80, 0],   // > U+10FFFF
-        &[2, 9, 0xc2, 0],                     // truncated 2-byte UTF-8
-        &[2, 9, b'X', 0x07, b'Y', 0],         // C0 control
-        &[2, 9, 0xc2, 0x85, 0],               // C1 control U+0085
-        &[2, 1, b'A', 0x80, 0],               // non-ASCII in ASCII charset
+        &[1, 9, b'A', 0],                   // rec[0] != 2
+        &[2, 0, b'A', 0],                   // charset 0 uninit
+        &[2, 11, b'A', 0],                  // unknown charset
+        &[2, 9, 0xc0, 0xaf, 0],             // overlong 2-byte UTF-8
+        &[2, 9, 0xe0, 0x80, 0xaf, 0],       // overlong 3-byte UTF-8
+        &[2, 9, 0xed, 0xa0, 0x80, 0],       // UTF-16 surrogate
+        &[2, 9, 0xf4, 0x90, 0x80, 0x80, 0], // > U+10FFFF
+        &[2, 9, 0xc2, 0],                   // truncated 2-byte UTF-8
+        &[2, 9, b'X', 0x07, b'Y', 0],       // C0 control
+        &[2, 9, 0xc2, 0x85, 0],             // C1 control U+0085
+        &[2, 1, b'A', 0x80, 0],             // non-ASCII in ASCII charset
     ];
     for bad in bad_records {
         let mut rec = [0u8; 68];
@@ -887,13 +1083,91 @@ SECTIONS {{
         assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 0);
     }
 
+    // Disc is selected by its availability bit, independent of the USB tile.
+    let disc_open = sym_addr(&harness_elf, "entry_disc_open");
+    let folder = sym_addr(&harness_elf, "entry_folder");
+    let list = sym_addr(&harness_elf, "entry_list");
+    let media = sym_addr(&harness_elf, "entry_media");
+    reset_env();
+    assert_eq!(cpu.call(disc_open, &[]), 0);
+    cpu.write(env_addr + O_AVAIL, &[1]);
+    cpu.write_u32(env_addr + O_MASKS_RC, 0);
+    assert_eq!(cpu.call(disc_open, &[]), 0);
+    assert!(read_log().is_empty());
+    cpu.write_u32(env_addr + O_MASKS_RC, 2);
+    assert_eq!(cpu.call(disc_open, &[]), 1);
+    assert_eq!(read_log(), [(1, 6, 0, 0)]);
+
+    for (front, tag, next, repeat) in [(16, 7, 10, 4), (6, 9, 8, 6)] {
+        reset_env();
+        cpu.write_u32(env_addr + O_FRONT, front);
+        cpu.write_u32(env_addr + O_USB_MTYPE, 1);
+        cpu.write_u32(env_addr + O_USB_ST, 4);
+        cpu.write_u32(env_addr + O_DISC_FORM, 3);
+        cpu.write_u32(env_addr + O_DISC_STATE, 6);
+        for (i, text) in ["Album", "Artist", "Café", "Track.mp3", "Folder"].iter().enumerate() {
+            let row = env_addr + O_ROWS + 74 * i as u32;
+            cpu.write(row, &[2, 9, 0]);
+            cpu.write(row + 3, text.as_bytes());
+        }
+        let playback = || {
+            assert_eq!(cpu.call(fn_playback, &[13, 4, NOW_BUF]), 1);
+            validate_material_now(&cpu.read_bytes(NOW_BUF, 256))
+        };
+        let n = playback();
+        assert_eq!((n.state, n.caps, n.modes), (2, 27, 24));
+        assert_eq!((n.title(), n.artist()), ("Café", "Artist"));
+        cpu.write(env_addr + O_ROWS + 74, &[1]);
+        cpu.write(env_addr + O_ROWS + 148, &[0]);
+        let fallback = playback();
+        assert_eq!((fallback.title(), fallback.artist()), ("Track.mp3", "Album"));
+        assert_ne!(fallback.item, n.item);
+        cpu.write(NOW_BUF, &[0; 384]);
+        cpu.write(NOW_BUF + 116, &[1]);
+        cpu.call(media, &[NOW_BUF]);
+        assert_eq!(cpu.read_bytes(NOW_BUF + 303, 5), [1, 3, 6, repeat, 2]);
+        assert_eq!(cpu.read_bytes(NOW_BUF + 344, 7), b"Folder\0");
+        assert_eq!(cpu.call(folder, &[0]), 0);
+        assert_eq!(cpu.call(folder, &[2]), 0);
+        assert_eq!(cpu.call(folder, &[1]), 1);
+        assert_eq!(cpu.call(folder, &[u32::MAX]), 1);
+        assert_eq!(read_log(), [(tag, next, 0, 0), (tag, next + 1, 0, 0)]);
+        cpu.write_u32(env_addr + O_LOG_CNT, 0);
+        if front == 16 {
+            assert_eq!(cpu.call(list, &[]), 1);
+            assert_eq!(read_log(), [(8, 0, 0, 0)]);
+            continue;
+        }
+        set_win(20, 1);
+        assert_eq!(cpu.call(list, &[]), 0);
+        set_win(20, 0);
+        assert_eq!(cpu.call(list, &[]), 1);
+        assert_eq!(read_log(), [(3, 43, 0, 0)]);
+        for (form, state, expected) in [(3, 7, 3), (3, 1, 1), (0, 3, 0), (19, 3, 0), (3, 20, 0)] {
+            cpu.write_u32(env_addr + O_DISC_FORM, form);
+            cpu.write_u32(env_addr + O_DISC_STATE, state);
+            assert_eq!(playback().state, expected);
+        }
+        cpu.write_u32(env_addr + O_LOG_CNT, 0);
+        set_win(17, 1);
+        assert_eq!(cpu.call(fn_transport, &[4, 2, 0]), 0);
+        set_win(17, 0);
+        assert_eq!(cpu.call(fn_transport, &[4, 6, 2]), 0);
+        assert!(read_log().is_empty());
+        for &(cmd, arg, op) in DISC_TRANSPORT {
+            assert_eq!(cpu.call(fn_transport, &[4, cmd, arg]), 1);
+            assert_eq!(read_log(), [(9, op, 0, 0)]);
+            cpu.write_u32(env_addr + O_LOG_CNT, 0);
+        }
+    }
+
     // Invalid playback arguments
     assert_eq!(cpu.call(fn_playback, &[0, 3, NOW_BUF]), 0);
     assert_eq!(cpu.call(fn_playback, &[1, 1, NOW_BUF]), 0);
     assert_eq!(cpu.call(fn_playback, &[1, 3, 0]), 0);
 
     println!(
-        "[STUBBED] Mock ARM32 suite OK: 6-source dispatch, 0 unsolicited closes, priority/speech/ambiguous/uninit guards, and invalid metadata checks passed."
+        "[STUBBED] Mock ARM32 suite OK: 6-source dispatch + Disc, USB/Disc metadata, folders and lists, CarPlay 2/3 AV readback, UTF-16, transport, 0 unsolicited closes, priority/speech/ambiguous/uninit guards, and invalid metadata checks passed."
     );
 }
 
@@ -913,7 +1187,7 @@ fn check_firmware_abi(work: &Path, include_dir: &Path, fw_path: &Path) {
         assert_ne!(word, 0xffff_ffff, "{name} points to erased flash");
     }
 
-    // Link sources.h wrapper AND service-boundary trap stubs directly against the 28 India 8.11 VMAs.
+    // Link sources.h wrapper AND service-boundary trap stubs directly against the 54 India 8.11 VMAs.
     let live_c = work.join("live_check.c");
     let live_o = work.join("live_check.o");
     let live_ld = work.join("live_check.ld");
@@ -921,9 +1195,21 @@ fn check_firmware_abi(work: &Path, include_dir: &Path, fw_path: &Path) {
 
     fs::write(
         &live_c,
-        r#"
-#include "sources.h"
+        [
+            MEDIA_WRAPPERS,
+            r#"
 
+// Stock radio preset memset and memcpy use NEON.
+__attribute__((naked)) void enable_neon(void) {
+    __asm__ volatile(".fpu neon\n"
+                     "mrc p15, 0, r0, c1, c0, 2\n"
+                     "orr r0, r0, #0xf00000\n"
+                     "mcr p15, 0, r0, c1, c0, 2\n"
+                     "isb\n"
+                     "mov r0, #0x40000000\n"
+                     "vmsr fpexc, r0\n"
+                     "bx lr");
+}
 struct trap_state {
     uint32_t count;
     uint32_t entries[24][5]; /* tag, r0, r1, r2, r3 */
@@ -944,6 +1230,9 @@ static uint32_t log_trap(uint32_t tag, uint32_t a0, uint32_t a1, uint32_t a2, ui
     return 0u;
 }
 
+uint32_t trap_av_command(const uint8_t *msg) {
+    return log_trap(12, msg[0] | (msg[1] << 8), msg[2], msg[3], msg[12]);
+}
 uint32_t trap_ui_event(uint32_t a0, uint32_t a1, uint32_t a2) {
     return log_trap(1u, a0, a1, a2, 0u);
 }
@@ -985,6 +1274,8 @@ uint32_t trap_win_status(uint32_t a0) {
 
 int live_eligible(uint32_t s) { return avh_source_eligible(s); }
 int live_select(uint32_t s) { return avh_source_select(s); }
+int live_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
+int live_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
 int live_playback(uint32_t sess, uint32_t s, struct material_now *n) {
     return avh_source_playback(sess, s, n);
 }
@@ -992,12 +1283,13 @@ void live_projection(uint8_t *out4) {
     avh_source_projection(out4, out4 + 1, out4 + 2, out4 + 3);
 }
 "#,
+        ]
+        .concat(),
     )
     .unwrap();
 
-    let mut ld = String::from(
-        "OUTPUT_FORMAT(elf32-littlearm)\nOUTPUT_ARCH(arm)\nENTRY(live_select)\n",
-    );
+    let mut ld =
+        String::from("OUTPUT_FORMAT(elf32-littlearm)\nOUTPUT_ARCH(arm)\nENTRY(live_select)\n");
     for &(name, vma) in STOCK_VMAS {
         ld.push_str(&format!("{name} = 0x{vma:08x};\n"));
     }
@@ -1012,6 +1304,7 @@ void live_projection(uint8_t *out4) {
             "--target=armv7a-none-eabi",
             "-std=c11",
             "-marm",
+            "-mno-unaligned-access",
             "-mfloat-abi=soft",
             "-ffreestanding",
             "-fno-builtin",
@@ -1039,6 +1332,7 @@ void live_projection(uint8_t *out4) {
     });
 
     let cpu = Cpu::new(false);
+    cpu.map(OUT + 4096, 0x6000, 3);
     cpu.load(0x2010_0000, &fw[0x1a00..0x00cf_0000]);
     cpu.map(0xa000_0000, 0x0060_0000, 3);
     cpu.write(0xa000_5000, &fw[0x00c2_a75c..0x00ce_fe60]);
@@ -1051,8 +1345,11 @@ void live_projection(uint8_t *out4) {
     }
     cpu.flush_tb();
 
+    cpu.call(sym_addr(&live_elf, "enable_neon"), &[]);
     let traps_addr = sym_addr(&live_elf, "traps");
     let fn_eligible = sym_addr(&live_elf, "live_eligible");
+    let fn_pioneer = sym_addr(&live_elf, "live_pioneer");
+    let fn_transport = sym_addr(&live_elf, "live_transport");
     let fn_select = sym_addr(&live_elf, "live_select");
     let fn_playback = sym_addr(&live_elf, "live_playback");
     let fn_proj = sym_addr(&live_elf, "live_projection");
@@ -1120,57 +1417,131 @@ void live_projection(uint8_t *out4) {
         push_win(43); // Home on top
     };
 
-    // Part A: Real read-only getters (Radio, BT Audio, USB, AUX, CarPlay, AAP, uninit/ambiguous).
-    reset_live_state();
-    cpu.write(disp, &[2]);
-    cpu.write(disp + 0x1f6fc, &[1, 2]);
-    cpu.write(disp + 0x1f702, &[0x0f, 0x0f, 9, 3, 5, 0, 4, 0]);
-    cpu.write(disp + 0x1f70a, b"RED FM  ");
-    assert_eq!(cpu.call(fn_playback, &[20, 3, NOW_BUF]), 1);
-    let raw = cpu.read_bytes(NOW_BUF, 256);
-    validate_material_now(&raw);
-    assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 2);
-    assert_eq!(u32::from_le_bytes(raw[32..36].try_into().unwrap()), 1);
-    assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 93500);
-    assert_eq!(c_text(&raw[64..160]), "RED FM");
+    // Read actual 8.11 getters with initialized and tearing-down CarPlay.
+    for cp in [3, 2] {
+        reset_live_state();
+        cpu.write(stsmng + 0x8d5, &[cp]);
+        assert_eq!(cpu.call(0x2036_fc14, &[]), u32::from(cp));
+        assert_eq!(cpu.call(fn_select, &[0]), 0);
+        let playback = |src: u32| {
+            assert_eq!(cpu.call(fn_eligible, &[src]), 1, "cp={cp} source={src}");
+            assert_eq!(cpu.call(fn_select, &[src]), 2);
+            assert_eq!(cpu.call(fn_stock_window, &[]), 43);
+            assert_eq!(cpu.call(fn_playback, &[20, src, NOW_BUF]), 1);
+            let n = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+            assert_eq!((n.session, n.source), (20, src));
+            n
+        };
 
-    cpu.write(disp, &[22]);
-    cpu.write(stsmng + 0x486, &[1]);
-    cpu.write(disp + 0x1f6fc, &[3]);
-    let mut rec = [0u8; 68];
-    rec[0] = 2;
-    rec[1] = 9;
-    rec[2..12].copy_from_slice(b"Live Track");
-    cpu.write(text + 4, &rec);
-    rec[2..13].copy_from_slice(b"Live Artist");
-    cpu.write(text + 72, &rec);
-    assert_eq!(cpu.call(fn_playback, &[21, 2, NOW_BUF]), 1);
-    let raw = cpu.read_bytes(NOW_BUF, 256);
-    validate_material_now(&raw);
-    assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 2);
-    assert_eq!(c_text(&raw[64..160]), "Live Track");
+        cpu.write(disp, &[2]);
+        cpu.write(disp + 0x1f6fc, &[1, 2]);
+        cpu.write(disp + 0x1f702, &[15, 15, 9, 3, 5, 0, 4, 0]);
+        cpu.write(disp + 0x1f70a, b"RED FM  ");
+        // Stock list count, ready flag and two entries in text bank zero.
+        cpu.write_u32(text + 0xb20, 1);
+        cpu.write(text + 0xb30, &[2, 0, 0, 1]);
+        for (i, digit) in [4, 5].into_iter().enumerate() {
+            let row = text + 0xb88 + 316 * i as u32;
+            cpu.write(row, &[1]);
+            cpu.write(row + 8, &[15, 15, 9, digit, 5, 0]);
+            cpu.write(row + 0x14, &[4]);
+        }
+        let n = playback(3);
+        assert_eq!(
+            (n.state, n.caps, n.band, n.khz, n.title()),
+            (2, 480, 1, 93500, "RED FM")
+        );
+        assert_eq!(n.presets, [94500, 95500, 0, 0, 0, 0]);
 
+        cpu.write(disp, &[22]);
+        cpu.write(stsmng + 0x486, &[1]);
+        cpu.write(disp + 0x1f6fc, &[3]);
+        cpu.write_u32(disp + 0x1f700, 57);
+        cpu.write_u32(disp + 0x1f704, 240);
+        cpu.write(disp + 0x1f709, &[7, 1]);
+        cpu.write(text + 4, &utf16_record("Live 🎵", true));
+        cpu.write(text + 72, &utf16_record("Café Artist", false));
+        let n = playback(2);
+        assert_eq!((n.state, n.caps, n.modes), (2, 27, 24));
+        assert_eq!((n.title(), n.artist()), ("Live 🎵", "Café Artist"));
+        assert_eq!((n.position_ms, n.duration_ms), (57000, 240000));
+
+        cpu.write(disp, &[16]);
+        cpu.write(disp + 3, &[3]);
+        cpu.write(disp + 0x1f6fc, &[4]);
+        for (getter, digits) in [
+            (0x2038_9630, &[15, 15, 0, 1][..]),
+            (0x2038_95bc, &[0, 2]),
+            (0x2038_90b4, &[15, 15, 0, 3]),
+            (0x2038_9040, &[1, 3]),
+        ] {
+            let addr = cpu.call(getter, &[1]);
+            assert!((disp..disp + 0x20000).contains(&addr));
+            cpu.write(addr, digits);
+        }
+        cpu.write(disp + 0x1f6ff, &[2, 4]);
+        cpu.write(text + 152, b"\x02\x09\x00USB track\0");
+        let n = playback(4);
+        assert_eq!((n.title(), n.modes), ("USB track", 24));
+        assert_eq!(
+            (n.state, n.caps, n.position_ms, n.duration_ms),
+            (2, 27, 62000, 193000)
+        );
+        cpu.write(disp + 0x1f6fc, &[3]);
+        assert_eq!(playback(4).state, 3);
+
+        cpu.write(disp, &[14]);
+        assert_eq!(playback(5).state, 1);
+        assert!(read_traps().is_empty());
+
+        // Disc uses the same text bank with a form-specific row selector.
+        cpu.write(disp, &[6]);
+        cpu.write(disp + 2, &[3]);
+        cpu.write(disp + 0x1f6fc, &[3, 0, 0, 2, 6]);
+        cpu.write(text, &[2]);
+        cpu.write(text + 152, b"\x02\x09\x00Disc track\0");
+        assert_eq!(cpu.call(fn_playback, &[20, 4, NOW_BUF]), 1);
+        let n = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+        assert_eq!((n.state, n.caps, n.modes, n.title()), (2, 27, 24, "Disc track"));
+        assert!(read_traps().is_empty());
+        for &(cmd, arg, op) in DISC_TRANSPORT {
+            clear_traps();
+            assert_eq!(cpu.call(fn_transport, &[4, cmd, arg]), 1);
+            assert_eq!(read_traps(), [(12, 32768, 6, op)]);
+            assert_eq!(cpu.get(traps_addr + 20), 0);
+        }
+
+        // Execute the other three stock dispatchers through their shared IPC boundary.
+        for &(src, cmd, arg, op) in TRANSPORT {
+            clear_traps();
+            cpu.write(disp, &[FRONT[src as usize]]);
+            let (mask, class) = match src {
+                2 => (16, 38),
+                3 => (32768, 4),
+                4 => (1024, 21),
+                _ => unreachable!(),
+            };
+            assert_eq!(cpu.call(fn_transport, &[src, cmd, arg]), 1);
+            assert_eq!(read_traps(), [(12, mask, class, op)]);
+            assert_eq!(cpu.get(traps_addr + 20), 0);
+        }
+    }
+
+    let folder = sym_addr(&live_elf, "entry_folder");
+    let list = sym_addr(&live_elf, "entry_list");
+    for (front, mask, class, next) in [(16, 1024, 21, 10), (6, 32768, 6, 8)] {
+        cpu.write(disp, &[front]);
+        for (step, op) in [(1, next), (u32::MAX, next + 1)] {
+            clear_traps();
+            assert_eq!(cpu.call(folder, &[step]), 1);
+            assert_eq!(read_traps(), [(12, mask, class, op)]);
+            assert_eq!(cpu.get(traps_addr + 20), 0);
+        }
+    }
+    clear_traps();
     cpu.write(disp, &[16]);
-    cpu.write(disp + 3, &[3]);
-    cpu.write(disp + 0x1f6fc, &[4]);
-    assert_eq!(cpu.call(fn_playback, &[22, 4, NOW_BUF]), 1);
-    assert_eq!(
-        u32::from_le_bytes(cpu.read_bytes(NOW_BUF + 12, 4).try_into().unwrap()),
-        2
-    );
-    cpu.write(disp + 0x1f6fc, &[3]);
-    assert_eq!(cpu.call(fn_playback, &[22, 4, NOW_BUF]), 1);
-    assert_eq!(
-        u32::from_le_bytes(cpu.read_bytes(NOW_BUF + 12, 4).try_into().unwrap()),
-        3
-    );
-
-    cpu.write(disp, &[14]);
-    assert_eq!(cpu.call(fn_playback, &[23, 5, NOW_BUF]), 1);
-    assert_eq!(
-        u32::from_le_bytes(cpu.read_bytes(NOW_BUF + 12, 4).try_into().unwrap()),
-        1
-    );
+    assert_eq!(cpu.call(list, &[]), 1);
+    assert_eq!(read_traps(), [(12, 1024, 71, 16)]);
 
     // Uninitialized stsmng_disp bank (0xa0415160 == 0 -> front_source == 0) fails closed.
     reset_live_state();
@@ -1185,7 +1556,7 @@ void live_projection(uint8_t *out4) {
     reset_live_state();
     cpu.write(stsmng + 0x8d5, &[1]);
     cpu.write(disp + 0x1c417, &[2]);
-    for s in 0..=5 {
+    for s in 0..=1 {
         assert_eq!(cpu.call(fn_eligible, &[s]), 0);
         assert_eq!(cpu.call(fn_select, &[s]), 0);
     }
@@ -1193,39 +1564,79 @@ void live_projection(uint8_t *out4) {
     assert_eq!(cpu.read_bytes(PROJ_BUF, 4), [0, 0, 0, 0]);
     assert!(read_traps().is_empty());
 
-    // Real USB occupied by Android Auto (0xa00073ac=3, 0xa00073a8=1, disp+0x1c417=2) fails closed.
+    // USB eligibility follows the stock selectable mask even with AAP connected.
     reset_live_state();
     cpu.write(disp + 0x1c417, &[2]);
     cpu.write_u32(0xa000_73ac, 3);
     cpu.write_u32(0xa000_73a8, 1);
+    assert_eq!(cpu.call(fn_eligible, &[4]), 1);
+    cpu.write(disp + 394, &[1 << 3]);
     assert_eq!(cpu.call(fn_eligible, &[4]), 0);
     assert_eq!(cpu.call(fn_eligible, &[1]), 1);
 
-    // Part B: Real stock_select_source (0x2045fe90 -> 0x2045fc28) for all 4 AV sources.
-    for &(mat_src, req_code) in &[(2u32, 15u8), (3, 5), (4, 11), (5, 10)] {
+    // Active Bluetooth still yields to every stock interruption path.
+    for guard in [7, 17, 74, 103, 20, 0] {
         reset_live_state();
-        assert_eq!(cpu.call(fn_select, &[mat_src]), 1);
-        assert_eq!(cpu.read_bytes(0xa051_95c4, 3), [req_code, 0, 0]);
-        assert_eq!(cpu.get(0xa008_627c), 3);
+        cpu.write(stsmng + 0x8d5, &[3]);
+        cpu.write(disp, &[22]);
+        cpu.write(stsmng + 0x486, &[1]);
+        cpu.write(disp + 0x1f6fc, &[3]);
+        match guard {
+            7 => cpu.write(disp, &[7]),
+            20 => cpu.write(stsmng + 0x8d6, &[1]),
+            0 => cpu.write(disp + 0x1c41f, &[1]),
+            103 => {
+                push_win(103);
+                cpu.write(0xa008_8695, &[3]);
+            }
+            win => push_win(win),
+        }
+        assert_eq!(cpu.call(fn_eligible, &[2]), 0, "guard {guard}");
+        assert_eq!(cpu.call(fn_select, &[2]), 0);
+        assert_eq!(cpu.call(fn_pioneer, &[2]), 0);
+        assert_eq!(cpu.call(fn_transport, &[2, 4, 0]), 0);
+        assert_eq!(cpu.call(fn_playback, &[1, 2, NOW_BUF]), 1);
         assert_eq!(
-            read_traps(),
-            vec![(1, 0, 23, 0), (3, 2, 1, 0), (4, 2, 1, 0)]
+            validate_material_now(&cpu.read_bytes(NOW_BUF, 256)).state,
+            0
         );
+        assert!(read_traps().is_empty());
     }
+
+    for cp in [0, 2, 3] {
+        // Part B: Real stock_select_source (0x2045fe90 -> 0x2045fc28) for all 4 AV sources.
+        for &(mat_src, req_code) in &[(2u32, 15u8), (3, 5), (4, 11), (5, 10)] {
+            reset_live_state();
+            cpu.write(stsmng + 0x8d5, &[cp]);
+            assert_eq!(cpu.call(fn_select, &[mat_src]), 2);
+            assert_eq!(cpu.call(fn_stock_window, &[]), 43);
+            assert_eq!(cpu.read_bytes(0xa051_95c4, 3), [req_code, 0, 0]);
+            assert_eq!(cpu.get(0xa008_627c), 3);
+            assert_eq!(
+                read_traps(),
+                vec![(1, 0, 23, 0), (3, 2, 1, 0), (4, 2, 1, 0)]
+            );
+        }
+    }
+    reset_live_state();
+    cpu.write(disp + 393, &[1]);
+    assert_eq!(cpu.call(sym_addr(&live_elf, "entry_disc_open"), &[]), 1);
+    assert_eq!(cpu.read_bytes(0xa051_95c4, 3), [6, 0, 0]);
+    assert_eq!(read_traps(), [(1, 0, 23, 0), (3, 2, 1, 0), (4, 2, 1, 0)]);
 
     // Part C: Real stock_select_source under CarPlay active: busy/superseded vs teardown IPC.
     reset_live_state();
     cpu.write(stsmng + 0x8d5, &[1]); // CarPlay active
     cpu.write_u32(0xa008_627c, 1); // transition busy
     cpu.write(0xa051_95c4, &[0x77]); // sentinel must NOT be overwritten
-    assert_eq!(cpu.call(fn_select, &[3]), 1);
+    assert_eq!(cpu.call(fn_select, &[3]), 2);
     assert_eq!(cpu.read_bytes(0xa051_95c4, 1), [0x77]);
     assert_eq!(read_traps(), vec![(1, 0, 24, 0)]); // Event 24 only; zero win_close
 
     reset_live_state();
     cpu.write(stsmng + 0x8d5, &[1]); // CarPlay active
     cpu.write(stsmng + 0x61c, &[1]); // CarPlay audio/UI active -> triggers teardown IPC
-    assert_eq!(cpu.call(fn_select, &[3]), 1);
+    assert_eq!(cpu.call(fn_select, &[3]), 2);
     assert_eq!(cpu.read_bytes(0xa051_95c4, 1), [5]);
     assert_eq!(cpu.get(0xa008_627c), 1);
     let tr = read_traps();
@@ -1302,7 +1713,10 @@ void live_projection(uint8_t *out4) {
     cpu.write(disp, &[2]); // Radio front
     push_win(81); // Radio window open underneath Home 43
     assert_eq!(cpu.call(fn_stock_window, &[]), 43);
-    assert_eq!(cpu.call(fn_select, &[3]), 1);
+    assert_eq!(cpu.call(fn_select, &[3]), 2);
+    assert_eq!(cpu.call(fn_stock_window, &[]), 43);
+    assert!(read_traps().is_empty());
+    assert_eq!(cpu.call(fn_pioneer, &[3]), 1);
     assert_eq!(cpu.call(fn_stock_win_exists, &[43]), 0);
     assert_eq!(cpu.call(fn_stock_window, &[]), 81); // Radio revealed
     let tr = read_traps();
@@ -1315,7 +1729,10 @@ void live_projection(uint8_t *out4) {
     cpu.write(disp, &[2]);
     push_win(81);
     push_win(5);
-    assert_eq!(cpu.call(fn_select, &[3]), 1);
+    assert_eq!(cpu.call(fn_select, &[3]), 2);
+    assert_eq!(cpu.call(fn_stock_window, &[]), 43);
+    assert!(read_traps().is_empty());
+    assert_eq!(cpu.call(fn_pioneer, &[3]), 1);
     assert_eq!(cpu.call(fn_stock_win_exists, &[43]), 1); // Home untouched
     assert_eq!(cpu.call(fn_stock_win_exists, &[5]), 1); // Navi overlay untouched
     assert_eq!(cpu.read_bytes(0xa051_95c4, 1), [5]);
@@ -1325,7 +1742,7 @@ void live_projection(uint8_t *out4) {
     );
 
     println!(
-        "[EMULATED-8.11] Real India 8.11 ARM32 OK: {} stock VMAs verified; getters + 4 real switch dispatchers (select_source, win_open, aap_show, win_close) executed with {} service boundaries intercepted.",
+        "[EMULATED-8.11] Real India 8.11 ARM32 OK: {} stock VMAs verified; getters, BT/radio/USB/Disc transport + 4 real switch dispatchers (select_source, win_open, aap_show, win_close) executed with {} service boundaries intercepted.",
         STOCK_VMAS.len(),
         SERVICE_BOUNDARIES.len()
     );

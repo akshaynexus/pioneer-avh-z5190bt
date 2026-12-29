@@ -1,6 +1,6 @@
 # Material 06 on ARM
 
-These are the **90 images returned by the compiled ARM application** through its board interface. Each capture is 840 × 480. The task handles taps, swipes, settings and rendering. An independent test caller supplies the clock, memory, display access and sample playback events. The actual receiver has yet to run this code.
+These are the **93 images returned by the compiled ARM application** through its board interface. Each capture is 840 × 480. The task handles taps, swipes, settings and rendering. An independent test caller supplies the clock, memory, display access and sample playback events. The actual receiver has yet to run this code.
 
 ## Before and after
 
@@ -43,14 +43,14 @@ The [main settings screen](settings.png) leads to nine groups. Tap the star on a
 | Group | Detailed pages |
 | --- | --- |
 | [Sound](settings/group-sound.png) | [Equalizer & presets](settings/eq.png) · [Fader & balance](settings/stage.png) · [Bass, loudness & tone](settings/tone.png) · [Source levels](settings/sources.png) · [Save & load sound](settings/profiles.png) · [More source levels](settings/other_levels.png) · [Playback volume](settings/volume.png) |
-| [Spatial audio](settings/group-spatial.png) | [Dolby Atmos](settings/atmos.png) · [Stereo soundstage](settings/stereo.png) · [Audio formats](settings/formats.png) |
+| [Spatial audio](settings/group-spatial.png) | [Dolby Atmos](settings/atmos.png) · [JOC speaker render](settings/joc_render.png) · [Stereo soundstage](settings/stereo.png) · [Audio formats](settings/formats.png) |
 | [Speaker setup](settings/group-tuning.png) | [Speaker levels](settings/speakers.png) · [Time alignment](settings/timing.png) · [Speaker distances](settings/distances.png) · [Calculated delays](settings/delayview.png) · [Auto EQ & time alignment](settings/measure.png) · [Crossover filters](settings/filters.png) · [Output & muting](settings/speaker_output.png) · [Auto EQ & measurement](settings/autoeq.png) · [Network crossover](settings/network.png) |
 | [Display & touch](settings/group-visual.png) | [Brightness & dimmer](settings/brightness.png) · [Picture adjustment](settings/picture.png) · [Picture by source](settings/source_picture.png) · [Theme & clock](settings/theme.png) · [Touch response](settings/touch.png) · [Screen format](settings/screen.png) · [Key illumination](settings/keys.png) · [Background & clock](settings/wallpaper.png) |
 | [Phone & Bluetooth](settings/group-phones.png) | [Phone projection](settings/projection.png) · [Bluetooth devices](settings/bluetooth.png) · [Phone calls](settings/calls.png) · [Device information](settings/device.png) · [Device connections](settings/paired.png) · [Pairing & PIN](settings/pairing.png) · [Bluetooth memory](settings/bt_clear.png) · [Phone & guidance audio](settings/guidance.png) |
 | [Sources & radio](settings/group-sources.png) | [Input & output](settings/input.png) · [Radio tuning](settings/radio.png) · [RDS & interrupts](settings/rds.png) · [MIXTRAX](settings/mix.png) · [Flash pattern](settings/flash.png) · [Alerts & audio](settings/interrupt.png) · [Tuner & station memory](settings/stations.png) |
 | [Camera](settings/group-camera.png) | [Rear camera](settings/rear.png) · [Parking guide layout](settings/guide.png) · [Camera view](settings/camera_view.png) |
 | [Video & DVD](settings/group-video.png) | [Video signal](settings/signal.png) · [DVD playback](settings/dvd.png) · [DVD languages](settings/languages.png) · [Photos & screen fit](settings/photos.png) · [Parental controls](settings/parent.png) · [DVD language codes](settings/codes.png) |
-| [System](settings/group-system.png) | [System preferences](settings/general.png) · [Steering wheel](settings/wheel.png) · [System information](settings/info.png) · [Licenses](settings/licence.png) · [Restore settings](settings/reset.png) · [Date & time](settings/date_time.png) · [Set date and time](settings/set_clock.png) · [Firmware update](settings/update.png) · [Keyboard language](settings/keyboard_lang.png) · [Steering controls](settings/wheel_learn.png) |
+| [System](settings/group-system.png) | [System preferences](settings/general.png) · [Steering wheel](settings/wheel.png) · [System information](settings/info.png) · [Licenses](settings/licence.png) · [Restore settings](settings/reset.png) · [Date & time](settings/date_time.png) · [Set date and time](settings/set_clock.png) · [Firmware update](settings/update.png) · [Keyboard language](settings/keyboard_lang.png) · [Steering controls](settings/wheel_learn.png) · [Hardware & radio test](settings/diagnostics.png) · [Debug log](settings/debug_log.png) |
 
 ## Reproduce the captures
 

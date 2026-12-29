@@ -113,10 +113,14 @@ if [[ -f "$sealed" ]] &&
         $1 == "material_clock" { g = 1 }
         $1 == "material_display_report" { h = 1 }
         $1 == "material_native_display_report" { display = 1 }
+        $1 == "material_native_volume" { vol = 1 }
+        $1 == "material_native_telemetry" { telem = 1 }
+        $1 == "material_native_log" { log = 1 }
+        $1 == "material_native_action_take" { act = 1 }
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && log && act) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"
@@ -264,14 +268,14 @@ target/release/examples/compact_stress "$scratch/compact-stress" --gallery "$det
     printf 'home-with-clock.png\n'
 } | sort -u > "$scratch/expected-details.txt"
 expected_detail_count=$(wc -l < "$scratch/expected-details.txt")
-[[ $expected_detail_count == 62 ]] ||
-    fail "Expected 62 gallery PNGs (61 catalog pages + home-with-clock), got $expected_detail_count."
+[[ $expected_detail_count == 65 ]] ||
+    fail "Expected 65 gallery PNGs (64 catalog pages + home-with-clock), got $expected_detail_count."
 if find "$details_dir" -mindepth 1 \( -type l -o ! -type f -o -size 0 \) | grep -q .; then
     fail "Invalid entry (symlink, non-file, or empty file) in $details_dir."
 fi
 (cd "$details_dir" && find . -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort) > "$scratch/actual-details.txt"
 diff -u "$scratch/expected-details.txt" "$scratch/actual-details.txt" ||
-    fail "Gallery PNG set in $details_dir disagrees with expected 62 files."
+    fail "Gallery PNG set in $details_dir disagrees with expected 65 files."
 
 cp "$candidate" "$pkg/CVJ2791-G.avh.candidate"
 cp "$image_json" "$pkg/image.json"

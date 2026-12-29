@@ -20,15 +20,13 @@ fn digest(bytes: &[u8]) -> String {
 fn parse_id(s: &str) -> Option<u16> {
     u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
 }
-fn matches(node: &Path) -> bool {
-    let id = |field: &str| {
-        fs::read_to_string(node.join(field))
-            .ok()
-            .and_then(|v| parse_id(&v))
-    };
-    id("vendor") == Some(0x02d0) && id("device") == Some(0x4335)
+pub(crate) fn matches(node: &Path) -> bool {
+    radio_check::broadcom_sdio(
+        radio_check::id(node, "vendor").as_deref(),
+        radio_check::id(node, "device").as_deref(),
+    )
 }
-fn candidate(sys: &Path) -> Result<PathBuf> {
+pub(crate) fn candidate(sys: &Path) -> Result<PathBuf> {
     // BCM4335 and BCM4339 use the same SDIO ID. Require the two functions on
     // exactly one card. Chip detection and firmware selection belong to the driver.
     let dir = sys.join("bus/sdio/devices");
@@ -40,21 +38,30 @@ fn candidate(sys: &Path) -> Result<PathBuf> {
         let Some(key) = name.to_str().and_then(|s| s.strip_suffix(":1")) else {
             continue;
         };
-        if matches(&entry.path()) && matches(&dir.join(format!("{key}:2"))) {
+        let second = dir.join(format!("{key}:2"));
+        if matches(&entry.path())
+            && matches(&second)
+            && radio_check::id(&entry.path(), "device") == radio_check::id(&second, "device")
+        {
             require(card.is_none(), "Multiple candidate SDIO cards")?;
             card = Some(entry.path());
         }
     }
-    card.ok_or_else(|| "No internal Broadcom SDIO pair 02d0:4335 was enumerated".into())
+    card.ok_or_else(|| "No BCM4335/BCM4339 SDIO function pair was enumerated".into())
 }
 fn attached(sys: &Path) -> Result<()> {
+    check_interface(sys, "wlan0")
+}
+pub(crate) fn check_interface(sys: &Path, interface: &str) -> Result<()> {
     let selected = candidate(sys)?;
-    let nic = sys.join("class/net/wlan0");
+    let nic = sys.join("class/net").join(interface);
     let endpoint = fs::canonicalize(nic.join("device"))?;
     let first = fs::canonicalize(selected)?;
     require(
-        first.parent() == endpoint.parent() && matches(&endpoint),
-        "wlan0 is not the selected onboard SDIO card",
+        first.parent() == endpoint.parent()
+            && matches(&endpoint)
+            && radio_check::id(&first, "device") == radio_check::id(&endpoint, "device"),
+        "Interface is not the selected BCM4335/BCM4339 SDIO card",
     )?;
     require(
         fs::canonicalize(endpoint.join("subsystem"))? == fs::canonicalize(sys.join("bus/sdio"))?,
@@ -120,33 +127,49 @@ fn load(module: &str) -> Result<()> {
     )?;
     Ok(())
 }
+// 02d0:4335 identifies a family, not a firmware image. Never infer a
+// different blob or accept another chip's NVRAM from the shared ID.
+pub(crate) fn check_profile(root: &Path, expected: &str) -> Result<()> {
+    validate_digest(expected)?;
+    let compatible = fs::read(root.join("proc/device-tree/compatible"))?;
+    require(
+        compatible
+            .split(|&v| v == 0)
+            .any(|s| s == b"panasonic,gerdac-hwe"),
+        "Unexpected receiver platform",
+    )?;
+    require(
+        digest(&fs::read(root.join(RADIO.trim_start_matches('/')))?) == RADIO_SHA,
+        "Expected Pioneer 8.11 radio firmware",
+    )?;
+    calibration(
+        &fs::read(root.join(NVRAM.trim_start_matches('/')))?,
+        expected,
+    )
+}
+
+pub(crate) fn initialize(sys: &Path) -> Result<()> {
+    let primary = candidate(sys)?;
+    if !primary.join("driver").exists() {
+        load("brcmfmac")?;
+    }
+    for _ in 0..100 {
+        for nic in radio_check::entries(&sys.join("class/net"))? {
+            if nic.join("phy80211").is_dir()
+                && check_interface(sys, &radio_check::name(&nic)).is_ok()
+            {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("No cfg80211 interface for BCM4335/BCM4339".into())
+}
 pub fn prepare(board_nvram: Option<&str>) -> Result<()> {
     let sys = Path::new("/sys");
-    let primary = candidate(sys)?;
-    let wlan = sys.join("class/net/wlan0");
     if let Some(expected) = board_nvram {
-        validate_digest(expected)?;
-        let compatible = fs::read("/proc/device-tree/compatible")?;
-        require(
-            compatible
-                .split(|&v| v == 0)
-                .any(|s| s == b"panasonic,gerdac-hwe"),
-            "Unexpected receiver platform",
-        )?;
-        require(
-            digest(&fs::read(RADIO)?) == RADIO_SHA,
-            "Expected Pioneer 8.11 radio firmware",
-        )?;
-        calibration(&fs::read(NVRAM)?, expected)?;
-        if !wlan.exists() && !primary.join("driver").exists() {
-            load("brcmfmac")?;
-        }
-        for _ in 0..100 {
-            if wlan.join("phy80211").exists() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        check_profile(Path::new("/"), expected)?;
+        initialize(sys)?;
     }
     attached(sys)
 }
@@ -207,6 +230,10 @@ mod tests {
         }
         let p = dev.join("mmc0:0001:2");
         symlink(&p, wlan.join("device")).unwrap();
+        assert!(attached(&root).is_ok());
+        fs::write(p.join("device"), "0x4339").unwrap();
+        assert!(attached(&root).is_err());
+        fs::write(dev.join("mmc0:0001:1/device"), "0x4339").unwrap();
         assert!(attached(&root).is_ok());
         fs::remove_file(p.join("subsystem")).unwrap();
         symlink(root.join("bus/usb"), p.join("subsystem")).unwrap();

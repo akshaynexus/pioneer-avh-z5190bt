@@ -1,6 +1,6 @@
 # Material 07 · Native Home for the Pioneer AVH-Z5190BT
 
-[Explore 69 screens](native/README.md) · [Find a setting](SETTINGS.md) · [Build checks](#required-build-checks) · [Build locally](#host-prerequisites-x86-64-linux) · [Reconstruct the stock file](#reconstruct-the-pinned-stock-811-file-locally)
+[Explore 69 screens](native/README.md) · [Find a setting](SETTINGS.md) · [Versioning & updater](VERSIONING.md) · [Build checks](#required-build-checks) · [Build locally](#host-prerequisites-x86-64-linux) · [Reconstruct the stock file](#reconstruct-the-pinned-stock-811-file-locally)
 
 > [!WARNING]
 > **Engineering build. Keep all outputs off USB.** Do not rename or install `CVJ2791-G.avh.candidate`. Physical cold boot, abnormal restart, camera and call priority, and recovery remain unverified. [Recovery limits](RECOVERY.md)

@@ -5,14 +5,20 @@ use super::{
     audio::MixerState, Home, Input, Reply, StatusReport, BUSY, IMAGE_BYTES, INVALID, PROFILE_MAX,
     SPACE, STALE, STATE,
 };
+use alloc::boxed::Box;
 use avh_state::connection::Status;
 use core::{ptr, slice};
 use spin::Mutex;
-static APP: Mutex<Option<Home>> = Mutex::new(None);
+static APP: Mutex<Option<Box<Home>>> = Mutex::new(None);
 static AUDIO: Mutex<Option<MixerState>> = Mutex::new(None);
+#[cfg(test)]
+pub(super) static TEST_APP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(any(test, target_os = "none"))]
 use super::{token, SoundIntent};
+#[cfg(any(test, target_os = "none"))]
+#[path = "native_bridge.rs"]
+mod native_bridge;
 #[cfg(any(test, target_os = "none"))]
 #[path = "native_sound.rs"]
 mod native_sound;
@@ -46,7 +52,7 @@ fn with(f: impl FnOnce(&mut Home) -> Reply<i32>) -> i32 {
     let Some(mut guard) = APP.try_lock() else {
         return BUSY;
     };
-    let Some(home) = guard.as_mut() else {
+    let Some(home) = guard.as_deref_mut() else {
         return STATE;
     };
     result(f(home))
@@ -135,7 +141,7 @@ pub unsafe extern "C" fn material_start(
     result((|| {
         // SAFETY: borrowed for this call only.
         let profile = unsafe { input(profile, len, PROFILE_MAX) }?;
-        *guard = Some(Home::start(profile, local, light(lights)?)?);
+        *guard = Some(Box::new(Home::start(profile, local, light(lights)?)?));
         Ok(0)
     })())
 }

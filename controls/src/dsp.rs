@@ -2,6 +2,7 @@
 //! Coefficients follow the W3C Audio EQ Cookbook. Stored in f64 to retain
 //! precision near 25 Hz. Audio inputs and outputs use floating-point PCM.
 pub mod cabin;
+pub mod dolby;
 use crate::{Tuning, CROSSOVERS, HZ};
 use core::f64::consts::{FRAC_1_SQRT_2, PI};
 use libm::{cos, pow, round, sin};

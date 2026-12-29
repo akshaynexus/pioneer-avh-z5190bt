@@ -5,10 +5,10 @@ use crate::{
     media::{Now, Transport},
 };
 use alloc::{
+    collections::VecDeque,
     format,
     string::{String, ToString},
     sync::Arc,
-    vec,
     vec::Vec,
 };
 use avh_controls::HZ;
@@ -74,6 +74,26 @@ pub enum Act {
     Reset,
     Center,
     Night(bool),
+    LightStep(u8),
+    MasterVol(i8),
+    MasterMute,
+    OpenPioneerSource,
+    OpenCamera,
+    DisplayOff,
+    BtSelectDevice(u8),
+    BtOpenMenu(u8),
+    BtConnect(u8),
+    BtDisconnect(u8),
+    BtDelete(u8),
+    BtClearMem,
+    SmartphoneMode(u8),
+    FolderStep(i8),
+    DiscOpen,
+    MediaList,
+    AutoEqToggle,
+    AutoEqMeasure,
+    SourceOff,
+    LogScroll(i16),
     Palette,
     Sunlight,
     Clock,
@@ -116,6 +136,22 @@ pub struct Panel {
     /// Session-only stock tone masks. Bits 0..3 are boost, loudness, leveler and retriever.
     pub native_tone_valid: u8,
     pub native_tone_editable: u8,
+    /// Live Pioneer master volume (0..=40), mute state, and HUD visibility.
+    pub master_vol: Option<u8>,
+    pub mute_mode: u8,
+    pub vol_hud_active: bool,
+    /// Live 384-byte hardware telemetry snapshot from Pioneer 8.11 controller.
+    pub telemetry: Option<crate::bridge::NativeTelemetry>,
+    /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
+    pub smartphone_mode: u8,
+    /// Session-only Auto EQ enable mirror (1=Off, 2=On, 0=Unknown).
+    pub autoeq_en: u8,
+    /// True when the user explicitly opened Disc Now Playing in Player view.
+    pub disc_view: bool,
+    /// Ring-buffer debug log (up to 32 timestamped lines) + viewer scroll offset.
+    pub debug_log: VecDeque<String>,
+    pub log_scroll: usize,
+    pub export_requested: bool,
     pub arranging: bool,
     pub headlights: Option<bool>,
     pub wallpaper: Option<Arc<[u8]>>,
@@ -127,6 +163,36 @@ impl Panel {
             settings,
             ..Self::default()
         }
+    }
+    /// Rear/Subwoofer output switch is safe ONLY in Standard mode with Source OFF and ext_mode == 0.
+    pub(crate) fn rear_output_allowed(&self) -> bool {
+        if !self.factory_home {
+            return self.settings.value("speaker_mode") == 0;
+        }
+        self.telemetry.as_ref().is_some_and(|t| {
+            t.speaker_mode == 1 && t.front_source == 1 && t.ext_mode == 0
+        })
+    }
+    pub(crate) fn autoeq_is_on(&self) -> bool {
+        if self.autoeq_en == 2 {
+            true
+        } else if self.autoeq_en == 1 {
+            false
+        } else {
+            self.telemetry.as_ref().is_some_and(|t| t.autoeq_en == 2)
+        }
+    }
+    pub(crate) fn autoeq_toggle_allowed(&self) -> bool {
+        self.factory_home
+            && self.telemetry.as_ref().is_some_and(|t| {
+                t.autoeq_measured == 2 || t.autoeq_en == 2 || self.autoeq_en == 2
+            })
+    }
+    pub(crate) fn autoeq_measure_allowed(&self) -> bool {
+        self.factory_home
+            && self.telemetry.as_ref().is_some_and(|t| {
+                t.parking_brake == 2 && t.front_source == 1 && t.autoeq_mic == 2
+            })
     }
     /// Input from the owner of the vehicle illumination signal. Remember
     /// the observed state even in manual mode, without overwriting a choice.
@@ -179,6 +245,7 @@ impl Panel {
                     return None;
                 }
                 Night(_)
+                | LightStep(_)
                 | Max
                 | Slide(Knob::Light)
                 | Menu(
@@ -222,6 +289,7 @@ impl Panel {
             }
             Show(page) => {
                 self.source_settings = false;
+                self.disc_view = false;
                 self.menu = Default::default();
                 self.page = page;
                 self.arranging = false;
@@ -236,6 +304,7 @@ impl Panel {
             }
             Source(i) => {
                 let id = c.source_at(i) as usize;
+                self.disc_view = false;
                 if self.receiver_build && !self.source_enabled(id as u8) {
                     return self.apply(Act::OpenSourceSetting("input"), x);
                 }
@@ -282,6 +351,32 @@ impl Panel {
             Reset => c.reset_bass(),
             Center => c.set_width(100),
             Night(v) => self.settings.manual_light(v),
+            LightStep(step) => {
+                self.settings.set_step(i32::from(step));
+            }
+            MasterVol(_)
+            | MasterMute
+            | OpenPioneerSource
+            | OpenCamera
+            | DisplayOff
+            | BtSelectDevice(_)
+            | BtOpenMenu(_)
+            | BtConnect(_)
+            | BtDisconnect(_)
+            | BtDelete(_)
+            | BtClearMem
+            | SmartphoneMode(_)
+            | FolderStep(_)
+            | DiscOpen
+            | MediaList
+            | AutoEqToggle
+            | AutoEqMeasure
+            | SourceOff => return None,
+            LogScroll(delta) => {
+                let max_off = self.debug_log.len().saturating_sub(1);
+                let next = (self.log_scroll as i32 + i32::from(delta)).clamp(0, max_off as i32);
+                self.log_scroll = next as usize;
+            }
             Pioneer => return None, // The owner consumes this request.
             Clock => {
                 self.page = Page::Settings;
@@ -325,13 +420,16 @@ impl Panel {
         None
     }
     pub fn render(&self) -> Frame {
+        self.render_into(None)
+    }
+    pub fn render_into(&self, existing: Option<tiny_skia::Pixmap>) -> Frame {
         let t = Theme::new(self.dark(), self.sunlight || self.settings.contrast).accent(
             self.settings.value("accent"),
             self.page == Page::Home && self.settings.value("home_background") == 1,
         );
         let mut f = Frame {
-            p: Canvas::new(t),
-            hits: vec![],
+            p: Canvas::reuse(existing, t),
+            hits: Vec::with_capacity(64),
         };
         let image = match self.page {
             Page::Home => self.settings.value("home_background") == 3,
@@ -365,23 +463,33 @@ impl Panel {
             Page::Player => f.player(self),
             Page::Settings => f.menu(self),
         }
+        if self.vol_hud_active {
+            f.volume_hud(self);
+        }
         f
     }
     /// Moving the thumb previews the curve and label. Committing on release
     /// preserves a single undo action and avoids writing flash on every event.
     pub fn preview(&self, drag: Option<(Act, i32)>) -> Frame {
+        self.preview_into(None, drag)
+    }
+    pub fn preview_into(
+        &self,
+        existing: Option<tiny_skia::Pixmap>,
+        drag: Option<(Act, i32)>,
+    ) -> Frame {
         let Some((a, x)) = drag else {
-            return self.render();
+            return self.render_into(existing);
         };
         if self.factory_home {
             if let Act::Band(i) = a {
                 let mut next = self.clone();
                 next.held_band = Some(i.min(12));
-                return next.render();
+                return next.render_into(existing);
             }
         }
         if !a.is_slider() {
-            return self.render();
+            return self.render_into(existing);
         }
         let mut next = self.clone();
         if let (Act::Media(Transport::Seek), Some(now)) = (a, &mut next.now) {
@@ -394,7 +502,7 @@ impl Panel {
                 }
             }
         }
-        next.render()
+        next.render_into(existing)
     }
 }
 
@@ -430,6 +538,15 @@ impl Frame {
             .iter()
             .find(|(area, _)| area.has(x, y))
             .map(|(_, a)| *a)
+    }
+    pub fn near_area(&self, act: Act, x: i32, y: i32, pad: i32) -> bool {
+        self.hits.iter().any(|(area, a)| {
+            *a == act
+                && x >= area.0 - pad
+                && x < area.0 + area.2 + pad
+                && y >= area.1 - pad
+                && y < area.1 + area.3 + pad
+        })
     }
     pub fn center(&self, act: Act) -> Option<(i32, i32)> {
         self.hits
@@ -531,12 +648,21 @@ impl Frame {
         let t = self.p.t;
         let style = m.settings.value("clock");
         let native_clock = m.factory_home && !m.arranging && !m.time_unset && style != 0;
+        let native_disc_ready = m.factory_home
+            && !m.arranging
+            && m.telemetry
+                .as_ref()
+                .is_some_and(|tel| tel.disc_avail != 0 || tel.front_source == 6);
+        let native_disc_playing = m
+            .telemetry
+            .as_ref()
+            .is_some_and(|tel| tel.front_source == 6);
         let heading = match (m.arranging, m.first) {
             (false, _) => "Audio sources",
             (true, None) => "Move a source",
             (true, Some(_)) => "Swap with…",
         };
-        if native_clock {
+        if native_clock || native_disc_ready {
             self.p
                 .text(Area(116, 8, 200, 68), heading, 30, t.text, false, false);
         } else {
@@ -582,6 +708,27 @@ impl Frame {
                     self.p.dot(346, 42, 2., t.on_shade);
                 }
                 self.add(r, Act::Clock);
+            } else if native_disc_ready {
+                let r = Area(324, 10, 140, 64);
+                self.p.block(
+                    Area(r.0, r.cy() - 24, r.2, 48),
+                    24,
+                    if native_disc_playing { t.shade } else { t.rail },
+                );
+                self.p.icon(
+                    Icon::Symbol('\u{e019}'),
+                    r.0 + 26,
+                    r.cy(),
+                    22,
+                    if native_disc_playing { t.on_shade } else { t.key },
+                );
+                self.p.label(
+                    Area(r.0 + 40, r.1, r.2 - 48, r.3),
+                    if native_disc_playing { "Disc · On" } else { "Disc" },
+                    17,
+                    if native_disc_playing { t.on_shade } else { t.key },
+                );
+                self.add(r, Act::DiscOpen);
             }
             let r = Area(470, 10, 150, 64);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
@@ -749,6 +896,12 @@ impl Frame {
                 Area(106, 444, 702, 30),
                 if m.arranging {
                     "Order resets on exit  ·  Tap two tiles to swap"
+                } else if native_clock && native_disc_ready {
+                    if native_disc_playing {
+                        "Disc playing on Pioneer  ·  Open Input or Player for controls"
+                    } else {
+                        "Disc detected  ·  Open Input settings to launch Disc"
+                    }
                 } else {
                     "Session only  ·  Pioneer returns to factory Home"
                 },
@@ -1052,7 +1205,24 @@ impl Frame {
         let t = self.p.t;
         let c = &m.settings.mixer;
         self.title("Display");
-        if m.can_use_sunlight() {
+        if m.factory_home {
+            if m.can_use_sunlight() {
+                self.text_action(
+                    Area(296, 10, 126, 64),
+                    if m.sunlight {
+                        "Exit sun"
+                    } else {
+                        "Sunlight"
+                    },
+                    Act::Sunlight,
+                    m.sunlight,
+                );
+            }
+            let r = Area(428, 10, 122, 64);
+            self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.rail);
+            self.p.label(r, "Screen off", 16, t.key);
+            self.add(r, Act::DisplayOff);
+        } else if m.can_use_sunlight() {
             self.text_action(
                 Area(324, 10, 206, 64),
                 if m.sunlight {
@@ -1124,19 +1294,41 @@ impl Frame {
             true,
             m.factory_home,
         );
-        self.rule(294);
-        self.rule(382);
-        self.p.icon(Icon::Contrast, 132, 338, 25, t.hint);
+        // Instant one-shot brightness preset pills (10%..100% -> steps 6, 13, 25, 37, 48).
+        for (i, &(label, step)) in [
+            ("10%", 6u8),
+            ("25%", 13),
+            ("50%", 25),
+            ("75%", 37),
+            ("100%", 48),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = Area(116 + 141 * i as i32, 280, 132, 56);
+            let active = m.step() == step;
+            self.p.block(
+                Area(r.0, r.cy() - 22, r.2, 44),
+                22,
+                if active { t.shade } else { t.rail },
+            );
+            self.p
+                .label(r, label, 17, if active { t.on_shade } else { t.key });
+            self.add(r, Act::LightStep(step));
+        }
+        self.rule(336);
+        self.rule(392);
+        self.p.icon(Icon::Contrast, 132, 364, 24, t.hint);
         self.p.text(
-            Area(164, 306, 425, 64),
+            Area(164, 338, 425, 52),
             "High contrast",
-            20,
+            19,
             t.text,
             false,
             false,
         );
-        self.switch(782, 338, m.sunlight || m.settings.contrast);
-        self.add(Area(116, 296, 696, 84), Act::Contrast);
+        self.switch(782, 364, m.sunlight || m.settings.contrast);
+        self.add(Area(116, 336, 696, 56), Act::Contrast);
         self.p.icon(Icon::Day, 132, 426, 25, t.hint);
         self.p.text(
             Area(164, 394, 248, 64),
@@ -1162,6 +1354,34 @@ impl Frame {
         self.p
             .label(Area(634, 392, 178, 68), "Set maximum", 17, t.on_key);
         self.add(Area(628, 392, 184, 68), Act::Max);
+    }
+    fn volume_hud(&mut self, m: &Panel) {
+        use crate::bridge::{AVH_MUTE_ATT, AVH_MUTE_MUTED};
+        let t = self.p.t;
+        self.p.block(Area(228, 6, 384, 60), 28, t.key);
+        self.p.block(Area(230, 8, 380, 56), 26, t.rail);
+        let title = if m.mute_mode == AVH_MUTE_MUTED {
+            "Muted".into()
+        } else if m.mute_mode == AVH_MUTE_ATT {
+            match m.master_vol {
+                Some(v) => format!("ATT  ·  Volume {v} / 40"),
+                None => "ATT (-20 dB)".into(),
+            }
+        } else if let Some(v) = m.master_vol {
+            format!("Volume {v} / 40")
+        } else {
+            "Master Volume".into()
+        };
+        self.p.label(Area(246, 11, 348, 28), &title, 18, t.text);
+        let track = Area(254, 44, 332, 10);
+        self.p.block(track, 5, t.track);
+        if m.mute_mode != AVH_MUTE_MUTED {
+            let vol = i32::from(m.master_vol.unwrap_or(0).min(40));
+            let fill = (track.2 * vol + 20) / 40;
+            if fill > 0 {
+                self.p.block(Area(track.0, track.1, fill, track.3), 5, t.key);
+            }
+        }
     }
     fn phone(&mut self, m: &Panel, mode: Mode) {
         let t = self.p.t;
@@ -1238,6 +1458,19 @@ impl Frame {
                 .text(Area(130, 206, 668, 44), status, 24, t.text, false, true);
             self.p
                 .text(Area(130, 255, 668, 48), caption, 18, t.hint, false, true);
+            if let Some(tel) = &m.telemetry {
+                let phone_name = tel.proj_phone_name_str();
+                let focus = tel.proj_focus_summary();
+                if !phone_name.is_empty() || tel.proj_audio_focus != 0 || tel.bt_hfp_state != 0 {
+                    let detail = if !phone_name.is_empty() {
+                        format!("{phone_name}  ·  Focus: {focus}")
+                    } else {
+                        format!("Focus: {focus}")
+                    };
+                    self.p
+                        .text(Area(130, 308, 668, 40), &detail, 17, t.key, true, true);
+                }
+            }
             self.rule(366);
             if usb_ready {
                 let open_id = if mode == Mode::Apple {
@@ -1263,13 +1496,13 @@ impl Frame {
                 );
             } else {
                 let r = Area(116, 386, 260, 68);
-                self.p.block(Area(r.0 + 4, r.cy() - 26, r.2 - 8, 52), 26, t.key);
-                self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_key);
+                self.p.block(Area(r.0 + 4, r.cy() - 24, r.2 - 8, 48), 24, t.shade);
+                self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_shade);
                 self.p.label(
                     Area(r.0 + 48, r.1, r.2 - 58, r.3),
                     "Return to Pioneer",
                     18,
-                    t.on_key,
+                    t.on_shade,
                 );
                 self.add(r, Act::Pioneer);
                 self.text_action(

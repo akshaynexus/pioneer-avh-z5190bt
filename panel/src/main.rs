@@ -485,7 +485,7 @@ mod tests {
                 hit(&mut ui, Act::Menu(Cmd::Back)).unwrap();
             }
         }
-        assert_eq!((count, opts), (61, 72));
+        assert_eq!((count, opts), (64, 76));
     }
     #[test]
     fn sixteen_point_calibration_is_atomic() {

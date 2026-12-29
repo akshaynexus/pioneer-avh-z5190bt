@@ -110,11 +110,11 @@ unsafe fn control(server: Handle, name: &core::ffi::CStr) -> c_int {
     CFRelease(command);
     result
 }
-unsafe fn bind_wireless(server: Handle) -> c_int {
+unsafe fn bind_wireless(server: Handle, interface: &CStr) -> c_int {
     // 8.11 AirPlayReceiverServerSetProperty+0x2e maps the interface name
     // through if_nametoindex and passes it to the local service advertiser.
     let key = CFStringCreateWithCString(null(), c"interfaceName".as_ptr(), 0x08000100);
-    let nic = CFStringCreateWithCString(null(), c"wlan0".as_ptr(), 0x08000100);
+    let nic = CFStringCreateWithCString(null(), interface.as_ptr(), 0x08000100);
     if key.is_null() || nic.is_null() {
         return -1;
     }
@@ -128,7 +128,14 @@ pub unsafe extern "C" fn entry(argc: i32, argv: *const *const c_char) -> c_int {
     // SAFETY: linked against the verified ARM glibc and AirPlay binaries. Call
     // order and synchronous control flags match airplayclient 0xc0b0..0xc132.
     unsafe {
-        if argc == 2 && CStr::from_ptr(*argv.add(1)) == c"--controller" {
+        let mut interface = c"wlan0";
+        if matches!(argc, 2 | 3) && CStr::from_ptr(*argv.add(1)) == c"--controller" {
+            if argc == 3 {
+                interface = CStr::from_ptr(*argv.add(2));
+                if !(1..=15).contains(&interface.to_bytes().len()) {
+                    return 2;
+                }
+            }
             // One permitted peer per child, supplied over the parent pipe after
             // accessory authentication. Never select the first phone by name.
             let mut mac = [0; 6];
@@ -150,7 +157,7 @@ pub unsafe extern "C" fn entry(argc: i32, argv: *const *const c_char) -> c_int {
         if AirPlayReceiverServerCreate(&mut server) != 0 || server.is_null() {
             return 3;
         }
-        if bind_wireless(server) != 0 {
+        if bind_wireless(server, interface) != 0 {
             CFRelease(server);
             return 8;
         }

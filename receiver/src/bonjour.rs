@@ -31,12 +31,19 @@ fn helper(name: &str) -> Result<PathBuf> {
 pub struct PioneerServer(Child);
 impl PioneerServer {
     pub fn launch(peer: [u8; 6]) -> Result<Self> {
+        Self::launch_on(peer, crate::wifi::IFACE)
+    }
+    pub fn launch_on(peer: [u8; 6], iface: &str) -> Result<Self> {
+        require(
+            crate::radio::valid_interface(iface),
+            "Invalid AirPlay interface",
+        )?;
         require(
             peer != [0; 6] && peer != [255; 6],
             "Invalid controller address",
         )?;
         let mut cmd = Command::new(helper("airplay-server")?);
-        cmd.arg("--controller").stdin(Stdio::piped());
+        cmd.arg("--controller").arg(iface).stdin(Stdio::piped());
         let parent = std::process::id();
         // SAFETY: async-signal-safe kernel operations in the post-fork child.
         unsafe {

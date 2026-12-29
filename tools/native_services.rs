@@ -1,10 +1,9 @@
 //! Integrated ARM32 service tests for the packaged CVJ2791-G 8.11 native Home
-//! candidate (`brightness` and `sound`).
+//! candidate (telemetry, action dispatch, brightness and sound).
 //!
 //! Submodule of `tools/native-check.rs`. Exercises normal stock Home acquisition,
-//! queued physical-coordinate UI touches, Task-31 service dispatch, real stock
-//! readback/merge boundaries, and observable effects against the packaged image
-//! — without replacing or bypassing controller/service functions.
+//! queued physical-coordinate UI touches and Task 31 service dispatch.
+//! The action tests intercept selected stock calls in guest memory.
 use super::{
     Board, Cpu, Handle, B, DETAIL, DIRTY, DISABLED, FOCUS, LIGHT_CTX, LR, OUT, PAGE, PEAK, PIC_BOOT_DONE,
     R0, REVISION, ROOT, SOUND, SOUND_RING_BASE, SOUND_RING_IDX, SP, STOCK_EQ_PRESET,
@@ -162,11 +161,11 @@ fn wr16(cpu: &Cpu, addr: u32, val: i16) {
 /// `0xa15f_0000..0xa160_56d8` (verified by `Board::boot_raw`). Mark that
 /// existing RAM text window RX so stock dimmer/audio service calls execute the
 /// real packaged RTOS dispatch/flag routines without stubbing them out.
-fn enable_rtos_ram_exec(cpu: &Cpu) {
+pub(super) fn enable_rtos_ram_exec(cpu: &Cpu) {
     assert_eq!(unsafe { uc_mem_protect(cpu.0, 0xa15f_0000, 0x16000, 5) }, 0);
 }
 
-fn enable_neon(cpu: &Cpu) {
+pub(super) fn enable_neon(cpu: &Cpu) {
     // Standard Cortex-A9 CPACR (CP10/CP11 full access) + FPEXC.EN enable snippet
     // needed when stock memcpy (0x19bf30) uses NEON transfers on the audio ring.
     let code: [u32; 7] = [
@@ -217,7 +216,6 @@ fn init_ready_light_fixture(
     actual_duty: u8,
 ) {
     let d = &b.d;
-    enable_rtos_ram_exec(d);
     d.write(STS_SEL, &[0x10]); // select STSMNG slot 0
     d.write(TIMER_TBL, &[0u8; 30 * 12]);
     wr16(d, TIMER_ID_CTR, 1);
@@ -245,6 +243,333 @@ fn init_ready_light_fixture(
     assert_eq!(d.run(STOCK_BACKLIGHT_DUTY, 0, &[]), u32::from(actual_duty));
 }
 
+pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
+    let b = Board::init(image, state);
+    init_ready_light_fixture(&b, TIERED_CAPS, 2, 25, 46, 46);
+    let d = &b.d;
+    d.write(0xa045_8a54, &[0x10]); // firmware version bank zero
+    d.write(0xa046_1824 + 0x12, b"08.11");
+    d.write(0xa046_1824 + 0x59, b"BT1.2\0");
+    d.write(MODE_BASE + 0x486, &[1]);
+    d.write(MODE_BASE + 0x4b5, &[2]);
+    d.write(MODE_BASE + 0x8d5, &[3]);
+    d.write(STS_BASE0, &[22]);
+    d.write(STS_BASE0 + 0x1f6fc, &[3]);
+    d.write(STS_BASE0 + 0x28, &[18]);
+    d.write(STS_BASE0 + 0x1c492, &[1]);
+    d.write(STS_BASE0 + 393, &[64, 10, 16, 0]);
+    d.write(STS_BASE0 + 0x1ca1c + 0x80 + 0x2d, b"Test phone\0");
+    d.write(STS_BASE0 + 0x1ca1c + 0x80 + 6, &[0xc0]);
+    let bank = d.run(0x2039_a004 - B, 0, &[]);
+    assert!([STS_BASE0, STS_BASE0 + super::STSMNG_DISP_STRIDE].contains(&bank));
+    d.write(bank + 0x1c5ad, b"a0b1c2d3e4f5");
+    d.write(MODE_BASE + 0x4a5, &[1, 0, 1]); // auto-connect and visibility
+    d.write(MODE_BASE + 0x4b3, &[2]); // HFP slot
+    d.write(STS_BASE0 + 0x1c9b8, &[2]); // auto-answer
+    d.write(STS_BASE0 + 0x1c4b0, &[3]); // TA mode
+    d.write(STS_BASE0 + 0x1c4a5, &[4, 1, 2, 0, 2]); // status, mic, enabled, reserved, measured
+    b.start();
+    b.present(0, true);
+    let t = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, 3100);
+    assert_eq!(&t[..6], b"08.11\0");
+    assert_eq!(&t[16..22], b"BT1.2\0");
+    assert_eq!(&t[48..59], b"Test phone\0");
+    assert_eq!(&t[172..183], b"Test phone\0");
+    assert_eq!(
+        (t[96], t[98], t[99], t[100], t[101], t[102]),
+        (1, 3, 2, 1, 22, 3)
+    );
+    assert_eq!(&t[109..116], &[18, 1, 2, 80, 46, 43, 0]);
+    assert_eq!(&t[116..120], &[64, 10, 16, 0]);
+    assert_eq!((t[123], t[125]), (3, 2), "TA and Auto EQ enabled");
+    assert_eq!(&t[268..286], b"A0:B1:C2:D3:E4:F5\0");
+    assert_eq!(&t[286..289], &[1, 1, 2]);
+    assert_eq!(&t[290..296], &[2, 0, 0xc0, 0, 0, 0]);
+    assert_eq!(&t[299..302], &[1, 2, 4], "Auto EQ mic, measured, status");
+    assert_eq!(
+        super::read_u32(&t, 128),
+        super::HEAP_LIMIT + 1 - d.get(super::HEAP_BRK)
+    );
+    assert!(super::read_u32(&t, 132) > 0);
+    b.present(1, true);
+    let navigate = |ms, x, y, detail| {
+        b.tap(ms, x, y);
+        assert_eq!((b.s(PAGE), b.s(DETAIL)), (4, detail));
+        b.present(1, true)
+    };
+    navigate(3300, 44, 423, 0);
+    navigate(3500, 284, 424, 0); // System
+    let diag = navigate(3700, 284, 430, 63);
+    d.write(MODE_BASE + 0x8d5, &[2]);
+    let changed = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, 4200);
+    assert_eq!(changed[102], 2);
+    assert_eq!(b.s(DIRTY), 1);
+    let refreshed = b.present(0, true);
+    let row = 249 * 840 * 4..306 * 840 * 4;
+    assert!(
+        diag[row.clone()] != refreshed[row],
+        "projection diagnostics stayed stale"
+    );
+    navigate(4400, 132, 39, 0);
+    let log = navigate(4600, 644, 430, 64);
+    let cleared = navigate(4800, 732, 392, 64);
+    let body = 78 * 840 * 4..354 * 840 * 4;
+    assert!(
+        log[body.clone()] != cleared[body.clone()],
+        "Clear log left entries visible"
+    );
+    d.write(MODE_BASE + 0x486, &[0]);
+    b.tick(5300); // queue BT_EVENT from the next telemetry sample
+    b.tick(5317); // flush on the following Task 31 pass
+    assert_eq!(b.s(DIRTY), 1);
+    let logged = b.present(0, true);
+    assert!(
+        logged[body.clone()] != cleared[body],
+        "new Bluetooth event missing"
+    );
+    assert_eq!((b.s(DISABLED), b.s(VISIBLE), b.s(DETAIL)), (0, 1, 64));
+
+    // v2 projection and media fields must be refreshed, including clearing
+    // stale labels when the phone or front source changes.
+    let sample = |ms| {
+        let t = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, ms);
+        if b.s(DIRTY) != 0 {
+            b.present(0, true);
+        }
+        t
+    };
+    d.write(MODE_BASE + 0x8d5, &[1]);
+    d.write(MODE_BASE + 0x8d8, &[1]);
+    d.write(MODE_BASE + 0x8e5, b"CP phone\0");
+    let cp = sample(6400);
+    assert_eq!(cp[298], 1);
+    assert!(cp[308..344].starts_with(b"CP phone\0"));
+    d.write(MODE_BASE + 0x8d5, &[0]);
+    d.write(STS_BASE0 + 0x1c417, &[2]);
+    d.write(STS_BASE0 + 0x1c41a, &[2, 0, 0, 1, 1]);
+    d.write(STS_BASE0 + 0x1c354, b"AA track\0");
+    let aa = sample(7500);
+    assert_eq!(aa[298], 2 | 4 | 8 | 16); // media, navigation, video and call
+    assert!(aa[308..344].starts_with(b"AA track\0"));
+    d.write(STS_BASE0 + 0x1c417, &[0]);
+    d.write(super::STSMNG_TEXT_SEL, &[0x10]);
+    d.write(STS_BASE0, &[16, 0, 0, 3]);
+    d.write(STS_BASE0 + 0x1f6ff, &[2, 4]);
+    d.write(super::STSMNG_TEXT_BASE0 + 300, b"\x02\x09\x00USB folder\0");
+    let usb = sample(8600);
+    assert_eq!((usb[298], usb[308]), (0, 0));
+    assert_eq!(&usb[306..308], &[4, 2]);
+    assert!(usb[344..].starts_with(b"USB folder\0"));
+    d.write(STS_BASE0, &[6, 0, 3]);
+    d.write(STS_BASE0 + 393, &[65]);
+    d.write(STS_BASE0 + 0x1f6fc, &[6, 0, 0, 1, 5]);
+    d.write(super::STSMNG_TEXT_BASE0, &[2]);
+    d.write(super::STSMNG_TEXT_BASE0 + 300, &[0]); // no Disc folder, use album
+    d.write(super::STSMNG_TEXT_BASE0 + 4, b"\x02\x09\x00Disc album\0");
+    let disc = sample(9700);
+    assert_eq!(&disc[303..308], &[1, 3, 6, 5, 1]);
+    assert!(disc[344..].starts_with(b"Disc album\0"));
+    b.check_stack();
+    "384-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
+}
+
+const PERSIST_OK: u32 = 0x202e_44b8;
+const DIMMER_PROFILE: u32 = 0x205d_526c;
+const DIMMER_PERSIST: u32 = 0x203e_79a4;
+const WIN_OPEN: u32 = 0x2042_4fbc;
+
+// Replace an external boundary only in this board's volatile guest image.
+fn return_byte(d: &Cpu, vma: u32, value: u8) {
+    d.put(vma, 0xe3a0_0000 | u32::from(value)); // mov r0, #value
+    d.put(vma + 4, 0xe12f_ff1e); // bx lr
+    d.flush_tb();
+}
+
+#[derive(Debug, PartialEq)]
+enum NativeCall {
+    Audio(u32, u32),
+    Window(u32, u32, u32, u32),
+    Persist(u32, u32, u32),
+}
+
+pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String {
+    use NativeCall::*;
+    let b = Board::init(image, state);
+    let d = &b.d;
+    init_ready_light_fixture(&b, TIERED_CAPS, 0, 25, 46, 46);
+    d.write(STS_BASE0, &[1]); // Source OFF
+    d.write(STS_BASE0 + 0x1c543, &[1]); // Standard speaker mode
+    for vma in [B + STOCK_AUDIO_CMD, WIN_OPEN, DIMMER_PERSIST, PERSIST_OK] {
+        return_byte(d, vma, 1);
+    }
+    return_byte(d, DIMMER_PROFILE, 0);
+    b.start();
+    b.present(0, true);
+
+    // Substitute a single dequeue result after the private-stack call. The
+    // real Task 31 dispatcher still performs every guard and argument check.
+    let pending = Cell::new(None::<[u32; 3]>);
+    let payload = Cell::new(0);
+    let calls = RefCell::new(Vec::new());
+    let check = |expected: &[NativeCall]| {
+        let actual = calls.take();
+        for call in &actual {
+            assert!(
+                !matches!(call, Audio(61 | 62 | 29 | 30 | 55 | 56, _)),
+                "unsafe command during Rear Out, Auto EQ or TA: {call:?}"
+            );
+        }
+        assert_eq!(actual, expected);
+    };
+    let ms = Cell::new(3100);
+    let action = |op, a, arg: i32, expected: &[NativeCall]| {
+        pending.set(Some([op, a, arg as u32]));
+        b.tick(ms.get());
+        ms.set(ms.get() + 20);
+        assert!(pending.get().is_none(), "action {op} was not dequeued");
+        check(expected);
+    };
+
+    let exercise = || {
+        action(10, 0, 0, &[Audio(67, 0)]);
+        action(10, 1, 0, &[Audio(68, 0)]);
+        action(10, 2, 0, &[]);
+        for (addr, blocked, normal) in [
+            (MODE_BASE + 0x61b, 3, 0),
+            (STS_BASE0, 2, 1),
+            (STS_BASE0 + 0x1c543, 2, 1),
+            (STS_BASE0 + 0x1c543, 0, 1),
+        ] {
+            d.write(addr, &[blocked]);
+            action(10, 1, 0, &[]);
+            d.write(addr, &[normal]);
+        }
+        d.write(STS_BASE0 + 0x1c4a9, &[1]);
+        action(11, 1, 0, &[]); // unmeasured
+        d.write(STS_BASE0 + 0x1c4a9, &[2]);
+        action(11, 1, 0, &[Audio(11, 0)]);
+        action(11, 0, 0, &[Audio(12, 0)]);
+        action(11, 2, 0, &[]);
+
+        action(36, 0, -1, &[Persist(0, 6, 1)]);
+        return_byte(d, DIMMER_PROFILE, 13);
+        action(36, 1, 99, &[Persist(13, 7, 48)]);
+        action(36, 2, 24, &[]);
+        return_byte(d, DIMMER_PROFILE, 14);
+        action(36, 0, 24, &[]);
+        return_byte(d, DIMMER_PROFILE, 3);
+        for ready in [0, 2] {
+            return_byte(d, PERSIST_OK, ready);
+            action(36, 1, 24, &[]);
+        }
+        return_byte(d, PERSIST_OK, 1);
+
+        // Exercise the real UI producer, including a held drag. Only the
+        // final release and explicit preset may persist a value.
+        if b.s(DIRTY) != 0 {
+            b.present(0, true);
+        }
+        b.tap(3700, 44, 330);
+        assert_eq!(b.s(PAGE), 3);
+        b.present(1, true);
+        b.touch(3900, 0, 450, 247);
+        b.touch(3950, 0, 300, 247); // stock held-contact repeat
+        check(&[]);
+        b.touch(4000, 1, 300, 247);
+        check(&[Persist(3, 6, 11)]);
+        b.present(0, true);
+        b.tap(4200, 746, 42); // Night
+        b.present(1, true);
+        check(&[]);
+        b.tap(4400, 323, 308);
+        b.present(0, true);
+        check(&[Persist(3, 7, 13)]);
+        b.tap(4600, 620, 42); // Day
+        b.present(1, true);
+        for t in [4800, 5000] {
+            b.tap(t, 360, 42); // enter and leave Sunlight
+            b.present(0, true);
+            b.tick(t + 100);
+            check(&[]);
+        }
+        ms.set(5300);
+        action(8, 0, 0, &[Window(63, 110, 0, 0)]);
+        assert_eq!(b.s(VISIBLE), 0);
+        b.check_stack();
+    };
+    d.with_code_hook(
+        avh_call,
+        avh_call + 0x1c,
+        |pc| {
+            if pc == avh_call {
+                let request = d.reg(R0 + 1);
+                if d.get(request) == 110 {
+                    // TAKE_ACTION
+                    payload.set(d.get(request + 16));
+                }
+            } else if pc == avh_call + 0x1c && payload.get() != 0 {
+                let out = payload.replace(0);
+                if let Some(words) = pending.take() {
+                    for (i, word) in words.into_iter().enumerate() {
+                        d.put(out + i as u32 * 4, word);
+                    }
+                }
+            }
+        },
+        || {
+            let cmd = B + STOCK_AUDIO_CMD;
+            d.with_code_hook(
+                cmd,
+                cmd,
+                |_| {
+                    calls.borrow_mut().push(Audio(d.reg(R0), d.reg(R0 + 1)));
+                },
+                || {
+                    d.with_code_hook(
+                        WIN_OPEN,
+                        WIN_OPEN,
+                        |_| {
+                            calls.borrow_mut().push(Window(
+                                d.reg(R0),
+                                d.reg(R0 + 1),
+                                d.reg(R0 + 2),
+                                d.reg(R0 + 3),
+                            ));
+                        },
+                        || {
+                            d.with_code_hook(
+                                DIMMER_PERSIST,
+                                DIMMER_PERSIST,
+                                |_| {
+                                    calls.borrow_mut().push(Persist(
+                                        d.reg(R0),
+                                        d.reg(R0 + 1),
+                                        d.reg(R0 + 2),
+                                    ));
+                                },
+                                exercise,
+                            )
+                        },
+                    )
+                },
+            )
+        },
+    );
+    "Rear Out 67/68, Auto EQ 11/12, TA window 63, guarded Day/Night writes and no Sunlight persistence passed.".into()
+}
+
+// A changed telemetry snapshot may repaint Display before the independent
+// 250 ms REPORT poll. Present it and run the next idle drain when necessary.
+fn display_readback(b: &Board, ms: u32, site: usize) -> Vec<u8> {
+    let frame = b.present(site, true);
+    b.tick(ms + 17);
+    if b.s(DIRTY) != 0 {
+        b.present(1 - site, true)
+    } else {
+        frame
+    }
+}
+
 pub(super) fn brightness(image: &[u8], state: u32) -> String {
     let pic_adjust_vma = B + STOCK_PIC_ADJUST;
     let light_watch = [
@@ -268,6 +593,9 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
                 b.start();
                 b.present(0, true);
                 b.tick(3300);
+                if b.s(DIRTY) != 0 {
+                    b.present(0, true);
+                }
                 b.tap(3400, 44, 330); // Display page
                 b.present(1, true);
                 assert_eq!(b.s(PAGE), 3);
@@ -299,6 +627,10 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
         b.start();
         b.present(0, true);
         b.tick(3300);
+        if b.s(DIRTY) != 0 {
+            b.present(0, true);
+        }
+        b.tick(3350); // consume independent display readback
         b.tap(3400, 44, 330);
         let plain = b.present(1, true);
         let rev = b.s(REVISION);
@@ -316,10 +648,51 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
             wr16(&b.d, LIGHT_CTX + 0x0e, 60);
             b.tick(4450);
             assert_eq!(b.s(DIRTY), 1);
-            assert!(b.present(1, true) == plain);
+            assert!(display_readback(&b, 4450, 1) == plain);
         });
         assert_eq!(writes, 0, "thermal reports wrote stock memory");
         assert_eq!(b.s(REVISION), rev);
+    }
+
+    // Each preset must reach the real stock function on UP, before a later idle poll.
+    {
+        let b = Board::init(image, state);
+        init_ready_light_fixture(&b, TIERED_CAPS, 0, 25, 46, 46);
+        b.start();
+        b.present(0, true);
+        b.tap(3200, 44, 330);
+        assert_eq!(b.s(PAGE), 3);
+        b.present(1, true);
+        for (i, (step, duty)) in [(6, 9), (13, 22), (25, 46), (37, 70), (48, 100)]
+            .into_iter()
+            .enumerate()
+        {
+            let x = 182 + 141 * i as u32;
+            let ms = 3400 + 500 * i as u32;
+            let mut calls = Vec::new();
+            b.d.with_code_hook(
+                pic_adjust_vma,
+                pic_adjust_vma,
+                |_| {
+                    calls.push((
+                        b.d.reg(R0),
+                        b.d.reg(R0 + 1),
+                        b.d.reg(R0 + 2),
+                        b.d.get(TICK_MS),
+                    ))
+                },
+                || {
+                    b.tap(ms, x, 308);
+                    b.present(i % 2, true);
+                    b.tick(ms + 350);
+                },
+            );
+            assert_eq!(calls, [(4, step, 2, ms + 60)], "preset {step}");
+            assert_eq!(rd16s(&b.d, LIGHT_CTX + 0x0e), duty);
+            if b.s(DIRTY) != 0 {
+                b.present(1, true);
+            }
+        }
     }
 
     // Phase 2: Integrated brightness lifecycle on a ready stock dimmer fixture.
@@ -351,6 +724,8 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
                 b.tick(3300); // > LIGHT_POLL_MS: read-only poll reports actual=46
                 b.tick(3600);
             });
+            if b.s(DIRTY) != 0 { b.present(0, true); }
+            b.tick(3650); // consume independent display readback
             assert_eq!(w1, 0, "read-only Home poll wrote to LIGHT_CTX/TIMER_TBL");
             b.tap(3700, 44, 330); // Enter Display page
             assert_eq!(b.s(PAGE), 3);
@@ -391,7 +766,7 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
             b.d.write(STS_BASE0 + 0xd2, &[72]);
             b.tick(4400);
             assert_eq!(b.s(DIRTY), 1, "Display page must repaint for actual duty 46 -> 72");
-            let disp_at_72 = b.present(1, true);
+            let disp_at_72 = display_readback(&b, 4400, 1);
             assert!(disp_at_72 != disp_after_daylight);
             assert!(disp_at_72 != disp_initial);
 
@@ -404,12 +779,12 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
             b.d.write(STS_BASE0 + 0xd2, &[0]);
             b.tick(5000);
             assert_eq!(b.s(DIRTY), 1, "Display page must repaint for valid readback duty 0");
-            let disp_at_0 = b.present(0, true);
+            let disp_at_0 = display_readback(&b, 5000, 0);
             assert!(disp_at_0 != disp_at_72);
             b.d.write(STS_BASE0 + 0xd2, &[72]);
             b.tick(5300);
             assert_eq!(b.s(DIRTY), 1);
-            let disp_back_72 = b.present(1, true);
+            let disp_back_72 = display_readback(&b, 5300, 1);
             assert!(disp_back_72 == disp_at_72);
             assert!(take_calls().is_empty());
 
@@ -433,6 +808,9 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
                 "ordinary subsequent polls fought factory override"
             );
             assert_eq!(w_override, 0);
+            if b.s(DIRTY) != 0 {
+                display_readback(&b, 6200, 1);
+            }
             assert_eq!(rd16s(&b.d, LIGHT_CTX + 0x0e), 32);
             assert_eq!(rd16s(&b.d, LIGHT_CTX + 0x02), 32);
 
@@ -464,6 +842,9 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
 
             let (_, w_therm) = watch_writes(&b.d, &light_watch, || b.tick(6700));
             assert_eq!(w_therm, 0);
+            if b.s(DIRTY) != 0 {
+                display_readback(&b, 6700, 1);
+            }
             assert!(take_calls().is_empty());
             assert_eq!(rd16s(&b.d, LIGHT_CTX + 0x02), 50);
 
@@ -561,7 +942,7 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
             wr16(&b.d, LIGHT_CTX + 0x0a, -1);
             b.touch(13800, 0, 545, 42);
             b.touch(13860, 1, 545, 42); // Pioneer return while owner() != 0
-            assert_eq!(b.s(DISABLED), 1);
+            assert_eq!(b.s(DISABLED), 0);
             assert_eq!(b.s(FOCUS), 0);
             assert_eq!(
                 take_calls(),
@@ -574,7 +955,7 @@ pub(super) fn brightness(image: &[u8], state: u32) -> String {
     );
 
     format!(
-        "Integrated brightness: absent guard, zero-write entry, Daylight (720,423) on Day 48/48, independent readback (46/72/0), no override fight, thermal clamp & 0x21a160 derate, camera/popup no-op, Pioneer restore. Stack {} B, arena {} B.",
+        "Integrated brightness: absent guard, zero-write entry, five one-shot presets, Daylight (720,423) on Day 48/48, independent readback (46/72/0), no override fight, thermal clamp & 0x21a160 derate, camera/popup no-op, Pioneer restore. Stack {} B, arena {} B.",
         b.check_stack(),
         b.s(PEAK)
     )
@@ -595,8 +976,6 @@ fn query_can_stage(cpu: &Cpu) -> u32 {
 
 fn init_ready_audio_fixture(b: &Board) -> u32 {
     let d = &b.d;
-    enable_rtos_ram_exec(d);
-    enable_neon(d);
     d.write(STS_SEL, &[0x10]); // STSMNG slot 0 -> STS_BASE0
     // Normal active audio mode so real stock_audio_can_eq (0x4c9784) == 1,
     // stock_audio_can_stage (0x419008) == 1, and stock_audio_level_blocked (0x41eb18) == 0.

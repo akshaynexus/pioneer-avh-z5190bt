@@ -4,7 +4,7 @@
   ["38",["sources","other_levels"],"Source offsets use FM as the reference. Physical source selection requires the receiver."],
   ["38",["profiles"],"Save and recall one complete sound setup locally. Auto EQ results require microphone integration."],
   ["16, 44–46",["volume"],"Media gain and mute affect local playback. Phone guidance depends on a connected receiver."],
-  ["Added",["atmos","stereo","formats"],"Choose the speaker layout and adjust channel trims, stereo width, ambience and rear delay. Formats describes the signal path."],
+  ["Added",["atmos","joc_render","stereo","formats"],"Configure Evolution X Dolby Atmos DSP, speaker layout, channel trims, stereo width, ambience and rear delay. Formats describes the signal path."],
   ["38–40",["speakers","timing","distances","delayview","filters"],"Adjust levels, crossover and time alignment for local 4.1. The Subwoofer shortcut provides level, polarity, cutoff and bypass."],
   ["38–40",["measure","autoeq"],"Select measurement position or tune manually. No microphone run or Auto EQ result is simulated."],
   ["8, 33, 37–40",["speaker_output","network"],"Store speaker mode, crossover targets and mute preferences. The local monitor uses the standard cabin mix. Network wiring and amplifier routing require the unit."],
@@ -24,5 +24,6 @@
   ["33–35, 44–46",["general","keyboard_lang","wheel","wheel_learn"],"Beep, demonstration, keyboard, driver position and steering preferences. Button learning requires the steering interface."],
   ["35",["reset"],"Reset local sound, display or the complete local profile. This cannot erase a physical receiver."],
   ["36–37",["info","licence","update"],"Inspect build provenance, credits and availability. Update status distinguishes the India base from the unread vehicle firmware."],
-  ["43",["date_time","set_clock"],"Set date, time, clock format and visibility, or follow the current system clock."]
+  ["43",["date_time","set_clock"],"Set date, time, clock format and visibility, or follow the current system clock."],
+  ["Added",["diagnostics","debug_log"],"Inspect live Pioneer 8.11 telemetry, radio probes, USB log export and controller ring-buffer debug logs."]
 ]

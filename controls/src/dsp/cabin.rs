@@ -1,6 +1,10 @@
 //! Real-time four-speaker and bass management for stereo PCM. The optional
 //! reflected side signal is a stereo effect. It does not reconstruct objects.
-use super::{cascade, Frame, Processor, Section, Tuning, CROSSOVERS, PI};
+use super::{
+    cascade,
+    dolby::{DapProcessor, DolbyConfig},
+    Frame, Processor, Section, Tuning, CROSSOVERS, PI,
+};
 use libm::{cos, exp, pow, round, sin};
 // Time alignment can add 350 cm (~10.2 ms) to the 8 ms rear effect at 192 kHz.
 const DELAY_LEN: usize = 4096;
@@ -121,6 +125,9 @@ pub struct Mixer {
     trim: [f32; 4],
     input: f32,
     pub output_gain: f32,
+    pub dolby: DolbyConfig,
+    dap: DapProcessor,
+    rate: u32,
     tone: [[Section; 2]; 2],
     delay: [super::History<DELAY_LEN>; 5],
     lag: [usize; 5],
@@ -135,9 +142,19 @@ pub struct Mixer {
 }
 impl Mixer {
     pub fn new(rate: u32, t: Tuning, scene: Scene) -> Option<Self> {
-        if !scene.valid() {
+        Self::new_with_dolby(rate, t, scene, DolbyConfig::default())
+    }
+    pub fn new_with_dolby(
+        rate: u32,
+        t: Tuning,
+        scene: Scene,
+        dolby: DolbyConfig,
+    ) -> Option<Self> {
+        if !scene.valid() || !dolby.valid() {
             return None;
         }
+        let dap = DapProcessor::new(rate, dolby)?;
+        let rate_u32 = rate;
         let [fl, fr, rl, rr, _, _, _, _, _, _, bal, fade, seat, space, front, rear, hp, lp, boost, loud, leveler, detail, pre, src, rear_ms, volume, muted] =
             scene.0;
         let mut stereo = Processor::new(rate, t)?;
@@ -189,6 +206,9 @@ impl Mixer {
             high: [front, front, rear, rear],
             input: gain(pre + src),
             output_gain: if muted == 1 { 0. } else { gain(volume) },
+            dolby,
+            dap,
+            rate: rate_u32,
             tone: [tone; 2],
             trim,
             delay: core::array::from_fn(|_| super::history()),
@@ -203,6 +223,15 @@ impl Mixer {
             attack: exp(-1. / (rate * 0.005)) as f32,
         })
     }
+    /// Update the active Dolby Atmos DSP configuration on this mixer without reallocating.
+    pub fn set_dolby(&mut self, dolby: DolbyConfig) -> bool {
+        let Some(dap) = DapProcessor::new(self.rate, dolby) else {
+            return false;
+        };
+        self.dolby = dolby;
+        self.dap = dap;
+        true
+    }
     pub fn delay_samples(&self) -> usize {
         self.stereo.delay_samples() + self.lag[4]
     }
@@ -213,6 +242,9 @@ impl Mixer {
     /// timing match the redirected bass. With the sub disabled it is muted.
     pub fn tick_with_lfe(&mut self, left: f32, right: f32, lfe: f32) -> Speakers {
         let [mut l, mut r] = [left, right].map(|v| if v.is_finite() { v * self.input } else { 0. });
+        if self.dolby.is_active() {
+            [l, r] = self.dap.tick(l, r);
+        }
         if self.strength > 0. {
             let peak = l.abs().max(r.abs());
             let coeff = if peak > self.detector {
@@ -342,5 +374,37 @@ mod tests {
                 assert_eq!(r.0, [0., 0., 0., 0.28, -0.28])
             }
         }
+    }
+    #[test]
+    fn mixer_dolby_is_disabled_by_default_and_active_when_enabled() {
+        use super::super::dolby::DolbyProfile;
+        let default_m = Mixer::new(48000, Tuning::FLAT, Scene::default()).unwrap();
+        assert_eq!(default_m.dolby, DolbyConfig::OFF);
+
+        let mut plain = Mixer::new(48000, Tuning::FLAT, Scene::default()).unwrap();
+        let mut dolby = Mixer::new_with_dolby(
+            48000,
+            Tuning::FLAT,
+            Scene::default(),
+            DolbyConfig {
+                enabled: true,
+                profile: DolbyProfile::Voice,
+                dialogue: 3,
+                ..DolbyConfig::OFF
+            },
+        )
+        .unwrap();
+        let mut e_plain = 0.0f64;
+        let mut e_dolby = 0.0f64;
+        for i in 0..48000 {
+            let x = (sin(2.0 * PI * 2200.0 * (i as f64) / 48000.0) as f32) * 0.05;
+            let a = plain.tick(x, x).0[0] as f64;
+            let b = dolby.tick(x, x).0[0] as f64;
+            if i >= 24000 {
+                e_plain += a * a;
+                e_dolby += b * b;
+            }
+        }
+        assert!(e_dolby > e_plain * 3.0);
     }
 }

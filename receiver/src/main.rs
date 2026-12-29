@@ -6,6 +6,7 @@ use avh_receiver::{
     bluetooth::Session,
     bonjour::PublicService,
     carplay::{self, Endpoint, Handoff},
+    radio::{RadioTransport, Selection, WirelessState::*, WirelessStatus},
     wifi::{AccessPoint, CHANNELS},
     Result,
 };
@@ -22,6 +23,8 @@ struct Config {
     ssid: String,
     channel: u8,
     board_nvram_sha256: Option<String>,
+    transport: Option<RadioTransport>,
+    interface: Option<String>,
     android_virtual_port: Option<u8>,
     carplay: Option<Apple>,
 }
@@ -98,9 +101,7 @@ impl Config {
         Ok(settings)
     }
     fn validate(&self) -> Result<()> {
-        if let Some(digest) = &self.board_nvram_sha256 {
-            avh_receiver::onboard::validate_digest(digest)?;
-        }
+        self.selection().validate()?;
         if self.android_virtual_port.is_none() && self.carplay.is_none() {
             return Err("No receiver integration configured".into());
         }
@@ -126,9 +127,38 @@ impl Config {
         }
         Ok(())
     }
+    fn selection(&self) -> Selection<'_> {
+        Selection {
+            transport: self.transport,
+            interface: self.interface.as_deref(),
+            board_nvram: self.board_nvram_sha256.as_deref(),
+        }
+    }
+    // Called only while no session owns the radio. Keep a disconnect reason
+    // visible until hardware changes or a new authorized session arrives.
+    fn refresh_idle(&self, previous: &mut Option<WirelessStatus>) {
+        let mut status = WirelessStatus::new(&self.ssid, self.channel);
+        match self.selection().select(&mut status, false) {
+            Ok(_) => status.state = BtAuthRequired,
+            Err(error) => status.last_error = Some(error.to_string()),
+        }
+        if previous.as_ref() != Some(&status) {
+            let error = status.last_error.take();
+            status.publish(status.state, error);
+            *previous = Some(status);
+        }
+    }
     fn handle(&self, mode: Mode, connection: Session, gateway: &Gateway) -> Result<()> {
         gateway.begin(mode)?;
-        let result = self.session(mode, connection, gateway);
+        let mut status = WirelessStatus::new(&self.ssid, self.channel);
+        let result = self.session(mode, connection, gateway, &mut status);
+        let final_state = match status.state {
+            HardwareUnknown | NoWifiDetected | DriverUnavailable | CalibrationRequired => {
+                status.state
+            }
+            _ => Disconnected,
+        };
+        status.publish(final_state, result.as_ref().err().map(ToString::to_string));
         gateway.set(if result.is_ok() {
             Step::Idle
         } else {
@@ -136,13 +166,20 @@ impl Config {
         });
         result
     }
-    fn session(&self, mode: Mode, mut connection: Session, gateway: &Gateway) -> Result<()> {
+    fn session(
+        &self,
+        mode: Mode,
+        mut connection: Session,
+        gateway: &Gateway,
+        status: &mut WirelessStatus,
+    ) -> Result<()> {
         if self.android_virtual_port.is_none() && mode == Mode::Android
             || self.carplay.is_none() && mode == Mode::Apple
         {
             return Err("Platform integration disabled".into());
         }
-        avh_receiver::onboard::prepare(self.board_nvram_sha256.as_deref())?;
+        let radio = self.selection().select(status, true)?;
+        status.publish(RadioDetected, None);
         if mode == Mode::Android {
             avh_receiver::onboard::local_bridge()?;
             println!(
@@ -150,18 +187,21 @@ impl Config {
                 aoa::bus_number()?
             );
         }
-        let mut ap = AccessPoint::start(&self.ssid, self.channel)?;
+        let mut ap = AccessPoint::start_on(radio, &self.ssid, self.channel)?;
+        status.publish(ApReady, None);
         gateway.set(Step::AccessPoint);
         println!(
             "Dedicated receiver network ready at {} MHz",
             ap.network.frequency()
         );
+        status.publish(Connecting, None);
         match mode {
             Mode::Android => {
                 let phone = android::accept(&mut ap, &mut connection.stream)?;
                 let usb = aoa::Port::attach(self.android_virtual_port.unwrap())?;
                 gateway.set(Step::Transport);
-                let stats = usb.project(phone)?;
+                status.publish(TransportConnected, None);
+                let stats = usb.project_monitored(phone, || ap.healthy())?;
                 println!(
                     "Android transport closed after {} bytes received and {} sent",
                     stats.from_phone, stats.to_phone
@@ -170,7 +210,8 @@ impl Config {
             Mode::Apple => {
                 let cfg = self.carplay.as_ref().unwrap();
                 for _ in 0..40 {
-                    if avh_receiver::wifi::link_local("wlan0").is_ok() {
+                    ap.healthy()?;
+                    if avh_receiver::wifi::link_local(ap.interface()).is_ok() {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -181,7 +222,10 @@ impl Config {
                     &mut connection.stream,
                     &endpoint,
                     cfg.mfi_bus,
-                    || gateway.set(Step::Transport),
+                    || {
+                        gateway.set(Step::Transport);
+                        status.publish(TransportConnected, None);
+                    },
                 )?;
             }
         }
@@ -206,15 +250,14 @@ fn main() -> Result<()> {
         config.carplay.is_some(),
         config.android_virtual_port.is_some(),
     );
-    if matches!(args[1].as_str(), "pioneer" | "bluez") {
-        avh_receiver::onboard::prepare(config.board_nvram_sha256.as_deref())?;
-    }
     match args[1].as_str(){
         "validate"=>{println!("Configuration schema valid. No radio or phone accessed.");Ok(())}
         "pioneer"=>pioneer::serve(config,gateway),
         "android"|"carplay"=>{
             let mode=if args[1]=="android"{Mode::Android}else{Mode::Apple};
-            let session=Session::from_authorized_socket(io::stdin().as_fd().try_clone_to_owned()?)?;
+            let session=Session::from_authorized_socket(io::stdin().as_fd().try_clone_to_owned()?).inspect_err(|error|{
+                WirelessStatus::new(&config.ssid,config.channel).publish(BtAuthRequired,Some(error.to_string()));
+            })?;
             let _socket=gateway.listen_if_configured()?;
             config.handle(mode,session,&gateway)
         }

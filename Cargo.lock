@@ -230,6 +230,7 @@ dependencies = [
  "iap2-mfi",
  "libc",
  "livi-setup-codecs",
+ "radio-check",
  "serde",
  "serde_json",
  "sha2",
@@ -1020,6 +1021,10 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "radio-check"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rustfft"

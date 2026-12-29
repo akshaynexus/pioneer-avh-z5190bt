@@ -25,10 +25,6 @@ use std::{
 const UC_HOOK_MEM_WRITE: i32 = 1 << 11;
 const UC_HOOK_MEM_READ_AFTER: i32 = 1 << 13;
 
-extern "C" {
-    fn uc_mem_protect(uc: Handle, address: u64, size: usize, perms: u32) -> i32;
-}
-
 // Verified stock 8.11 RAM addresses (mapped RW by Board::boot_raw in 0xa000_0000..0xa180_0000).
 const MODE_BASE: u32 = 0xa040_3abc;
 const STS_SEL: u32 = 0xa041_5160;
@@ -138,10 +134,6 @@ fn wr16(cpu: &Cpu, addr: u32, val: i16) {
     cpu.write(addr, &val.to_le_bytes());
 }
 
-fn enable_rtos_ram_exec(cpu: &Cpu) {
-    assert_eq!(unsafe { uc_mem_protect(cpu.0, 0xa15f_0000, 0x16000, 5) }, 0);
-}
-
 fn write_slot_raw(
     cpu: &Cpu,
     slot: u32,
@@ -180,7 +172,6 @@ fn write_slot_date(cpu: &Cpu, slot: u32, y: u16, m: u8, d: u8, h: u8, min: u8) {
 /// `0x0f` STSMNG date/time slots (per `0x29c6e4`).
 fn init_stock_clock_and_light_fixture(b: &Board) {
     let d = &b.d;
-    enable_rtos_ram_exec(d);
     d.write(STS_SEL, &[0x10]); // select STSMNG slot 0
     write_slot_raw(d, 0, [15; 4], [15; 2], [15; 2], [15; 2], [15; 2], 0);
     write_slot_raw(d, 1, [15; 4], [15; 2], [15; 2], [15; 2], [15; 2], 0);
@@ -459,7 +450,17 @@ pub(super) fn clock(image: &[u8], state: u32) -> String {
                             write_slot_date(&b.d, 0, 2024, 3, 1, 7, 5);
                             let cal_sun = snapshot_calendar(&b.d);
                             ms += 1100;
+                            let before_sunrise = dt_calls.get();
                             b.tick(ms);
+                            // A thermal telemetry change can invalidate the frame before
+                            // the clock poll. The next drain must service the due clock.
+                            if dt_calls.get() == before_sunrise {
+                                assert_eq!(b.s(DIRTY), 1);
+                                present_now(&b);
+                                ms += 17;
+                                b.tick(ms);
+                            }
+                            assert!(dt_calls.get() > before_sunrise);
                             assert_eq!(snapshot_calendar(&b.d), cal_sun);
                             assert_ne!(
                                 b.s(REVISION),
@@ -496,11 +497,11 @@ pub(super) fn clock(image: &[u8], state: u32) -> String {
                             b.tap(ms, 284, 424); // System (group 8)
                             ms += 200;
                             present_now(&b);
-                            b.tap(ms, 644, 270); // Date & time (section 5)
+                            b.tap(ms, 644, 238); // Date & time (section 5)
                             ms += 200;
                             present_now(&b);
                             let date_time_detail = b.s(DETAIL);
-                            assert_ne!(date_time_detail, 0, "expected Date & time leaf");
+                            assert_eq!(date_time_detail, 58, "expected Date & time leaf");
 
                             // Enable compact Home clock (row 0 "clock" -> choice 1 "12 hour").
                             b.tap(ms, 460, 112); // Home clock row

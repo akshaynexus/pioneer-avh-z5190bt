@@ -3,17 +3,48 @@
 //! while processing a block. Format changes start a new stream.
 use super::{Reply, INVALID, SPACE, STATE};
 use alloc::boxed::Box;
-use avh_controls::dsp::cabin::{Mixer, Speakers};
+use avh_controls::{
+    dsp::cabin::{Mixer, Speakers},
+    DolbyConfig, DolbyIeq, DolbyProfile,
+};
 use avh_state::{
     spatial::{Cabin, Profile, HEADROOM},
     Settings,
 };
 
+pub(super) fn dolby_config(s: &Settings) -> DolbyConfig {
+    let enabled = s.value("dolby_enable") != 0;
+    let profile = DolbyProfile::from_index(s.value("dolby_profile"));
+    if !enabled || profile == DolbyProfile::Off {
+        return DolbyConfig::OFF;
+    }
+    DolbyConfig {
+        enabled,
+        profile,
+        ieq: DolbyIeq::from_index(s.value("dolby_ieq")),
+        dialogue: s.value("dolby_dialogue").clamp(0, 3) as u8,
+        bass_enhancer: s.value("dolby_bass") != 0,
+        volume_leveler: s.value("dolby_leveler") != 0,
+        virtualizer: s.value("dolby_virtualizer").clamp(0, 2) as u8,
+    }
+}
+
 pub(super) fn changed(s: &Settings, old: &Settings) -> bool {
     Profile::current(s) != Profile::current(old)
-        || ["atmos_mode", "joc_layout"]
-            .iter()
-            .any(|id| s.value(id) != old.value(id))
+        || dolby_config(s) != dolby_config(old)
+        || [
+            "atmos_mode",
+            "joc_layout",
+            "dolby_enable",
+            "dolby_profile",
+            "dolby_ieq",
+            "dolby_dialogue",
+            "dolby_bass",
+            "dolby_leveler",
+            "dolby_virtualizer",
+        ]
+        .iter()
+        .any(|id| s.value(id) != old.value(id))
 }
 
 enum Engine {
@@ -61,7 +92,8 @@ impl MixerState {
         }
         let current = match input {
             2 => Engine::Stereo(Box::new(
-                Mixer::new(rate, s.mixer.tuning(), s.scene()).ok_or(INVALID)?,
+                Mixer::new_with_dolby(rate, s.mixer.tuning(), s.scene(), dolby_config(s))
+                    .ok_or(INVALID)?,
             )),
             6 | 10
                 if s.value("atmos_mode") == 0 && (input == 10) == (s.value("joc_layout") == 0) =>

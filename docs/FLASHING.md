@@ -44,8 +44,8 @@ printf '%s  %s\n' f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af02
 
 These steps install **Pioneer's original software only**—they do not add Material, wireless projection ([NATIVE-WIRELESS.md](NATIVE-WIRELESS.md)), or Dolby Atmos ([NATIVE-AUDIO.md](NATIVE-AUDIO.md)). Pioneer's guide does **not** document:
 
-* Reinstalling `8.11` over an existing `8.11` installation (same-version acceptance is unknown, and `8.11` is the latest published India release).
-* Downgrading to an older release.
+* Reinstalling `8.11` over an existing `8.11` installation: **confirmed rejected with `Update File Version Error`** (both on physical bench hardware and via disassembly of `0x202e9224`–`0x202e9284`). See [VERSIONING.md](VERSIONING.md) for the exact version-comparison rule and monotonic version-bump offsets required for bench updates.
+* Downgrading to an older release (rejected by the same `score = (uint8_t)(linux_cmp + ver_cmp - 1) <= 1` check).
 * Restoring a receiver that cannot reach its Firmware Update menu.
 
 Ask [Pioneer India support](https://pioneer-india.in/reach-us/) whether reinstallation or service recovery is available for your exact suffix and version.

@@ -116,8 +116,16 @@ pub fn serve(config: Config, gateway: Gateway) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     println!("Waiting for authorized SPP notifications from the Pioneer Bluetooth application.");
     let mut worker: Option<std::thread::JoinHandle<()>> = None;
-    for stream in server.incoming() {
-        let stream = stream?;
+    let mut idle = None;
+    loop {
+        if worker.as_ref().is_none_or(|w| w.is_finished()) {
+            config.refresh_idle(&mut idle);
+        }
+        let mut fds = [avh_receiver::aoa::ready(server.as_raw_fd(), libc::POLLIN)];
+        if !avh_receiver::aoa::wait(&mut fds, 3000)? {
+            continue;
+        }
+        let (stream, _) = server.accept()?;
         if worker.as_ref().is_some_and(|w| !w.is_finished()) {
             continue;
         }
@@ -135,7 +143,6 @@ pub fn serve(config: Config, gateway: Gateway) -> Result<()> {
             }
         }));
     }
-    Ok(())
 }
 
 #[cfg(test)]

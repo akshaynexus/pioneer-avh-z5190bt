@@ -720,7 +720,7 @@ uint32_t avh_present(const void *rect) {
 
     if (!enter()) {
         store(&state.visible, 0u);
-        uint32_t r = owner();
+        uint32_t r = owner_continuity(0);
         uint32_t f = load(&state.focus);
         int keep = 0;
         if (f && r && r == load(&state.root) && back()) {
@@ -738,7 +738,7 @@ uint32_t avh_present(const void *rect) {
     }
 
     uintptr_t dst = back();
-    uint32_t root = owner();
+    uint32_t root = owner_continuity(0);
     uint32_t focus = load(&state.focus);
     if (load(&state.disabled) || load(&state.bypass) || load(&state.lost) || !dst || !root ||
         root != load(&state.root) || !focus || !state.pixels) {
@@ -797,34 +797,43 @@ uint32_t avh_present(const void *rect) {
             int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
             int check_prior = is_gutter ? prior_gut : prior_vis;
             uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
-            uint32_t first = 0u;
+            unsigned tile_base = ty * PT_TH * WIDTH + x0;
+            uint32_t first = colors(src[tile_base]);
             uint32_t nonu = 0u;
             uint32_t old_th = th;
-            uint32_t old_first = 0u;
+            uint32_t old_first = out[tile_base];
             uint32_t old_nonu = 0u;
-            for (unsigned dy = 0u; dy < PT_TH; ++dy) {
-                unsigned row_base = (ty * PT_TH + dy) * WIDTH + x0;
-                for (unsigned dx = 0u; dx < tw; ++dx) {
-                    unsigned idx = row_base + dx;
-                    uint32_t p = src[idx];
-                    uint32_t bgra = colors(p);
-                    uint32_t prev = out[idx];
-                    src[idx] = prev;
-                    out[idx] = bgra;
-                    if (dy == 0u && dx == 0u) {
-                        first = bgra;
-                        old_first = prev;
-                    } else {
-                        if (bgra != first)
-                            nonu = 1u;
-                        if (prev != old_first)
-                            old_nonu = 1u;
-                    }
-                    th = (th ^ bgra) * 16777619u;
-                    h1 = (h1 ^ bgra) * 16777619u;
-                    h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
-                    if (check_prior)
+            if (check_prior) {
+                for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                    unsigned row_base = tile_base + dy * WIDTH;
+                    for (unsigned dx = 0u; dx < tw; ++dx) {
+                        unsigned idx = row_base + dx;
+                        uint32_t bgra = colors(src[idx]);
+                        uint32_t prev = out[idx];
+                        src[idx] = prev;
+                        out[idx] = bgra;
+                        nonu |= (bgra != first);
+                        old_nonu |= (prev != old_first);
+                        th = (th ^ bgra) * 16777619u;
+                        h1 = (h1 ^ bgra) * 16777619u;
+                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
                         old_th = (old_th ^ prev) * 16777619u;
+                    }
+                }
+            } else {
+                for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                    unsigned row_base = tile_base + dy * WIDTH;
+                    for (unsigned dx = 0u; dx < tw; ++dx) {
+                        unsigned idx = row_base + dx;
+                        uint32_t bgra = colors(src[idx]);
+                        uint32_t prev = out[idx];
+                        src[idx] = prev;
+                        out[idx] = bgra;
+                        nonu |= (bgra != first);
+                        th = (th ^ bgra) * 16777619u;
+                        h1 = (h1 ^ bgra) * 16777619u;
+                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
+                    }
                 }
             }
             if (check_prior) {
@@ -858,7 +867,7 @@ uint32_t avh_present(const void *rect) {
     s->flags = PT_SLOT_ANY_MAT;
     __asm__ volatile("dsb sy" ::: "memory");
 
-    if (owner() != root || back() != dst || load(&state.lost) || load(&state.bypass) ||
+    if (owner_continuity(0) != root || back() != dst || load(&state.lost) || load(&state.bypass) ||
         load(&state.disabled) || !idle()) {
         store(&state.lost, 1u);
         store(&state.visible, 0u);
@@ -922,16 +931,17 @@ uint32_t avh_present(const void *rect) {
     uint32_t result = stock_present(rect);
     uintptr_t next = back();
     int flipped = (result == 1u && next && next != dst);
-    int shown = flipped && owner() == root && !load(&state.lost) && !load(&state.bypass) &&
+    int shown = flipped && owner_continuity(0) == root && !load(&state.lost) && !load(&state.bypass) &&
                 !load(&state.disabled);
     if (shown) {
         present_restore_canvas(src, out, s, tile_colors);
-        shown = owner() == root && back() == next && !load(&state.lost) && !load(&state.bypass) &&
+        shown = owner_continuity(0) == root && back() == next && !load(&state.lost) && !load(&state.bypass) &&
                 !load(&state.disabled);
     }
     if (shown) {
         state.pending = 0u;
         store(&state.repaint, 0u);
+        store(&state.initial_grant_shown, 1u);
         store(&state.ever_visible, 1u);
         store(&state.visible, 1u);
         present_need_redraw = 0u;

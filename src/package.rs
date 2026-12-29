@@ -66,17 +66,42 @@ fn sums(data: &[u8], part: Part) -> impl Iterator<Item = u32> + '_ {
         .chunks(part.mib * 1024 * 1024)
         .map(sum32)
 }
-fn structure(data: &[u8]) -> Result<()> {
+const PART0_OUTER_VER: usize = 0x1d0;
+const PART0_INNER_VER: usize = APP + 0x103c;
+const PART0_META_VER: usize = LINUX - 0xd7;
+const PART0_BLOCK30_SUM: usize = APP + 0x58 + 30 * 4;
+
+pub(crate) fn parse_version(spec: &str) -> Result<(u8, u8)> {
+    let (maj, min) = spec
+        .split_once('.')
+        .ok_or("Version must be MM.mm (e.g. 8.12)")?;
+    check(
+        (1..=2).contains(&maj.len())
+            && min.len() == 2
+            && maj.bytes().all(|b| b.is_ascii_digit())
+            && min.bytes().all(|b| b.is_ascii_digit()),
+        "Version must use ASCII digits in MM.mm format (e.g. 8.12)",
+    )?;
+    let major: u8 = maj.parse()?;
+    let minor: u8 = min.parse()?;
+    check(major <= 99 && minor <= 99, "Version out of 00.00..99.99 range")?;
+    Ok((major, minor))
+}
+
+fn structure_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
+    let part0_ver = usize::from(major) * 100 + usize::from(minor);
+    let ver_str = format!("GERDAVER:{major:02}.{minor:02}");
     check(
         data.len() == END && word(data, 0x30) == 0xc0,
         "Invalid file or section mask",
     )?;
     for (i, p) in PARTS.iter().enumerate() {
+        let kind = if i == 0 { part0_ver } else { p.kind };
         let table = 0x1c8 + 32 * i;
         check(
             word(data, table) == p.start
                 && word(data, table + 4) == p.end - p.start
-                && word(data, table + 8) == p.kind,
+                && word(data, table + 8) == kind,
             "Wrong CVJ2791-G outer entry",
         )?;
         check(
@@ -86,7 +111,7 @@ fn structure(data: &[u8]) -> Result<()> {
             "Unsupported word-sum table",
         )?;
         check(
-            word(data, p.start + 0x103c) == p.kind,
+            word(data, p.start + 0x103c) == kind,
             "Inner section identity changed",
         )?;
     }
@@ -96,7 +121,7 @@ fn structure(data: &[u8]) -> Result<()> {
     )?;
     check(
         &data[LINUX - 0xf0..LINUX - 0xe7] == b"CVJ2791-G"
-            && &data[LINUX - 0xe0..LINUX - 0xd2] == b"GERDAVER:08.11",
+            && &data[LINUX - 0xe0..LINUX - 0xd2] == ver_str.as_bytes(),
         "Wrong product or source version",
     )?;
     // The section-relative offsets are independent of NOR device addresses.
@@ -145,8 +170,11 @@ fn structure(data: &[u8]) -> Result<()> {
         "Filesystem does not fit, or nonzero data in root padding",
     )
 }
-fn verify(data: &[u8]) -> Result<()> {
-    structure(data)?;
+fn structure(data: &[u8]) -> Result<()> {
+    structure_version(data, 8, 11)
+}
+pub(crate) fn verify_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
+    structure_version(data, major, minor)?;
     for p in PARTS {
         let mut count = 0;
         for (i, value) in sums(data, p).enumerate() {
@@ -158,6 +186,43 @@ fn verify(data: &[u8]) -> Result<()> {
         check(count == p.blocks, "Block count mismatch")?;
     }
     Ok(())
+}
+fn verify(data: &[u8]) -> Result<()> {
+    verify_version(data, 8, 11)
+}
+/// Bump Part 0 version (8.11 -> MM.mm) across the exact four locations checked
+/// by Pioneer's USB updater (`0x202e8f54`..`0x202e9430`), keeping Part 1 Linux
+/// (8.20), NVRAM schema (`0x59b310`), and all other bytes untouched.
+pub(crate) fn bump_part0_version(base: &[u8], major: u8, minor: u8) -> Result<Vec<u8>> {
+    verify(base)?;
+    let ver_num = u32::from(major) * 100 + u32::from(minor);
+    check(
+        ver_num > 811,
+        "Target version must be strictly newer than 8.11 (e.g. 8.12)",
+    )?;
+    let ascii = format!("{major:02}.{minor:02}");
+    let mut out = base.to_vec();
+    out[PART0_OUTER_VER..PART0_OUTER_VER + 4].copy_from_slice(&ver_num.to_le_bytes());
+    out[PART0_INNER_VER..PART0_INNER_VER + 4].copy_from_slice(&ver_num.to_le_bytes());
+    out[PART0_META_VER..PART0_META_VER + 5].copy_from_slice(ascii.as_bytes());
+    let block30_start = PARTS[0].payload + 30 * 1024 * 1024;
+    let block30_sum = sum32(&out[block30_start..PARTS[0].end]);
+    out[PART0_BLOCK30_SUM..PART0_BLOCK30_SUM + 4].copy_from_slice(&block30_sum.to_le_bytes());
+    verify_version(&out, major, minor)?;
+
+    // Confirm no bytes outside the four documented version/sum spans changed.
+    check(
+        out[..PART0_OUTER_VER] == base[..PART0_OUTER_VER]
+            && out[PART0_OUTER_VER + 4..PART0_BLOCK30_SUM]
+                == base[PART0_OUTER_VER + 4..PART0_BLOCK30_SUM]
+            && out[PART0_BLOCK30_SUM + 4..PART0_INNER_VER]
+                == base[PART0_BLOCK30_SUM + 4..PART0_INNER_VER]
+            && out[PART0_INNER_VER + 4..PART0_META_VER]
+                == base[PART0_INNER_VER + 4..PART0_META_VER]
+            && out[PART0_META_VER + 5..] == base[PART0_META_VER + 5..],
+        "Unexpected bytes changed during Part 0 version bump",
+    )?;
+    Ok(out)
 }
 fn compose(stock: &[u8], fs: &[u8]) -> Result<Vec<u8>> {
     verify(stock)?;
@@ -327,5 +392,20 @@ mod tests {
             original[p] ^= 1;
         }
         assert!(compose(&original, &original[ROOT..=TAIL]).is_err());
+
+        // Verify Part 0 version bump updates only the 4 documented ranges and passes all 37 sums.
+        assert_eq!(parse_version("8.12").unwrap(), (8, 12));
+        assert_eq!(parse_version("08.12").unwrap(), (8, 12));
+        assert!(parse_version("8.1").is_err());
+        assert!(parse_version("100.00").is_err());
+        assert!(bump_part0_version(&original, 8, 11).is_err());
+        assert!(bump_part0_version(&original, 8, 10).is_err());
+        let bumped = bump_part0_version(&original, 8, 12).unwrap();
+        assert_eq!(word(&bumped, PART0_OUTER_VER), 812);
+        assert_eq!(word(&bumped, PART0_INNER_VER), 812);
+        assert_eq!(&bumped[PART0_META_VER..PART0_META_VER + 5], b"08.12");
+        assert_ne!(word(&bumped, PART0_BLOCK30_SUM), word(&original, PART0_BLOCK30_SUM));
+        verify_version(&bumped, 8, 12).unwrap();
+        assert!(verify(&bumped).is_err());
     }
 }

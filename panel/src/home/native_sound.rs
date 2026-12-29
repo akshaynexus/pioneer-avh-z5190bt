@@ -434,8 +434,9 @@ pub unsafe extern "C" fn material_native_stage_seed(
 mod tests {
     use super::*;
     use crate::home::{
-        abi::APP, Home, Input, BUSY, FRAME, INTENT_EQ_BULK, INTENT_EQ_PARTIAL,
-        INTENT_SLOT_SWITCH, INTENT_SUB_CUTOFF, INTENT_SUB_SLOPE,
+        abi::{APP, TEST_APP_LOCK},
+        Home, Input, BUSY, FRAME, INTENT_EQ_BULK, INTENT_EQ_PARTIAL, INTENT_SLOT_SWITCH,
+        INTENT_SUB_CUTOFF, INTENT_SUB_SLOPE,
     };
     use crate::menu::STAGE_UI_EDITABLE;
     use crate::ui::Act;
@@ -638,6 +639,7 @@ mod tests {
 
     #[test]
     fn native_sound_ffi_guards_and_busy_lock() {
+        let _serial = TEST_APP_LOCK.lock().unwrap();
         let _cleanup = ClearApp;
         let sentinel = NativeSound {
             gains: [-12; 13],
@@ -696,7 +698,7 @@ mod tests {
         let srev = home.sound_revision;
 
         // Non-native instance rejected with STATE.
-        *APP.lock() = Some(home);
+        *APP.lock() = Some(Box::new(home));
         unsafe {
             assert_eq!(material_native_sound(rev, srev, &mut out, 24), STATE);
             assert_eq!(material_native_seed(&good_seed, 21), STATE);
@@ -733,6 +735,7 @@ mod tests {
 
     #[test]
     fn native_stage_seed_intent_and_ffi_guards() {
+        let _serial = TEST_APP_LOCK.lock().unwrap();
         let _cleanup = ClearApp;
         let sentinel = NativeStage {
             balance: 99,
@@ -846,7 +849,7 @@ mod tests {
         assert_eq!(after_reset.fader, st_fad.fader);
 
         // FFI lock & seed check.
-        *APP.lock() = Some(home);
+        *APP.lock() = Some(Box::new(home));
         {
             let _guard = APP.lock();
             unsafe {

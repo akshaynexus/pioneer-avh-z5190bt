@@ -41,6 +41,7 @@ const HEAP_BRK: u32 = 0xa064_81c8;
 const STOCK_MORECORE: u32 = 0x05eb74;
 const STOCK_FREE: u32 = 0x55521c;
 const STOCK_MALLOC: u32 = 0x555230;
+const TELEMETRY_BYTES: usize = 384;
 const MSG: u32 = OUT + 0x100;
 const PIXELS: usize = 840 * 480 * 4;
 const FRAMES: [u32; 2] = [0xa9a2_52e0, 0xa9ba_eee0];
@@ -251,6 +252,62 @@ fn decode_arm_bl(site_vma: u32, word: u32) -> u32 {
     site_vma.wrapping_add(8).wrapping_add(signed as u32)
 }
 
+// The C object precedes task.S in the XIP link. Its ARM B/BL instructions
+// include tail calls as well as ordinary calls to the stock entry points.
+fn verify_stock_bindings(image: &[u8], avh_call: u32) {
+    let mut bindings = std::collections::BTreeMap::new();
+    let mut expected = BTreeSet::new();
+    for line in include_str!("../panel/port/avh811/controller.ld").lines() {
+        let Some(binding) = line.trim().strip_prefix("stock_") else {
+            continue;
+        };
+        let (name, hex) = binding.trim_end_matches(';').split_once(" = 0x").unwrap();
+        let vma = u32::from_str_radix(hex, 16).unwrap();
+        assert!(
+            bindings.insert(name, vma).is_none(),
+            "duplicate stock_{name}"
+        );
+        assert!(expected.insert(vma), "duplicate stock VMA {vma:#x}");
+        assert!((0x2010_0000..0x2066_c400).contains(&vma) && vma % 4 == 0);
+        assert_ne!(
+            read_u32(image, (vma - B) as usize),
+            u32::MAX,
+            "erased stock_{name}"
+        );
+    }
+    assert_eq!(expected.len(), 156, "stock ABI changed");
+    // These adjacent getters can be accidentally swapped without changing
+    // the set of branch destinations.
+    for (name, vma) in [
+        ("ta_mode", 0x2038_43b4),
+        ("autoeq_enabled", 0x2038_43cc),
+        ("autoeq_mic", 0x2038_43e4),
+        ("autoeq_measured", 0x2038_43fc),
+        ("autoeq_status", 0x2038_4414),
+    ] {
+        assert_eq!(bindings[name], vma, "incorrect stock_{name} binding");
+    }
+    let mut linked = BTreeSet::new();
+    for site in (XIP_START..avh_call).step_by(4) {
+        let word = read_u32(image, (site - B) as usize);
+        if word >> 28 != 15 && word & 0x0e00_0000 == 0x0a00_0000 {
+            let displacement = ((word << 8) as i32 >> 6) as u32;
+            let target = (site + 8).wrapping_add(displacement);
+            if (0x2010_0000..XIP_START).contains(&target) {
+                linked.insert(target);
+            }
+        }
+    }
+    assert_eq!(
+        linked, expected,
+        "packaged stock branches differ from controller.ld"
+    );
+    println!(
+        "Verified all {} stock entry points in packaged ARM code.",
+        linked.len()
+    );
+}
+
 fn verify_packaged_sites(image: &[u8]) -> PackagedMeta {
     assert_eq!(image.len(), 0x35cb_c00, "unexpected AVH image length");
     let ctor = read_u32(image, CTOR_SLOT);
@@ -360,6 +417,10 @@ impl Board {
     }
 
     fn finish_board_init(d: Cpu, state: u32) -> Self {
+        // Periodic telemetry reads the stock paired-device list on every page.
+        // Its task query and bulk copies execute RTOS RAM code and NEON.
+        native_services::enable_rtos_ram_exec(&d);
+        native_services::enable_neon(&d);
         for f in [
             0x53b83c, 0x539c68, 0x535590, 0x534be0, 0x535500, 0x535470, 0x5353e0,
         ] {
@@ -508,6 +569,29 @@ impl Board {
     fn tick(&self, ms: u32) {
         self.d.put(TICK_MS, ms);
         self.call(DRAIN, DRAIN + 4, &[]);
+    }
+
+    // avh_call(application, &request) receives the live Task 31 payload
+    // before switching stacks. Capture it while the caller still owns it.
+    fn sample_payload(&self, avh_call: u32, op: u32, len: usize, ms: u32) -> Vec<u8> {
+        let mut samples = Vec::new();
+        self.d.with_code_hook(
+            avh_call,
+            avh_call,
+            |_| {
+                let request = self.d.reg(R0 + 1);
+                if self.d.get(request) == op {
+                    samples.push(self.d.bytes(self.d.get(request + 16), len));
+                }
+            },
+            || self.tick(ms),
+        );
+        assert_eq!(
+            samples.len(),
+            1,
+            "expected one controller request {op} at {ms}"
+        );
+        samples.pop().unwrap()
     }
 
     fn start(&self) {
@@ -867,17 +951,43 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     b.present(1, true);
     assert_eq!(b.s(PAGE), 0);
 
-    // The Pioneer button should release this invocation for the entire boot.
+    // Pioneer mode persists across idle drains and ordinary hardware keys.
+    let old_focus = b.s(FOCUS);
     b.touch(6300, 0, 545, 42);
     b.touch(6380, 1, 545, 42);
-    assert_eq!(b.s(DISABLED), 1);
-    assert_eq!(b.s(FOCUS), 0);
-    b.tick(20000);
+    assert_eq!(
+        (b.s(DISABLED), b.s(FOCUS), b.s(VISIBLE), b.s(SURFACE)),
+        (0, 0, 0, 0)
+    );
     b.present(0, false);
+    b.tick(20000);
+    b.present(1, false);
+    b.write_msg(5, 0, 13, 0);
+    b.forward(5);
     b.forward(0);
+    b.tick(20020);
+    assert_eq!(b.s(FOCUS), 0);
+    // HOME belongs to stock during camera ownership.
+    b.d.put(TOP, 17);
+    b.write_msg(5, 0, 14, 0);
+    b.forward(5);
+    b.tick(20040);
+    assert_eq!(b.s(FOCUS), 0);
+    b.d.put(TOP, 43);
+    b.tick(20060);
+    assert_eq!(b.s(FOCUS), 0);
+    // On Pioneer Home the very next drain must re-open without the boot grace.
+    b.dispatch_raw_swallowed(20080, 5, 14, 0);
+    b.tick(20080);
+    assert_ne!(b.s(FOCUS), 0);
+    assert_ne!(b.s(FOCUS), old_focus);
+    assert_eq!((b.s(DISABLED), b.s(PAGE)), (0, 0));
+    b.present(0, true);
+    b.write_msg(5, 0, 14, 0);
+    b.forward(5);
     b.check_uninitialized_bindings_untouched();
     format!(
-        "Home, synchronous Task 31 (0x20333154), both display calls and synthetic Task 30 (4 KiB), physical-coordinate EQ edit, interrupted drag, camera ID, Pioneer return. Stack high water {} bytes, arena peak {} bytes.",
+        "Home, synchronous Task 31 (0x20333154), both display calls and synthetic Task 30 (4 KiB), physical-coordinate EQ edit, interrupted drag, camera ID, reversible Pioneer mode and immediate hardware HOME return. Stack high water {} bytes, arena peak {} bytes.",
         b.check_stack(),
         b.s(PEAK)
     )
@@ -905,12 +1015,118 @@ fn settings(image: &[u8], state: u32, dir: &Path) -> String {
         fs::write(dir.join(format!("{name}.rgba")), capture).unwrap();
     }
     assert_eq!(b.s(DETAIL), 8);
+    b.tap(ms, 132, 39); // Back to Spatial
+    b.present(0, true);
+    b.tap(ms + 200, 644, 126); // JOC render
+    assert_eq!((b.s(PAGE), b.s(DETAIL)), (4, 9));
+    assert!(seen.insert(b.present(1, true)));
     b.check_uninitialized_bindings_untouched();
     format!(
-        "Subwoofer, display, settings, spatial and atmos pages through compact link. Stack high water {} bytes, arena peak {} bytes.",
+        "Subwoofer, display, settings, spatial, Atmos and JOC render pages through compact link. Stack high water {} bytes, arena peak {} bytes.",
         b.check_stack(),
         b.s(PEAK)
     )
+}
+
+// Exercise the real logical layers used by owner_continuity. The other
+// scenarios use a synthetic, single-window stack in category 13.
+fn volume_osd(image: &[u8], state: u32, avh_call: u32) -> String {
+    for (win, flag, object, mode, priority) in [
+        (31, 0xa055_7b60, 0xa055_7b70, 1, 17),
+        (24, 0xa055_7b50, 0xa055_7b54, 2, 16),
+    ] {
+        let b = Board::init(image, state);
+        let d = &b.d;
+        let layer = |cat: u32, id: Option<u32>| {
+            d.write(WINDOW + cat, &[u8::from(id.is_some())]);
+            d.put(WINDOW + 0x44 + cat * 64, id.unwrap_or(0));
+        };
+        layer(13, None);
+        layer(7, Some(43));
+        d.write(STSMNG_DISP_SEL, &[0x10]);
+        d.write(STSMNG_DISP_BASE0, &[1]);
+        d.write(STSMNG_DISP_BASE0 + 0x28, &[18]);
+        d.write(STSMNG_DISP_BASE0 + 0x1c492, &[1]);
+        b.start();
+        b.present(0, true);
+        b.tick(3100);
+        let home = b.present(1, true);
+        let focus = b.s(FOCUS);
+        let retained = || {
+            assert_ne!(focus, 0);
+            assert_eq!(
+                (b.s(FOCUS), b.s(VISIBLE), b.s(LOST), b.s(DISABLED)),
+                (focus, 1, 0, 0)
+            );
+            assert_eq!(b.s(PAGE), 0);
+        };
+        let overlay = |show: bool| {
+            layer(15, show.then_some(win));
+            d.write(flag, &[u8::from(show)]);
+            let handle = if show { ROOT + 0x400 } else { 0 };
+            d.put(object, handle);
+            d.put(WM_DEPTH, if show { 2 } else { 1 });
+            d.put(WM_STACK_BASE + 4, handle);
+        };
+        b.touch(3200, 0, 44, 144);
+        assert_eq!((b.s(PRESSED), b.s(CLAIMED)), (1, 1));
+        overlay(true);
+        d.write(STSMNG_DISP_BASE0 + 0x1c492, &[mode]);
+        assert_eq!(d.run(STOCK_WINDOW, 0, &[]), win);
+        // A flip can happen before Task 31 sees the OSD. Check the complete
+        // scanout on both sides of that drain, including the active-buffer guard.
+        assert!(b.present(0, true) == home);
+        retained();
+        b.tick(3217);
+        retained();
+        assert_eq!(b.s(PRESSED), 0);
+        b.touch(3234, 1, 44, 144);
+        assert_eq!(b.s(CLAIMED), 0);
+        retained();
+        let hud = b.present(1, true);
+        assert!(hud != home);
+        assert!(
+            hud[66 * 840 * 4..] == home[66 * 840 * 4..],
+            "HUD displaced Material Home"
+        );
+        let pixel = |frame: &[u8], x: usize| read_u32(frame, (49 * 840 + x) * 4);
+        assert_eq!(pixel(&hud, 270) == pixel(&hud, 570), mode == 2);
+        d.write(STSMNG_DISP_BASE0 + 0x28, &[32]);
+        let next_mute = if win == 24 { 3 } else { 1 };
+        d.write(STSMNG_DISP_BASE0 + 0x1c492, &[next_mute]);
+        let tel = b.sample_payload(avh_call, 108, TELEMETRY_BYTES, 4150);
+        assert_eq!(&tel[109..111], &[32, next_mute]);
+        assert_eq!(&tel[114..116], &[win as u8, if win == 31 { 1 } else { 2 }]);
+        let updated = b.present(0, true);
+        retained();
+        assert!(updated != hud);
+        assert_ne!(pixel(&updated, 480), pixel(&updated, 570));
+        overlay(false);
+        b.tick(4167);
+        assert!(
+            b.present(1, true) == home,
+            "HUD remained after OSD dismissal"
+        );
+        retained();
+
+        overlay(true);
+        b.tick(4200);
+        b.present(0, true);
+        retained();
+        // Priority dialog during a TEL interrupt, or the rear camera. Leave
+        // the original OSD flag, handle and logical entry live underneath.
+        if priority == 16 {
+            d.write(STSMNG_DISP_BASE0, &[7]);
+        }
+        layer(16, Some(priority));
+        d.put(WM_DEPTH, 3);
+        d.put(WM_STACK_BASE + 8, ROOT + 0x800);
+        b.tick(4217);
+        assert_eq!((b.s(FOCUS), b.s(VISIBLE), b.s(DISABLED)), (0, 0, 0));
+        b.present(1, false);
+        b.check_stack();
+    }
+    "Volume and Mute/ATT overlays kept full Material scanout, cancelled touches, updated and cleared the HUD, and yielded to camera and TEL priority UI.".into()
 }
 
 fn early_stock_touch(image: &[u8], state: u32) -> String {
@@ -2824,6 +3040,7 @@ fn main() {
         "state address {state:#x} outside controller RAM"
     );
     let meta = verify_packaged_sites(&image);
+    verify_stock_bindings(&image, meta.avh_call);
     fs::create_dir(&dir).expect("capture directory must not already exist");
 
     type CaseFn = Box<dyn FnOnce(&[u8], u32, &Path, PackagedMeta) -> String + Send>;
@@ -2860,6 +3077,38 @@ fn main() {
         (
             "sound",
             Box::new(|img, st, _, _| native_services::sound(img, st)),
+        ),
+        (
+            "volume-osd",
+            Box::new(|img, st, _, m| volume_osd(img, st, m.avh_call)),
+        ),
+        (
+            "telemetry",
+            Box::new(|img, st, _, m| native_services::telemetry(img, st, m.avh_call)),
+        ),
+        (
+            "native-actions",
+            Box::new(|img, st, _, m| native_services::native_actions(img, st, m.avh_call)),
+        ),
+        (
+            "source-handoffs",
+            Box::new(|img, st, _, _| {
+                let used = native_sources::valid_handoffs_and_reentry(img, st);
+                format!("Material AV playback, explicit Pioneer handoff, projection and 250 ms reentry passed. Stack {used} B.")
+            }),
+        ),
+        (
+            "source-lockouts",
+            Box::new(|img, st, _, _| {
+                let used = native_sources::lockouts_cancel_and_lease(img, st);
+                format!(
+                    "Priority, interrupt, cancellation and lease guards passed. Stack {used} B."
+                )
+            }),
+        ),
+        (
+            "bt-player",
+            Box::new(|img, st, _, m| native_sources::bt_player(img, st, m.avh_call)),
         ),
         (
             "sources",

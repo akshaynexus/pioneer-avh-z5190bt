@@ -281,6 +281,11 @@ fn anomalous_zero_coord_rejection(image: &[u8], state: u32) {
         b.start();
         b.present(0, true);
 
+        b.tick(3100); // settle initial telemetry before cancellation tests
+        if b.s(DIRTY) != 0 {
+            b.present(1, true);
+        }
+
         // 2A. Press valid Equalizer rail tap target, release with anomalous raw (0, 0)
         //     -> compact (20, 0) or wide (0, 0): must NOT navigate or retire.
         let zero_x = if wide { 0 } else { 20 };
@@ -343,6 +348,11 @@ fn sentinel_and_oob_ignored_through_up(image: &[u8], state: u32) {
     b.start();
     b.present(0, true);
 
+    b.tick(3100); // settle initial telemetry before sentinel tests
+    if b.s(DIRTY) != 0 {
+        b.present(1, true);
+    }
+
     // 3A. Invalid/sentinel initial kind==0 (-99 -> compact -79) followed by
     //     held repeated kind==0 on a single real button, then UP (both EQ and Pioneer).
     let s0 = touch_raw(&b, 3200, 1, -99, -99);
@@ -357,7 +367,12 @@ fn sentinel_and_oob_ignored_through_up(image: &[u8], state: u32) {
     touch_raw(&b, 3550, 1, -99, -99);
     b.touch(3675, 0, 545, 42); // held repeat over Pioneer button
     b.touch(3740, 1, 545, 42); // release on same target
-    assert_eq!(b.s(DISABLED), 0, "initial sentinel press allowed phantom Pioneer exit");
+    assert_eq!(
+        (b.s(DISABLED), b.s(VISIBLE)),
+        (0, 1),
+        "phantom Pioneer exit"
+    );
+    assert_ne!(b.s(FOCUS), 0);
     assert_eq!(b.s(PRESSED), 0);
     assert_eq!(b.s(CLAIMED), 0);
 
@@ -665,15 +680,15 @@ fn deferred_projection_and_playback_mid_press(image: &[u8], state: u32) {
         h.b.present(0, true);
         assert!(h.take().is_empty());
 
-        // Live eligibility check: tap "Open Radio" (316, 326) while eligible -> SelectSource(5, 0).
+        // Tap the live tuner Pioneer header to request its stock window.
         h.sync_win.set(Some(81));
-        h.b.touch(4500, 0, 316, 326);
-        h.b.touch(4560, 1, 316, 326);
+        h.b.touch(4500, 0, 543, 42);
+        h.b.touch(4560, 1, 543, 42);
         h.sync_win.set(None);
         assert_eq!(
             h.take(),
             vec![Handoff::SelectSource(5, 0)],
-            "eligible Open Radio tap did not dispatch SelectSource(5, 0)"
+            "live Pioneer header tap did not dispatch SelectSource(5, 0)"
         );
         assert_eq!(h.b.s(DISABLED), 0);
     });
@@ -713,11 +728,11 @@ fn report_pending_allows_tap_but_layout_pending_blocks(image: &[u8], state: u32)
     assert_eq!(b.s(DIRTY), 1, "brightness REPORT readback did not mark DIRTY");
     assert_eq!(b.s(PAGE), 3);
 
-    // Legitimate tap on High contrast (400, 338) during pending REPORT repaint
+    // Legitimate tap on High contrast (400, 364) during pending REPORT repaint
     // MUST succeed (not silently dropped).
     let rev_before = b.s(REVISION);
-    b.touch(3840, 0, 400, 338);
-    b.touch(3900, 1, 400, 338);
+    b.touch(3840, 0, 400, 364);
+    b.touch(3900, 1, 400, 364);
     assert_ne!(
         b.s(REVISION),
         rev_before,

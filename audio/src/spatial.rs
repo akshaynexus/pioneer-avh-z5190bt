@@ -3,7 +3,15 @@
 use crate::{Result, Wave};
 #[cfg(test)]
 use crate::{Scene, Tuning, HEADROOM};
-use avh_controls::dsp::cabin::Speakers;
+use avh_controls::{
+    dsp::{
+        cabin::Speakers,
+        dolby::{
+            regulator_soft_limit, DapProcessor, DialogueFilter, DolbyConfig, DolbyIeq,
+            DolbyProfile,
+        },
+    },
+};
 use avh_state::spatial::Cabin;
 pub use avh_state::spatial::Profile;
 use avh_state::Settings;
@@ -116,10 +124,140 @@ fn render(
     );
     Ok(units.len())
 }
+/// Read Dolby Atmos settings from `Settings` (defaults to `DolbyConfig::OFF` when unset).
+pub fn dolby_config(s: &Settings) -> DolbyConfig {
+    let enabled = s.value("dolby_enabled") != 0;
+    let profile = DolbyProfile::from_index(s.value("dolby_profile"));
+    if !enabled || profile == DolbyProfile::Off {
+        return DolbyConfig::OFF;
+    }
+    let ieq = DolbyIeq::from_index(s.value("dolby_ieq"));
+    let dialogue = s.value("dolby_dialogue").clamp(0, 3) as u8;
+    let bass_enhancer = s.value("dolby_bass") != 0;
+    let volume_leveler = s.value("dolby_leveler") != 0;
+    let virtualizer = s.value("dolby_virtualizer").clamp(0, 2) as u8;
+    DolbyConfig {
+        enabled,
+        profile,
+        ieq,
+        dialogue,
+        bass_enhancer,
+        volume_leveler,
+        virtualizer,
+    }
+}
+
+/// Multichannel Dolby Atmos DSP stage applied to discrete 5.1 / 5.1.4 PCM frames
+/// prior to cabin speaker folding.
+///
+/// - Applies Dialogue Enhancer (2.2 kHz peaking + speech presence lift) directly on discrete `FC`.
+/// - Applies Surround Boost directly on discrete `Ls`/`Rs` and `TFL`/`TFR`/`TBL`/`TBR` Heights.
+/// - Runs `DapProcessor` (IEQ + Bass Enhancer + Leveler + Regulator) on `FL`/`FR` and `Ls`/`Rs`
+///   without double-applying stereo virtualizer or M/S dialogue on discrete multichannel stems.
+pub struct SpatialDolby {
+    config: DolbyConfig,
+    center_eq: DialogueFilter,
+    center_gain: f32,
+    surround_gain: f32,
+    height_gain: f32,
+    lfe_gain: f32,
+    front_dap: DapProcessor,
+    rear_dap: DapProcessor,
+}
+
+impl SpatialDolby {
+    pub fn new(rate: u32, config: DolbyConfig) -> Result<Self> {
+        if !config.valid() {
+            return Err("Invalid Dolby configuration".into());
+        }
+        let center_eq = DialogueFilter::new(rate, config.dialogue_boost_db())
+            .ok_or("Unsupported sample rate for Dolby spatial processor")?;
+        let front_cfg = DolbyConfig {
+            dialogue: 0,
+            virtualizer: 0,
+            ..config
+        };
+        let rear_cfg = DolbyConfig {
+            dialogue: 0,
+            bass_enhancer: false,
+            virtualizer: 0,
+            ..config
+        };
+        let front_dap = DapProcessor::new(rate, front_cfg)
+            .ok_or("Unsupported sample rate for Dolby front DAP")?;
+        let rear_dap = DapProcessor::new(rate, rear_cfg)
+            .ok_or("Unsupported sample rate for Dolby rear DAP")?;
+        Ok(Self {
+            config,
+            center_eq,
+            center_gain: config.center_dialogue_gain(),
+            surround_gain: config.surround_boost_gain(),
+            height_gain: config.height_boost_gain(),
+            lfe_gain: if config.is_active() && config.bass_enhancer {
+                1.1885022 // +1.5 dB discrete LFE lift when Bass Enhancer is enabled
+            } else {
+                1.0
+            },
+            front_dap,
+            rear_dap,
+        })
+    }
+
+    pub fn config(&self) -> DolbyConfig {
+        self.config
+    }
+
+    /// Process a single 5.1 (6-channel) or 5.1.4 (10-channel) frame into `out[..n]`.
+    pub fn process<'a>(&mut self, channels: &[f32], out: &'a mut [f32; 10]) -> &'a [f32] {
+        let n = channels.len().min(10);
+        if !self.config.is_active() || !matches!(n, 6 | 10) {
+            out[..n].copy_from_slice(&channels[..n]);
+            return &out[..n];
+        }
+
+        // Front L/R through full front DAP (IEQ + Bass + Leveler + Regulator).
+        let [fl, fr] = self.front_dap.tick(channels[0], channels[1]);
+        out[0] = fl;
+        out[1] = fr;
+
+        // Discrete Center (FC): 2.2 kHz Dialogue Enhancer + speech presence boost + Regulator.
+        let fc = self.center_eq.tick(channels[2]) * self.center_gain;
+        out[2] = regulator_soft_limit(fc as f64) as f32;
+
+        // Discrete LFE: optional Bass Enhancer lift + Regulator ceiling.
+        out[3] = regulator_soft_limit((channels[3] * self.lfe_gain) as f64) as f32;
+
+        // Discrete Surrounds (Ls, Rs): Surround Boost + IEQ/Regulator timbre match.
+        let [ls, rs] = self
+            .rear_dap
+            .tick(channels[4] * self.surround_gain, channels[5] * self.surround_gain);
+        out[4] = ls;
+        out[5] = rs;
+
+        // Discrete Heights (TFL, TFR, TBL, TBR) for 5.1.4: Surround/Height Boost + Regulator.
+        if n == 10 {
+            for i in 6..10 {
+                out[i] = regulator_soft_limit((channels[i] * self.height_gain) as f64) as f32;
+            }
+        }
+        &out[..n]
+    }
+}
+
 pub fn decode(input: &str, layout: &str, tuning: Option<Profile>, output: &str) -> Result<()> {
+    decode_with_dolby(input, layout, tuning, DolbyConfig::OFF, output)
+}
+pub fn decode_with_dolby(
+    input: &str,
+    layout: &str,
+    tuning: Option<Profile>,
+    dolby: DolbyConfig,
+    output: &str,
+) -> Result<()> {
     let data = input_clip(input)?;
     let mut output_file = None;
     let mut mix = None;
+    let mut dolby_stage: Option<SpatialDolby> = None;
     let mut format = None;
     if tuning.is_some() && !matches!(layout, "5.1" | "5.1.4") {
         return Err("Cabin input must be a 5.1 or 5.1.4 render".into());
@@ -143,6 +281,7 @@ pub fn decode(input: &str, layout: &str, tuning: Option<Profile>, output: &str) 
             let labels: Vec<&str> = frame.channel_labels.iter().map(String::as_str).collect();
             let speakers = if let Some(t) = tuning {
                 mix = Some(Cabin::new(frame.sample_rate, t)?);
+                dolby_stage = Some(SpatialDolby::new(frame.sample_rate, dolby)?);
                 &["FL", "FR", "LFE", "Ls", "Rs"][..]
             } else {
                 labels.as_slice()
@@ -151,12 +290,18 @@ pub fn decode(input: &str, layout: &str, tuning: Option<Profile>, output: &str) 
             format = Some((frame.sample_rate, frame.channel_labels.clone()));
         }
         let file = output_file.as_mut().ok_or("Missing output writer")?;
+        let mut scratch = [0.0f32; 10];
         for channels in frame.interleaved_f32.chunks_exact(n) {
             if !channels.iter().all(|x| x.is_finite()) {
                 return Err("Non-finite decoder output".into());
             }
             if let Some(cabin) = &mut mix {
-                file.push(&cabin.tick(channels))?
+                let processed = if let Some(stage) = &mut dolby_stage {
+                    stage.process(channels, &mut scratch)
+                } else {
+                    channels
+                };
+                file.push(&cabin.tick(processed))?
             } else {
                 file.push(channels)?
             }
@@ -171,10 +316,13 @@ pub fn monitor(input: &str, settings: &str, mut output: impl Write) -> Result<()
     let s = Settings::load(settings)?;
     let layout = layout(&s)?;
     let mut mixer = Cabin::new(48000, Profile::current(&s))?;
-    let mut change: Option<(Cabin, u32)> = None;
+    let mut dolby = SpatialDolby::new(48000, dolby_config(&s))?;
+    let mut change: Option<(Cabin, SpatialDolby, u32)> = None;
     let mut check = Instant::now();
     let data = input_clip(input)?;
     let mut bytes = Vec::with_capacity(4 * 1536);
+    let mut scratch_cur = [0.0f32; 10];
+    let mut scratch_next = [0.0f32; 10];
     render(&data, layout, |frame| {
         check_frame(&frame, layout)?;
         if frame.sample_rate != 48000 {
@@ -184,20 +332,29 @@ pub fn monitor(input: &str, settings: &str, mut output: impl Write) -> Result<()
             check = Instant::now();
             if let Ok(s) = Settings::load(settings) {
                 let next = Profile::current(&s);
-                if next != mixer.profile() {
-                    change = Some((Cabin::new(48000, next)?, 0));
+                let next_dolby = dolby_config(&s);
+                if next != mixer.profile() || next_dolby != dolby.config() {
+                    change = Some((
+                        Cabin::new(48000, next)?,
+                        SpatialDolby::new(48000, next_dolby)?,
+                        0,
+                    ));
                 }
             }
         }
         bytes.clear();
         for input in frame.interleaved_f32.chunks_exact(frame.channel_count) {
-            let mut speakers = Speakers(mixer.tick(input));
-            if let Some((next, step)) = &mut change {
+            let cur = dolby.process(input, &mut scratch_cur);
+            let mut speakers = Speakers(mixer.tick(cur));
+            if let Some((next, next_dolby, step)) = &mut change {
                 *step += 1;
                 let u = *step as f32 / 1920.;
-                speakers = speakers.blend(Speakers(next.tick(input)), u * u * (3. - 2. * u));
+                let nxt = next_dolby.process(input, &mut scratch_next);
+                speakers = speakers.blend(Speakers(next.tick(nxt)), u * u * (3. - 2. * u));
                 if *step == 1920 {
-                    mixer = change.take().unwrap().0;
+                    let (new_cabin, new_dolby, _) = change.take().unwrap();
+                    mixer = new_cabin;
+                    dolby = new_dolby;
                 }
             }
             let mut pcm = [0; 4];
@@ -307,5 +464,92 @@ mod tests {
             assert_eq!(c.tick(&[0.; 6]), [0.; 5])
         }
         assert_eq!(c.tick(&[0.; 6])[2], -HEADROOM);
+    }
+    #[test]
+    fn dolby_spatial_dialogue_center_and_surround_heights_boost() {
+        let off_cfg = DolbyConfig::OFF;
+        let movie_cfg = DolbyConfig {
+            enabled: true,
+            profile: DolbyProfile::Movie,
+            ieq: DolbyIeq::Balanced,
+            dialogue: 3,
+            bass_enhancer: true,
+            volume_leveler: false,
+            virtualizer: 2,
+        };
+        assert_eq!(dolby_config(&Settings::default()), DolbyConfig::OFF);
+
+        // 1) Inactive Dolby is bit-exact passthrough on 5.1.4.
+        let mut stage_off = SpatialDolby::new(48000, off_cfg).unwrap();
+        let sample = [0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.15, -0.15, 0.25, -0.25];
+        let mut buf = [0.0f32; 10];
+        assert_eq!(stage_off.process(&sample, &mut buf), &sample[..]);
+
+        // 2) Active Dolby Movie + Dialogue=3 boosts 2.2 kHz discrete Center (FC, index 2)
+        //    and routes cleanly into front L/R without leaking into Ls/Rs.
+        let mut stage_on = SpatialDolby::new(48000, movie_cfg).unwrap();
+        let mut cabin_off = Cabin::new(48000, Profile::current(&Settings::default())).unwrap();
+        let mut cabin_on = Cabin::new(48000, Profile::current(&Settings::default())).unwrap();
+        let mut fc_energy_off = 0.0f64;
+        let mut fc_energy_on = 0.0f64;
+        for i in 0..48000 {
+            let x = (2.0 * std::f64::consts::PI * 2200.0 * (i as f64) / 48000.0).sin() as f32 * 0.05;
+            let frame = [0.0, 0.0, x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let out_off = cabin_off.tick(&frame);
+            let processed = stage_on.process(&frame, &mut buf);
+            let out_on = cabin_on.tick(processed);
+            assert_eq!(out_on[3], 0.0);
+            assert_eq!(out_on[4], 0.0);
+            if i >= 24000 {
+                fc_energy_off += (out_off[0] as f64).powi(2);
+                fc_energy_on += (out_on[0] as f64).powi(2);
+            }
+        }
+        let fc_ratio = (fc_energy_on / fc_energy_off).sqrt();
+        assert!(
+            fc_ratio > 2.2,
+            "Expected strong Dialogue Enhancer boost on discrete FC, got ratio {fc_ratio}"
+        );
+
+        // 3) Active Dolby Movie boosts discrete Ls/Rs and Height channels (TFL..TBR).
+        for (lane, bus) in [(4, 3), (5, 4), (6, 0), (7, 1), (8, 3), (9, 4)] {
+            let mut s_on = SpatialDolby::new(48000, movie_cfg).unwrap();
+            let mut c_off = Cabin::new(48000, Profile::current(&Settings::default())).unwrap();
+            let mut c_on = Cabin::new(48000, Profile::current(&Settings::default())).unwrap();
+            let mut e_off = 0.0f64;
+            let mut e_on = 0.0f64;
+            for i in 0..24000 {
+                let x = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 48000.0).sin() as f32
+                    * 0.05;
+                let mut frame = [0.0f32; 10];
+                frame[lane] = x;
+                let out_off = c_off.tick(&frame);
+                let processed = s_on.process(&frame, &mut buf);
+                let out_on = c_on.tick(processed);
+                if i >= 12000 {
+                    e_off += (out_off[bus] as f64).powi(2);
+                    e_on += (out_on[bus] as f64).powi(2);
+                }
+            }
+            let ratio = (e_on / e_off).sqrt();
+            assert!(
+                ratio > 1.25,
+                "Expected Surround/Height Boost on lane {lane} (bus {bus}), got ratio {ratio}"
+            );
+        }
+
+        // 4) Full-scale 5.1.4 sweep with maximum boosts never clips above 1.0 or emits NaN/Inf.
+        let mut stage_max = SpatialDolby::new(48000, movie_cfg).unwrap();
+        for i in 0..24000 {
+            let t = i as f64 / 48000.0;
+            let s1 = (2.0 * std::f64::consts::PI * 2200.0 * t).sin() as f32;
+            let s2 = (2.0 * std::f64::consts::PI * 120.0 * t).sin() as f32;
+            let full = [s1, -s1, s1, s2, s1, -s1, s1, s1, -s1, -s1];
+            let out = stage_max.process(&full, &mut buf);
+            for (ch, &v) in out.iter().enumerate() {
+                assert!(v.is_finite(), "Non-finite on ch {ch} sample {i}");
+                assert!(v.abs() <= 1.0, "Clipped on ch {ch} sample {i}: {v}");
+            }
+        }
     }
 }

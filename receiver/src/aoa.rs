@@ -13,7 +13,7 @@ use std::{
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 const SUBMIT: u32 = 1;
 const UNLINK: u32 = 2;
@@ -133,10 +133,25 @@ fn pioneer_bus(controller: &Path) -> Result<u8> {
         let bus = fs::read_to_string(child.path().join("busnum"))?
             .trim()
             .parse::<u8>()?;
-        require(
-            n == bus && matches!(bus, 1 | 2),
-            "Virtual bus is outside Pioneer's USB1 / USB2 selections",
-        )?;
+        require(n == bus, "VHCI root hub name and busnum disagree")?;
+        if !matches!(bus, 1 | 2) {
+            // Root hubs expose the HCD in their product or manufacturer text.
+            let ehci = controller.parent().is_some_and(|platform| {
+                (1..=2).all(|n| {
+                    let hub = platform.join(format!("../../bus/usb/devices/usb{n}"));
+                    ["product", "manufacturer"].iter().any(|attr| {
+                        fs::read_to_string(hub.join(attr))
+                            .is_ok_and(|s| s.to_ascii_lowercase().contains("ehci"))
+                    })
+                })
+            });
+            let reason = if ehci {
+                "EHCI occupies USB buses 1 and 2."
+            } else {
+                "Check whether EHCI already occupies both buses."
+            };
+            return Err(format!("VHCI is on USB bus {bus}. Pioneer accepts buses 1 and 2 only. {reason} Changing the virtual port cannot change the bus.").into());
+        }
         require(
             selected.replace(bus).is_none(),
             "Ambiguous virtual root hubs",
@@ -193,8 +208,15 @@ impl Port {
         })
     }
 
-    pub fn project(mut self, phone: TcpStream) -> Result<Counts> {
-        let res = relay(&mut self.kernel, phone);
+    pub fn project(self, phone: TcpStream) -> Result<Counts> {
+        self.project_monitored(phone, || Ok(()))
+    }
+    pub fn project_monitored(
+        mut self,
+        phone: TcpStream,
+        health: impl FnMut() -> Result<()>,
+    ) -> Result<Counts> {
+        let res = relay(&mut self.kernel, phone, health);
         // The final IN completion can still be queued in the kernel when
         // the remote closes its write half. Let the host controller consume
         // it before teardown. Closing the read half immediately loses it.
@@ -220,7 +242,11 @@ pub struct Counts {
 
 /// Handle the local USB control pipe and transfer bytes both ways with
 /// backpressure. Never interpret, proxy authentication or alter AAP payloads.
-fn relay(kernel: &mut UnixStream, mut phone: TcpStream) -> Result<Counts> {
+fn relay(
+    kernel: &mut UnixStream,
+    mut phone: TcpStream,
+    mut health: impl FnMut() -> Result<()>,
+) -> Result<Counts> {
     phone.set_nodelay(true)?;
     phone.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut incoming = VecDeque::<(u32, usize)>::new();
@@ -229,6 +255,8 @@ fn relay(kernel: &mut UnixStream, mut phone: TcpStream) -> Result<Counts> {
     let mut dev = Device::default();
     let mut h = [0u8; 48];
     let mut draining = false;
+    let mut last_event = Instant::now();
+    let mut next_check = last_event;
     loop {
         let notify = if incoming.is_empty() {
             if draining {
@@ -243,10 +271,18 @@ fn relay(kernel: &mut UnixStream, mut phone: TcpStream) -> Result<Counts> {
             ready(kernel.as_raw_fd(), libc::POLLIN),
             ready(phone.as_raw_fd(), notify),
         ];
-        require(
-            wait(&mut fds, 45000)?,
-            "No wired or wireless traffic for 45 seconds",
-        )?;
+        if Instant::now() >= next_check {
+            health()?;
+            next_check = Instant::now() + Duration::from_millis(500);
+        }
+        if !wait(&mut fds, 500)? {
+            require(
+                last_event.elapsed() < Duration::from_secs(45),
+                "No wired or wireless traffic for 45 seconds",
+            )?;
+            continue;
+        }
+        last_event = Instant::now();
         if fds[0].revents & libc::POLLIN != 0 {
             kernel.read_exact(&mut h)?;
             let cmd = field(&h, 0);
@@ -341,9 +377,33 @@ mod tests {
             fs::create_dir(&hub).unwrap();
             fs::write(hub.join("busnum"), format!("{id}\n")).unwrap();
             assert_eq!(pioneer_bus(&dir).ok(), (id <= 2).then_some(id));
+            if id == 3 {
+                let message = pioneer_bus(&dir).unwrap_err().to_string();
+                assert!(
+                    message.contains("VHCI")
+                        && message.contains("bus 3")
+                        && message.contains("EHCI")
+                );
+            }
             fs::remove_dir_all(hub).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn reports_confirmed_ehci_conflict() {
+        let root = std::env::temp_dir().join(format!("avh-ehci-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let vhci = root.join("devices/platform/vhci_hcd.0");
+        fs::create_dir_all(vhci.join("usb3")).unwrap();
+        fs::write(vhci.join("usb3/busnum"), "3").unwrap();
+        for bus in 1..=2 {
+            let node = root.join(format!("bus/usb/devices/usb{bus}"));
+            fs::create_dir_all(&node).unwrap();
+            fs::write(node.join("product"), "EHCI Host Controller").unwrap();
+        }
+        let error = pioneer_bus(&vhci).unwrap_err().to_string();
+        assert!(error.contains("EHCI occupies USB buses 1 and 2.") && error.contains("bus 3"));
+        fs::remove_dir_all(root).unwrap();
     }
     fn submit(s: &mut UnixStream, seq: u32, ep: u32, dir: u32, n: u32, setup: &[u8], body: &[u8]) {
         let mut h = [0u8; 48];
@@ -363,6 +423,19 @@ mod tests {
         );
     }
     #[test]
+    fn idle_relay_observes_service_failure() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _remote = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_host, mut kernel) = UnixStream::pair().unwrap();
+        let mut checks = 0;
+        let result = relay(&mut kernel, listener.accept().unwrap().0, || {
+            checks += 1;
+            require(checks < 2, "DHCP stopped")?;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "DHCP stopped");
+    }
+    #[test]
     fn endpoints_flow_both_ways_and_cancel() {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut phone = TcpStream::connect(server.local_addr().unwrap()).unwrap();
@@ -371,7 +444,9 @@ mod tests {
         phone
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let worker = thread::spawn(move || relay(&mut local, server.accept().unwrap().0).unwrap());
+        let worker = thread::spawn(move || {
+            relay(&mut local, server.accept().unwrap().0, || Ok(())).unwrap()
+        });
         submit(&mut host, 1, 0, 1, 18, &[0x80, 6, 0, 1, 0, 0, 18, 0], &[]);
         reply(&mut host, 1, 18);
         let mut d = [0; 18];

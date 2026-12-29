@@ -216,7 +216,9 @@ pub(super) fn serve(config: Config, gateway: Gateway) -> Result<()> {
     }
     drop(tx);
     let _socket = gateway.listen_if_configured()?;
+    let mut idle = None;
     loop {
+        config.refresh_idle(&mut idle);
         match rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(Work::Start(mode, session)) => {
                 if let Err(e) = config.handle(mode, session, &gateway) {
