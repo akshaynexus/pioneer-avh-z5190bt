@@ -195,6 +195,13 @@ pub extern "C" fn material_event(focus: u32, op: u32, x: u16, y: u16, ms: u32) -
         s.input(focus, ev, ms)
     })
 }
+/// Advance active Material 3 animations at ~30 FPS (0=idle, 1=animating, 2=settled).
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub extern "C" fn material_native_anim(focus: u32, ms: u32) -> i32 {
+    with(|s| s.anim_tick(focus, ms))
+}
+
 #[no_mangle]
 pub extern "C" fn material_clock(local: u32, lights: u32) -> i32 {
     with(|s| s.clock(local, light(lights)?))

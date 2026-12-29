@@ -130,6 +130,8 @@ pub struct Panel {
     pub held_band: Option<usize>,
     /// Transient Material 3 pressed control hit area on DOWN (never serialized).
     pub pressed_area: Option<Area>,
+    /// Transient Material 3 animation state (never serialized).
+    pub motion: crate::motion::Motion,
     /// Session-only live stock stage availability bitflags (never serialized; 0 = unseeded).
     pub native_stage: u8,
     /// A supported sub slope was read or explicitly selected during this grant.
@@ -438,6 +440,7 @@ impl Panel {
         let mut f = Frame {
             p: Canvas::reuse(existing, t),
             hits: Vec::with_capacity(64),
+            motion: self.motion,
         };
         let image = match self.page {
             Page::Home => self.settings.value("home_background") == 3,
@@ -461,7 +464,6 @@ impl Panel {
                 }
             }
         }
-        f.nav(self);
         match self.page {
             Page::Home => f.home(self),
             Page::Eq => f.eq(self),
@@ -470,6 +472,22 @@ impl Panel {
             Page::Phone(mode) => f.phone(self, mode),
             Page::Player => f.player(self),
             Page::Settings => f.menu(self),
+        }
+        let (dx, dy) = self.motion.content_offset();
+        if dx != 0 || dy != 0 {
+            let (rail_w, right_edge) = if self.factory_home { (96, 820) } else { (88, 840) };
+            f.p.shift_content(dx, dy, t.canvas, rail_w, right_edge);
+        }
+        f.nav(self);
+        if let Some((mut clip, cx, cy, radius, alpha)) = self.motion.ripple() {
+            if self.factory_home {
+                // Never bleed a ripple into the 20 px physical LCD overscan gutters.
+                let x0 = clip.0.max(20);
+                let x1 = (clip.0 + clip.2).min(820);
+                clip = Area(x0, clip.1, (x1 - x0).max(0), clip.3);
+            }
+            let corner = (clip.3 / 2).min(24);
+            f.p.ripple(clip, corner, (cx, cy), radius, t.key, alpha);
         }
         if let Some(area) = self.pressed_area {
             f.pressed_ring(area);
@@ -542,6 +560,7 @@ fn db(v: i8) -> String {
 pub struct Frame {
     pub p: Canvas,
     pub hits: Vec<(Area, Act)>,
+    pub motion: crate::motion::Motion,
 }
 impl Frame {
     pub fn pick(&self, x: i32, y: i32) -> Option<Act> {
@@ -570,7 +589,26 @@ impl Frame {
     }
     fn nav(&mut self, m: &Panel) {
         let t = self.p.t;
-        self.p.block(Area(0, 0, 88, 480), 0, t.rail);
+        // On the physical 800x480 panel (visible columns 20..819), widen the rail
+        // to x=0..96 so the visible 76 px rail (20..96) centers cleanly at x=58
+        // with balanced margins on both sides of "Subwoofer", while keeping hit
+        // rect centers at x=44.
+        let (rail_w, cx, label_x, label_w) = if m.factory_home {
+            (96, 58, 21, 74)
+        } else {
+            (88, 44, 2, 84)
+        };
+        self.p.block(Area(0, 0, rail_w, 480), 0, t.rail);
+        let current_slot = match m.page {
+            Page::Home | Page::Phone(_) | Page::Player => 0u8,
+            Page::Eq => 1,
+            Page::Sub => 2,
+            Page::Light => 3,
+            Page::Settings => 4,
+        };
+        let (pill_cy, pill_w) = m.motion.nav_pill(current_slot);
+        self.p
+            .block(Area(cx - pill_w / 2, pill_cy - 28, pill_w, 36), 18, t.shade);
         for (i, (page, icon, name)) in [
             (Page::Home, Icon::Home, "Sources"),
             (Page::Eq, Icon::Eq, "Equalizer"),
@@ -588,46 +626,21 @@ impl Frame {
             } else {
                 (icon, name)
             };
-            let selected = page == m.page
-                || page == Page::Home && matches!(m.page, Page::Phone(_) | Page::Player);
+            let selected = i as u8 == current_slot;
             let r = Area(0, 5 + 93 * i as i32, 88, 92);
-            if m.factory_home {
-                // Physical 800x480 panel views columns 20..819; center rail visuals in 20..88
-                // while keeping hit rect center at x=44.
-                if selected {
-                    self.p.block(Area(23, r.cy() - 28, 62, 36), 18, t.shade)
-                }
-                self.p.icon(
-                    icon,
-                    54,
-                    r.cy() - 10,
-                    26,
-                    if selected { t.on_shade } else { t.hint },
-                );
-                self.p.label(
-                    Area(22, r.cy() + 10, 64, 22),
-                    name,
-                    14,
-                    if selected { t.text } else { t.hint },
-                );
-            } else {
-                if selected {
-                    self.p.block(Area(13, r.cy() - 28, 62, 36), 18, t.shade)
-                }
-                self.p.icon(
-                    icon,
-                    44,
-                    r.cy() - 10,
-                    26,
-                    if selected { t.on_shade } else { t.hint },
-                );
-                self.p.label(
-                    Area(2, r.cy() + 10, 84, 22),
-                    name,
-                    14,
-                    if selected { t.text } else { t.hint },
-                );
-            }
+            self.p.icon(
+                icon,
+                cx,
+                r.cy() - 10,
+                26,
+                if selected { t.on_shade } else { t.hint },
+            );
+            self.p.label(
+                Area(label_x, r.cy() + 10, label_w, 22),
+                name,
+                14,
+                if selected { t.text } else { t.hint },
+            );
             self.add(
                 r,
                 if returning {
@@ -1184,17 +1197,34 @@ impl Frame {
     }
     pub fn switch(&mut self, x: i32, y: i32, on: bool) {
         let t = self.p.t;
-        self.p.block(
-            Area(x - 26, y - 16, 52, 32),
-            16,
-            if on { t.key } else { t.hint },
-        );
-        if on {
-            self.p.dot(x + 10, y, 12., t.on_key)
+        let p = self.motion.switch_pos(y, on);
+        let pct = (p * 100 + 2048) >> 12;
+        let outer = if pct == 100 {
+            t.key
+        } else if pct == 0 {
+            t.hint
         } else {
-            self.p.block(Area(x - 24, y - 14, 48, 28), 14, t.rail);
-            self.p.dot(x - 10, y, 8., t.hint);
+            tint(t.key, t.hint, pct)
+        };
+        self.p.block(Area(x - 26, y - 16, 52, 32), 16, outer);
+        if pct < 100 {
+            let inner = if pct == 0 {
+                t.rail
+            } else {
+                tint(t.key, t.rail, pct)
+            };
+            self.p.block(Area(x - 24, y - 14, 48, 28), 14, inner);
         }
+        let thumb_x = x - 10 + ((20 * p as i32 + 2048) >> 12);
+        let thumb_r = 8.0 + (4.0 * p as f32 / 4096.0);
+        let thumb_c = if pct == 100 {
+            t.on_key
+        } else if pct == 0 {
+            t.hint
+        } else {
+            tint(t.on_key, t.hint, pct)
+        };
+        self.p.dot(thumb_x, y, thumb_r, thumb_c);
     }
     fn sub(&mut self, m: &Panel) {
         let t = self.p.t;
@@ -1502,7 +1532,7 @@ impl Frame {
                         } else {
                             "USB Android Auto connected"
                         },
-                        "Existing USB session ready on Pioneer. Wireless projection is unsupported.",
+                        "USB session ready on Pioneer. Tap Open USB session to project.",
                     )
                 }
                 Some(s) if s.active == Some(mode) && s.step == Step::Transport => (
@@ -1523,11 +1553,11 @@ impl Frame {
                 ),
                 _ => (
                     if mode == Mode::Apple {
-                        "No USB CarPlay session"
+                        "Ready for Apple CarPlay"
                     } else {
-                        "No USB Android Auto session"
+                        "Ready for Android Auto"
                     },
-                    "Connect a compatible phone by USB. Wireless projection is not supported.",
+                    "Connect by USB, or pair Bluetooth with a 5 GHz USB Wi-Fi adapter (Linux 821+).",
                 ),
             };
             let src_id = if mode == Mode::Apple { 0 } else { 1 };
@@ -1592,14 +1622,14 @@ impl Frame {
                 self.add(r, Act::Pioneer);
                 self.text_action(
                     Area(392, 386, 198, 68),
-                    "Equalizer",
-                    Act::Show(Page::Eq),
+                    "Bluetooth",
+                    Act::OpenSourceSetting("bluetooth"),
                     true,
                 );
                 self.text_action(
                     Area(606, 386, 198, 68),
-                    "Display",
-                    Act::Show(Page::Light),
+                    "Equalizer",
+                    Act::Show(Page::Eq),
                     true,
                 );
             }

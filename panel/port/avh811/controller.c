@@ -40,6 +40,7 @@ enum {
     VOLUME_HUD_MS = 1200,
     EXPORT_COOLDOWN_MS = 10000,
     TELEMETRY_POLL_MS = 1000,
+    ANIM_POLL_MS = 16,
     IDLE_SPINS = 64
 };
 /* Touchscreen Material UI return pill on Pioneer Factory Home & AV Grid.
@@ -119,6 +120,7 @@ extern int32_t avh_call(int32_t (*fn)(void *), void *argument);
 extern int32_t material_native_start(uint8_t *, size_t, uint32_t);
 extern uint8_t *material_native_pixels(uint32_t, uint32_t);
 extern int32_t material_native_display_report(uint32_t focus, uint32_t backlight, uint32_t limit);
+extern int32_t material_native_anim(uint32_t focus, uint32_t ms);
 
 static inline uint32_t word(uintptr_t a) { return *(volatile const uint32_t *)a; }
 static inline uint8_t byte(uintptr_t a) { return *(volatile const uint8_t *)a; }
@@ -173,7 +175,12 @@ static struct {
     uint8_t export_sent, volume_key;
     uint8_t dap_seq;
     uint8_t pioneer_pill_down;
+    uint8_t anim_active;
+    uint8_t anim_armed;
+    uint8_t realtime_frames;
     uint32_t pioneer_pill_ms;
+    uint32_t anim_ms;
+    uint32_t last_drain_ms;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -369,6 +376,10 @@ static void abandon(void) {
     state.taint_inval = 0;
     state.return_home = 0;
     state.pioneer_pill_down = 0;
+    state.anim_active = 0;
+    state.anim_armed = 0;
+    state.realtime_frames = 0;
+    state.last_drain_ms = 0;
     deactivate_services();
     if (!word(0xa018b194))
         invalidate();
@@ -387,7 +398,7 @@ enum {
     PLAYBACK = 104,
     PROJECTION = 105,
     SEED = 106,
-    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION
+    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM
 };
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
@@ -468,6 +479,12 @@ static int32_t application(void *arg) {
             state.log_head = (state.log_head + 1) % LOG_CAP;
             --state.log_count;
         }
+    } else if (r->op == ANIM) {
+        int32_t rc = material_native_anim(load(&state.focus), r->ms);
+        if (rc < 0)
+            return rc;
+        state.anim_active = (rc == 1);
+        flags = rc ? MATERIAL_FRAME : 0;
     } else if (r->op == TAKE_ACTION) {
         struct native_action *a = (struct native_action *)r->payload;
         int32_t rc = material_native_action_take(load(&state.focus), &a->op, &a->a, &a->b);
@@ -529,8 +546,8 @@ static int32_t run_request(const struct request *r) {
     if (result & MATERIAL_FRAME) {
         if (!state.pending) {
             state.since = r->ms;
-            state.pending_report_only = (r->op == REPORT);
-        } else if (r->op != REPORT) {
+            state.pending_report_only = (r->op == REPORT || r->op == ANIM);
+        } else if (r->op != REPORT && r->op != ANIM) {
             state.pending_report_only = 0;
         }
         state.pending = 1;
@@ -594,6 +611,10 @@ static void release(void) {
     store(&state.repaint, 0);
     store(&state.cancel, 0);
     state.frame = state.tracking = state.pending = state.pending_report_only = state.ignoring = 0;
+    state.anim_active = 0;
+    state.anim_armed = 0;
+    state.realtime_frames = 0;
+    state.last_drain_ms = 0;
     state.pixels = 0;
 }
 
@@ -718,6 +739,10 @@ static void dispatch_contacts(uint32_t ms) {
                 int32_t flags = issue(op, now, 0, 0, (uint16_t)msg->x, (uint16_t)msg->y);
                 if (flags < 0 || (flags & MATERIAL_FACTORY))
                     return;
+                if (state.anim_armed && op == MATERIAL_UP && (flags & MATERIAL_FRAME)) {
+                    state.anim_active = 1;
+                    state.anim_ms = now;
+                }
                 if (flags & MATERIAL_LIGHT) {
                     state.light_armed = 1;
                     state.light_dirty = 1;
@@ -1004,6 +1029,16 @@ static void sync_services(uint32_t now) {
      * pressed and the final UP. A pending repaint must not stall a drag. */
     if (state.light_armed && state.light_dirty && state.light_retries == 0)
         apply_light_once(now);
+    if (state.last_drain_ms) {
+        uint32_t dt = now - state.last_drain_ms;
+        if (dt >= 10u && dt <= 35u) {
+            if (state.realtime_frames < 8u)
+                ++state.realtime_frames;
+        } else if (dt > 80u) {
+            state.realtime_frames = 0u;
+        }
+    }
+    state.last_drain_ms = now;
     if (!load(&state.pressed) && !state.pending) {
         int do_clock = !state.clock_sampled || now - state.clock_sample_ms >= CLOCK_POLL_MS;
         int do_light = !state.light_sampled || now - state.light_sample_ms >= LIGHT_POLL_MS;
@@ -1062,6 +1097,16 @@ static void sync_services(uint32_t now) {
             avh_sound_sync(now);
         if (!load(&state.pressed) && !state.ignoring && !avh_sound_pending())
             sync_sound_seed(now, root, 0);
+        if (!load(&state.pressed) && !state.pending) {
+            if (!state.anim_armed && state.realtime_frames >= 6u) {
+                state.anim_armed = 1u;
+                state.anim_ms = now;
+                (void)issue(ANIM, now, 0, 0, 0, 0);
+            } else if (state.anim_active && now - state.anim_ms >= ANIM_POLL_MS) {
+                state.anim_ms = now;
+                (void)issue(ANIM, now, 0, 0, 0, 0);
+            }
+        }
     }
 }
 

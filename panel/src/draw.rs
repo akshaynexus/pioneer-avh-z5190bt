@@ -418,6 +418,133 @@ impl Canvas {
             }
         }
     }
+    /// Zero-alloc in-place Material 3 Shared-Axis content shift on the visible
+    /// content pane (`x = rail_w..right_edge`, preserving left rail and right bezel).
+    pub fn shift_content(&mut self, dx: i32, dy: i32, fill: Ink, rail_w: usize, right_edge: usize) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let right = right_edge.min(W as usize);
+        if rail_w >= right {
+            return;
+        }
+        let cw = right - rail_w;
+        let w = W as usize;
+        let h = H as usize;
+        let bg = ink_rgba(fill);
+        let buf = self.pixels.data_mut();
+
+        // Vertical shift first (in-place row copy without extra framebuffer).
+        if dy > 0 {
+            let s = (dy as usize).min(h);
+            for y in (s..h).rev() {
+                let src = ((y - s) * w + rail_w) * 4;
+                let dst = (y * w + rail_w) * 4;
+                buf.copy_within(src..src + cw * 4, dst);
+            }
+            for y in 0..s {
+                fill_span(buf, y as i32, rail_w as i32, right as i32, bg);
+            }
+        } else if dy < 0 {
+            let s = ((-dy) as usize).min(h);
+            for y in 0..h - s {
+                let src = ((y + s) * w + rail_w) * 4;
+                let dst = (y * w + rail_w) * 4;
+                buf.copy_within(src..src + cw * 4, dst);
+            }
+            for y in (h - s)..h {
+                fill_span(buf, y as i32, rail_w as i32, right as i32, bg);
+            }
+        }
+
+        // Horizontal shift second, strictly inside [rail_w..right).
+        if dx > 0 {
+            let s = (dx as usize).min(cw);
+            for y in 0..h {
+                let base = (y * w + rail_w) * 4;
+                buf.copy_within(base..base + (cw - s) * 4, base + s * 4);
+                fill_span(buf, y as i32, rail_w as i32, (rail_w + s) as i32, bg);
+            }
+        } else if dx < 0 {
+            let s = ((-dx) as usize).min(cw);
+            for y in 0..h {
+                let base = (y * w + rail_w) * 4;
+                buf.copy_within(base + s * 4..base + cw * 4, base);
+                fill_span(buf, y as i32, (right - s) as i32, right as i32, bg);
+            }
+        }
+    }
+
+    /// Zero-alloc Material 3 expanding circular touch ripple clipped cleanly
+    /// to a rounded rectangle `clip`.
+    pub fn ripple(
+        &mut self,
+        clip: Area,
+        corner: i32,
+        center: (i32, i32),
+        radius: i32,
+        c: Ink,
+        alpha: u32,
+    ) {
+        let (cx, cy) = center;
+        if alpha == 0 || radius <= 0 || clip.2 <= 4 || clip.3 <= 4 {
+            return;
+        }
+        let x0 = clip.0;
+        let y0 = clip.1;
+        let x1 = clip.0 + clip.2;
+        let y1 = clip.1 + clip.3;
+        let rad = corner.max(0).min(clip.2 / 2).min(clip.3 / 2);
+        let r_out_sq = (rad as u32 * 2) * (rad as u32 * 2);
+        let rip_sq = (radius as u32) * (radius as u32);
+        let px = ink_rgba(c);
+        let rgb3 = [px[0], px[1], px[2]];
+        let buf = self.pixels.data_mut();
+
+        let sy0 = (cy - radius).max(y0).max(0);
+        let sy1 = (cy + radius + 1).min(y1).min(H as i32);
+        for y in sy0..sy1 {
+            let dy = (y - cy).unsigned_abs();
+            let dy_sq = dy * dy;
+            if dy_sq >= rip_sq {
+                continue;
+            }
+            let rdx = isqrt_u32(rip_sq - dy_sq) as i32;
+            let mut sx0 = (cx - rdx).max(x0);
+            let mut sx1 = (cx + rdx + 1).min(x1);
+            // Clip to rounded rectangle corners when inside top/bottom cap rows.
+            let cap_row = if y < y0 + rad {
+                Some(y - y0)
+            } else if y >= y1 - rad {
+                Some(y1 - 1 - y)
+            } else {
+                None
+            };
+            if let Some(row) = cap_row {
+                let cdy2 = (2 * (rad - row) - 1) as u32;
+                let cdy2_sq = cdy2 * cdy2;
+                let cdx2 = if r_out_sq > cdy2_sq {
+                    isqrt_u32(r_out_sq - cdy2_sq)
+                } else {
+                    0
+                };
+                let inset = rad - (cdx2 >> 1) as i32;
+                sx0 = sx0.max(x0 + inset);
+                sx1 = sx1.min(x1 - inset);
+            }
+            let a = sx0.max(0) as usize;
+            let b = sx1.min(W as i32) as usize;
+            if a >= b {
+                continue;
+            }
+            let row_base = y as usize * W as usize;
+            for x in a..b {
+                let off = (row_base + x) * 4;
+                blend_px(&mut buf[off..off + 3], rgb3, alpha);
+            }
+        }
+    }
+
     /// Fast zero-alloc, zero-soft-float Material 3 translucent state layer + 2 px
     /// rounded perimeter ring blended directly over existing pixels inside `r`.
     pub fn state_layer(&mut self, r: Area, corner: i32, c: Ink, fill_alpha: u32, ring_alpha: u32) {

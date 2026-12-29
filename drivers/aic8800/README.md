@@ -34,12 +34,13 @@ and supply corresponding GPL source before distributing a firmware build.
 
 ## Integration
 
-After sysfs, devtmpfs and writable /tmp are available and the bypass decision
-has been made, invoke `/usr/sbin/avh-wifi-setup.sh` once from the existing
+After sysfs, devtmpfs, writable /tmp and /var/run are available and the
+bypass decision has been made, invoke `/usr/sbin/avh-wifi-setup.sh` once from the existing
 startup path. It returns immediately. A single background watcher polls every
 two seconds for one adapter. See `/run/avh-wifi.log` and kernel messages.
 The stock /run points to /tmp. Creating `/tmp/avh-bypass` prevents startup
-or stops subsequent actions. It leaves already loaded modules alone.
+or stops subsequent watcher actions. It leaves loaded modules and running
+processes alone. Set bypass before starting Bluetooth to skip both preloads.
 
 1. For `1111:1111` the watcher requires manufacturer `AIC` and product
    `88M80`. The helper rechecks both strings and IDs on the open usbfs file,
@@ -54,8 +55,49 @@ or stops subsequent actions. It leaves already loaded modules alone.
    The modules bind only their respective vendor interfaces (ff/ff/ff).
    The watcher does not reset the USB bus, change roles, unload modules,
    alter gadget configuration, or configure IP or routing.
-3. Look for an actual WLAN interface in the log. Insertion alone cannot
-   establish successful firmware upload or radio operation.
+3. Only a `wlan*` interface under the operational adapter's own USB interface
+   triggers receiver startup. Keep it down for the receiver's nl80211 checks.
+   The watcher loads the optional USB/IP core followed by VHCI, creates
+   `/var/run/avh-rcv` with mode 0700 and launches the receiver once in
+   `pioneer` mode, including across replug. Check `/run/avh-wireless.log` and
+   `/run/avh-wireless.status`. The watcher never opens a physical phone port.
+
+### Part 1 runtime files
+
+Merge the generated overlay and stage the following files separately, owned
+by root. Rebuild the overlay after changing the watcher, or install the
+current `avh-wifi-setup.sh` at `/usr/sbin/avh-wifi-setup.sh` with mode 0755.
+The standalone driver build does not package the receiver or its settings.
+
+| Source | Destination | Mode |
+| --- | --- | --- |
+| Fresh ARMv7 musl build of `avh-receiver` | `/usr/sbin/avh-receiver` | 0755 |
+| `out/libavh-spp.so` | `/usr/lib/avh/libavh-spp.so` | 0644 |
+| `drivers/reference/usbip-core.ko` | `/lib/modules/3.14.19/extra/usbip-core.ko` | 0644 |
+| `drivers/reference/vhci-hcd.ko` | `/lib/modules/3.14.19/extra/vhci-hcd.ko` | 0644 |
+| `drivers/aic8800/avh-wireless.json` | `/etc/avh-wireless.json` | 0644 |
+
+Rebuild the DAP wrappers too. The Bluetooth wrapper appends the SPP library
+when installed. The receiver checks the executable inode at either the stock
+location or `/usr/lib/avh/real/bluetooth`. Validate the exact binary being
+staged with `qemu-arm -cpu cortex-a9 out/receiver-armv7 validate drivers/aic8800/avh-wireless.json`
+after copying the fresh build there. Older binaries reject `transport`.
+
+The default enables Android Auto only. The receiver waits for an authorized
+SPP event before starting a channel 36 WPA2 AP and DHCP. Stock 8.11 provides
+`/usr/sbin/wpa_supplicant`, `/usr/sbin/wpa_cli` and the BusyBox symlink
+`/usr/sbin/udhcpd`. AP startup requires an unused USB PHY that permits channel
+36 and disabled IPv4 forwarding. AOA attaches only after phone negotiation
+on a free virtual port. Pioneer requires VHCI on USB bus 1 or 2. If both
+are occupied by EHCI, changing the virtual port cannot fix the bus number.
+
+The SPP library has no registration constructor. The Bluetooth application
+still needs to call `avh_spp_register` on stack readiness and bridge authorized
+connection, data and disconnect events per `receiver/platform/avh-spp.h`.
+Preloading alone leaves the receiver waiting. Wireless CarPlay also needs an
+explicit `carplay` profile, verified device identity, a dedicated MFi I²C
+bus and compatible handoff to the local projection service. No bus or
+identity is assumed here.
 
 ## Firmware selection and verification limits
 
@@ -77,10 +119,11 @@ stock kernel and the loader exports, the exact stock vermagic including its
 trailing space, and init/exit relocations in the module descriptor.
 
 The qemu-arm tests run the shipping ELF with Pioneer's loader and libc and
-interpose fake usbfs calls. The VExpress test uses simulated enumeration,
+interpose fake usbfs calls. Stock BusyBox also runs the watcher against a
+temporary USB tree with mock module insertion and receiver launch, including
+delayed WLAN detection, bypass and replug. The VExpress test uses simulated enumeration,
 a stub switch command and real guest insmod with stock BusyBox. Neither test
 proves other vendor kernel structure layouts, the actual silicon revision,
 firmware acceptance, USB host power, wired projection coexistence or RF
-behavior. Bench-test those on the receiver. This overlay does not implement
-hostapd, regulatory validation, a 5 GHz AP or wireless CarPlay/Android Auto
-pairing and session handoff.
+behavior. Bench-test those on the receiver, including authorized phone
+pairing, actual AP status, projection handoff and wired session arbitration.

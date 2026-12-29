@@ -547,13 +547,18 @@ static void home_key(void) {
   }
 }
 static void display(bool test) {
+  // Physical 7" WVGA LCD scans out visible columns 20..819 (800x480) of the
+  // 840x480 controller framebuffer. Crop interactive SDL output to match the
+  // real hardware bezel so the navigation rail and right margin align 1:1.
+  const int crop = test ? 0 : 20;
+  const int view_w = WIDTH - crop * 2;
   if (test)
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
   if (SDL_Init(SDL_INIT_VIDEO))
     goto fail;
   SDL_Window *win = SDL_CreateWindow(
       "Pioneer AVH-Z5190BT | Controller 8.11 | H Home | Esc quit",
-      SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WIDTH, HEIGHT,
+      SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, view_w, HEIGHT,
       test ? SDL_WINDOW_HIDDEN : 0);
   if (!win)
     goto fail;
@@ -568,9 +573,10 @@ static void display(bool test) {
     if (pixels) {
       if (SDL_LockSurface(surface))
         goto fail;
-      int rc = SDL_ConvertPixels(WIDTH, HEIGHT, SDL_PIXELFORMAT_ARGB8888,
-                                 pixels, WIDTH * 4, surface->format->format,
-                                 surface->pixels, surface->pitch);
+      int rc = SDL_ConvertPixels(view_w, HEIGHT, SDL_PIXELFORMAT_ARGB8888,
+                                 pixels + crop, WIDTH * 4,
+                                 surface->format->format, surface->pixels,
+                                 surface->pitch);
       SDL_UnlockSurface(surface);
       if (rc || SDL_UpdateWindowSurface(win))
         goto fail;
@@ -590,8 +596,8 @@ static void display(bool test) {
         home_key();
       if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
         held = true;
-        x = e.button.x;
-        y = e.button.y;
+        x = SDL_clamp(e.button.x, 0, view_w - 1) + crop;
+        y = SDL_clamp(e.button.y, 0, HEIGHT - 1);
         touch(true, x, y);
       } else if (held && e.type == SDL_MOUSEMOTION) {
         SDL_Event motion;
@@ -599,7 +605,7 @@ static void display(bool test) {
                               SDL_LASTEVENT) == 1 &&
                motion.type == SDL_MOUSEMOTION && SDL_PollEvent(&motion))
           e = motion;
-        x = SDL_clamp(e.motion.x, 0, WIDTH - 1);
+        x = SDL_clamp(e.motion.x, 0, view_w - 1) + crop;
         y = SDL_clamp(e.motion.y, 0, HEIGHT - 1);
         touch(true, x, y);
       } else if (held && ((e.type == SDL_MOUSEBUTTONUP &&

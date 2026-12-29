@@ -19,7 +19,6 @@ use std::{
 #[path = "../platform/profiles.rs"]
 mod profiles;
 const DIR: &str = "/var/run/avh-rcv";
-const APP: &str = "/usr/bin/bluetooth";
 
 fn peer(s: &UnixStream) -> Result<()> {
     let mut creds = libc::ucred {
@@ -46,21 +45,26 @@ fn peer(s: &UnixStream) -> Result<()> {
         return Err("Unknown SPP peer".into());
     }
     let actual = fs::metadata(format!("/proc/{}/exe", creds.pid))?;
-    let expected = fs::metadata(APP)?;
-    // Pioneer's read-only SquashFS records the application as 1000:1000,
-    // mode 0775. Its immutable mount, not the archived group bit, matters.
-    let mut volume: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: statvfs writes the platform's complete statvfs record.
-    let mounted_read_only = unsafe { libc::statvfs(c"/usr/bin/bluetooth".as_ptr(), &mut volume) }
-        == 0
-        && volume.f_flag & libc::ST_RDONLY != 0;
-    let system_owned = expected.uid() == 0 && expected.mode() & 0o022 == 0;
-    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
-        || !(mounted_read_only || system_owned)
-    {
-        return Err("SPP client must be the installed Bluetooth application".into());
+    // The DAP wrapper execs the relocated daemon. Check the mount and
+    // permissions of the matching inode, never those of the other path.
+    for app in [c"/usr/bin/bluetooth", c"/usr/lib/avh/real/bluetooth"] {
+        let Ok(expected) = fs::metadata(app.to_str()?) else {
+            continue;
+        };
+        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+            continue;
+        }
+        // Stock SquashFS records the application as 1000:1000, mode 0775.
+        let mut volume: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: app is NUL-terminated and volume is a complete statvfs record.
+        let mounted_read_only = unsafe { libc::statvfs(app.as_ptr(), &mut volume) } == 0
+            && volume.f_flag & libc::ST_RDONLY != 0;
+        let system_owned = expected.uid() == 0 && expected.mode() & 0o022 == 0;
+        if mounted_read_only || system_owned {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err("SPP client must be the installed Bluetooth application".into())
 }
 fn decode(bytes: [u8; 18]) -> Result<(Mode, [u8; 6], [u8; 6])> {
     if bytes[..4] != profiles::HEADER || bytes[5] != profiles::TRUSTED {

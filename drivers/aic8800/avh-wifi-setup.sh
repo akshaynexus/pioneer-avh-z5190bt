@@ -5,17 +5,49 @@ export PATH
 bypass=/tmp/avh-bypass
 lock=/run/avh-wifi.lock
 log=/run/avh-wifi.log
+receiver=/usr/sbin/avh-receiver
+config=/etc/avh-wireless.json
+runtime=/var/run/avh-rcv
+wireless_log=/run/avh-wireless.log
 modules=/lib/modules/3.14.19/extra
 [ ! -e "$bypass" ] || exit 0
 
 load_module() {
     [ ! -e "$bypass" ] || return 1
-    [ -d "/sys/module/$1" ] && return 0
+    [ -d "/sys/module/${2:-$1}" ] && return 0
     echo "Inserting $1"
     if ! insmod "$modules/$1.ko"; then
         echo "Failed to insert $1. Check dmesg and replug to retry."
         return 1
     fi
+}
+
+start_receiver() {
+    [ ! -e "$bypass" ] || return
+    [ -x "$receiver" ] && [ -r "$config" ] || {
+        echo "Wireless receiver or configuration missing"
+        return
+    }
+    # insmod uses filenames with hyphens, sysfs uses underscores.
+    if [ -f "$modules/usbip-core.ko" ]; then
+        load_module usbip-core usbip_core || return
+    fi
+    if [ -f "$modules/vhci-hcd.ko" ]; then
+        load_module vhci-hcd vhci_hcd || return
+    fi
+    # The watcher owns the launch across unplug/replug. Leave existing
+    # sessions and their sockets alone if a watcher is started again.
+    [ -z "$started" ] || return
+    pidof avh-receiver >/dev/null 2>&1 && return
+    [ ! -L "$runtime" ] && [ ! -L "$wireless_log" ] || return
+    [ -d "$runtime" ] || mkdir -m 700 "$runtime" || return
+    [ ! -e "$bypass" ] || return
+    echo "Starting wireless receiver in Pioneer SPP mode"
+    AVH_WPA_SUPPLICANT=/usr/sbin/wpa_supplicant \
+    AVH_WPA_CLI=/usr/sbin/wpa_cli \
+    AVH_UDHCPD=/usr/sbin/udhcpd \
+        "$receiver" pioneer "$config" >> "$wireless_log" 2>&1 &
+    started=yes
 }
 
 scan() {
@@ -59,10 +91,12 @@ scan() {
             reported=
         fi
         if [ "$pid" = 8d81 ] && [ -z "$reported" ]; then
-            for net in "$dev":*/net/*; do
+            for net in "$dev":*/net/wlan*; do
                 [ -d "$net" ] || continue
                 echo "$key WLAN interface ${net##*/} present"
                 reported=yes
+                start_receiver
+                break
             done
         fi
         return
@@ -80,6 +114,7 @@ scan() {
     exec >> "$log" 2>&1
     echo "Watching for AIC 88M80 USB"
     last=
+    started=
     while [ ! -e "$bypass" ]; do
         scan
         sleep 2 || exit 0

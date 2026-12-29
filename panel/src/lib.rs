@@ -10,5 +10,6 @@ pub mod home;
 pub mod icons;
 pub mod media;
 pub mod menu;
+pub mod motion;
 pub mod screen;
 pub mod ui;

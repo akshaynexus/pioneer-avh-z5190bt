@@ -528,7 +528,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         )?;
     }
 
-    let wifi_artifacts: [(&str, &str, &str); 12] = [
+    let wifi_artifacts: [(&str, &str, &str); 17] = [
         (
             "lib/firmware/aic8800D80/aic_userconfig_8800d80.txt",
             "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/aic_userconfig_8800d80.txt",
@@ -575,13 +575,38 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             "644",
         ),
         (
+            "lib/modules/3.14.19/extra/usbip-core.ko",
+            "drivers/reference/usbip-core.ko",
+            "644",
+        ),
+        (
+            "lib/modules/3.14.19/extra/vhci-hcd.ko",
+            "drivers/reference/vhci-hcd.ko",
+            "644",
+        ),
+        (
+            "usr/lib/avh/libavh-spp.so",
+            "out/libavh-spp.so",
+            "644",
+        ),
+        (
+            "usr/sbin/avh-receiver",
+            "out/receiver-armv7",
+            "755",
+        ),
+        (
+            "etc/avh-wireless.json",
+            "drivers/aic8800/avh-wireless.json",
+            "644",
+        ),
+        (
             "usr/sbin/aic-modeswitch",
             "drivers/aic8800/out/rootfs/usr/sbin/aic-modeswitch",
             "755",
         ),
         (
             "usr/sbin/avh-wifi-setup.sh",
-            "drivers/aic8800/out/rootfs/usr/sbin/avh-wifi-setup.sh",
+            "drivers/aic8800/avh-wifi-setup.sh",
             "755",
         ),
         (
@@ -702,7 +727,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         // Verify exact readback of all 5 relocated stock ELFs, all 8 DAP binaries,
         // and (when present) all 12 AIC8800D80 Wi-Fi driver/firmware/watcher files.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
-        let extra = 10 + if include_wifi { 13 } else { 0 };
+        let extra = 10 + if include_wifi { wifi_artifacts.len() + 1 } else { 0 };
         check(
             built.len() == original.len() + extra,
             &format!(

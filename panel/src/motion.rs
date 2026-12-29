@@ -1,0 +1,260 @@
+//! Material Design 3 motion curves and lightweight transient animation state.
+//! Zero heap allocations, zero soft-float transcendentals, and zero idle CPU
+//! when settled. All easing tables are exact 33-point Q12 samples of M3
+//! cubic-bezier tokens.
+
+use crate::draw::Area;
+
+/// Material Design 3 Emphasized Decelerate: `cubic-bezier(0.05, 0.7, 0.1, 1.0)`.
+/// Snappy takeoff with a soft, prolonged settle for entering content & pills.
+const EMPH_DECEL: [u16; 33] = [
+    0, 1370, 2063, 2480, 2768, 2984, 3154, 3292, 3406, 3502, 3584, 3655, 3716, 3769, 3816, 3856,
+    3892, 3924, 3951, 3976, 3997, 4015, 4032, 4045, 4057, 4067, 4075, 4082, 4087, 4091, 4094,
+    4095, 4096,
+];
+
+/// Material Design 3 Emphasized Standard: `cubic-bezier(0.2, 0.0, 0.0, 1.0)`.
+/// Expressive acceleration and soft settle for switches and state morphs.
+const EMPH_STD: [u16; 33] = [
+    0, 40, 199, 547, 1047, 1525, 1914, 2229, 2487, 2704, 2889, 3048, 3187, 3309, 3417, 3512,
+    3596, 3670, 3736, 3795, 3846, 3892, 3931, 3966, 3996, 4021, 4042, 4059, 4073, 4083, 4090,
+    4095, 4096,
+];
+
+pub const NAV_MS: u32 = 240;
+pub const PAGE_MS: u32 = 220;
+pub const RIPPLE_MS: u32 = 200;
+pub const SWITCH_MS: u32 = 180;
+
+/// Sample a 33-point Q12 LUT for `elapsed` in `0..=duration`, returning `0..=4096`.
+#[inline]
+fn sample_lut(lut: &[u16; 33], elapsed: u32, duration: u32) -> u32 {
+    if duration == 0 || elapsed >= duration {
+        return 4096;
+    }
+    // Map elapsed/duration into 0..(32 << 8) for exact linear interpolation.
+    let scaled = ((u64::from(elapsed) * (32u64 << 8)) / u64::from(duration)) as u32;
+    let idx = (scaled >> 8).min(31) as usize;
+    let frac = scaled & 0xff;
+    let a = u32::from(lut[idx]);
+    let b = u32::from(lut[idx + 1]);
+    a + (((b - a) * frac + 128) >> 8)
+}
+
+#[inline]
+pub fn emphasized_decel(elapsed: u32, duration: u32) -> u32 {
+    sample_lut(&EMPH_DECEL, elapsed, duration)
+}
+
+#[inline]
+pub fn emphasized_std(elapsed: u32, duration: u32) -> u32 {
+    sample_lut(&EMPH_STD, elapsed, duration)
+}
+
+/// Pure-value M3 animation state held inside `Panel` (never serialized).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Motion {
+    pub now_ms: u32,
+    pub nav_from: u8,
+    pub nav_to: u8,
+    pub nav_start: u32,
+    pub nav_active: bool,
+    pub page_dx: i16,
+    pub page_dy: i16,
+    pub page_start: u32,
+    pub page_active: bool,
+    pub ripple_area: Area,
+    pub ripple_x: i16,
+    pub ripple_y: i16,
+    pub ripple_start: u32,
+    pub ripple_active: bool,
+    pub switch_y: i16,
+    pub switch_to_on: bool,
+    pub switch_start: u32,
+    pub switch_active: bool,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            now_ms: 0,
+            nav_from: 0,
+            nav_to: 0,
+            nav_start: 0,
+            nav_active: false,
+            page_dx: 0,
+            page_dy: 0,
+            page_start: 0,
+            page_active: false,
+            ripple_area: Area(0, 0, 0, 0),
+            ripple_x: 0,
+            ripple_y: 0,
+            ripple_start: 0,
+            ripple_active: false,
+            switch_y: -1,
+            switch_to_on: false,
+            switch_start: 0,
+            switch_active: false,
+        }
+    }
+}
+
+impl Motion {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.nav_active || self.page_active || self.ripple_active || self.switch_active
+    }
+
+    pub fn start_nav(&mut self, from: u8, to: u8, now_ms: u32) {
+        self.now_ms = now_ms;
+        if from == to {
+            return;
+        }
+        self.nav_from = from.min(4);
+        self.nav_to = to.min(4);
+        self.nav_start = now_ms;
+        self.nav_active = true;
+        // M3 vertical shared-axis nudge aligned with destination direction.
+        self.page_dx = 0;
+        self.page_dy = if to > from { 24 } else { -24 };
+        self.page_start = now_ms;
+        self.page_active = true;
+    }
+
+    pub fn start_page_slide(&mut self, dx: i16, dy: i16, now_ms: u32) {
+        self.now_ms = now_ms;
+        self.page_dx = dx;
+        self.page_dy = dy;
+        self.page_start = now_ms;
+        self.page_active = dx != 0 || dy != 0;
+    }
+
+    pub fn start_ripple(&mut self, area: Area, x: i32, y: i32, now_ms: u32) {
+        self.now_ms = now_ms;
+        if area.2 <= 8 || area.3 <= 8 {
+            return;
+        }
+        self.ripple_area = area;
+        self.ripple_x = x.clamp(area.0, area.0 + area.2) as i16;
+        self.ripple_y = y.clamp(area.1, area.1 + area.3) as i16;
+        self.ripple_start = now_ms;
+        self.ripple_active = true;
+    }
+
+    pub fn start_switch(&mut self, y: i32, to_on: bool, now_ms: u32) {
+        self.now_ms = now_ms;
+        self.switch_y = y.clamp(0, 480) as i16;
+        self.switch_to_on = to_on;
+        self.switch_start = now_ms;
+        self.switch_active = true;
+    }
+
+    /// Advance animation clock. Returns:
+    /// - `0`: already idle (no repaint needed)
+    /// - `1`: still animating (repaint and schedule next 30 FPS tick)
+    /// - `2`: just finished settling (repaint final resting frame, then go idle)
+    pub fn advance(&mut self, now_ms: u32) -> i32 {
+        if !self.is_active() {
+            self.now_ms = now_ms;
+            return 0;
+        }
+        self.now_ms = now_ms;
+        if self.nav_active && now_ms.wrapping_sub(self.nav_start) >= NAV_MS {
+            self.nav_active = false;
+        }
+        if self.page_active && now_ms.wrapping_sub(self.page_start) >= PAGE_MS {
+            self.page_active = false;
+        }
+        if self.ripple_active && now_ms.wrapping_sub(self.ripple_start) >= RIPPLE_MS {
+            self.ripple_active = false;
+        }
+        if self.switch_active && now_ms.wrapping_sub(self.switch_start) >= SWITCH_MS {
+            self.switch_active = false;
+        }
+        if self.is_active() {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Returns `(pill_cy, pill_width)` for the Navigation Rail active indicator.
+    pub fn nav_pill(&self, current_slot: u8) -> (i32, i32) {
+        let slot_cy = |slot: u8| 5 + 93 * i32::from(slot.min(4)) + 46;
+        if !self.nav_active {
+            return (slot_cy(current_slot), 62);
+        }
+        let elapsed = self.now_ms.wrapping_sub(self.nav_start);
+        let p = emphasized_decel(elapsed, NAV_MS) as i32;
+        let y0 = slot_cy(self.nav_from);
+        let y1 = slot_cy(self.nav_to);
+        let cy = y0 + (((y1 - y0) * p + 2048) >> 12);
+        // Subtle M3 width expansion from 42 px at takeoff to 62 px at rest.
+        let w = 42 + ((20 * p + 2048) >> 12);
+        (cy, w)
+    }
+
+    /// Returns `(dx, dy)` content slide offset in pixels (0, 0 at rest).
+    pub fn content_offset(&self) -> (i32, i32) {
+        if !self.page_active {
+            return (0, 0);
+        }
+        let elapsed = self.now_ms.wrapping_sub(self.page_start);
+        let p = emphasized_decel(elapsed, PAGE_MS) as i32;
+        let rem = 4096 - p;
+        let dx = (i32::from(self.page_dx) * rem + if self.page_dx >= 0 { 2048 } else { -2048 })
+            >> 12;
+        let dy = (i32::from(self.page_dy) * rem + if self.page_dy >= 0 { 2048 } else { -2048 })
+            >> 12;
+        (dx, dy)
+    }
+
+    /// Returns `(clip_area, cx, cy, radius_px, alpha_0_255)` for active M3 ripple.
+    pub fn ripple(&self) -> Option<(Area, i32, i32, i32, u32)> {
+        if !self.ripple_active {
+            return None;
+        }
+        let elapsed = self.now_ms.wrapping_sub(self.ripple_start);
+        if elapsed >= RIPPLE_MS {
+            return None;
+        }
+        let p = emphasized_decel(elapsed, RIPPLE_MS);
+        let r = self.ripple_area;
+        let cx = i32::from(self.ripple_x);
+        let cy = i32::from(self.ripple_y);
+        let max_dx = (cx - r.0).max(r.0 + r.2 - cx);
+        let max_dy = (cy - r.1).max(r.1 + r.3 - cy);
+        // Fast octagonal upper-bound for corner distance (zero sqrt/float).
+        let (hi, lo) = if max_dx >= max_dy {
+            (max_dx, max_dy)
+        } else {
+            (max_dy, max_dx)
+        };
+        let max_rad = (hi + ((lo * 13) >> 5)).max(24);
+        let radius = 14 + (((max_rad - 14) as u32 * p + 2048) >> 12) as i32;
+        // Fade smoothly from ~26% (66/255) down to 0% as the wave finishes.
+        let fade = 4096 - ((elapsed * 4096) / RIPPLE_MS).min(4096);
+        let alpha = (66 * fade + 2048) >> 12;
+        if alpha == 0 {
+            return None;
+        }
+        Some((r, cx, cy, radius, alpha))
+    }
+
+    /// Returns `0..=4096` (`0` = OFF, `4096` = ON) for the switch at `row_y`.
+    pub fn switch_pos(&self, row_y: i32, is_on: bool) -> u32 {
+        if !self.switch_active || (row_y - i32::from(self.switch_y)).abs() > 28 {
+            return if is_on { 4096 } else { 0 };
+        }
+        let elapsed = self.now_ms.wrapping_sub(self.switch_start);
+        let p = emphasized_std(elapsed, SWITCH_MS);
+        if self.switch_to_on {
+            p
+        } else {
+            4096 - p
+        }
+    }
+}

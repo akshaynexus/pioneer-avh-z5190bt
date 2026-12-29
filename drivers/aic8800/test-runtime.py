@@ -1,9 +1,11 @@
-"""Run the packaged ELF with the stock dynamic linker and a fake usbfs."""
+"""Exercise the packaged ARM helper and watcher with fake USB devices."""
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
-stock, root, mock = map(Path, sys.argv[1:])
+stock, root, mock = (Path(arg).resolve() for arg in sys.argv[1:])
 helper = root / "usr/sbin/aic-modeswitch"
 script = root / "usr/sbin/avh-wifi-setup.sh"
 headers = subprocess.check_output(["readelf", "-hAlW", helper], text=True)
@@ -24,3 +26,89 @@ for i, code in enumerate([0, 4, 4, 4, 4, 5, 6], 1):
         sys.exit(f"Unexpected usbfs case {i}: {result}")
 print("ARMv7 stock glibc: usage, exact CBWs, wrong VID, malformed descriptor, "
       "wrong class/product/driver and short transfer passed")
+
+
+def test_watcher(base):
+    # Redirect only the test copy. Keep the production script's paths fixed.
+    source = script.read_text()
+    for path in ("/tmp/avh-bypass", "/run/avh-wifi", "/run/avh-wireless",
+                 "/var/run/avh-rcv", "/sys/", "/lib/modules/", "/usr/sbin/avh-receiver",
+                 "/etc/avh-wireless.json"):
+        source = source.replace(path, f"{base}{path}")
+    fixture = base / "watch.sh"
+    fixture.write_text(source.replace("export PATH", """export PATH
+insmod() {
+    echo "${1##*/}" >> modules
+    name=${1##*/}
+    case "$name" in
+        usbip-core.ko) name=usbip_core ;;
+        vhci-hcd.ko) name=vhci_hcd ;;
+    esac
+    mkdir "sys/module/${name%.ko}"
+}
+pidof() { return 1; }
+sleep() { echo scanned >> scans; /usr/bin/sleep 0.05; }
+"""))
+    dev = base / "sys/bus/usb/devices/1-1"
+    net = dev.with_name("1-1:1.0") / "net"
+    modules = base / "lib/modules/3.14.19/extra"
+    for directory in (dev, net / "eth0", dev.with_name("1-2:1.0") / "net/wlan1", modules,
+                      base / "sys/module", base / "var/run", base / "run",
+                      base / "tmp", base / "etc", base / "usr/sbin"):
+        directory.mkdir(parents=True)
+    for name, value in dict(idVendor="a69c", idProduct="8d81", busnum=1, devnum=2).items():
+        (dev / name).write_text(f"{value}\n")
+    for name in ("usbip-core.ko", "vhci-hcd.ko"):
+        (modules / name).touch()
+    config = base / "etc/avh-wireless.json"
+    config.write_bytes(Path(__file__).with_name(config.name).read_bytes())
+    receiver = base / "usr/sbin/avh-receiver"
+    receiver.write_text("""#!/bin/sh
+echo "$@ $AVH_WPA_SUPPLICANT $AVH_WPA_CLI $AVH_UDHCPD"
+""")
+    receiver.chmod(0o755)
+    bypass = base / "tmp/avh-bypass"
+    log = base / "run/avh-wifi.log"
+    wireless = base / "run/avh-wireless.log"
+    lock = base / "run/avh-wifi.lock"
+
+    def launch():
+        subprocess.run([*qemu, stock / "bin/busybox", "sh", fixture],
+                       cwd=base, check=True, timeout=3)
+
+    def wait_for(predicate):
+        end = time.monotonic() + 5
+        while not predicate():
+            if time.monotonic() > end:
+                sys.exit(f"Watcher timeout: {log.read_text() if log.exists() else 'no log'}")
+            time.sleep(0.02)
+
+    bypass.touch()
+    launch()
+    assert not log.exists() and not lock.exists()
+    bypass.unlink()
+    try:
+        launch()
+        launch()
+        wait_for(lambda: (base / "scans").exists())
+        assert not wireless.exists() and not (base / "sys/module/usbip_core").exists()
+        (net / "wlan0").mkdir()
+        wait_for(lambda: wireless.exists() and wireless.stat().st_size)
+        assert (base / "var/run/avh-rcv").stat().st_mode & 0o777 == 0o700
+        (dev / "devnum").write_text("3\n")
+        wait_for(lambda: log.read_text().count("WLAN interface wlan0 present") == 2)
+    finally:
+        bypass.touch()
+        wait_for(lambda: not lock.exists())
+    assert log.read_text().count("Watching for") == 1
+    assert "Bypass active" in log.read_text()
+    assert (base / "modules").read_text().splitlines() == [
+        "aic_load_fw.ko", "aic8800_fdrv.ko", "usbip-core.ko", "vhci-hcd.ko"]
+    assert wireless.read_text() == (f"pioneer {config} /usr/sbin/wpa_supplicant "
+                                    "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n")
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    test_watcher(Path(tmp))
+print("Stock BusyBox watcher: bypass, delayed WLAN, module order, private directory, "
+      "receiver arguments, helpers and single launch across replug passed")

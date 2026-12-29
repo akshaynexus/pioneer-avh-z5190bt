@@ -14,7 +14,8 @@
  *     stays identical to the stock basename.
  *   - Preserves complete argv (including original argv[0]), working directory,
  *     inherited FDs, and all existing environment variables.
- *   - Prepends AVH_WRAP_PRELOAD to LD_PRELOAD unless /tmp/avh-bypass exists.
+ *   - Prepends AVH_WRAP_PRELOAD and appends optional SPP for Bluetooth only.
+ *     /tmp/avh-bypass disables both changes.
  */
 #include "avh_dap_sys.h"
 
@@ -53,9 +54,15 @@ int main(int argc, char **argv, char **envp) {
     }
 
     const char *prefix = "LD_PRELOAD=" AVH_WRAP_PRELOAD;
+    const char *suffix = "";
+    if (strcmp(AVH_WRAP_TARGET, "/usr/lib/avh/real/bluetooth") == 0 &&
+        access("/usr/lib/avh/libavh-spp.so", F_OK) == 0) {
+        suffix = ":/usr/lib/avh/libavh-spp.so";
+    }
     size_t prefix_len = strlen(prefix);
+    size_t suffix_len = strlen(suffix);
     size_t old_len = (old_preload && old_preload[0] != '\0') ? strlen(old_preload) : 0u;
-    size_t ld_buf_size = prefix_len + (old_len > 0u ? (1u + old_len) : 0u) + 1u;
+    size_t ld_buf_size = prefix_len + (old_len > 0u ? (1u + old_len) : 0u) + suffix_len + 1u;
 
     char ld_stack[512];
     char *ld_entry = (ld_buf_size <= sizeof(ld_stack))
@@ -70,10 +77,8 @@ int main(int argc, char **argv, char **envp) {
     if (old_len > 0u) {
         ld_entry[prefix_len] = ':';
         memcpy(ld_entry + prefix_len + 1u, old_preload, old_len);
-        ld_entry[prefix_len + 1u + old_len] = '\0';
-    } else {
-        ld_entry[prefix_len] = '\0';
     }
+    memcpy(ld_entry + ld_buf_size - suffix_len - 1u, suffix, suffix_len + 1u);
 
     size_t new_count = env_count + (ld_idx == (size_t)-1 ? 1u : 0u);
     char *env_stack[256];

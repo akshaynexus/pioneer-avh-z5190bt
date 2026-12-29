@@ -327,6 +327,7 @@ pub struct Home {
     dsp_active: bool,
     standalone_virtualizer: bool,
     native_actions: VecDeque<(u32, i32, i32)>,
+    anim_enabled: bool,
     session: u32,
     command: (u32, u32),
 }
@@ -368,6 +369,7 @@ impl Home {
             dsp_active: false,
             standalone_virtualizer: false,
             native_actions: VecDeque::new(),
+            anim_enabled: false,
             session: 0,
             command: (0, 0),
         };
@@ -496,6 +498,7 @@ impl Home {
             return Err(STATE);
         }
         self.cancel();
+        self.panel.motion.reset();
         self.focus = token();
         let mut query = self.new_session();
         if self.panel.factory_home {
@@ -508,6 +511,7 @@ impl Home {
         self.focus = 0;
         self.generation = 0;
         self.preview_visible = false;
+        self.panel.motion.reset();
         self.frame = None;
         self.policy = 0;
         self.panel.reported_light = None;
@@ -1488,9 +1492,111 @@ impl Home {
         } else {
             None
         };
+        let commit_area = if self.panel.factory_home {
+            commit.and_then(|(act, _)| {
+                if act.is_slider() || matches!(act, Act::Band(_)) {
+                    return None;
+                }
+                let frame = self.frame.as_ref()?;
+                let (cx, cy) = (self.touch.last_x(), self.touch.last_y());
+                frame
+                    .hits
+                    .iter()
+                    .find(|(r, a)| *a == act && r.has(cx, cy))
+                    .or_else(|| frame.hits.iter().find(|(_, a)| *a == act))
+                    .map(|(r, _)| *r)
+            })
+        } else {
+            None
+        };
         self.panel.pressed_area = next_pressed;
-        let flags = if let Some((act, x)) = commit {
-            let f = self.apply(act, x, self.touch.last_y());
+        let flags = if let Some((act, cx)) = commit {
+            let cy = self.touch.last_y();
+            let rail_slot = |p: Page| -> u8 {
+                match p {
+                    Page::Home | Page::Phone(_) | Page::Player => 0,
+                    Page::Eq => 1,
+                    Page::Sub => 2,
+                    Page::Light => 3,
+                    Page::Settings => 4,
+                }
+            };
+            let old_page = self.panel.page;
+            let old_slot = rail_slot(old_page);
+            let old_menu_view = self.panel.menu.current();
+            let old_sub = self.panel.settings.mixer.sub();
+            let old_night = self.panel.settings.mixer.night();
+            let old_autoeq = self.panel.autoeq_is_on();
+            if self.panel.factory_home {
+                self.panel.motion.now_ms = ms;
+            }
+            let f = self.apply(act, cx, cy);
+            if self.panel.factory_home && self.anim_enabled && f >= 0 && (f & FACTORY) == 0 {
+                let new_page = self.panel.page;
+                let new_slot = rail_slot(new_page);
+                let new_menu_view = self.panel.menu.current();
+                let mut anim_started = false;
+                if new_slot != old_slot {
+                    self.panel.motion.start_nav(old_slot, new_slot, ms);
+                    anim_started = true;
+                } else if new_page != old_page {
+                    let back = matches!(new_page, Page::Home);
+                    self.panel
+                        .motion
+                        .start_page_slide(if back { -28 } else { 28 }, 0, ms);
+                    anim_started = true;
+                } else if new_menu_view != old_menu_view {
+                    let back = matches!(act, Act::Menu(Command::Back) | Act::Return);
+                    self.panel
+                        .motion
+                        .start_page_slide(if back { -28 } else { 28 }, 0, ms);
+                    anim_started = true;
+                }
+                if let Some(area) = commit_area {
+                    // Only spawn ripple on in-page controls (nav/page transitions already glide cleanly).
+                    if new_page == old_page && new_menu_view == old_menu_view {
+                        self.panel.motion.start_ripple(area, cx, cy, ms);
+                        anim_started = true;
+                    }
+                }
+                match act {
+                    Act::Sub if self.panel.settings.mixer.sub() != old_sub => {
+                        self.panel
+                            .motion
+                            .start_switch(42, self.panel.settings.mixer.sub(), ms);
+                        anim_started = true;
+                    }
+                    Act::Night(_) if self.panel.settings.mixer.night() != old_night => {
+                        self.panel
+                            .motion
+                            .start_switch(cy, self.panel.settings.mixer.night(), ms);
+                        anim_started = true;
+                    }
+                    Act::AutoEqToggle | Act::Menu(Command::Tap("automatic"))
+                        if self.panel.autoeq_is_on() != old_autoeq =>
+                    {
+                        self.panel
+                            .motion
+                            .start_switch(cy, self.panel.autoeq_is_on(), ms);
+                        anim_started = true;
+                    }
+                    Act::Menu(Command::Tap(id))
+                        if matches!(
+                            avh_state::catalog::item(id).map(|it| it.kind),
+                            Some(avh_state::catalog::Kind::Toggle)
+                        ) =>
+                    {
+                        self.panel
+                            .motion
+                            .start_switch(cy, self.panel.settings.value(id) != 0, ms);
+                        anim_started = true;
+                    }
+                    _ => (),
+                }
+                if anim_started {
+                    let _ = self.paint();
+                }
+            }
             if f == 0 && prev_pressed.is_some() {
                 self.paint()
             } else {
@@ -1505,6 +1611,20 @@ impl Home {
             self.blocked_sound_edits = 0;
         }
         Ok(flags)
+    }
+    /// Advance active Material 3 animations at ~60 FPS. Returns 0 if idle,
+    /// 1 if still animating (frame repainted), or 2 if just settled (final frame).
+    pub fn anim_tick(&mut self, focus: u32, ms: u32) -> Reply<i32> {
+        self.require(focus)?;
+        if !self.panel.factory_home {
+            return Ok(0);
+        }
+        self.anim_enabled = true;
+        let state = self.panel.motion.advance(ms);
+        if state != 0 {
+            let _ = self.paint();
+        }
+        Ok(state)
     }
     pub fn copy_frame(
         &self,
