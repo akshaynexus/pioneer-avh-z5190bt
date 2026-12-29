@@ -37,21 +37,33 @@ All 69 Material images are emulated with demo inputs. Seven images come from the
 
 **This boot only.** Material keeps up to 12 Favorites, tile order, clock offsets and local preferences in memory. [The settings guide](docs/SETTINGS.md) explains which controls can send changes to Pioneer.
 
-## Run Material 07 on macOS
+## Run the firmware emulator on macOS
 
 Tested on Apple silicon with Xcode Command Line Tools, Homebrew and Rust via rustup.
 From the project root, run
 
 ```sh
-brew install bash make coreutils findutils util-linux llvm lld gawk gnu-sed jq lzo unicorn sdl2
+brew install bash make coreutils findutils util-linux llvm lld gawk gnu-sed jq lzo unicorn sdl2 pkgconf
 rustup target add armv7a-none-eabi
 ./build.sh vm-test
 ./build.sh vm
 ```
 
-The first build fetches missing pinned Pioneer inputs and Rust dependencies. The test uses a hidden SDL window to tap the equalizer, drag a band and open Settings. In the interactive window, click or drag to use the touchscreen, press **R** to restart and **Esc** to quit. The source-tree launcher `tools/run-panel.sh` and its `--self-test` option select these two modes on macOS.
+The first build fetches missing pinned Pioneer inputs and Rust dependencies.
+`./build.sh vm` boots the AVH-Z5190BT controller from reset with a temporary
+Material candidate. Use **Pioneer UI** to switch to factory Home. Click the
+gear to open Settings, then close it and press **H** to return to Material.
+Click or drag to operate the touchscreen. **Esc** quits.
 
-Unicorn executes the assembled ARM controller with simulated hardware, touch input and clock ticks. The clock advances on input. A handoff to the factory UI restarts the session. The VM does not boot the Linux guest, play audio or connect to a receiver. It verifies and removes its temporary candidate on exit. The full packaging targets below still require Linux.
+Use `./build.sh vm-stock` for the unmodified India 8.11 controller.
+`./build.sh vm-material` still runs the isolated Material harness.
+On macOS, `tools/run-panel.sh` and `tools/run-panel.sh --self-test`
+use the default VM and test.
+
+The emulator simulates the missing startup peer and board devices. It runs the
+ARM controller only. Linux, audio playback, connected phones and real receiver
+hardware are outside the simulation. See [controller tests and limitations](docs/CONTROLLER-VM.md).
+The full packaging targets below still require Linux.
 
 ## Build and verify locally
 

@@ -53,7 +53,7 @@ if [[ $# == 0 ]]; then
         fail "Missing panel/examples/compact_stress.rs."
     [[ -f state/pages.json && ! -L state/pages.json ]] ||
         fail "Missing state/pages.json."
-elif [[ $# != 1 || ( $1 != vm && $1 != vm-test ) ]]; then
+elif [[ $# != 1 || ( $1 != vm && $1 != vm-test && $1 != vm-material && $1 != vm-native && $1 != vm-native-test ) ]]; then
     fail "Unknown native target."
 fi
 
@@ -159,8 +159,18 @@ if [[ $# == 1 ]]; then
     consistent
     state_addr=$(jq -er '.application.symbols.state | tostring' "$image_json")
     cp "$scratch/controller.su" out/native/controller.su
-    LD_LIBRARY_PATH="tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        out/native/controller-vm "$candidate" "$1" "$state_addr"
+    case "$1" in
+        vm|vm-native) tools/firmware-vm.sh --candidate "$candidate" "$state_addr" ;;
+        vm-test|vm-native-test)
+            if [[ $1 == vm-test ]]; then
+                LD_LIBRARY_PATH="tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                    out/native/controller-vm "$candidate" vm-test "$state_addr"
+            fi
+            tools/firmware-vm.sh --candidate "$candidate" "$state_addr" --test ;;
+        vm-material)
+            LD_LIBRARY_PATH="tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                out/native/controller-vm "$candidate" vm "$state_addr" ;;
+    esac
     exit 0
 fi
 

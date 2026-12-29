@@ -3,10 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source tools/host-env.sh
-if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test]" >&2;exit 2;fi
+if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test]" >&2;exit 2;fi
 goal=${1:-receiver}
 case "$goal" in
-    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test) ;;
+    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test) ;;
     *) echo "Unknown build goal: $goal" >&2;exit 2;;
 esac
 if [[ "$goal" == receiver-image && -z ${AVH_BOARD:-} ]];then

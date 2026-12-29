@@ -22,8 +22,11 @@ NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_service
 # Cross-compile the freestanding display task and the independent host tools.
 # No Linux image, driver build or system VM is needed.
 # Serialize the two Cargo builds for the desktop controller emulator.
-.PHONY: vm vm-test
-vm vm-test: stock host out/native/controller-vm
+.PHONY: vm vm-test vm-material vm-stock vm-stock-test vm-native vm-native-test
+vm-stock vm-stock-test: stock
+	tools/firmware-vm.sh $(if $(filter vm-stock-test,$@),--test)
+vm-material vm-test: out/native/controller-vm
+vm vm-test vm-material vm-native vm-native-test: stock host
 	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel
 	tools/native.sh $@
 
