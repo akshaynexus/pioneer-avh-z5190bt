@@ -1,6 +1,6 @@
 # One GNU make jobserver across independent Cargo targets, BlueZ and Linux Kbuild.
 # Keep the original image read-only and serialize writers of the same reports.
-SHELL := /bin/bash
+SHELL := bash
 .SHELLFLAGS := -eo pipefail -c
 .DEFAULT_GOAL := receiver
 .DELETE_ON_ERROR:
@@ -21,6 +21,17 @@ LOCAL := tools/bin/unsquashfs tools/bin/mksquashfs tools/bin/binwalk tools/lib/l
 NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_services.rs tools/native_sources.rs tools/native_touch.rs tools/native_clock.rs tools/native_crop.rs tools/build.mk
 # Cross-compile the freestanding display task and the independent host tools.
 # No Linux image, driver build or system VM is needed.
+# Serialize the two Cargo builds for the desktop controller emulator.
+.PHONY: vm vm-test
+vm vm-test: stock host out/native/controller-vm
+	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel
+	tools/native.sh $@
+
+out/native/controller-vm: $(NATIVE_CHECK_DEPS) tools/controller_vm.rs tools/controller-window.c panel/port/material_home.h
+	mkdir -p out/native
+	cc -std=c11 -Wall -Wextra -Werror $$(sdl2-config --cflags) -c tools/controller-window.c -o out/native/window.o
+	rustc --edition=2021 -O -D warnings --cfg controller_vm tools/native-check.rs -C link-arg=out/native/window.o -l SDL2 -o $@
+
 home-arm:
 	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel
 home-host: host

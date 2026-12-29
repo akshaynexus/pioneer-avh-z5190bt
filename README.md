@@ -37,6 +37,22 @@ All 69 Material images are emulated with demo inputs. Seven images come from the
 
 **This boot only.** Material keeps up to 12 Favorites, tile order, clock offsets and local preferences in memory. [The settings guide](docs/SETTINGS.md) explains which controls can send changes to Pioneer.
 
+## Run Material 07 on macOS
+
+Tested on Apple silicon with Xcode Command Line Tools, Homebrew and Rust via rustup.
+From the project root, run
+
+```sh
+brew install bash make coreutils findutils util-linux llvm lld gawk gnu-sed jq lzo unicorn sdl2
+rustup target add armv7a-none-eabi
+./build.sh vm-test
+./build.sh vm
+```
+
+The first build fetches missing pinned Pioneer inputs and Rust dependencies. The test uses a hidden SDL window to tap the equalizer, drag a band and open Settings. In the interactive window, click or drag to use the touchscreen, press **R** to restart and **Esc** to quit. The source-tree launcher `tools/run-panel.sh` and its `--self-test` option select these two modes on macOS.
+
+Unicorn executes the assembled ARM controller with simulated hardware, touch input and clock ticks. The clock advances on input. A handoff to the factory UI restarts the session. The VM does not boot the Linux guest, play audio or connect to a receiver. It verifies and removes its temporary candidate on exit. The full packaging targets below still require Linux.
+
 ## Build and verify locally
 
 Install the [Linux prerequisites](docs/NATIVE.md#host-prerequisites-x86-64-linux), then run the native target.

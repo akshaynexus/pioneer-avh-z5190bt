@@ -2,6 +2,41 @@
 # Local copies for the pinned x86_64 Arch development environment. Never calls pacman.
 set -euo pipefail
 cd "$(dirname "$0")"
+if [[ $(uname -s) == Darwin ]]; then
+    brew_prefix=/opt/homebrew
+    if command -v brew >/dev/null 2>&1; then brew_prefix=$(brew --prefix); fi
+    missing=()
+    for formula in unicorn squashfs binwalk; do
+        [[ -d $brew_prefix/opt/$formula ]] || missing+=("$formula")
+    done
+    if (( ${#missing[@]} )); then
+        echo "Install macOS build tools first: brew install ${missing[*]}" >&2
+        exit 1
+    fi
+    install_local_brew(){
+        local source=$1 dest=$2
+        mkdir -p "$(dirname "$dest")"
+        if [[ -e $dest || -L $dest ]]; then
+            [[ $(readlink "$dest" || true) == "$source" ]] ||
+                { echo "Existing tool differs at $PWD/$dest" >&2; exit 1; }
+        else
+            ln -s "$source" "$dest"
+        fi
+    }
+    install_local_brew "$brew_prefix/opt/squashfs/bin/unsquashfs" bin/unsquashfs
+    install_local_brew "$brew_prefix/opt/squashfs/bin/mksquashfs" bin/mksquashfs
+    install_local_brew "$brew_prefix/opt/binwalk/bin/binwalk" bin/binwalk
+    install_local_brew "$brew_prefix/opt/unicorn/lib/libunicorn.2.dylib" lib/libunicorn.dylib
+    # Scripts check for libunicorn.so on all hosts; on macOS it is a dylib.
+    install_local_brew "$brew_prefix/opt/unicorn/lib/libunicorn.2.dylib" lib/libunicorn.so
+    bin/unsquashfs -version | head -n1 || [[ $? -eq 1 ]]
+    bin/binwalk --version
+    if [[ -x $brew_prefix/opt/qemu/bin/qemu-system-arm ]]; then
+        install_local_brew "$brew_prefix/opt/qemu/bin/qemu-system-arm" qemu/qemu-system-arm
+        qemu/qemu-system-arm --version | head -n1
+    fi
+    exit 0
+fi
 if [[ $(uname -m) != x86_64 || $(uname -s) != Linux ]]; then
     echo 'These packages require x86_64 Linux. See docs/BUILD.md.' >&2
     exit 1

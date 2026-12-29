@@ -2,10 +2,11 @@
 # Receiver application and offline lab. No mounted volumes, USB or flash writes.
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay]" >&2;exit 2;fi
+source tools/host-env.sh
+if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test]" >&2;exit 2;fi
 goal=${1:-receiver}
 case "$goal" in
-    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay) ;;
+    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test) ;;
     *) echo "Unknown build goal: $goal" >&2;exit 2;;
 esac
 if [[ "$goal" == receiver-image && -z ${AVH_BOARD:-} ]];then
@@ -55,10 +56,10 @@ if [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} && -z ${RUSTFLAGS:-} ]];then
     CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\037';echo "${remaps[*]}")
     export CARGO_ENCODED_RUSTFLAGS
 fi
-if [[ "$goal" == release || "$goal" == receiver* ]];then
+if [[ "$goal" == release || "$goal" == receiver* || "$goal" == vm* ]];then
     tools/source.sh --digest > out/source-before.sha256
 fi
-if [[ "$goal" == receiver* ]];then
+if [[ "$goal" == receiver* || "$goal" == vm* ]];then
     AVH_HOME_SOURCE=$(cat out/source-before.sha256)
     export AVH_HOME_SOURCE
 fi

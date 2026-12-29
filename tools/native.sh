@@ -22,36 +22,40 @@ mkdir -p Builds
 [[ ! -L Builds && -d Builds ]] || fail "Expected a local Builds folder."
 [[ -f firmware/CVJ2791-G.avh && ! -L firmware/CVJ2791-G.avh ]] ||
     fail "Missing pinned stock image firmware/CVJ2791-G.avh."
-[[ -f tools/lib/libunicorn.so && -r tools/lib/libunicorn.so ]] ||
-    fail "Missing local Unicorn runtime at tools/lib/libunicorn.so. Run ./build.sh receiver-native."
-[[ -x tools/bin/unsquashfs ]] ||
-    fail "Missing local unsquashfs at tools/bin/unsquashfs. Run ./build.sh receiver-native."
-[[ -f tools/native-check.rs ]] ||
-    fail "Missing tools/native-check.rs."
-[[ -f tools/light-check.rs ]] ||
-    fail "Missing tools/light-check.rs."
-[[ -f tools/sound-check.rs ]] ||
-    fail "Missing tools/sound-check.rs."
-[[ -f tools/sources-check.rs ]] ||
-    fail "Missing tools/sources-check.rs."
-[[ -f panel/port/avh811/light.h ]] ||
-    fail "Missing panel/port/avh811/light.h."
-[[ -f panel/port/avh811/sound.h ]] ||
-    fail "Missing panel/port/avh811/sound.h."
-[[ -f panel/port/avh811/sources.h ]] ||
-    fail "Missing panel/port/avh811/sources.h."
-[[ -x target/release/pioneer ]] ||
-    fail "Missing target/release/pioneer. Run ./build.sh receiver-native."
-[[ -x target/release/examples/receiver_capture ]] ||
-    fail "Missing target/release/examples/receiver_capture. Run ./build.sh receiver-native."
-[[ -x target/release/examples/compact_stress ]] ||
-    fail "Missing target/release/examples/compact_stress. Run ./build.sh receiver-native."
-[[ -f panel/tests/compact_harness.c ]] ||
-    fail "Missing panel/tests/compact_harness.c."
-[[ -f panel/examples/compact_stress.rs ]] ||
-    fail "Missing panel/examples/compact_stress.rs."
-[[ -f state/pages.json && ! -L state/pages.json ]] ||
-    fail "Missing state/pages.json."
+if [[ $# == 0 ]]; then
+    [[ -f tools/lib/libunicorn.so && -r tools/lib/libunicorn.so ]] ||
+        fail "Missing local Unicorn runtime at tools/lib/libunicorn.so. Run ./build.sh receiver-native."
+    [[ -x tools/bin/unsquashfs ]] ||
+        fail "Missing local unsquashfs at tools/bin/unsquashfs. Run ./build.sh receiver-native."
+    [[ -f tools/native-check.rs ]] ||
+        fail "Missing tools/native-check.rs."
+    [[ -f tools/light-check.rs ]] ||
+        fail "Missing tools/light-check.rs."
+    [[ -f tools/sound-check.rs ]] ||
+        fail "Missing tools/sound-check.rs."
+    [[ -f tools/sources-check.rs ]] ||
+        fail "Missing tools/sources-check.rs."
+    [[ -f panel/port/avh811/light.h ]] ||
+        fail "Missing panel/port/avh811/light.h."
+    [[ -f panel/port/avh811/sound.h ]] ||
+        fail "Missing panel/port/avh811/sound.h."
+    [[ -f panel/port/avh811/sources.h ]] ||
+        fail "Missing panel/port/avh811/sources.h."
+    [[ -x target/release/pioneer ]] ||
+        fail "Missing target/release/pioneer. Run ./build.sh receiver-native."
+    [[ -x target/release/examples/receiver_capture ]] ||
+        fail "Missing target/release/examples/receiver_capture. Run ./build.sh receiver-native."
+    [[ -x target/release/examples/compact_stress ]] ||
+        fail "Missing target/release/examples/compact_stress. Run ./build.sh receiver-native."
+    [[ -f panel/tests/compact_harness.c ]] ||
+        fail "Missing panel/tests/compact_harness.c."
+    [[ -f panel/examples/compact_stress.rs ]] ||
+        fail "Missing panel/examples/compact_stress.rs."
+    [[ -f state/pages.json && ! -L state/pages.json ]] ||
+        fail "Missing state/pages.json."
+elif [[ $# != 1 || ( $1 != vm && $1 != vm-test ) ]]; then
+    fail "Unknown native target."
+fi
 
 stock_before=$(digest firmware/CVJ2791-G.avh)
 
@@ -150,6 +154,14 @@ image_json="$scratch/image.json"
 [[ -f "$image_json" && ! -L "$image_json" ]] || fail "Missing assembled image.json."
 [[ "$(digest firmware/CVJ2791-G.avh)" == "$stock_before" ]] ||
     fail "Stock firmware input changed during assembly."
+
+if [[ $# == 1 ]]; then
+    consistent
+    state_addr=$(jq -er '.application.symbols.state | tostring' "$image_json")
+    cp "$scratch/controller.su" out/native/controller.su
+    out/native/controller-vm "$candidate" "$1" "$state_addr"
+    exit 0
+fi
 
 use_prebuilt_log() {
     local name=$1

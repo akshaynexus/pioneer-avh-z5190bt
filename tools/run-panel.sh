@@ -5,7 +5,14 @@ start=$PWD
 cd "$(dirname "$0")"
 if [[ -f ../tools/build.mk && -f ../Cargo.toml ]];then
     cd ..
+    if [[ $(uname -s) == Darwin ]]; then
+        if [[ $# == 0 ]]; then exec ./build.sh vm; fi
+        if [[ $# == 1 && $1 == --self-test ]]; then exec ./build.sh vm-test; fi
+        echo "The macOS controller VM has no audio playback. Run ./build.sh vm." >&2
+        exit 2
+    fi
     viewer=target/release/avh-viewer
+    [[ -x target/release/pioneer ]] || { echo 'Build the Linux workbench first with ./build.sh release' >&2; exit 1; }
     target/release/pioneer check-pack
 elif [[ -f SHA256SUMS && -f BUILD.json ]];then
     viewer=tools/avh-viewer

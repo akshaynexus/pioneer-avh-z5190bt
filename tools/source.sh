@@ -23,7 +23,7 @@ done
 for path in "${files[@]}"; do
     [[ -f $path && ! -L $path ]] || fail "Missing or linked source file: $path"
 done
-for path in tools/*.rs tools/*.sh tools/*.mk tools/*.txt drivers/*.sh drivers/*.mk drivers/*.txt drivers/*SHA256SUMS; do
+for path in tools/controller-window.c tools/*.rs tools/*.sh tools/*.mk tools/*.txt drivers/*.sh drivers/*.mk drivers/*.txt drivers/*SHA256SUMS; do
     if [[ -f $path && ! -L $path ]]; then files+=("$path"); fi
 done
 

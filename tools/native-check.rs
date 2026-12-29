@@ -16,6 +16,8 @@ use std::{
 };
 
 include!("arm_cpu.rs");
+#[cfg(controller_vm)]
+mod controller_vm;
 mod native_clock;
 mod native_crop;
 mod native_services;
@@ -3042,6 +3044,10 @@ fn main() {
     );
     let meta = verify_packaged_sites(&image);
     verify_stock_bindings(&image, meta.avh_call);
+    #[cfg(controller_vm)]
+    if dir == Path::new("vm") || dir == Path::new("vm-test") {
+        return controller_vm::run(&image, state, dir == Path::new("vm-test"));
+    }
     fs::create_dir(&dir).expect("capture directory must not already exist");
 
     type CaseFn = Box<dyn FnOnce(&[u8], u32, &Path, PackagedMeta) -> String + Send>;
