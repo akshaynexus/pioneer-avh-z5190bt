@@ -986,6 +986,7 @@ mod home {{
         pub sound_captured_rev: u32,
         pub stage_intent: u8,
         pub stage_captured_rev: u32,
+        pub dsp_base_eq: [Option<[i8; 13]>; 2],
     }}
     impl Home {{
         pub fn start(_: &[u8], _: u32, _: Option<bool>) -> Reply<Self> {{
@@ -1005,6 +1006,7 @@ mod home {{
                 sound_captured_rev: 0,
                 stage_intent: 0,
                 stage_captured_rev: 0,
+                dsp_base_eq: [None; 2],
             }})
         }}
         pub fn acquire(&mut self) -> Reply<i32> {{

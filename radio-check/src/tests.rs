@@ -164,11 +164,25 @@ fn usb_id_is_only_a_hint() {
         ("0bda", "c811", "RTL8821CU"),
         ("0e8d", "7610", "MT7610U"),
         ("0cf3", "9271", "AR9271 (2.4 GHz only)"),
+        ("a69c", "8d80", "AIC8800D80 (firmware loader)"),
+        ("a69c", "8d81", "AIC8800D80 (Wi-Fi 6 2.4/5 GHz)"),
+        ("a69c", "88dc", "AIC8800D80 (Wi-Fi 6 2.4/5 GHz)"),
+        ("a69c", "5721", "AIC8800 (mass storage; needs modeswitch)"),
     ] {
         f.put("idVendor", vendor);
         f.put("idProduct", device);
         assert_eq!(usb_wifi(&f.0), Some(chip));
     }
+    // Generic 1111:1111 requires AIC/88M80 identity strings to avoid false positives.
+    f.put("idVendor", "1111");
+    f.put("idProduct", "1111");
+    assert_eq!(usb_wifi(&f.0), None);
+    f.put("manufacturer", "AIC");
+    f.put("product", "88M80");
+    assert_eq!(
+        usb_wifi(&f.0),
+        Some("AIC8800D80 (88M80 mass storage; needs modeswitch)")
+    );
     f.put("idVendor", "ffff");
     assert_eq!(usb_wifi(&f.0), None);
 }

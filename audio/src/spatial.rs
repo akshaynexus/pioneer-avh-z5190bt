@@ -3,13 +3,12 @@
 use crate::{Result, Wave};
 #[cfg(test)]
 use crate::{Scene, Tuning, HEADROOM};
+#[cfg(test)]
+use avh_controls::dsp::dolby::{DolbyIeq, DolbyProfile};
 use avh_controls::{
     dsp::{
         cabin::Speakers,
-        dolby::{
-            regulator_soft_limit, DapProcessor, DialogueFilter, DolbyConfig, DolbyIeq,
-            DolbyProfile,
-        },
+        dolby::{regulator_soft_limit, DapProcessor, DialogueFilter, DolbyConfig},
     },
 };
 use avh_state::spatial::Cabin;
@@ -126,25 +125,7 @@ fn render(
 }
 /// Read Dolby Atmos settings from `Settings` (defaults to `DolbyConfig::OFF` when unset).
 pub fn dolby_config(s: &Settings) -> DolbyConfig {
-    let enabled = s.value("dolby_enabled") != 0;
-    let profile = DolbyProfile::from_index(s.value("dolby_profile"));
-    if !enabled || profile == DolbyProfile::Off {
-        return DolbyConfig::OFF;
-    }
-    let ieq = DolbyIeq::from_index(s.value("dolby_ieq"));
-    let dialogue = s.value("dolby_dialogue").clamp(0, 3) as u8;
-    let bass_enhancer = s.value("dolby_bass") != 0;
-    let volume_leveler = s.value("dolby_leveler") != 0;
-    let virtualizer = s.value("dolby_virtualizer").clamp(0, 2) as u8;
-    DolbyConfig {
-        enabled,
-        profile,
-        ieq,
-        dialogue,
-        bass_enhancer,
-        volume_leveler,
-        virtualizer,
-    }
+    crate::dolby_config(s)
 }
 
 /// Multichannel Dolby Atmos DSP stage applied to discrete 5.1 / 5.1.4 PCM frames

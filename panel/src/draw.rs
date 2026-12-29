@@ -1,10 +1,8 @@
 //! Software rendering for the 840 x 480 AVH application surface. No GPU, window
 //! manager, external font service, browser, or online resources are needed.
 use ab_glyph::{point, Font, FontRef, ScaleFont};
-use alloc::boxed::Box;
-use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
-};
+use alloc::{boxed::Box, vec};
+use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 pub use avh_state::surface::{HEIGHT as H, WIDTH as W};
 pub type Ink = u32;
@@ -126,6 +124,137 @@ fn font(slot: usize) -> &'static FontRef<'static> {
     ];
     PARSED[slot].call_once(|| Box::new(FontRef::try_from_slice(BYTES[slot]).unwrap()))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GlyphKey {
+    font: u8,
+    gid: u16,
+    scale_bits: u32,
+}
+
+struct CachedGlyph {
+    key: GlyphKey,
+    bx: i16,
+    by: i16,
+    w: u16,
+    h: u16,
+    alpha: Box<[u8]>,
+}
+
+const GLYPH_SETS: usize = 64;
+const GLYPH_CACHE_SLOTS: usize = GLYPH_SETS * 2;
+const GLYPH_CACHE_MAX_BYTES: usize = 36 * 1024;
+
+struct GlyphCache {
+    slots: [Option<CachedGlyph>; GLYPH_CACHE_SLOTS],
+    bytes: usize,
+    tick: u32,
+}
+
+impl GlyphCache {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            slots: [const { None }; GLYPH_CACHE_SLOTS],
+            bytes: 0,
+            tick: 0,
+        })
+    }
+
+    #[inline(always)]
+    fn set_index(key: GlyphKey) -> usize {
+        let mut h = (key.scale_bits ^ (u32::from(key.gid) << 11) ^ (u32::from(key.font) << 27))
+            .wrapping_mul(0x9e37_79b1);
+        h ^= h >> 16;
+        (h as usize) & (GLYPH_SETS - 1)
+    }
+
+    fn get_or_rasterize(
+        &mut self,
+        font_index: usize,
+        font: &ab_glyph::PxScaleFont<&FontRef<'static>>,
+        gid: ab_glyph::GlyphId,
+    ) -> &CachedGlyph {
+        let scale = font.scale();
+        let key = GlyphKey {
+            font: font_index as u8,
+            gid: gid.0,
+            scale_bits: scale.x.to_bits(),
+        };
+        let base = Self::set_index(key) * 2;
+        if self.slots[base].as_ref().is_some_and(|e| e.key == key) {
+            return self.slots[base].as_ref().unwrap();
+        }
+        if self.slots[base + 1].as_ref().is_some_and(|e| e.key == key) {
+            return self.slots[base + 1].as_ref().unwrap();
+        }
+        let glyph = gid.with_scale_and_position(scale, point(0.0, 0.0));
+        let entry = if let Some(outline) = font.outline_glyph(glyph) {
+            let bounds = outline.px_bounds();
+            let bx = bounds.min.x as i32;
+            let by = bounds.min.y as i32;
+            let w = (bounds.max.x - bounds.min.x).max(0.0) as usize;
+            let h = (bounds.max.y - bounds.min.y).max(0.0) as usize;
+            let mut alpha = vec![0u8; w.saturating_mul(h)];
+            if !alpha.is_empty() {
+                outline.draw(|dx, dy, a| {
+                    if a <= 0.002 {
+                        return;
+                    }
+                    let ix = dx as usize;
+                    let iy = dy as usize;
+                    if ix < w && iy < h {
+                        alpha[iy * w + ix] = if a >= 0.996 {
+                            255
+                        } else {
+                            (a * 255.0 + 0.5) as u32 as u8
+                        };
+                    }
+                });
+            }
+            CachedGlyph {
+                key,
+                bx: bx as i16,
+                by: by as i16,
+                w: w as u16,
+                h: h as u16,
+                alpha: alpha.into_boxed_slice(),
+            }
+        } else {
+            CachedGlyph {
+                key,
+                bx: 0,
+                by: 0,
+                w: 0,
+                h: 0,
+                alpha: Box::new([]),
+            }
+        };
+
+        let add = entry.alpha.len();
+        if self.bytes + add > GLYPH_CACHE_MAX_BYTES {
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+            self.bytes = 0;
+        }
+        let idx = if self.slots[base].is_none() {
+            base
+        } else if self.slots[base + 1].is_none() {
+            base + 1
+        } else {
+            self.tick = self.tick.wrapping_add(1);
+            base + (self.tick as usize & 1)
+        };
+        if let Some(old) = self.slots[idx].take() {
+            self.bytes = self.bytes.saturating_sub(old.alpha.len());
+        }
+        self.bytes += add;
+        self.slots[idx] = Some(entry);
+        self.slots[idx].as_ref().unwrap()
+    }
+}
+
+static GLYPH_CACHE: spin::Mutex<Option<Box<GlyphCache>>> = spin::Mutex::new(None);
+
 #[inline(always)]
 fn ink_rgba(c: Ink) -> [u8; 4] {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
@@ -289,14 +418,68 @@ impl Canvas {
             }
         }
     }
-    pub fn dot(&mut self, x: i32, y: i32, r: f32, c: Ink) {
-        self.pixels.fill_path(
-            &PathBuilder::from_circle(x as f32, y as f32, r).unwrap(),
-            &Self::paint(c),
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+    pub fn dot(&mut self, cx: i32, cy: i32, r: f32, c: Ink) {
+        if r <= 0.0 {
+            return;
+        }
+        let r16 = libm::roundf(r * 16.0) as u32;
+        if r16 == 0 {
+            return;
+        }
+        let r_out = r16 + 8;
+        let r_in = r16.saturating_sub(8);
+        let r_out_sq = r_out * r_out;
+        let r_in_sq = r_in * r_in;
+        let max_dy = (r_out / 16) as i32;
+        let px = ink_rgba(c);
+        let rgb3 = [px[0], px[1], px[2]];
+        let buf = self.pixels.data_mut();
+        for dy in -max_dy..=max_dy {
+            let py = cy + dy;
+            if py < 0 || py >= H as i32 {
+                continue;
+            }
+            let dy16 = (dy.unsigned_abs()) * 16;
+            let dy16_sq = dy16 * dy16;
+            if dy16_sq >= r_out_sq {
+                continue;
+            }
+            let out_x = (isqrt_u32(r_out_sq - dy16_sq) / 16) as i32;
+            let in_x = if dy16_sq < r_in_sq {
+                let ix = (isqrt_u32(r_in_sq - dy16_sq) / 16) as i32;
+                fill_span(buf, py, cx - ix, cx + ix + 1, px);
+                ix
+            } else {
+                -1
+            };
+            let row_off = py as usize * W as usize;
+            let edge_start = in_x + 1;
+            for dx in edge_start..=out_x {
+                let dx16 = (dx as u32) * 16;
+                let d16 = isqrt_u32(dx16 * dx16 + dy16_sq);
+                if d16 >= r_out {
+                    continue;
+                }
+                let cov = (((r_out - d16) * 255 + 8) >> 4).min(255);
+                if dx == 0 {
+                    if (cx as u32) < W {
+                        let off = (row_off + cx as usize) * 4;
+                        blend_px(&mut buf[off..off + 3], rgb3, cov);
+                    }
+                } else {
+                    let lx = cx - dx;
+                    if (lx as u32) < W {
+                        let off = (row_off + lx as usize) * 4;
+                        blend_px(&mut buf[off..off + 3], rgb3, cov);
+                    }
+                    let rx = cx + dx;
+                    if (rx as u32) < W {
+                        let off = (row_off + rx as usize) * 4;
+                        blend_px(&mut buf[off..off + 3], rgb3, cov);
+                    }
+                }
+            }
+        }
     }
     pub fn guide_line(&mut self, points: &[(i32, i32)], width: f32, c: Ink) {
         let mut p = PathBuilder::new();
@@ -375,8 +558,11 @@ impl Canvas {
             r.0 as f32
         };
         let y = libm::roundf(r.cy() as f32 + (font.ascent() + font.descent()) * 0.5);
+        let iy = y as i32;
         let rgba = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
         let buf = self.pixels.data_mut();
+        let mut guard = GLYPH_CACHE.lock();
+        let cache = guard.get_or_insert_with(GlyphCache::new);
         for ch in label.chars() {
             let gid = font.glyph_id(ch);
             let adv = font.h_advance(gid);
@@ -384,30 +570,41 @@ impl Canvas {
                 x += adv;
                 continue;
             }
-            let glyph = gid.with_scale_and_position(font.scale(), point(libm::roundf(x), y));
+            let ix = libm::roundf(x) as i32;
             x += adv;
-            if let Some(outline) = font.outline_glyph(glyph) {
-                let bounds = outline.px_bounds();
-                let bx = bounds.min.x as i32;
-                let by = bounds.min.y as i32;
-                outline.draw(|dx, dy, a| {
-                    if a <= 0.002 {
-                        return;
+            let entry = cache.get_or_rasterize(font_index, &font, gid);
+            let w = usize::from(entry.w);
+            let h = usize::from(entry.h);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let bx = ix + i32::from(entry.bx);
+            let by = iy + i32::from(entry.by);
+            let alpha = &entry.alpha;
+            for dy in 0..h {
+                let py = by + dy as i32;
+                if (py as u32) >= H {
+                    continue;
+                }
+                let row_px = py as usize * W as usize;
+                let row_a = dy * w;
+                for dx in 0..w {
+                    let cov = alpha[row_a + dx];
+                    if cov == 0 {
+                        continue;
                     }
                     let px = bx + dx as i32;
-                    let py = by + dy as i32;
-                    if (px as u32) < W && (py as u32) < H {
-                        let start = (py as usize * W as usize + px as usize) * 4;
-                        if a >= 0.996 {
+                    if (px as u32) < W {
+                        let start = (row_px + px as usize) * 4;
+                        if cov == 255 {
                             buf[start] = rgba[0];
                             buf[start + 1] = rgba[1];
                             buf[start + 2] = rgba[2];
                         } else {
-                            let cov = (a * 255.0 + 0.5) as u32;
-                            blend_px(&mut buf[start..start + 3], rgba, cov);
+                            blend_px(&mut buf[start..start + 3], rgba, u32::from(cov));
                         }
                     }
-                });
+                }
             }
         }
     }

@@ -96,6 +96,8 @@ fn relevant(module: &str) -> bool {
         "rtw",
         "8812",
         "8821",
+        "8800",
+        "aic",
         "mt76",
         "usb",
         "hci",

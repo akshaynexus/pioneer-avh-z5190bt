@@ -29,6 +29,10 @@
  */
 
 enum {
+    PT_FNV_PRIME = 16777619u,
+    PT_FNV_OFFSET = 2166136261u,
+    PT_FRAME_PRIME = 2246822519u,
+    PT_SEED = 0x9e3779b9u,
     PT_TH = 15u,
     PT_COLS = 56u,
     PT_ROWS = HEIGHT / PT_TH,
@@ -57,7 +61,7 @@ _Static_assert(PT_HALF_ROWS * PT_TH * WIDTH * 4u == 0xc4e00u,
 
 struct present_slot_meta {
     uint32_t flags;
-    uint32_t h1, h2;
+    uint32_t h1, h2; /* exact-frame restore checks, valid only with PT_SLOT_SAVED */
     uint16_t nonu_lo, nonu_hi; /* non-uniform tile counts in visible cols tx=1..54 */
     uint8_t tiles[PT_PACKED_BYTES]; /* 4 tiles per 11 bytes: [20:0]=hash21, [21]=nonu */
 };
@@ -67,8 +71,9 @@ static uint32_t present_unif_mask[PT_MASK_WORDS];
 static uint32_t present_reach_mask[PT_MASK_WORDS];
 static uint32_t present_need_redraw;
 
-static uint32_t colors(uint32_t p) {
-    return (p & 0xff00ff00u) | ((p & 255u) << 16) | ((p >> 16) & 255u);
+static inline uint32_t colors(uint32_t p) {
+    uint32_t v = __builtin_bswap32(p);
+    return (v >> 8) | (v << 24);
 }
 
 static int idle(void) {
@@ -483,7 +488,7 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
         present_unif_mask[w] = 0u;
 
     const volatile uint32_t *out = (const volatile uint32_t *)expected;
-    uint32_t h1 = 2166136261u, h2 = 0x9e3779b9u;
+    uint32_t h1 = PT_FNV_OFFSET, h2 = PT_SEED;
     uint32_t req_first = 0u;
     int req_first_set = 0;
     int req_all_uniform = 1;
@@ -503,7 +508,7 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
             int in_req_cols = (tx >= req_tx_start && tx < req_tx_end);
             int tile_req = in_req_cols && (is_gutter ? half_has_gut : half_has_vis);
 
-            uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
+            uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
             uint32_t first = 0u;
             uint32_t nonu = 0u;
             for (unsigned dy = 0u; dy < PT_TH; ++dy) {
@@ -522,10 +527,10 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
                             req_all_uniform = 0;
                         }
                     }
-                    th = (th ^ bgra) * 16777619u;
+                    th = (th ^ bgra) * PT_FNV_PRIME;
                     if (check_full_saved) {
-                        h1 = (h1 ^ bgra) * 16777619u;
-                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
+                        h1 = (h1 ^ bgra) * PT_FNV_PRIME;
+                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * PT_FRAME_PRIME;
                     }
                 }
             }
@@ -655,6 +660,59 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
     return 1u;
 }
 
+/* Keep the write-only loop independent of the full copy's live hashes
+ * and saved pixels, so ARM can keep the pixel loop in registers. */
+__attribute__((noinline))
+static uint32_t present_write_tile(volatile uint32_t *out, const uint32_t *src,
+                                   unsigned tw, uint32_t th) {
+    uint32_t first = colors(src[0]), diff = 0;
+    for (unsigned dy = 0; dy < PT_TH; ++dy) {
+        unsigned row = dy * WIDTH;
+        for (unsigned dx = 0; dx < tw; ++dx) {
+            uint32_t bgra = colors(src[row + dx]);
+            out[row + dx] = bgra;
+            diff |= bgra ^ first;
+            th = (th ^ bgra) * PT_FNV_PRIME;
+        }
+    }
+    return pt_mix21(th) | ((uint32_t)(diff != 0) << 21);
+}
+
+/* A single matching mixed visible tile disqualifies the whole slot as a
+ * restore source. A miss proves nothing, so fall back to the full check.
+ * Exclude gutters and halves already cleared by stock (including RGB565). */
+static int present_has_witness(const struct present_slot_meta *s, uint32_t prior_flags,
+                               const volatile uint32_t *out) {
+    unsigned remaining = 3;
+    for (unsigned ty = 0; ty < PT_ROWS; ++ty) {
+        if (!(prior_flags & (ty < PT_HALF_ROWS ? PT_SLOT_MAT_LO : PT_SLOT_MAT_HI)))
+            continue;
+        for (unsigned tx = 1; tx < PT_COLS - 1; ++tx) {
+            unsigned t = ty * PT_COLS + tx;
+            uint32_t stored = pt_get(s->tiles, t);
+            if (!(stored >> 21))
+                continue;
+            unsigned base = ty * PT_TH * WIDTH + pt_col_x0(tx);
+            unsigned tw = pt_col_w(tx);
+            uint32_t first = out[base], diff = 0;
+            uint32_t th = ((PT_FNV_OFFSET ^ (t * PT_SEED)) ^ first) * PT_FNV_PRIME;
+            for (unsigned dy = 0; dy < PT_TH; ++dy) {
+                unsigned row = base + dy * WIDTH;
+                for (unsigned dx = (dy == 0); dx < tw; ++dx) {
+                    uint32_t px = out[row + dx];
+                    diff |= px ^ first;
+                    th = (th ^ px) * PT_FNV_PRIME;
+                }
+            }
+            if (diff && (pt_mix21(th) | (1u << 21)) == stored)
+                return 1;
+            if (!--remaining)
+                return 0;
+        }
+    }
+    return 0;
+}
+
 /* The presenter and every avh_call() hold state.busy exclusively. Presentation
  * runs on the caller's stock stack and never enters Rust, so the top 7 KiB of
  * the idle private stack can hold one exact color per tile until leave().
@@ -765,11 +823,8 @@ uint32_t avh_present(const void *rect) {
         return stock_present(rect);
     }
 
-    /* Copy Material into validated inactive BACK_SLOT in tile order, saving
-     * previous slot pixels into exclusively leased state.pixels. If this slot
-     * previously held Material, simultaneously verify whether the pre-copy
-     * pixels were clean stock for the current scanout mode before trusting
-     * them for a mid-copy restore. */
+    /* Save the previous BACK_SLOT in the leased canvas only if it might
+     * contain a clean stock frame. Always replace the tile metadata. */
     uint32_t *src = (uint32_t *)state.pixels;
     uint32_t *tile_colors = (uint32_t *)(uintptr_t)(STACK_TOP - PT_TILES * sizeof(uint32_t));
     volatile uint32_t *out = (volatile uint32_t *)dst;
@@ -777,10 +832,19 @@ uint32_t avh_present(const void *rect) {
     struct present_slot_meta *s = &present_slots[slot];
     uint32_t prior_flags = s->flags & PT_SLOT_ANY_MAT;
     int compact_now = present_is_compact_crop();
-    int prev_clean_vis = 1;
+    int write_only = (prior_flags & PT_SLOT_MAT_ALL) && present_has_witness(s, prior_flags, out);
+    /* A descriptor switch or accelerator restart during the probes must
+     * leave both the old metadata and the new owner's pixels untouched. */
+    if ((prior_flags & PT_SLOT_MAT_ALL) && (back() != dst || !idle())) {
+        store(&state.lost, 1u);
+        store(&state.visible, 0u);
+        leave();
+        return 1u;
+    }
+    int prev_clean_vis = !write_only;
     int prev_clean_gut_lo = 1;
     int prev_clean_gut_hi = 1;
-    uint32_t h1 = 2166136261u, h2 = 0x9e3779b9u;
+    uint32_t h1 = PT_FNV_OFFSET, h2 = PT_SEED;
     uint16_t nonu_lo = 0u, nonu_hi = 0u;
 
     /* Clear any stale SAVED flag on the other slot since state.arena is reused. */
@@ -795,64 +859,76 @@ uint32_t avh_present(const void *rect) {
             unsigned x0 = pt_col_x0(tx);
             unsigned tw = pt_col_w(tx);
             int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
-            int check_prior = is_gutter ? prior_gut : prior_vis;
-            uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
+            uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
             unsigned tile_base = ty * PT_TH * WIDTH + x0;
-            uint32_t first = colors(src[tile_base]);
-            uint32_t nonu = 0u;
-            uint32_t old_th = th;
-            uint32_t old_first = out[tile_base];
-            uint32_t old_nonu = 0u;
-            if (check_prior) {
-                for (unsigned dy = 0u; dy < PT_TH; ++dy) {
-                    unsigned row_base = tile_base + dy * WIDTH;
-                    for (unsigned dx = 0u; dx < tw; ++dx) {
-                        unsigned idx = row_base + dx;
-                        uint32_t bgra = colors(src[idx]);
-                        uint32_t prev = out[idx];
-                        src[idx] = prev;
-                        out[idx] = bgra;
-                        nonu |= (bgra != first);
-                        old_nonu |= (prev != old_first);
-                        th = (th ^ bgra) * 16777619u;
-                        h1 = (h1 ^ bgra) * 16777619u;
-                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
-                        old_th = (old_th ^ prev) * 16777619u;
-                    }
-                }
+            uint32_t val;
+            if (write_only) {
+                val = present_write_tile(out + tile_base, src + tile_base, tw, th);
             } else {
-                for (unsigned dy = 0u; dy < PT_TH; ++dy) {
-                    unsigned row_base = tile_base + dy * WIDTH;
-                    for (unsigned dx = 0u; dx < tw; ++dx) {
-                        unsigned idx = row_base + dx;
-                        uint32_t bgra = colors(src[idx]);
-                        uint32_t prev = out[idx];
-                        src[idx] = prev;
-                        out[idx] = bgra;
-                        nonu |= (bgra != first);
-                        th = (th ^ bgra) * 16777619u;
-                        h1 = (h1 ^ bgra) * 16777619u;
-                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
-                    }
-                }
-            }
-            if (check_prior) {
+                uint32_t first = colors(src[tile_base]);
+                uint32_t nonu = 0u;
+                /* Only mixed visible matches can veto a restore. Gutters
+                 * also need exact uniform matches for a later wide scanout. */
                 uint32_t old_stored = pt_get(s->tiles, t);
-                uint32_t old_val = pt_mix21(old_th) | (old_nonu << 21);
-                if (old_val == old_stored) {
-                    if (is_gutter) {
-                        if (in_lo)
-                            prev_clean_gut_lo = 0;
-                        else
-                            prev_clean_gut_hi = 0;
-                    } else if (old_stored >> 21) {
-                        prev_clean_vis = 0;
+                int check_prior = is_gutter ? prior_gut : prior_vis && prev_clean_vis && (old_stored >> 21);
+                if (check_prior) {
+                    /* Consume the first volatile pixel exactly once. */
+                    uint32_t old_first = out[tile_base];
+                    uint32_t old_th = (th ^ old_first) * PT_FNV_PRIME;
+                    uint32_t old_nonu = 0u;
+                    src[tile_base] = old_first;
+                    out[tile_base] = first;
+                    th = (th ^ first) * PT_FNV_PRIME;
+                    h1 = (h1 ^ first) * PT_FNV_PRIME;
+                    h2 = ((h2 << 5) ^ (h2 >> 27) ^ first) * PT_FRAME_PRIME;
+                    for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                        unsigned row_base = tile_base + dy * WIDTH;
+                        for (unsigned dx = (dy == 0); dx < tw; ++dx) {
+                            unsigned idx = row_base + dx;
+                            uint32_t bgra = colors(src[idx]);
+                            uint32_t prev = out[idx];
+                            src[idx] = prev;
+                            out[idx] = bgra;
+                            nonu |= (bgra != first);
+                            old_nonu |= (prev != old_first);
+                            th = (th ^ bgra) * PT_FNV_PRIME;
+                            h1 = (h1 ^ bgra) * PT_FNV_PRIME;
+                            h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * PT_FRAME_PRIME;
+                            old_th = (old_th ^ prev) * PT_FNV_PRIME;
+                        }
+                    }
+                    uint32_t old_val = pt_mix21(old_th) | (old_nonu << 21);
+                    if (old_val == old_stored) {
+                        if (is_gutter) {
+                            if (in_lo)
+                                prev_clean_gut_lo = 0;
+                            else
+                                prev_clean_gut_hi = 0;
+                        } else if (old_stored >> 21) {
+                            prev_clean_vis = 0;
+                        }
+                    }
+                } else {
+                    for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                        unsigned row_base = tile_base + dy * WIDTH;
+                        for (unsigned dx = 0u; dx < tw; ++dx) {
+                            unsigned idx = row_base + dx;
+                            uint32_t bgra = colors(src[idx]);
+                            uint32_t prev = out[idx];
+                            src[idx] = prev;
+                            out[idx] = bgra;
+                            nonu |= (bgra != first);
+                            th = (th ^ bgra) * PT_FNV_PRIME;
+                            h1 = (h1 ^ bgra) * PT_FNV_PRIME;
+                            h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * PT_FRAME_PRIME;
+                        }
                     }
                 }
+                val = pt_mix21(th) | (nonu << 21);
+                tile_colors[t] = first;
             }
-            pt_set(s->tiles, t, pt_mix21(th) | (nonu << 21));
-            tile_colors[t] = first;
-            if (nonu && !is_gutter) {
+            pt_set(s->tiles, t, val);
+            if ((val >> 21) && !is_gutter) {
                 if (in_lo)
                     ++nonu_lo;
                 else
@@ -860,8 +936,10 @@ uint32_t avh_present(const void *rect) {
             }
         }
     }
-    s->h1 = h1;
-    s->h2 = h2;
+    if (!write_only) {
+        s->h1 = h1;
+        s->h2 = h2;
+    }
     s->nonu_lo = nonu_lo;
     s->nonu_hi = nonu_hi;
     s->flags = PT_SLOT_ANY_MAT;
@@ -896,7 +974,7 @@ uint32_t avh_present(const void *rect) {
                         unsigned t = ty * PT_COLS + tx;
                         unsigned x0 = pt_col_x0(tx);
                         unsigned tw = pt_col_w(tx);
-                        uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
+                        uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
                         uint32_t first = 0u, nonu = 0u;
                         for (unsigned dy = 0u; dy < PT_TH; ++dy) {
                             unsigned row_base = (ty * PT_TH + dy) * WIDTH + x0;
@@ -906,7 +984,7 @@ uint32_t avh_present(const void *rect) {
                                     first = px;
                                 else if (px != first)
                                     nonu = 1u;
-                                th = (th ^ px) * 16777619u;
+                                th = (th ^ px) * PT_FNV_PRIME;
                             }
                         }
                         pt_set(s->tiles, t, pt_mix21(th) | (nonu << 21));
@@ -923,7 +1001,8 @@ uint32_t avh_present(const void *rect) {
             present_need_redraw = 1u;
         }
         present_sync_tainted();
-        state.pixels = 0;
+        if (!write_only)
+            state.pixels = 0;
         leave();
         return restore ? stock_present(rect) : 1u;
     }
@@ -934,7 +1013,8 @@ uint32_t avh_present(const void *rect) {
     int shown = flipped && owner_continuity(0) == root && !load(&state.lost) && !load(&state.bypass) &&
                 !load(&state.disabled);
     if (shown) {
-        present_restore_canvas(src, out, s, tile_colors);
+        if (!write_only)
+            present_restore_canvas(src, out, s, tile_colors);
         shown = owner_continuity(0) == root && back() == next && !load(&state.lost) && !load(&state.bypass) &&
                 !load(&state.disabled);
     }
@@ -948,7 +1028,8 @@ uint32_t avh_present(const void *rect) {
     } else {
         store(&state.visible, 0u);
         store(&state.lost, 1u);
-        state.pixels = 0;
+        if (!write_only)
+            state.pixels = 0;
         present_need_redraw = flipped ? 0u : 1u;
     }
     present_sync_tainted();

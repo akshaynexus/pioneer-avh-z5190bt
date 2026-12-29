@@ -48,9 +48,17 @@ The findings below come exclusively from static inspection of the pinned Pioneer
 
 ### Factory kernel logs
 
-Stock 8.11 starts `syslogd` and `klogd`. Its `funcmng` application references a factory USB export helper, `/usr/bin/dump_log_to_usb`. The helper copies `kern_ddr.log`, `user_ddr.log`, `intercpu_ddr.log` and any saved logs to USB, then clears the receiver copies after a successful export. The stock owner manual provides no log-export menu procedure. Material 07 leaves the Linux image unchanged and provides no export control.
+Stock 8.11 starts `syslogd` and `klogd`. Its `funcmng` application references a factory USB export helper, `/usr/bin/dump_log_to_usb`. The helper copies `kern_ddr.log`, `user_ddr.log`, `intercpu_ddr.log` and any saved logs to USB, then clears the receiver copies after a successful export. The stock owner manual provides no log-export menu procedure. Material firmware triggers this export via ISC `SYSTEM 0xd1` (**Settings -> System -> System information -> Export logs to USB**), confirmed live on a physical AVH-Z5190BT unit running `v8.12`.
 
 An authorized service technician can look for `gerdac-mmc`, `SDIF`, `mmc`, `sdio`, `brcm` and `wlan` in a boot log. An `SDIF` registration shows that a host controller started. An SDIO device ID identifies an enumerated function and can guide radio identification. The device ID `02d0:4335` is shared by BCM4335 and BCM4339. The factory export helper has SHA-256 `0d46306bfc25aed0a942d6a4a05fc57cd4f7f9764c9665eca4f28fa3f5cf506b`.
+
+### USB Wi-Fi Adapter Audit (`AIC 88M80` / `AIC8800D80`)
+
+A real USB Wi-Fi 6 adapter (`AIC 88M80`, dual-band 2.4/5 GHz, 500 mA) was inspected and mode-switched on a host Linux machine:
+
+* **Initial storage state:** `1111:1111` (manufacturer `AIC`, product `88M80`, USB mass-storage virtual CD-ROM).
+* **Verified mode-switch sequence:** Dual vendor SCSI CBW commands (`0xf3` followed by `0xf2`) re-enumerate the dongle cleanly to **`a69c:8d80`** (`aicsemi AIC Wlan`, endpoints `0x01 OUT` / `0x82 IN`), which transitions to **`a69c:8d81`** once `aic_load_fw.ko` + `aic8800_fdrv.ko` load firmware.
+* **Stock Linux `3.14.19` feasibility audit:** Static inspection of the decoded stock kernel (`6,225,768` bytes, vermagic `3.14.19 SMP mod_unload ARMv7 p2v8 `, module descriptor `0x178`) confirms built-in USB core, `usb-storage`, `cfg80211` (70 exports), `mac80211` (96 exports), `rfkill`, `firmware_class` (`request_firmware`), `libusb-1.0`, and loadable `ehci-hcd.ko`. Stock Part 1 SquashFS uses gzip with only `970` bytes free, whereas repacking with XZ leaves `1,460,832` bytes free. Bringing up live wireless CarPlay/Android Auto with this USB adapter remains a separate Part 1 Linux milestone requiring ABI-matched `3.14.19` `aic_load_fw.ko` + `aic8800_fdrv.ko`, a `libusb` modeswitch helper, `hostapd`, and wireless projection services. `radio-check` and `avh-receiver` now recognize all three `AIC8800D80` USB states.
 
 ## 4. Verification Limits (Configured Firmware vs. Observed Hardware)
 

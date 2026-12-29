@@ -218,6 +218,91 @@ fn tone_edit(act: Act) -> Option<(&'static str, u8)> {
 // Stage shares their permission gate but may be available without any of them.
 const BLOCK_STAGE: u8 = 1 << 4;
 
+/// Compute a subtle, reversible spatial soundstage contour for Pioneer's 13-band GEQ
+/// (even dB steps in `-4..=+4` dB across `1.25k-12.5k Hz`).
+/// Pass `virt = 0` when Dolby Atmos is active (already handled by `compose_hardware_dsp`).
+fn spatial_stage_contour(virt: i16, space: i16, width: i16) -> [i8; 13] {
+    let mut acc = [0.0f32; 13];
+
+    let w_delta = width.clamp(0, 150) - 100;
+    if w_delta < -5 {
+        let norm = (-w_delta as f32) / 100.0;
+        let weights = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.6, -2.2, -2.8, -3.4, -3.8,
+        ];
+        for i in 7..13 {
+            acc[i] += weights[i] * norm;
+        }
+    } else if w_delta > 5 {
+        let norm = (w_delta as f32) / 50.0;
+        let weights = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.6, 2.2, 2.6, 3.2, 3.6,
+        ];
+        for i in 7..13 {
+            acc[i] += weights[i] * norm;
+        }
+    }
+
+    match space {
+        1 => {
+            let weights = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.2, 1.6, 1.8, 2.0, 2.0,
+            ];
+            for i in 7..13 {
+                acc[i] += weights[i];
+            }
+        }
+        2 => {
+            let weights = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.4, 1.8, 2.0, 2.4, 3.0, 3.2,
+            ];
+            for i in 7..13 {
+                acc[i] += weights[i];
+            }
+        }
+        _ => {}
+    }
+
+    match virt {
+        1 => {
+            let weights = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6, 1.0, 1.4, 1.6, 1.8, 2.0,
+            ];
+            for i in 7..13 {
+                acc[i] += weights[i];
+            }
+        }
+        2 => {
+            let weights = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.2, 1.6, 2.0, 2.2, 2.6, 2.8,
+            ];
+            for i in 7..13 {
+                acc[i] += weights[i];
+            }
+        }
+        _ => {}
+    }
+
+    core::array::from_fn(|i| {
+        let clamped = acc[i].clamp(-4.0, 4.0);
+        ((libm::roundf(clamped / 2.0) as i32) * 2).clamp(-4, 4) as i8
+    })
+}
+
+/// Map Stereo soundstage settings onto Pioneer's real Sound Retriever register (`0=Off`, `1=Mode1`, `2=Mode2`).
+fn spatial_retriever(virt: i16, space: i16, width: i16) -> u8 {
+    let from_virt = virt.clamp(0, 2) as u8;
+    let from_space = space.clamp(0, 2) as u8;
+    let from_width = if width >= 130 {
+        2
+    } else if width > 105 {
+        1
+    } else {
+        0
+    };
+    from_virt.max(from_space).max(from_width)
+}
+
 pub struct Home {
     panel: Panel,
     frame: Option<Frame>,
@@ -237,6 +322,10 @@ pub struct Home {
     tone_intent: u8,
     tone_edit_revision: u32,
     blocked_sound_edits: u8,
+    dsp_base_eq: [Option<[i8; 13]>; 2],
+    dsp_base_tone: Option<[i16; 4]>,
+    dsp_active: bool,
+    standalone_virtualizer: bool,
     native_actions: VecDeque<(u32, i32, i32)>,
     session: u32,
     command: (u32, u32),
@@ -274,6 +363,10 @@ impl Home {
             tone_intent: 0,
             tone_edit_revision: 0,
             blocked_sound_edits: 0,
+            dsp_base_eq: [None; 2],
+            dsp_base_tone: None,
+            dsp_active: false,
+            standalone_virtualizer: false,
             native_actions: VecDeque::new(),
             session: 0,
             command: (0, 0),
@@ -418,6 +511,10 @@ impl Home {
         self.panel.smartphone_mode = 0;
         self.panel.autoeq_en = 0;
         self.panel.disc_view = false;
+        self.dsp_base_eq = [None; 2];
+        self.dsp_base_tone = None;
+        self.dsp_active = false;
+        self.standalone_virtualizer = false;
         self.native_actions.clear();
         self.cancel();
         Ok(0)
@@ -813,7 +910,12 @@ impl Home {
         self.command = (0, 0);
         let mut flags = 0;
         if let (Act::Media(control), Some(report)) = (act, &self.panel.now) {
-            if let Some(req) = report.command(control, x) {
+            let arg_x = if control == crate::media::Transport::Seek {
+                crate::ui::map_seek_x(x)
+            } else {
+                x
+            };
+            if let Some(req) = report.command(control, arg_x) {
                 self.command = req;
                 flags |= TRANSPORT;
             }
@@ -824,10 +926,36 @@ impl Home {
         if matches!(act, Act::Menu(cmd) if self.panel.preserve_native_slope(cmd)) {
             intent.flags &= !INTENT_SUB_SLOPE;
         }
-        // Evolution X Dolby Atmos DSP -> real Pioneer 13-band GEQ + permitted tone registers.
-        let mut dolby_tone_bits = 0u8;
-        let mut dolby_applied_eq = false;
+        // Evolution X Dolby Atmos DSP + Stereo soundstage -> real Pioneer 13-band GEQ + tone registers.
+        let mut dsp_tone_bits = 0u8;
+        let mut dsp_applied_eq = false;
         if self.panel.factory_home {
+            let slot_idx = self.panel.settings.mixer.slot();
+            if matches!(
+                act,
+                Act::Flat
+                    | Act::Reset
+                    | Act::Preset(_)
+                    | Act::Band(_)
+                    | Act::TuneBand(_)
+                    | Act::Slide(crate::ui::Knob::Equalize(_, _) | crate::ui::Knob::Band)
+                    | Act::Menu(Command::Choose("recipe", _))
+            ) {
+                self.dsp_base_eq[slot_idx] = None;
+            }
+            if matches!(
+                act,
+                Act::Menu(Command::Confirm("load_audio" | "reset_audio" | "reset_all"))
+            ) {
+                self.dsp_base_eq = [None; 2];
+                self.dsp_base_tone = None;
+                self.dsp_active = false;
+                self.standalone_virtualizer = false;
+            }
+            if tone.is_some() {
+                self.dsp_base_tone = None;
+            }
+
             let dolby_changed = [
                 "dolby_enable",
                 "dolby_profile",
@@ -839,38 +967,141 @@ impl Home {
             ]
             .iter()
             .any(|id| self.panel.settings.value(id) != before.value(id));
-            if dolby_changed {
+            let virt_changed = self.panel.settings.value("dolby_virtualizer")
+                != before.value("dolby_virtualizer");
+            let is_restore_space = matches!(act, Act::Menu(Command::Tap("restore_space")));
+            let spatial_changed = is_restore_space
+                || virt_changed
+                || self.panel.settings.value("space") != before.value("space")
+                || self.panel.settings.value("stereo_width") != before.value("stereo_width");
+
+            if dolby_changed || spatial_changed {
                 let cfg = audio::dolby_config(&self.panel.settings);
-                let target =
-                    avh_controls::compose_hardware_dsp(cfg, self.panel.settings.mixer.curve());
-                if target.apply_bands {
-                    let mut t = self.panel.settings.mixer.tuning();
-                    t.gains = target.bands;
-                    self.panel.settings.mixer.apply(t);
-                    intent.eq_mask = 0x1fff;
-                    intent.flags |= INTENT_EQ_BULK;
-                    dolby_applied_eq = true;
+                let virt = self.panel.settings.value("dolby_virtualizer");
+                let space = self.panel.settings.value("space");
+                let width = self.panel.settings.value("stereo_width");
+                if is_restore_space || virt == 0 {
+                    self.standalone_virtualizer = false;
+                } else if virt_changed && !cfg.is_active() {
+                    self.standalone_virtualizer = true;
                 }
+                let eff_virt = if cfg.is_active() || self.standalone_virtualizer {
+                    virt
+                } else {
+                    0
+                };
+                let new_contour = spatial_stage_contour(
+                    if cfg.is_active() { 0 } else { eff_virt },
+                    space,
+                    width,
+                );
+                let spatial_ret = spatial_retriever(eff_virt, space, width);
+                let now_active = cfg.is_active() || new_contour != [0; 13] || spatial_ret != 0;
                 let permitted = self.panel.native_tone_valid & self.panel.native_tone_editable;
-                for (i, (id, val)) in [
-                    ("boost", target.bass_boost),
-                    ("loudness", target.loudness),
-                    ("leveler", target.leveler),
-                    ("retriever", target.retriever),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let bit = 1u8 << i;
-                    if (permitted & bit) != 0
-                        && self.panel.settings.value(id) != i16::from(val)
-                    {
-                        self.panel.settings.set(id, i16::from(val));
-                        dolby_tone_bits |= bit;
+
+                if now_active {
+                    let base_eq = *self.dsp_base_eq[slot_idx]
+                        .get_or_insert_with(|| before.mixer.curve());
+                    let base_tone = *self.dsp_base_tone.get_or_insert_with(|| {
+                        [
+                            before.value("boost"),
+                            before.value("loudness"),
+                            before.value("leveler"),
+                            before.value("retriever"),
+                        ]
+                    });
+                    let cur_curve = self.panel.settings.mixer.curve();
+                    let (next_gains, next_tone) = if cfg.is_active() {
+                        let target = avh_controls::compose_hardware_dsp(cfg, base_eq);
+                        let gains: [i8; 13] = core::array::from_fn(|i| {
+                            (i16::from(target.bands[i]) + i16::from(new_contour[i]))
+                                .clamp(-12, 12) as i8
+                        });
+                        let tone_vals = [
+                            if cfg.bass_enhancer {
+                                i16::from(target.bass_boost)
+                            } else {
+                                base_tone[0]
+                            },
+                            if target.loudness > 0 {
+                                i16::from(target.loudness)
+                            } else {
+                                base_tone[1]
+                            },
+                            if cfg.volume_leveler {
+                                i16::from(target.leveler)
+                            } else {
+                                base_tone[2]
+                            },
+                            i16::from(target.retriever.max(spatial_ret)).max(base_tone[3]),
+                        ];
+                        (gains, tone_vals)
+                    } else {
+                        let gains: [i8; 13] = core::array::from_fn(|i| {
+                            (i16::from(base_eq[i]) + i16::from(new_contour[i]))
+                                .clamp(-12, 12) as i8
+                        });
+                        let tone_vals = [
+                            base_tone[0],
+                            base_tone[1],
+                            base_tone[2],
+                            i16::from(spatial_ret).max(base_tone[3]),
+                        ];
+                        (gains, tone_vals)
+                    };
+                    if next_gains != cur_curve {
+                        let mut t = self.panel.settings.mixer.tuning();
+                        t.gains = next_gains;
+                        self.panel.settings.mixer.apply(t);
+                        intent.eq_mask = 0x1fff;
+                        intent.flags |= INTENT_EQ_BULK;
+                        dsp_applied_eq = true;
                     }
+                    for (i, id) in ["boost", "loudness", "leveler", "retriever"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let bit = 1u8 << i;
+                        if (permitted & bit) != 0
+                            && self.panel.settings.value(id) != next_tone[i]
+                        {
+                            self.panel.settings.set(id, next_tone[i]);
+                            dsp_tone_bits |= bit;
+                        }
+                    }
+                    self.dsp_active = true;
+                } else if self.dsp_active || is_restore_space {
+                    if let Some(orig_eq) = self.dsp_base_eq[slot_idx].take() {
+                        if self.panel.settings.mixer.curve() != orig_eq {
+                            let mut t = self.panel.settings.mixer.tuning();
+                            t.gains = orig_eq;
+                            self.panel.settings.mixer.apply(t);
+                            intent.eq_mask = 0x1fff;
+                            intent.flags |= INTENT_EQ_BULK;
+                            dsp_applied_eq = true;
+                        }
+                    }
+                    if let Some(orig_tone) = self.dsp_base_tone.take() {
+                        for (i, id) in ["boost", "loudness", "leveler", "retriever"]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let bit = 1u8 << i;
+                            if (permitted & bit) != 0
+                                && self.panel.settings.value(id) != orig_tone[i]
+                            {
+                                self.panel.settings.set(id, orig_tone[i]);
+                                dsp_tone_bits |= bit;
+                            }
+                        }
+                    }
+                    self.dsp_active = false;
                 }
             }
             self.emit_native_setting_actions(&before);
+            if is_restore_space && before.value("seat") == 0 {
+                self.queue_native_action(AVH_ACT_LISTEN_POS, 0, 0);
+            }
             if matches!(act, Act::Menu(Command::Confirm("save_audio")))
                 || (matches!(act, Act::Menu(Command::Tap("save_audio"))) && !before.has_sound())
             {
@@ -966,8 +1197,9 @@ impl Home {
         let fresh_stage = self.stage_captured_rev == self.sound_revision;
         let mut effects = self.changes(&before);
         if self.panel.factory_home {
-            if intent.flags != 0 {
-                let explicit_force = dolby_applied_eq
+            if intent.flags != 0 || dsp_tone_bits != 0 {
+                let explicit_force = dsp_applied_eq
+                    || dsp_tone_bits != 0
                     || matches!(
                         act,
                         Act::Flat | Act::Menu(Command::Choose("recipe" | "lp_order", _))
@@ -990,8 +1222,8 @@ impl Home {
                         self.tone_edit_revision = self.sound_revision;
                     }
                 }
-                if dolby_tone_bits != 0 {
-                    self.tone_intent |= dolby_tone_bits;
+                if dsp_tone_bits != 0 {
+                    self.tone_intent |= dsp_tone_bits;
                     self.tone_edit_revision = self.sound_revision;
                 }
                 if intent.flags != 0 {

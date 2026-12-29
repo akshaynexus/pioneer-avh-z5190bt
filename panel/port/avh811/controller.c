@@ -35,8 +35,10 @@ enum {
     LIGHT_POLL_MS = 250,
     LIGHT_MAX_RETRIES = 4,
     CLOCK_POLL_MS = 1000,
-    SOURCE_POLL_MS = 250,
-    VOLUME_POLL_MS = 150,
+    SOURCE_POLL_MS = 100,
+    VOLUME_POLL_MS = 50,
+    VOLUME_HUD_MS = 1200,
+    EXPORT_COOLDOWN_MS = 10000,
     TELEMETRY_POLL_MS = 1000,
     IDLE_SPINS = 64
 };
@@ -158,6 +160,8 @@ static struct {
     uint8_t log_head, log_count, last_bt, telemetry_valid;
     uint32_t initial_grant_shown;
     struct log_entry logs[LOG_CAP];
+    uint32_t export_ms, volume_hud_ms;
+    uint8_t export_sent, volume_key;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -323,6 +327,7 @@ static void deactivate_services(void) {
     state.select_source = 0;
     state.want_transport = 0;
     state.vol_last_packed = 0;
+    state.volume_key = 0;
     state.osd_active = 0;
     state.telemetry_valid = 0;
     state.want_query = 0;
@@ -582,9 +587,18 @@ static void release(void) {
 static void enter_pioneer_mode(uint32_t now) {
     state.pioneer_mode = 1;
     state.pioneer_left_home = 0;
+    state.return_home = 0;
     release();
     invalidate();
     log_event(now, AVH_LOG_PIONEER_ENTER, 0, 0, 0);
+}
+
+/* Preserve the page and any explicit handoff destination. Only a grant
+ * that reached scanout qualifies for the shorter stable-Home interval. */
+static void release_interrupted(void) {
+    if (load(&state.focus) && load(&state.ever_visible) && !state.pioneer_mode && !load(&state.bypass))
+        state.return_home |= RETURN_FAST_REENTRY;
+    release();
 }
 
 static void cancel_contact(uint32_t now) {
@@ -777,15 +791,31 @@ static int grant_live(uint32_t root) {
 }
 
 static int sync_volume(uint32_t now, uint32_t osd) {
-    if (!osd && !state.osd_active && state.vol_last_packed &&
+    uint32_t last = state.vol_last_packed;
+    if (!state.volume_key && !osd && !state.osd_active && last &&
         now - state.volume_ms < VOLUME_POLL_MS)
         return 1;
+    state.volume_key = 0;
     state.volume_ms = now;
     uint32_t vol = stock_master_vol(), mute = stock_main_mute();
     if (vol > 40) vol = 0xff;
     if (mute > AVH_MUTE_ATT) mute = AVH_MUTE_UNKNOWN;
+    /* Stock can change level without creating window 31/24 (0x42ce90).
+     * Mirror confirmed changes even then. Keep this timeout independent
+     * of ownership and touch cancellation, which require a real OSD. */
+    uint32_t old_vol = last & 0xffu, old_mute = (last >> 8) & 0xffu;
+    int hud = osd != 0;
+    if (!osd && !state.osd_active && last) {
+        if ((vol <= 40 && old_vol <= 40 && vol != old_vol) ||
+            (mute && old_mute && mute != old_mute)) {
+            state.volume_hud_ms = now;
+            hud = 1;
+        } else if ((last & (1u << 16)) && now - state.volume_hud_ms < VOLUME_HUD_MS) {
+            hud = 1;
+        }
+    }
     /* The high bit distinguishes an unsampled grant from volume zero. */
-    uint32_t packed = 0x80000000u | vol | (mute << 8) | ((osd != 0u) << 16);
+    uint32_t packed = 0x80000000u | vol | (mute << 8) | ((uint32_t)hud << 16);
     if (osd != state.osd_active)
         log_event(now, AVH_LOG_VOLUME_OSD, vol, mute, osd);
     state.osd_active = osd;
@@ -906,7 +936,10 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     avh_media_telemetry(&t);
     t.aux_en = stock_aux_setting();
     t.cam_en = stock_cam_setting();
-    t.listen_pos = stock_listen_pos();
+    /* STSMNG + 0x1c4b1: Off, FL, FR, All, Front. Material orders Front before All. */
+    static const uint8_t map[6] = {0xff, 0, 1, 2, 4, 3};
+    uint32_t pos = stock_listen_pos();
+    t.listen_pos = pos < sizeof map ? map[pos] : 0xff;
     t.ta_mode = stock_ta_mode();
     t.sla_db = stock_sla_level();
     t.autoeq_en = stock_autoeq_enabled();
@@ -1055,8 +1088,13 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b) {
     case AVH_ACT_MUTE_TOGGLE: return stock_audio_cmd(5, 0);
     case AVH_ACT_ATT_TOGGLE: return stock_audio_cmd(4, 0);
     case AVH_ACT_SPK_LEVEL: return avh_speaker_step(arg, b);
-    case AVH_ACT_LISTEN_POS:
-        return arg <= 4 ? stock_audio_cmd(49 + arg, 0) : 0;
+    case AVH_ACT_LISTEN_POS: {
+        if (arg > 4) return 0;
+        uint32_t mode = stock_speaker_mode(), allowed = 0;
+        if (mode != AVH_MODE_STANDARD && (mode != AVH_MODE_NETWORK || arg == 4)) return 0;
+        (void)stock_audio_can_stage(&allowed);
+        return allowed == 1 ? stock_audio_cmd(49 + arg, 0) : 0;
+    }
     case AVH_ACT_SLA: {
         if (a < -4 || a > 4) return 0;
         uint8_t db = (uint8_t)a;
@@ -1130,10 +1168,19 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b) {
         break;
     case AVH_ACT_OPEN_PIONEER_SRC:
         return avh_source_open_pioneer(arg);
-    case AVH_ACT_EXPORT_LOGS:
+    case AVH_ACT_EXPORT_LOGS: {
         /* ISC SYSTEM request, no payload and no asynchronous callback.
-         * Return the stock queue status, not a claim of successful export. */
-        return stock_isc_send(0, 0xd1, 0, 0, 0);
+         * Only a queued request starts the boot-wide cooldown. */
+        uint32_t now = stock_tick();
+        if (state.export_sent && now - state.export_ms < EXPORT_COOLDOWN_MS)
+            return 0xffu;
+        uint32_t rc = stock_isc_send(0, 0xd1, 0, 0, 0);
+        if (rc == 0) {
+            state.export_sent = 1;
+            state.export_ms = now;
+        }
+        return rc;
+    }
     case AVH_ACT_SOURCE_OFF:
         stock_select_source(1, 0);
         break;
@@ -1262,7 +1309,7 @@ uint32_t avh_drain(void) {
                 store(&state.lost, tainted ? 1u : 0u);
             }
             state.taint_inval = tainted ? 1u : 0u;
-            release();
+            release_interrupted();
         } else if (tainted && was_lost) {
             if (!inhibited && back()) {
                 store(&state.lost, 0);
@@ -1354,7 +1401,7 @@ uint32_t avh_drain(void) {
                    (load(&state.lost) || owner_continuity(0) != load(&state.root) || !back())) {
             store(&state.lost, 0);
             invalidate();
-            release();
+            release_interrupted();
         }
     }
     state.queued = 0;
@@ -1365,16 +1412,28 @@ uint32_t avh_drain(void) {
 /* The stock 16-byte message already includes the compact panel's +20 X
  * correction. Forward hardware keys, timers, calls and all service messages. */
 uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
-    if (msg && msg->kind == 5 && msg->x == 14 && ready() && state.pioneer_mode) {
-        uint32_t home = owner();
-        if (home) {
-            uint32_t now = stock_tick();
-            state.pioneer_mode = 0;
-            state.tracking = 1;
-            store(&state.root, home);
-            state.origin = now - STOCK_GRACE_MS;
-            log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, 0, home);
-            return 0;
+    if (!ctx && msg && !msg->target && msg->kind == 5 && ready() && !load(&state.bypass)) {
+        if (msg->x == 14 && state.pioneer_mode) {
+            /* Navigation history is diagnostic only. HOME over a priority
+             * window still belongs to stock. */
+            uint32_t home = owner();
+            if (home) {
+                uint32_t now = stock_tick();
+                state.pioneer_mode = 0;
+                state.return_home = RETURN_TO_HOME;
+                state.tracking = 1;
+                store(&state.root, home);
+                state.origin = now - STOCK_GRACE_MS;
+                log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, 0, home);
+                state.pioneer_left_home = 0;
+                return 0;
+            }
+        } else if (load(&state.focus) && (msg->x == 3 || msg->x == 4 || msg->x == 5 ||
+                                          msg->x == 15 || msg->x == 16 || msg->x == 62)) {
+            /* Stock key table 0xbbd7cc: volume -/+, ATT, rotary -/+, mute.
+             * Expedite the next readback. Forward press, repeats and release
+             * unchanged so stock retains its source, routing and call guards. */
+            state.volume_key = 1;
         }
     }
     if (ctx || !msg || msg->target || msg->kind > 2 || !reserved())

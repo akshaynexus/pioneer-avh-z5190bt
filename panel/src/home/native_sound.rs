@@ -213,6 +213,9 @@ pub(super) fn seed_home(home: &mut Home, seed: NativeSoundSeed) -> Reply<i32> {
         t.gains = seed.gains;
         home.panel.settings.mixer.apply(t);
         home.panel.settings.mixer.clear_undo();
+        if target_slot < home.dsp_base_eq.len() {
+            home.dsp_base_eq[target_slot] = None;
+        }
     }
 
     let has_sub = (seed.flags

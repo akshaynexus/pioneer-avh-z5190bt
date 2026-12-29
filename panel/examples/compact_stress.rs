@@ -901,6 +901,12 @@ fn run_stress(elf: &Path) {
         for p in &g.sections {
             visited_pages += 1;
             r.open_leaf(&p.id, visited_pages);
+            if p.id == "tone" {
+                // Prior Sound/Spatial pages drive Sound Retriever through the
+                // Dolby/Stereo hardware DSP bridge; re-seed neutral tone so the
+                // dedicated Tone page checks start from a known hardware state.
+                r.seed_neutral_tone();
+            }
             if pinned < catalog::MAX_PINS {
                 r.tap_act(Act::Menu(MenuCmd::Pin(&p.id)));
                 pinned += 1;

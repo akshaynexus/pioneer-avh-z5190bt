@@ -1,4 +1,5 @@
 mod player;
+pub(crate) use player::map_seek_x;
 use crate::{
     draw::{tint, Area, Canvas, Theme},
     icons::Icon,
@@ -493,7 +494,7 @@ impl Panel {
         }
         let mut next = self.clone();
         if let (Act::Media(Transport::Seek), Some(now)) = (a, &mut next.now) {
-            now.position_ms = now.position(x);
+            now.position_ms = now.position(player::map_seek_x(x));
         } else {
             next.apply(a, x);
             if self.factory_home {
@@ -732,9 +733,9 @@ impl Frame {
             }
             let r = Area(470, 10, 150, 64);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
-            self.p.icon(Icon::Back, r.0 + 24, r.cy(), 22, t.on_shade);
+            self.p.icon(Icon::Back, r.0 + 22, r.cy(), 20, t.on_shade);
             self.p
-                .label(Area(r.0 + 38, r.1, r.2 - 46, r.3), "Pioneer", 18, t.on_shade);
+                .label(Area(r.0 + 36, r.1, r.2 - 42, r.3), "Pioneer UI", 16, t.on_shade);
             self.add(r, Act::Pioneer);
         } else if style != 0 && !m.time_unset {
             let stamp = m.settings.clock();

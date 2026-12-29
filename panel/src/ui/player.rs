@@ -1,11 +1,24 @@
-//! Source-specific views. Playback, stations and capabilities are supplied
-//! by the receiver. Level, mute and other tuning are local DSP controls.
+//! Modern Android Auto / Material You Now Playing screen for Bluetooth, USB,
+//! Disc, Radio and AUX sources. Playback, stations and capabilities are supplied
+//! by the receiver; compact volume and large car-friendly transport controls fill
+//! the 800x480 viewport cleanly without wasted bottom space.
 use super::*;
 use crate::{
     bridge::{AVH_MUTE_ATT, AVH_MUTE_MUTED},
+    draw::Ink,
     media::{self, Transport::*},
     menu::Command,
 };
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Transform};
+
+pub(crate) const SEEK_LEFT: i32 = 372;
+pub(crate) const SEEK_WIDTH: i32 = 440;
+
+/// Map a touch X coordinate on the Media Deck seek bar (`SEEK_LEFT..=SEEK_LEFT+SEEK_WIDTH`)
+/// into `Now::position`'s fixed `144..=784` (640 px) span.
+pub(crate) fn map_seek_x(x: i32) -> i32 {
+    144 + ((x - SEEK_LEFT).clamp(0, SEEK_WIDTH) * 640 + SEEK_WIDTH / 2) / SEEK_WIDTH
+}
 
 impl Panel {
     pub fn source_enabled(&self, id: u8) -> bool {
@@ -16,6 +29,7 @@ impl Panel {
         }
     }
 }
+
 fn clock(ms: u32) -> String {
     let s = ms / 1000;
     if s >= 3600 {
@@ -24,6 +38,7 @@ fn clock(ms: u32) -> String {
         format!("{}:{:02}", s / 60, s % 60)
     }
 }
+
 fn frequency(khz: u32) -> String {
     if khz == 0 {
         "—".into()
@@ -35,6 +50,7 @@ fn frequency(khz: u32) -> String {
         format!("{}.{:02}", khz / 1000, khz / 10 % 100)
     }
 }
+
 /// Avoid shrinking long names to illegible sizes on a seven inch panel.
 fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {
@@ -43,6 +59,7 @@ fn short(s: &str, n: usize) -> String {
         s.into()
     }
 }
+
 fn repeat_label(code: u8) -> &'static str {
     match code {
         0 | 1 | 3 => "",
@@ -53,7 +70,427 @@ fn repeat_label(code: u8) -> &'static str {
         _ => "Repeat",
     }
 }
+
+/// Deterministic FNV-1a hash for dynamic Material You album art palette selection.
+fn art_hash(src: u8, title: &str, artist: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5 ^ u32::from(src);
+    for b in title.bytes().chain(artist.bytes()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Material You tonal quartet `[card_bg, layer_mid, disc_ring, accent_fg]`.
+fn album_palette(
+    src: u8,
+    title: &str,
+    artist: &str,
+    night: bool,
+    contrast: bool,
+    t: Theme,
+) -> [Ink; 4] {
+    if contrast {
+        return [t.rail, t.shade, t.key, t.text];
+    }
+    let idx = if title.is_empty() && artist.is_empty() {
+        match src {
+            2 => 1, // Indigo Dusk for Bluetooth
+            3 => 2, // Warm Amber for Radio
+            4 => 0, // Deep Teal for USB
+            6 => 4, // Plum Night for Disc
+            _ => 5, // Forest Sage for AUX
+        }
+    } else {
+        (art_hash(src, title, artist) as usize) % 6
+    };
+    const DARK: [[Ink; 4]; 6] = [
+        [0x0e3b3a, 0x175a56, 0x267e78, 0x8ee8de], // Deep Teal
+        [0x19284c, 0x253e75, 0x3b60ad, 0xb2ccff], // Indigo Dusk
+        [0x42280d, 0x693f14, 0x9c6020, 0xffd599], // Warm Amber
+        [0x47172b, 0x702444, 0xa63966, 0xffb8d0], // Rose Velvet
+        [0x2e1c4a, 0x492d75, 0x7048ad, 0xdbc2ff], // Plum Night
+        [0x163824, 0x225738, 0x368256, 0xa4e8c0], // Forest Sage
+    ];
+    const LIGHT: [[Ink; 4]; 6] = [
+        [0xd2f0ec, 0xa9e0d9, 0x167870, 0x00332e], // Deep Teal
+        [0xdce6ff, 0xb5cbff, 0x2b50a3, 0x0d1f4d], // Indigo Dusk
+        [0xffebd1, 0xffd49e, 0x96540d, 0x3b1f00], // Warm Amber
+        [0xffe0eb, 0xffbad2, 0x9c2856, 0x420820], // Rose Velvet
+        [0xede0ff, 0xd4baff, 0x60389e, 0x250a4d], // Plum Night
+        [0xd9f5e4, 0xb0e3c4, 0x217042, 0x0a331b], // Forest Sage
+    ];
+    if night {
+        DARK[idx]
+    } else {
+        LIGHT[idx]
+    }
+}
+
+fn fill_triangle(p: &mut Canvas, pts: [(f32, f32); 3], ink: Ink) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(pts[0].0, pts[0].1);
+    pb.line_to(pts[1].0, pts[1].1);
+    pb.line_to(pts[2].0, pts[2].1);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(
+            (ink >> 16) as u8,
+            (ink >> 8) as u8,
+            ink as u8,
+            255,
+        ));
+        p.pixels.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 impl Frame {
+    fn draw_play_icon(&mut self, cx: i32, cy: i32, size: i32, ink: Ink) {
+        let half = size as f32 * 0.5;
+        let x0 = cx as f32 - half * 0.65;
+        let x1 = cx as f32 + half * 0.92;
+        fill_triangle(
+            &mut self.p,
+            [
+                (x0, cy as f32 - half),
+                (x1, cy as f32),
+                (x0, cy as f32 + half),
+            ],
+            ink,
+        );
+    }
+
+    fn draw_pause_icon(&mut self, cx: i32, cy: i32, ink: Ink) {
+        self.p.block(Area(cx - 11, cy - 14, 8, 28), 3, ink);
+        self.p.block(Area(cx + 3, cy - 14, 8, 28), 3, ink);
+    }
+
+    fn draw_skip_icon(&mut self, cx: i32, cy: i32, next: bool, ink: Ink) {
+        if next {
+            fill_triangle(
+                &mut self.p,
+                [
+                    ((cx - 14) as f32, (cy - 14) as f32),
+                    ((cx + 7) as f32, cy as f32),
+                    ((cx - 14) as f32, (cy + 14) as f32),
+                ],
+                ink,
+            );
+            self.p.block(Area(cx + 9, cy - 14, 5, 28), 2, ink);
+        } else {
+            self.p.block(Area(cx - 14, cy - 14, 5, 28), 2, ink);
+            fill_triangle(
+                &mut self.p,
+                [
+                    ((cx + 14) as f32, (cy - 14) as f32),
+                    ((cx - 7) as f32, cy as f32),
+                    ((cx + 14) as f32, (cy + 14) as f32),
+                ],
+                ink,
+            );
+        }
+    }
+
+    fn draw_shuffle_icon(&mut self, cx: i32, cy: i32, ink: Ink) {
+        self.p.guide_line(
+            &[
+                (cx - 12, cy - 6),
+                (cx - 4, cy - 6),
+                (cx + 4, cy + 6),
+                (cx + 12, cy + 6),
+            ],
+            2.6,
+            ink,
+        );
+        self.p.guide_line(
+            &[
+                (cx - 12, cy + 6),
+                (cx - 4, cy + 6),
+                (cx + 4, cy - 6),
+                (cx + 12, cy - 6),
+            ],
+            2.6,
+            ink,
+        );
+        self.p.guide_line(
+            &[(cx + 8, cy - 10), (cx + 12, cy - 6), (cx + 8, cy - 2)],
+            2.4,
+            ink,
+        );
+        self.p.guide_line(
+            &[(cx + 8, cy + 2), (cx + 12, cy + 6), (cx + 8, cy + 10)],
+            2.4,
+            ink,
+        );
+    }
+
+    fn draw_repeat_icon(&mut self, cx: i32, cy: i32, ink: Ink) {
+        self.p.guide_line(
+            &[(cx - 11, cy), (cx - 11, cy - 7), (cx + 11, cy - 7)],
+            2.6,
+            ink,
+        );
+        self.p.guide_line(
+            &[(cx + 7, cy - 11), (cx + 11, cy - 7), (cx + 7, cy - 3)],
+            2.4,
+            ink,
+        );
+        self.p.guide_line(
+            &[(cx + 11, cy), (cx + 11, cy + 7), (cx - 11, cy + 7)],
+            2.6,
+            ink,
+        );
+        self.p.guide_line(
+            &[(cx - 7, cy + 3), (cx - 11, cy + 7), (cx - 7, cy + 11)],
+            2.4,
+            ink,
+        );
+    }
+
+    /// Expanded 244x284 Material You Dynamic Album Art Card on the left column
+    /// (`x = 112..356, y = 84..368`).
+    fn draw_album_art(
+        &mut self,
+        src: u8,
+        title: &str,
+        artist: &str,
+        chip: &str,
+        playing: bool,
+        phase_sec: u32,
+    ) {
+        let t = self.p.t;
+        let [bg, mid, ring, accent] = album_palette(src, title, artist, t.night, t.contrast, t);
+        let card = Area(112, 84, 244, 284);
+
+        // Layered rounded card + inner tonal cover art frame
+        self.p.block(card, 28, bg);
+        self.p.block(Area(124, 96, 220, 212), 22, mid);
+
+        // Concentric vinyl / disc artwork
+        let (cx, cy) = (234, 202);
+        self.p.dot(cx, cy, 68., ring);
+        self.p.dot(cx, cy, 56., tint(bg, ring, 74));
+        self.p.dot(cx, cy, 52., ring);
+        self.p.dot(cx, cy, 38., tint(bg, ring, 55));
+        self.p.dot(cx, cy, 29., accent);
+        let icon = if src == 6 {
+            Icon::Symbol('\u{e019}')
+        } else {
+            Icon::Source(src.min(5))
+        };
+        self.p.icon(icon, cx, cy, 30, bg);
+
+        // Live equalizer bars in top-right corner of cover art
+        let base_h: [i32; 4] = if playing {
+            let step = (phase_sec as usize) % 4;
+            let pattern = [14, 26, 18, 30, 12, 24, 28, 16];
+            [
+                pattern[step],
+                pattern[step + 1],
+                pattern[step + 2],
+                pattern[step + 3],
+            ]
+        } else {
+            [7, 10, 8, 6]
+        };
+        let bar_ink = if playing {
+            accent
+        } else {
+            tint(accent, mid, 45)
+        };
+        for (i, h) in base_h.into_iter().enumerate() {
+            let bx = 296 + i as i32 * 9;
+            let by = 140 - h;
+            self.p.block(Area(bx, by, 5, h), 2, bar_ink);
+        }
+
+        // Source & playback status chip anchored cleanly at card bottom
+        let chip_r = Area(126, 320, 216, 36);
+        self.p.block(chip_r, 18, tint(bg, t.canvas, 78));
+        self.p.label(chip_r, &short(chip, 24), 15, accent);
+    }
+
+    /// Compact volume pod tucked under the Album Art Card on the left column
+    /// (`x = 112..356, y = 380..468`) so the entire right deck (`x = 372..812, y = 84..468`)
+    /// is free for big car-friendly media & radio controls.
+    fn compact_volume_pod(&mut self, m: &Panel) {
+        let t = self.p.t;
+        self.p.block(Area(112, 380, 244, 88), 22, t.rail);
+
+        if m.factory_home {
+            let is_muted = m.mute_mode == AVH_MUTE_MUTED;
+            let is_att = m.mute_mode == AVH_MUTE_ATT;
+            self.p.icon(
+                Icon::Symbol('\u{e050}'),
+                132,
+                397,
+                17,
+                if is_muted { t.hint } else { t.key },
+            );
+            let readout = if is_muted {
+                "Muted".into()
+            } else if is_att {
+                match m.master_vol {
+                    Some(v) => format!("{v} · ATT"),
+                    None => "ATT".into(),
+                }
+            } else if let Some(v) = m.master_vol {
+                format!("Vol {v}")
+            } else {
+                "Vol --".into()
+            };
+            self.p.left(
+                Area(146, 385, 108, 24),
+                &readout,
+                15,
+                if is_muted || is_att { t.key } else { t.text },
+            );
+
+            // Sleek inline mini volume bar
+            self.p.block(Area(258, 394, 86, 6), 3, t.track);
+            if !is_muted {
+                if let Some(v) = m.master_vol {
+                    let fill = (86 * i32::from(v.min(40)) + 20) / 40;
+                    if fill > 0 {
+                        self.p.block(Area(258, 394, fill, 6), 3, t.key);
+                    }
+                }
+            }
+
+            // Minus (`118..190`) and Plus (`278..350`)
+            for (delta, bx, icon) in [(-1i8, 118, Icon::Minus), (1i8, 278, Icon::Plus)] {
+                let r = Area(bx, 410, 72, 56);
+                let enabled = !matches!((delta, m.master_vol), (-1, Some(0)) | (1, Some(40)));
+                self.p.block(
+                    Area(r.0, r.1 + 4, r.2, 48),
+                    18,
+                    if enabled {
+                        t.canvas
+                    } else {
+                        tint(t.canvas, t.rail, 50)
+                    },
+                );
+                self.p
+                    .icon(icon, r.cx(), r.cy(), 24, if enabled { t.key } else { t.edge });
+                if enabled {
+                    self.add(r, Act::MasterVol(delta));
+                }
+            }
+
+            // Mute / ATT toggle (`196..272`)
+            let mute_r = Area(196, 410, 76, 56);
+            let active = is_muted || is_att;
+            self.p.block(
+                Area(mute_r.0, mute_r.1 + 4, mute_r.2, 48),
+                18,
+                if active { t.shade } else { t.canvas },
+            );
+            self.p.label(
+                mute_r,
+                if is_muted {
+                    "Unmute"
+                } else if is_att {
+                    "ATT"
+                } else {
+                    "Mute"
+                },
+                14,
+                if active { t.on_shade } else { t.key },
+            );
+            self.add(mute_r, Act::MasterMute);
+        } else {
+            let muted = m.settings.value("monitor_mute") != 0;
+            let level = m.settings.value("monitor_db");
+            self.p.icon(
+                Icon::Symbol('\u{e050}'),
+                132,
+                397,
+                17,
+                if muted { t.hint } else { t.key },
+            );
+            let readout = if muted {
+                "Muted".into()
+            } else {
+                format!("{level} dB")
+            };
+            self.p.left(
+                Area(146, 385, 108, 24),
+                &readout,
+                15,
+                if muted { t.key } else { t.text },
+            );
+
+            self.p.block(Area(258, 394, 86, 6), 3, t.track);
+            if !muted {
+                let fill = (86 * i32::from(level + 60) + 30) / 60;
+                if fill > 0 {
+                    self.p.block(Area(258, 394, fill, 6), 3, t.key);
+                }
+            }
+
+            for (delta, bx, icon) in [(-1, 118, Icon::Minus), (1, 278, Icon::Plus)] {
+                let r = Area(bx, 410, 72, 56);
+                let enabled = (-60..=0).contains(&(level + delta));
+                self.p.block(Area(r.0, r.1 + 4, r.2, 48), 18, t.canvas);
+                self.p
+                    .icon(icon, r.cx(), r.cy(), 24, if enabled { t.key } else { t.edge });
+                if enabled {
+                    self.add(r, Act::Level(delta));
+                }
+            }
+
+            let mute_r = Area(196, 410, 76, 56);
+            self.p.block(
+                Area(mute_r.0, mute_r.1 + 4, mute_r.2, 48),
+                18,
+                if muted { t.shade } else { t.canvas },
+            );
+            self.p.label(
+                mute_r,
+                if muted { "Unmute" } else { "Mute" },
+                14,
+                if muted { t.on_shade } else { t.key },
+            );
+            self.add(mute_r, Act::Menu(Command::Tap("monitor_mute")));
+        }
+    }
+
+    /// Subtle Material You audio status pill for right-column bottom when no
+    /// Shuffle/Repeat or Folder/Browse controls occupy that slot.
+    fn draw_audio_chip(&mut self, m: &Panel, extra: &str, r: Area) {
+        let t = self.p.t;
+        let dolby_on =
+            m.settings.value("dolby_enable") != 0 && m.settings.value("dolby_profile") != 0;
+        let label = if !extra.is_empty() {
+            extra.to_string()
+        } else if dolby_on {
+            let prof = match m.settings.value("dolby_profile") {
+                1 => "Dynamic",
+                2 => "Movie",
+                3 => "Music",
+                4 => "Voice",
+                _ => "Custom",
+            };
+            format!("Dolby Atmos · {prof}")
+        } else {
+            "Material You Audio".into()
+        };
+        self.p.block(r, 24, t.rail);
+        self.p.label(
+            r,
+            &short(&label, 38),
+            16,
+            if dolby_on { t.key } else { t.hint },
+        );
+    }
+
     pub(super) fn player(&mut self, m: &Panel) {
         let t = self.p.t;
         let src = m.settings.mixer.active_source();
@@ -71,272 +508,236 @@ impl Frame {
             ("Disc", "DVD settings", "dvd")
         } else {
             match src {
-                2 => ("Bluetooth audio", "Devices", "bluetooth"),
-                3 => ("Radio", "Tuner settings", "stations"),
+                2 => ("Bluetooth", "Devices", "bluetooth"),
+                3 => ("Radio", "Tuner", "stations"),
                 4 => ("USB audio", "Playback", "volume"),
-                _ => ("AUX", "Input settings", "input"),
+                _ => ("AUX", "Input", "input"),
             }
         };
-        let interactive_native = m.factory_home && (disc_active || live.is_some_and(|n| n.caps != 0));
-        if m.factory_home {
-            self.p.dot(135, 42, 22., t.rail);
-        }
-        self.p.icon(Icon::Back, 135, 42, 26, t.key);
-        self.add(Area(104, 10, 64, 64), Act::Show(Page::Home));
-        self.p.text(
-            Area(178, 10, if interactive_native { 286 } else { 415 }, 64),
-            heading,
-            30,
-            t.text,
-            false,
-            false,
+        let interactive_native =
+            m.factory_home && (disc_active || live.is_some_and(|n| n.caps != 0));
+
+        // ── Top Bar (y = 8..70) ──────────────────────────────────────────────
+        self.p.dot(134, 39, 22., t.rail);
+        self.p.icon(Icon::Back, 134, 39, 24, t.key);
+        self.add(Area(104, 8, 60, 62), Act::Show(Page::Home));
+
+        // Source pill
+        let pill_r = Area(174, 15, 286, 48);
+        self.p.block(pill_r, 24, t.rail);
+        self.p.icon(
+            if disc_active {
+                Icon::Symbol('\u{e019}')
+            } else {
+                Icon::Source(src.min(5))
+            },
+            pill_r.0 + 24,
+            pill_r.cy(),
+            22,
+            t.key,
         );
-        if interactive_native {
-            let r = Area(474, 10, 138, 64);
+        self.p.left(
+            Area(pill_r.0 + 46, pill_r.1, pill_r.2 - 56, pill_r.3),
+            heading,
+            20,
+            t.text,
+        );
+
+        // Pioneer button on top bar whenever in native factory_home
+        if m.factory_home {
+            let r = Area(474, 8, 146, 62);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
             self.p.icon(Icon::Back, r.0 + 24, r.cy(), 22, t.on_shade);
             self.p.label(
                 Area(r.0 + 38, r.1, r.2 - 46, r.3),
                 "Pioneer",
-                18,
+                17,
                 t.on_shade,
             );
-            self.add(r, if disc_active { Act::Pioneer } else { Act::OpenPioneerSource });
+            self.add(
+                r,
+                if interactive_native && !disc_active {
+                    Act::OpenPioneerSource
+                } else {
+                    Act::Pioneer
+                },
+            );
         }
-        self.text_action(
-            Area(620, 10, 192, 64),
-            options,
-            Act::OpenSourceSetting(page),
-            false,
-        );
+
+        let opt_r = Area(630, 8, 182, 62);
+        self.p
+            .block(Area(opt_r.0, opt_r.cy() - 24, opt_r.2, 48), 24, t.rail);
+        self.p.label(opt_r, options, 17, t.key);
+        self.add(opt_r, Act::OpenSourceSetting(page));
+
+        // ── Full-Height Split Media Deck (y = 84..468) ───────────────────────
         let slot = (0..6).find(|&i| m.settings.mixer.source_at(i) as u8 == src);
         if disc_active {
             self.native_disc(m);
         } else {
             match (src, live) {
-                (3, Some(n)) if m.factory_home && n.caps == 0 => self.native_tuner(n, slot),
+                (3, Some(n)) if m.factory_home && n.caps == 0 => self.native_tuner(m, n, slot),
                 (2 | 4, Some(n)) if m.factory_home && n.caps == 0 => {
                     self.native_track(m, src, n, slot)
                 }
                 (5, Some(_)) if m.factory_home => {
-                    self.p.dot(464, 142, 38., t.rail);
-                    self.p.icon(Icon::Source(src), 464, 142, 40, t.key);
-                    self.p.text(
-                        Area(126, 192, 676, 40),
-                        "AUX active on Pioneer",
-                        24,
-                        t.text,
-                        false,
-                        true,
-                    );
-                    self.p.text(
-                        Area(126, 236, 676, 38),
-                        "Control playback on the connected device or in Pioneer.",
+                    self.draw_album_art(5, "AUX", "Line Input", "AUX · Active", true, 1);
+                    self.p
+                        .left(Area(372, 108, 440, 42), "AUX active on Pioneer", 27, t.text);
+                    self.p.note(
+                        Area(372, 158, 440, 36),
+                        "Control playback on the connected device or Pioneer.",
                         17,
-                        t.hint,
-                        false,
-                        true,
                     );
-                    self.native_player_actions("Open AUX", slot);
+                    self.native_deck_actions("Open AUX", slot, 276);
+                    self.draw_audio_chip(m, "Line input · Pioneer", Area(372, 404, 440, 56));
                 }
                 (3, Some(n)) => self.tuner(n),
                 (4, Some(n)) if m.factory_home => self.native_usb_track(m, n),
-                (2 | 4, Some(n)) => self.track(n),
+                (2 | 4, Some(n)) => self.track(m, src, n),
                 _ => {
                     if m.factory_home && live.is_none() {
                         let reported_unavailable = m
                             .now
                             .as_ref()
                             .is_some_and(|v| v.state == 0 && v.source == u32::from(src));
-                        let (title, note) = if reported_unavailable {
+                        let (title, note, chip) = if reported_unavailable {
                             match src {
                                 2 => (
-                                    "Bluetooth audio unavailable",
-                                    "Connect a Bluetooth device or enable BT audio in Pioneer.",
+                                    "Bluetooth unavailable",
+                                    "Connect a phone or enable BT audio in Pioneer.",
+                                    "Bluetooth · Offline",
                                 ),
                                 3 => (
                                     "Radio unavailable",
-                                    "Tuner is unavailable or locked out right now. Check Pioneer.",
+                                    "Tuner is unavailable or locked out right now.",
+                                    "Radio · Offline",
                                 ),
                                 4 => (
                                     "USB audio unavailable",
-                                    "Connect a USB drive not used by Android Auto, or check Pioneer.",
+                                    "Connect a USB drive not used by Android Auto.",
+                                    "USB · Offline",
                                 ),
                                 _ => (
                                     "AUX unavailable",
-                                    "AUX input is unavailable right now. Check cable or Pioneer.",
+                                    "Check the AUX cable or enable AUX in Pioneer.",
+                                    "AUX · Offline",
                                 ),
                             }
                         } else {
                             (
-                                "Waiting for Pioneer status",
-                                "Opening source in Pioneer if available, or tap Pioneer below.",
+                                "Waiting for Pioneer",
+                                "Opening source if available, or tap Pioneer below.",
+                                "Connecting…",
                             )
                         };
-                        self.p.dot(464, 142, 38., t.rail);
-                        self.p.icon(Icon::Source(src), 464, 142, 40, t.key);
-                        self.p
-                            .text(Area(126, 192, 676, 40), title, 24, t.text, false, true);
-                        self.p
-                            .text(Area(126, 236, 676, 38), note, 17, t.hint, false, true);
-                        self.native_player_actions("Try again", slot);
+                        self.draw_album_art(src, title, "", chip, false, 0);
+                        self.p.left(Area(372, 108, 440, 42), title, 27, t.text);
+                        self.p.note(Area(372, 158, 440, 36), note, 17);
+                        self.native_deck_actions("Try again", slot, 276);
+                        self.draw_audio_chip(m, "", Area(372, 404, 440, 56));
                     } else {
-                        let (title, note) = match (src, live) {
+                        let (title, note, chip) = match (src, live) {
                             (5, Some(_)) => (
                                 "Line input active",
                                 "Use the connected device to control playback.",
+                                "AUX · Active",
                             ),
                             (5, _) => (
-                                "No AUX signal reported",
-                                "Check the cable and the volume on the source device.",
+                                "No AUX signal",
+                                "Check the cable and volume on the source device.",
+                                "AUX · Idle",
                             ),
                             (2, _) => (
-                                "Waiting for Bluetooth audio",
-                                "Choose an audio device to start playback.",
+                                "Waiting for Bluetooth",
+                                "Choose a paired device to start playback.",
+                                "Bluetooth · Ready",
                             ),
                             (3, _) => (
                                 "Tuner unavailable",
                                 "Stations appear when the radio reports a signal.",
+                                "Radio · Idle",
                             ),
                             _ => (
                                 "Waiting for USB audio",
-                                "Connect a compatible storage device to start playback.",
+                                "Connect a compatible storage device to play.",
+                                "USB · Ready",
                             ),
                         };
-                        self.p.dot(464, 160, 46., t.rail);
-                        self.p.icon(Icon::Source(src), 464, 160, 48, t.key);
-                        self.p
-                            .text(Area(126, 219, 676, 48), title, 26, t.text, false, true);
-                        self.p
-                            .text(Area(126, 268, 676, 44), note, 18, t.hint, false, true);
+                        self.draw_album_art(
+                            src,
+                            title,
+                            "",
+                            chip,
+                            src == 5 && live.is_some(),
+                            0,
+                        );
+                        self.p.left(Area(372, 140, 440, 44), title, 28, t.text);
+                        self.p.note(Area(372, 192, 440, 38), note, 18);
+                        self.draw_audio_chip(m, "", Area(372, 404, 440, 56));
                     }
                 }
             }
         }
-        self.rule(383);
-        if m.factory_home {
-            let is_muted = m.mute_mode == AVH_MUTE_MUTED;
-            let is_att = m.mute_mode == AVH_MUTE_ATT;
-            self.p
-                .left(Area(116, 396, 152, 38), "Master volume", 18, t.text);
-            let sub_text = if is_muted {
-                "Muted"
-            } else if is_att {
-                "ATT (-20 dB)"
-            } else {
-                "Pioneer amp"
-            };
-            self.p.text(
-                Area(116, 434, 152, 26),
-                sub_text,
-                14,
-                if is_muted || is_att { t.key } else { t.hint },
-                is_muted || is_att,
-                false,
-            );
-            for (delta, x, icon) in [(-1i8, 312, Icon::Minus), (1i8, 532, Icon::Plus)] {
-                let enabled = !matches!((delta, m.master_vol), (-1, Some(0)) | (1, Some(40)));
-                if enabled {
-                    self.p.dot(x, 431, 22., t.rail);
-                }
-                self.p
-                    .icon(icon, x, 431, 29, if enabled { t.key } else { t.edge });
-                if enabled {
-                    self.add(Area(x - 42, 395, 84, 72), Act::MasterVol(delta));
-                }
-            }
-            let readout = if is_muted {
-                "Muted".into()
-            } else if is_att {
-                match m.master_vol {
-                    Some(v) => format!("{v} · ATT"),
-                    None => "ATT".into(),
-                }
-            } else if let Some(v) = m.master_vol {
-                format!("{v} / 40")
-            } else {
-                "--".into()
-            };
-            self.p.label(Area(354, 395, 136, 72), &readout, 23, t.text);
-            self.text_action(
-                Area(634, 395, 174, 72),
-                if is_muted {
-                    "Unmute"
-                } else if is_att {
-                    "Clear ATT"
-                } else {
-                    "Mute"
-                },
-                Act::MasterMute,
-                is_muted || is_att,
-            );
-        } else {
-            let muted = m.settings.value("monitor_mute") != 0;
-            let level = m.settings.value("monitor_db");
-            self.p
-                .left(Area(118, 394, 170, 70), "Media level", 19, t.text);
-            for (delta, x, icon) in [(-1, 312, Icon::Minus), (1, 532, Icon::Plus)] {
-                let enabled = (-60..=0).contains(&(level + delta));
-                self.p
-                    .icon(icon, x, 431, 29, if enabled { t.key } else { t.edge });
-                if enabled {
-                    self.add(Area(x - 42, 395, 84, 72), Act::Level(delta));
-                }
-            }
-            self.p
-                .label(Area(354, 395, 136, 72), &format!("{level} dB"), 23, t.text);
-            self.text_action(
-                Area(638, 395, 174, 72),
-                if muted { "Unmute" } else { "Mute" },
-                Act::Menu(Command::Tap("monitor_mute")),
-                muted,
-            );
-        }
+
+        // ── Compact Volume Pod tucked under Album Art (x=112..356, y=380..468)
+        self.compact_volume_pod(m);
     }
 
-    fn native_player_actions(&mut self, retry_label: &str, slot: Option<usize>) {
+    fn native_deck_actions(&mut self, retry_label: &str, slot: Option<usize>, y: i32) {
         let t = self.p.t;
         if let Some(i) = slot {
-            self.text_action(
-                Area(196, 294, 240, 64),
-                retry_label,
-                Act::Source(i),
-                true,
-            );
-            let r = Area(456, 294, 260, 64);
-            self.p.block(Area(r.0 + 4, r.cy() - 24, r.2 - 8, 48), 24, t.shade);
-            self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_shade);
+            let open_r = Area(372, y, 212, 84);
+            self.p
+                .block(Area(open_r.0, open_r.cy() - 34, open_r.2, 68), 30, t.key);
+            self.p.label(open_r, retry_label, 19, t.on_key);
+            self.add(open_r, Act::Source(i));
+
+            let pio_r = Area(600, y, 212, 84);
+            self.p
+                .block(Area(pio_r.0, pio_r.cy() - 34, pio_r.2, 68), 30, t.shade);
+            self.p
+                .icon(Icon::Back, pio_r.0 + 28, pio_r.cy(), 22, t.on_shade);
             self.p.label(
-                Area(r.0 + 48, r.1, r.2 - 58, r.3),
-                "Return to Pioneer",
-                18,
+                Area(pio_r.0 + 42, pio_r.1, pio_r.2 - 50, pio_r.3),
+                "Open Pioneer",
+                17,
                 t.on_shade,
             );
-            self.add(r, Act::Pioneer);
+            self.add(pio_r, Act::Pioneer);
         } else {
-            let r = Area(314, 294, 300, 64);
-            self.p.block(Area(r.0 + 6, r.cy() - 24, r.2 - 12, 48), 24, t.shade);
-            self.p.icon(Icon::Back, r.0 + 40, r.cy(), 22, t.on_shade);
+            let pio_r = Area(372, y, 268, 84);
+            self.p
+                .block(Area(pio_r.0, pio_r.cy() - 34, pio_r.2, 68), 30, t.shade);
+            self.p
+                .icon(Icon::Back, pio_r.0 + 32, pio_r.cy(), 22, t.on_shade);
             self.p.label(
-                Area(r.0 + 54, r.1, r.2 - 64, r.3),
+                Area(pio_r.0 + 46, pio_r.1, pio_r.2 - 56, pio_r.3),
                 "Return to Pioneer",
                 18,
                 t.on_shade,
             );
-            self.add(r, Act::Pioneer);
+            self.add(pio_r, Act::Pioneer);
         }
     }
 
-    fn folder_browse_bar(&mut self, y: i32) {
+    fn folder_browse_bar(&mut self, y: i32, h: i32) {
         let t = self.p.t;
+        let vis_h = (h - 8).max(48);
+        let rad = (vis_h / 2).min(26);
         for (r, label, act, shaded) in [
-            (Area(120, y, 216, 58), "Folder -", Act::FolderStep(-1), false),
-            (Area(356, y, 216, 58), "Browse / List", Act::MediaList, true),
-            (Area(592, y, 216, 58), "Folder +", Act::FolderStep(1), false),
+            (Area(372, y, 134, h), "Folder -", Act::FolderStep(-1), false),
+            (
+                Area(518, y, 148, h),
+                "Browse / List",
+                Act::MediaList,
+                true,
+            ),
+            (Area(678, y, 134, h), "Folder +", Act::FolderStep(1), false),
         ] {
             self.p.block(
-                Area(r.0, r.cy() - 22, r.2, 44),
-                22,
+                Area(r.0, r.cy() - vis_h / 2, r.2, vis_h),
+                rad,
                 if shaded { t.shade } else { t.rail },
             );
             self.p
@@ -350,7 +751,7 @@ impl Frame {
         if let Some(tel) = &m.telemetry {
             let folder = tel.media_folder_str();
             if !folder.is_empty() {
-                parts.push(format!("Folder: {}", short(folder, 24)));
+                parts.push(short(folder, 22));
             }
             let rpt = repeat_label(tel.media_repeat);
             if !rpt.is_empty() {
@@ -372,73 +773,209 @@ impl Frame {
         parts.join("  ·  ")
     }
 
-    fn native_disc(&mut self, m: &Panel) {
+    fn draw_seek_bar(&mut self, n: &Now) {
         let t = self.p.t;
-        let (title, status, meta, playing, can_open) = match &m.telemetry {
-            Some(tel) => {
-                let folder = tel.media_folder_str();
-                let title = if !folder.is_empty() {
-                    short(folder, 34)
-                } else {
-                    tel.disc_form_label().into()
-                };
-                let status = format!("{}  ·  {}", tel.disc_form_label(), tel.disc_state_label());
-                let meta = Self::media_meta_line(m, 0);
-                (
-                    title,
-                    status,
-                    meta,
-                    tel.front_source == 6,
-                    tel.disc_avail != 0 && tel.front_source != 6,
-                )
+        if n.duration_ms != 0 {
+            let fill =
+                (SEEK_WIDTH as u64 * u64::from(n.position_ms) / u64::from(n.duration_ms)) as i32;
+            let bar_y = 196;
+            self.p
+                .block(Area(SEEK_LEFT, bar_y, SEEK_WIDTH, 10), 5, t.track);
+            if fill > 0 {
+                self.p.block(Area(SEEK_LEFT, bar_y, fill, 10), 5, t.key);
             }
-            None => (
-                "Disc".into(),
-                "Waiting for disc telemetry".into(),
-                String::new(),
-                false,
-                false,
-            ),
-        };
-        self.p
-            .text(Area(132, 82, 664, 46), &title, 28, t.text, true, true);
-        self.p
-            .text(Area(132, 130, 664, 34), &status, 19, t.hint, false, true);
-        if !meta.is_empty() {
-            self.p
-                .text(Area(132, 164, 664, 30), &meta, 16, t.key, true, true);
-        }
-        self.folder_browse_bar(204);
-        if can_open {
-            self.text_action(Area(196, 286, 240, 64), "Play Disc", Act::DiscOpen, true);
-            let r = Area(456, 286, 260, 64);
-            self.p.block(Area(r.0 + 4, r.cy() - 24, r.2 - 8, 48), 24, t.shade);
-            self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_shade);
-            self.p.label(
-                Area(r.0 + 48, r.1, r.2 - 58, r.3),
-                "Open in Pioneer",
-                18,
-                t.on_shade,
-            );
-            self.add(r, Act::Pioneer);
-        } else {
-            let label = if playing {
-                "Disc playing on Pioneer"
+            let knob_x = SEEK_LEFT + fill;
+            let seekable = n.command(Seek, 144).is_some();
+            if seekable {
+                self.p
+                    .dot(knob_x, bar_y + 5, 16., tint(t.key, t.canvas, 28));
+                self.p.dot(knob_x, bar_y + 5, 10., t.key);
+                self.add(Area(SEEK_LEFT, 170, SEEK_WIDTH, 62), Act::Media(Seek));
             } else {
-                "Open Disc in Pioneer"
-            };
+                self.p.dot(knob_x, bar_y + 5, 7., t.key);
+            }
             self.p
-                .text(Area(126, 272, 676, 30), label, 16, t.hint, false, true);
-            let r = Area(314, 304, 300, 64);
-            self.p.block(Area(r.0 + 6, r.cy() - 24, r.2 - 12, 48), 24, t.shade);
-            self.p.icon(Icon::Back, r.0 + 40, r.cy(), 22, t.on_shade);
-            self.p.label(
-                Area(r.0 + 54, r.1, r.2 - 64, r.3),
-                "Return to Pioneer",
-                18,
-                t.on_shade,
+                .note(Area(SEEK_LEFT, 222, 120, 24), &clock(n.position_ms), 16);
+            self.p.text(
+                Area(SEEK_LEFT + SEEK_WIDTH - 120, 222, 120, 24),
+                &clock(n.duration_ms),
+                16,
+                t.hint,
+                false,
+                true,
             );
-            self.add(r, Act::Pioneer);
+        } else {
+            let pill = Area(SEEK_LEFT, 184, 156, 36);
+            self.p.block(pill, 18, t.rail);
+            self.p.dot(pill.0 + 18, pill.cy(), 5., t.key);
+            self.p.left(
+                Area(pill.0 + 32, pill.1, pill.2 - 40, pill.3),
+                "Live audio",
+                15,
+                t.key,
+            );
+        }
+    }
+
+    /// Big primary media transport row (`Previous`, huge `Play/Pause` pill FAB, `Next`)
+    /// spanning the full right column (`x = 372..812`).
+    fn draw_primary_transport(&mut self, n: &Now, y: i32, h: i32) {
+        let t = self.p.t;
+        let play = n.state == media::PLAYING;
+        let side_h = (h - 8).max(64);
+        let fab_h = (h - 4).max(70);
+
+        // Previous (`372..486`)
+        if n.command(Previous, 0).is_some() {
+            let r = Area(372, y, 114, h);
+            self.p
+                .block(Area(r.0, r.cy() - side_h / 2, r.2, side_h), 32, t.rail);
+            self.draw_skip_icon(r.cx(), r.cy(), false, t.text);
+            self.add(r, Act::Media(Previous));
+        }
+
+        // Play / Pause HUGE pill FAB (`500..684`)
+        let toggle = if play { Pause } else { Play };
+        let fab = Area(500, y, 184, h);
+        if n.command(toggle, 0).is_some() {
+            self.p
+                .block(Area(fab.0, fab.cy() - fab_h / 2, fab.2, fab_h), 36, t.key);
+            if play {
+                self.draw_pause_icon(fab.0 + 48, fab.cy(), t.on_key);
+                self.p.left(
+                    Area(fab.0 + 74, fab.1, 96, fab.3),
+                    "Pause",
+                    24,
+                    t.on_key,
+                );
+            } else {
+                self.draw_play_icon(fab.0 + 56, fab.cy(), 28, t.on_key);
+                self.p.left(
+                    Area(fab.0 + 84, fab.1, 86, fab.3),
+                    "Play",
+                    24,
+                    t.on_key,
+                );
+            }
+            self.add(fab, Act::Media(toggle));
+        } else {
+            self.p
+                .block(Area(fab.0, fab.cy() - side_h / 2, fab.2, side_h), 32, t.rail);
+            self.p.label(
+                fab,
+                if play {
+                    "Playing"
+                } else if n.state == media::PAUSED {
+                    "Paused"
+                } else {
+                    "Ready"
+                },
+                20,
+                t.hint,
+            );
+        }
+
+        // Next (`698..812`)
+        if n.command(Next, 0).is_some() {
+            let r = Area(698, y, 114, h);
+            self.p
+                .block(Area(r.0, r.cy() - side_h / 2, r.2, side_h), 32, t.rail);
+            self.draw_skip_icon(r.cx(), r.cy(), true, t.text);
+            self.add(r, Act::Media(Next));
+        }
+    }
+
+    /// Generous Shuffle & Repeat toggle pills (`x = 372..584` and `x = 600..812`).
+    fn draw_mode_pills(&mut self, n: &Now, y: i32, h: i32) {
+        let t = self.p.t;
+        let vis_h = (h - 8).max(48);
+        let rad = (vis_h / 2).min(26);
+
+        if n.command(Shuffle, 0).is_some() {
+            let on = n.modes & media::SHUFFLE != 0;
+            let r = Area(372, y, 212, h);
+            let fg = if on { t.on_shade } else { t.text };
+            self.p.block(
+                Area(r.0, r.cy() - vis_h / 2, r.2, vis_h),
+                rad,
+                if on { t.shade } else { t.rail },
+            );
+            self.draw_shuffle_icon(r.0 + 62, r.cy(), if on { t.on_shade } else { t.hint });
+            self.p
+                .left(Area(r.0 + 88, r.1, r.2 - 100, r.3), "Shuffle", 18, fg);
+            self.add(r, Act::Media(Shuffle));
+        }
+
+        if n.command(Repeat, 0).is_some() {
+            let on = n.modes & media::REPEAT != 0;
+            let r = Area(600, y, 212, h);
+            let fg = if on { t.on_shade } else { t.text };
+            self.p.block(
+                Area(r.0, r.cy() - vis_h / 2, r.2, vis_h),
+                rad,
+                if on { t.shade } else { t.rail },
+            );
+            self.draw_repeat_icon(r.0 + 62, r.cy(), if on { t.on_shade } else { t.hint });
+            self.p
+                .left(Area(r.0 + 88, r.1, r.2 - 100, r.3), "Repeat", 18, fg);
+            self.add(r, Act::Media(Repeat));
+        }
+    }
+
+    fn track(&mut self, m: &Panel, src: u8, n: &Now) {
+        let t = self.p.t;
+        let play = n.state == media::PLAYING;
+        let fallback = if src == 2 {
+            "Bluetooth audio"
+        } else {
+            "USB audio"
+        };
+        let title = if n.title().is_empty() {
+            fallback
+        } else {
+            n.title()
+        };
+        let caption = if !n.artist().is_empty() {
+            n.artist()
+        } else if play {
+            "Playing"
+        } else if n.state == media::PAUSED {
+            "Paused"
+        } else {
+            "Ready"
+        };
+        let chip = format!(
+            "{} · {}",
+            if src == 2 { "Bluetooth" } else { "USB" },
+            if play {
+                "Playing"
+            } else if n.state == media::PAUSED {
+                "Paused"
+            } else {
+                "Ready"
+            }
+        );
+        self.draw_album_art(src, title, caption, &chip, play, n.position_ms / 1000);
+
+        self.p
+            .left(Area(372, 84, 440, 42), &short(title, 26), 28, t.text);
+        self.p.text(
+            Area(372, 130, 440, 32),
+            &short(caption, 36),
+            19,
+            t.hint,
+            false,
+            false,
+        );
+        self.draw_seek_bar(n);
+        self.draw_primary_transport(n, 262, 100);
+
+        let has_modes = n.command(Shuffle, 0).is_some() || n.command(Repeat, 0).is_some();
+        if has_modes {
+            self.draw_mode_pills(n, 396, 72);
+        } else {
+            let meta = Self::media_meta_line(m, n.modes);
+            self.draw_audio_chip(m, &meta, Area(372, 404, 440, 56));
         }
     }
 
@@ -450,10 +987,8 @@ impl Frame {
         } else {
             n.title()
         };
-        self.p
-            .text(Area(132, 78, 664, 42), &short(title, 36), 27, t.text, true, true);
-        let caption = if !n.artist().is_empty() {
-            short(n.artist(), 44)
+        let artist = if !n.artist().is_empty() {
+            short(n.artist(), 34)
         } else if play {
             "Playing".into()
         } else if n.state == media::PAUSED {
@@ -462,35 +997,47 @@ impl Frame {
             "Ready".into()
         };
         let meta = Self::media_meta_line(m, n.modes);
-        let sub = if meta.is_empty() {
-            caption
+        let subtitle = if meta.is_empty() {
+            artist.clone()
         } else {
-            format!("{caption}  ·  {meta}")
+            format!("{artist}  ·  {meta}")
         };
+        let chip = if play {
+            "USB · Playing"
+        } else if n.state == media::PAUSED {
+            "USB · Paused"
+        } else {
+            "USB · Audio"
+        };
+        self.draw_album_art(4, title, &artist, chip, play, n.position_ms / 1000);
+
         self.p
-            .text(Area(132, 120, 664, 34), &short(&sub, 62), 17, t.hint, false, true);
-        if n.duration_ms != 0 {
-            let fill = (640 * u64::from(n.position_ms) / u64::from(n.duration_ms)) as i32;
-            self.p.block(Area(144, 174, 640, 8), 4, t.track);
-            if fill > 0 {
-                self.p.block(Area(144, 174, fill, 8), 4, t.key);
-            }
-            if n.command(Seek, 144).is_some() {
-                self.p.block(Area(141 + fill, 161, 6, 34), 3, t.key);
-                self.add(Area(120, 154, 688, 56), Act::Media(Seek));
-            }
-            self.p
-                .note(Area(144, 186, 176, 26), &clock(n.position_ms), 15);
-            self.p
-                .label(Area(671, 186, 126, 26), &clock(n.duration_ms), 15, t.hint);
+            .left(Area(372, 84, 440, 42), &short(title, 26), 28, t.text);
+        self.p.text(
+            Area(372, 130, 440, 32),
+            &short(&subtitle, 40),
+            18,
+            t.hint,
+            false,
+            false,
+        );
+        self.draw_seek_bar(n);
+
+        let has_modes = n.command(Shuffle, 0).is_some() || n.command(Repeat, 0).is_some();
+        if has_modes {
+            self.draw_primary_transport(n, 246, 84);
+            self.draw_mode_pills(n, 338, 58);
+            self.folder_browse_bar(404, 64);
+        } else {
+            self.draw_primary_transport(n, 262, 100);
+            self.folder_browse_bar(396, 72);
         }
-        self.folder_browse_bar(216);
-        self.transport_row(n);
     }
 
     fn native_track(&mut self, m: &Panel, src: u8, n: &Now, slot: Option<usize>) {
         let t = self.p.t;
-        let state_text = if n.state == media::PLAYING {
+        let play = n.state == media::PLAYING;
+        let state_text = if play {
             "Playing on Pioneer"
         } else if n.state == media::PAUSED {
             "Paused on Pioneer"
@@ -507,227 +1054,226 @@ impl Frame {
         } else {
             n.title()
         };
-        self.p.text(
-            Area(132, 86, 664, 48),
-            &short(title, 36),
-            28,
-            t.text,
-            true,
-            true,
-        );
         let subtitle = if !n.artist().is_empty() {
-            short(n.artist(), 48)
+            short(n.artist(), 36)
         } else {
             state_text.into()
         };
+        let chip = format!(
+            "{} · {}",
+            if src == 2 { "Bluetooth" } else { "USB" },
+            if play { "Playing" } else { "Pioneer" }
+        );
+        self.draw_album_art(src, title, &subtitle, &chip, play, n.position_ms / 1000);
+
+        self.p
+            .left(Area(372, 92, 440, 42), &short(title, 26), 28, t.text);
         self.p.text(
-            Area(132, 136, 664, 36),
+            Area(372, 138, 440, 34),
             &subtitle,
             19,
             t.hint,
             false,
-            true,
+            false,
         );
         if src == 4 && m.telemetry.is_some() {
             let meta = Self::media_meta_line(m, n.modes);
             if !meta.is_empty() {
                 self.p
-                    .text(Area(126, 174, 676, 32), &meta, 16, t.key, true, true);
+                    .left(Area(372, 182, 440, 30), &short(&meta, 38), 16, t.key);
             }
-            self.folder_browse_bar(216);
+            self.native_deck_actions("Open Pioneer", slot, 270);
+            self.folder_browse_bar(396, 72);
         } else {
             let note = if !n.artist().is_empty() {
-                format!("{state_text} · Control playback in Pioneer")
+                format!("{state_text} · Control in Pioneer")
             } else {
                 "Read-only status · Control playback in Pioneer".into()
             };
-            self.p
-                .text(Area(126, 206, 676, 40), &note, 17, t.hint, false, true);
+            self.p.note(Area(372, 184, 440, 34), &note, 16);
+            self.native_deck_actions("Open Pioneer", slot, 276);
+            self.draw_audio_chip(m, "", Area(372, 404, 440, 56));
         }
-        self.native_player_actions("Open in Pioneer", slot);
     }
 
-    fn native_tuner(&mut self, n: &Now, slot: Option<usize>) {
+    fn native_disc(&mut self, m: &Panel) {
+        let t = self.p.t;
+        let (title, status, meta, playing, can_open, chip) = match &m.telemetry {
+            Some(tel) => {
+                let folder = tel.media_folder_str();
+                let form = tel.disc_form_label();
+                let title = if !folder.is_empty() {
+                    short(folder, 26)
+                } else {
+                    form.into()
+                };
+                let status = format!("{form}  ·  {}", tel.disc_state_label());
+                let meta = Self::media_meta_line(m, 0);
+                let chip = format!("{form} · {}", tel.disc_state_label());
+                (
+                    title,
+                    status,
+                    meta,
+                    tel.front_source == 6,
+                    tel.disc_avail != 0 && tel.front_source != 6,
+                    chip,
+                )
+            }
+            None => (
+                "Disc".into(),
+                "Waiting for disc telemetry".into(),
+                String::new(),
+                false,
+                false,
+                "Audio CD".into(),
+            ),
+        };
+        self.draw_album_art(6, &title, &status, &chip, playing, 2);
+
+        self.p.left(Area(372, 92, 440, 42), &title, 28, t.text);
+        self.p
+            .text(Area(372, 138, 440, 34), &status, 19, t.hint, false, false);
+        if !meta.is_empty() {
+            self.p
+                .left(Area(372, 178, 440, 30), &short(&meta, 38), 16, t.key);
+        }
+
+        if can_open {
+            let play_r = Area(372, 270, 212, 84);
+            self.p
+                .block(Area(play_r.0, play_r.cy() - 34, play_r.2, 68), 30, t.key);
+            self.p.label(play_r, "Play Disc", 19, t.on_key);
+            self.add(play_r, Act::DiscOpen);
+
+            let pio_r = Area(600, 270, 212, 84);
+            self.p
+                .block(Area(pio_r.0, pio_r.cy() - 34, pio_r.2, 68), 30, t.shade);
+            self.p
+                .icon(Icon::Back, pio_r.0 + 28, pio_r.cy(), 22, t.on_shade);
+            self.p.label(
+                Area(pio_r.0 + 42, pio_r.1, pio_r.2 - 50, pio_r.3),
+                "Open Pioneer",
+                17,
+                t.on_shade,
+            );
+            self.add(pio_r, Act::Pioneer);
+        } else {
+            let label = if playing {
+                "Disc playing on Pioneer"
+            } else {
+                "Open Disc in Pioneer"
+            };
+            self.p.note(Area(372, 220, 440, 28), label, 16);
+            let pio_r = Area(372, 270, 268, 84);
+            self.p
+                .block(Area(pio_r.0, pio_r.cy() - 34, pio_r.2, 68), 30, t.shade);
+            self.p
+                .icon(Icon::Back, pio_r.0 + 32, pio_r.cy(), 22, t.on_shade);
+            self.p.label(
+                Area(pio_r.0 + 46, pio_r.1, pio_r.2 - 56, pio_r.3),
+                "Return to Pioneer",
+                18,
+                t.on_shade,
+            );
+            self.add(pio_r, Act::Pioneer);
+        }
+        self.folder_browse_bar(396, 72);
+    }
+
+    fn native_tuner(&mut self, m: &Panel, n: &Now, slot: Option<usize>) {
         let t = self.p.t;
         let band = ["FM1", "FM2", "FM3", "AM"][n.band as usize];
         let unit = if n.band == 3 { "kHz" } else { "MHz" };
-        let title = if n.title().is_empty() {
+        let station = if n.title().is_empty() {
             format!("{band}  ·  {unit}")
         } else {
-            format!("{}  ·  {unit}", short(n.title(), 26))
+            format!("{}  ·  {unit}", short(n.title(), 24))
         };
+        let freq = frequency(n.khz);
+        let chip = format!("{band} · {freq} {unit}");
+        self.draw_album_art(3, n.title(), &freq, &chip, n.state == media::PLAYING, 1);
+
         self.p
-            .text(Area(224, 81, 480, 40), &title, 19, t.hint, false, true);
-        self.p
-            .label(Area(302, 119, 324, 91), &frequency(n.khz), 67, t.text);
-        self.p.text(
-            Area(126, 224, 676, 38),
+            .text(Area(372, 92, 440, 32), &station, 19, t.hint, false, false);
+        self.p.left(Area(372, 130, 440, 78), &freq, 62, t.text);
+        self.p.note(
+            Area(372, 218, 440, 30),
             "Read-only tuner status · Control tuning in Pioneer",
-            17,
-            t.hint,
-            false,
-            true,
+            16,
         );
-        self.native_player_actions("Open Radio", slot);
+        self.native_deck_actions("Open Radio", slot, 276);
+        self.draw_audio_chip(m, "", Area(372, 404, 440, 56));
     }
 
-    fn track(&mut self, n: &Now) {
-        let t = self.p.t;
-        let play = n.state == media::PLAYING;
-        let title = if n.title().is_empty() {
-            "Audio track"
-        } else {
-            n.title()
-        };
-        self.p.text(
-            Area(132, 89, 664, 56),
-            &short(title, 36),
-            31,
-            t.text,
-            true,
-            true,
-        );
-        let caption = if !n.artist().is_empty() {
-            n.artist()
-        } else if play {
-            "Playing"
-        } else if n.state == media::PAUSED {
-            "Paused"
-        } else {
-            "Ready"
-        };
-        self.p.text(
-            Area(132, 143, 664, 44),
-            &short(caption, 48),
-            21,
-            t.hint,
-            false,
-            true,
-        );
-        if n.duration_ms != 0 {
-            let fill = (640 * u64::from(n.position_ms) / u64::from(n.duration_ms)) as i32;
-            self.p.block(Area(144, 218, 640, 8), 4, t.track);
-            if fill > 0 {
-                self.p.block(Area(144, 218, fill, 8), 4, t.key);
-            }
-            if n.command(Seek, 144).is_some() {
-                self.p.block(Area(141 + fill, 205, 6, 34), 3, t.key);
-                self.add(Area(120, 191, 688, 86), Act::Media(Seek));
-            }
-            self.p
-                .note(Area(144, 237, 176, 36), &clock(n.position_ms), 16);
-            self.p
-                .label(Area(671, 237, 126, 36), &clock(n.duration_ms), 16, t.hint);
-        } else {
-            self.p.text(
-                Area(170, 201, 588, 62),
-                "Live audio",
-                18,
-                t.key,
-                false,
-                true,
-            );
-        }
-        self.transport_row(n);
-    }
-    fn transport_row(&mut self, n: &Now) {
-        let t = self.p.t;
-        let play = n.state == media::PLAYING;
-        for (x, name, control, on) in [
-            (120, "Shuffle", Shuffle, n.modes & media::SHUFFLE != 0),
-            (674, "Repeat", Repeat, n.modes & media::REPEAT != 0),
-        ] {
-            let r = Area(x, 284, 134, 82);
-            if n.command(control, 0).is_some() {
-                self.text_action(r, name, Act::Media(control), on);
-            }
-        }
-        for (x, icon, control) in [(309, Icon::Previous, Previous), (619, Icon::Next, Next)] {
-            if n.command(control, 0).is_some() {
-                self.p.block(Area(x - 38, 295, 76, 60), 30, t.rail);
-                self.p.icon(icon, x, 325, 35, t.key);
-                self.add(Area(x - 48, 282, 96, 86), Act::Media(control));
-            }
-        }
-        let toggle = if play { Pause } else { Play };
-        if n.command(toggle, 0).is_some() {
-            self.p.block(Area(376, 292, 176, 66), 33, t.key);
-            self.p.label(
-                Area(376, 282, 176, 86),
-                if play { "Pause" } else { "Play" },
-                22,
-                t.on_key,
-            );
-            self.add(Area(366, 282, 196, 86), Act::Media(toggle));
-        } else {
-            self.p.label(
-                Area(366, 282, 196, 86),
-                if play {
-                    "Playing"
-                } else if n.state == media::PAUSED {
-                    "Paused"
-                } else {
-                    "Ready"
-                },
-                21,
-                t.hint,
-            );
-        }
-    }
     fn tuner(&mut self, n: &Now) {
         let t = self.p.t;
         let band = ["FM1", "FM2", "FM3", "AM"][n.band as usize];
         let unit = if n.band == 3 { "kHz" } else { "MHz" };
-        let title = if n.title().is_empty() {
+        let station = if n.title().is_empty() {
             format!("{band}  ·  {unit}")
         } else {
-            format!("{}  ·  {unit}", short(n.title(), 26))
+            format!("{}  ·  {unit}", short(n.title(), 24))
         };
+        let freq = frequency(n.khz);
+        let chip = format!("{band} · {freq} {unit}");
+        self.draw_album_art(3, n.title(), &freq, &chip, n.state == media::PLAYING, 1);
+
+        // Station + large frequency + big Step - / Step + buttons (y = 84..190)
         self.p
-            .text(Area(224, 81, 480, 40), &title, 19, t.hint, false, true);
-        self.p
-            .label(Area(302, 119, 324, 91), &frequency(n.khz), 67, t.text);
-        for (x, icon, control) in [(228, Icon::Minus, Down), (700, Icon::Plus, Up)] {
+            .label(Area(372, 84, 440, 26), &station, 18, t.hint);
+        self.p.label(Area(456, 110, 272, 84), &freq, 60, t.text);
+
+        for (bx, icon, control) in [(372, Icon::Minus, Down), (736, Icon::Plus, Up)] {
             if n.command(control, 0).is_some() {
-                self.p.dot(x, 163, 32., t.rail);
-                self.p.icon(icon, x, 163, 35, t.key);
-                self.add(Area(x - 52, 119, 104, 88), Act::Media(control));
+                let r = Area(bx, 114, 76, 76);
+                self.p.dot(r.cx(), r.cy(), 34., t.rail);
+                self.p.icon(icon, r.cx(), r.cy(), 32, t.key);
+                self.add(r, Act::Media(control));
             }
         }
-        for (x, label, control) in [
-            (128, "Seek down", ScanDown),
-            (368, band, Band),
-            (608, "Seek up", ScanUp),
+
+        // Big Seek - / Band / Seek + row (y = 204..284)
+        for (bx, w, label, control) in [
+            (372, 138, "Seek -", ScanDown),
+            (523, 138, band, Band),
+            (674, 138, "Seek +", ScanUp),
         ] {
             if n.command(control, 0).is_some() {
-                self.text_action(
-                    Area(x, 211, 192, 68),
-                    label,
-                    Act::Media(control),
-                    control == Band,
+                let r = Area(bx, 204, w, 80);
+                let active = control == Band;
+                self.p.block(
+                    Area(r.0, r.cy() - 34, r.2, 68),
+                    26,
+                    if active { t.shade } else { t.rail },
                 );
+                self.p
+                    .label(r, label, 20, if active { t.on_shade } else { t.key });
+                self.add(r, Act::Media(control));
             }
         }
+
+        // Generous 3x2 Preset Grid filling y = 298..468 with zero wasted space
         for (slot, &khz) in n.presets.iter().enumerate() {
-            let x = 116 + 117 * slot as i32;
-            let active = khz == n.khz;
+            let col = (slot % 3) as i32;
+            let row = (slot / 3) as i32;
+            let x = 372 + col * 151;
+            let y = 298 + row * 92;
+            let r = Area(x, y, 138, 78);
+            let active = khz == n.khz && khz != 0;
             let ink = if active { t.on_shade } else { t.text };
-            self.p.block(
-                Area(x, 288, 110, 79),
-                20,
-                if active { t.shade } else { t.rail },
-            );
+            self.p
+                .block(r, 20, if active { t.shade } else { t.rail });
             self.p.label(
-                Area(x, 294, 110, 27),
+                Area(x, y + 8, 138, 22),
                 &format!("P{}", slot + 1),
                 14,
                 if active { t.on_shade } else { t.hint },
             );
             self.p
-                .label(Area(x, 319, 110, 41), &frequency(khz), 20, ink);
+                .label(Area(x, y + 32, 138, 38), &frequency(khz), 22, ink);
             let control = Recall(slot as u8);
             if n.command(control, 0).is_some() {
-                self.add(Area(x, 288, 110, 79), Act::Media(control));
+                self.add(r, Act::Media(control));
             }
         }
     }

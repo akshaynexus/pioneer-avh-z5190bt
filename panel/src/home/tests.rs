@@ -285,11 +285,11 @@ fn reject_unknown_transport_and_late_metadata_but_keep_live_dragging() {
         .unwrap()
         .center(Act::Media(Transport::Next))
         .is_none());
-    m.input(f, Input::Down(160, 220), 300).unwrap();
-    m.input(f, Input::Move(500, 220), 330).unwrap();
+    m.input(f, Input::Down(400, 201), 300).unwrap();
+    m.input(f, Input::Move(620, 201), 330).unwrap();
     track.position_ms = 2400;
     m.playback(f, track).unwrap();
-    assert_eq!(m.input(f, Input::Up(464, 220), 390), Ok(TRANSPORT | FRAME));
+    assert_eq!(m.input(f, Input::Up(592, 201), 390), Ok(TRANSPORT | FRAME));
     assert_eq!(m.command, (5, 90000));
     assert_eq!(m.panel.now.unwrap().position_ms, 2400);
     assert_eq!(m.snapshot().unwrap(), initial);
@@ -2292,4 +2292,315 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
         m.native_actions.pop_front(),
         Some((AVH_ACT_FOLDER_STEP, 1, 0))
     );
+}
+
+#[test]
+fn dolby_preserves_bass_enhancer_toggle_and_stereo_soundstage_bridges_pioneer_dsp() {
+    let mut m = native_opened();
+    m.panel.native_tone_valid = 0x0f;
+    m.panel.native_tone_editable = 0x0f;
+
+    let spatial = catalog::groups()
+        .iter()
+        .position(|g| g.id == "spatial")
+        .unwrap();
+    let sound = catalog::groups()
+        .iter()
+        .position(|g| g.id == "sound")
+        .unwrap();
+
+    // 1. Enabling Dolby Atmos and cycling profiles NEVER force-enables Bass Enhancer or Bass Boost.
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(spatial))), 30);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("atmos"))), 50);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_enable")), 70);
+    assert_eq!(m.panel.settings.value("dolby_enable"), 1);
+    assert_eq!(m.panel.settings.value("dolby_bass"), 0);
+    assert_eq!(m.panel.settings.value("boost"), 0);
+
+    for (idx, ms) in [(2, 100), (3, 140), (1, 180), (4, 220)] {
+        hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), ms);
+        hit(&mut m, Act::Menu(Command::Choose("dolby_profile", idx)), ms + 20);
+        assert_eq!(m.panel.settings.value("dolby_bass"), 0, "profile {idx} forced bass on");
+        assert_eq!(m.panel.settings.value("boost"), 0, "profile {idx} forced hardware boost");
+    }
+
+    // Explicitly turning Bass Enhancer ON is preserved across profile switches.
+    hit(&mut m, Act::Menu(Command::Tap("dolby_bass")), 260);
+    assert_eq!(m.panel.settings.value("dolby_bass"), 1);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), 290);
+    hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 2)), 310); // Movie
+    assert_eq!(m.panel.settings.value("dolby_bass"), 1);
+    assert_eq!(m.panel.settings.value("boost"), 3);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), 340);
+    hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 3)), 360); // Music
+    assert_eq!(m.panel.settings.value("dolby_bass"), 1);
+    assert_eq!(m.panel.settings.value("boost"), 2);
+
+    // Disable Dolby Atmos & flatten so we test Stereo soundstage cleanly from flat EQ.
+    hit(&mut m, Act::Menu(Command::Tap("dolby_bass")), 390);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_enable")), 420);
+    assert_eq!(m.panel.settings.value("dolby_enable"), 0);
+    m.apply(Act::Flat, 0, 0);
+    assert_eq!(m.panel.settings.mixer.curve(), [0; 13]);
+    m.native_actions.clear();
+
+    // 2. Open Settings -> Spatial -> Stereo soundstage and verify Pioneer TA header button.
+    hit(&mut m, Act::Menu(Command::Back), 450);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("stereo"))), 480);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Menu(Command::Tap("time_align"))).is_some());
+        assert_compact_frame_clean(f, "native-stereo-soundstage");
+    }
+    hit(&mut m, Act::Menu(Command::Tap("time_align")), 510);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_TA_MODE, 0, 0)));
+
+    // 3. Stereo ambience (Studio -> Mode1, Wide cabin -> Mode2) drives 13-band GEQ + Sound Retriever.
+    hit(&mut m, Act::Menu(Command::Tap("space")), 540);
+    let flags = hit(&mut m, Act::Menu(Command::Choose("space", 1)), 570);
+    assert_ne!(flags & SOUND, 0);
+    assert_eq!(m.sound_intent.eq_mask, 0x1fff);
+    assert_ne!(m.sound_intent.flags & INTENT_EQ_BULK, 0);
+    assert!(m.panel.settings.mixer.gain(11) > 0 && m.panel.settings.mixer.gain(12) > 0);
+    assert_eq!(m.panel.settings.value("retriever"), 1);
+    assert_ne!(m.tone_intent & 8, 0);
+
+    hit(&mut m, Act::Menu(Command::Tap("space")), 600);
+    hit(&mut m, Act::Menu(Command::Choose("space", 2)), 630);
+    assert_eq!(m.panel.settings.value("retriever"), 2);
+    assert!(m.panel.settings.mixer.gain(12) >= 2);
+
+    // 4. Stereo width narrowing (< 100%) and widening (> 105%, >= 130%) update GEQ & Retriever cleanly.
+    hit(&mut m, Act::Menu(Command::Tap("space")), 660);
+    hit(&mut m, Act::Menu(Command::Choose("space", 0)), 690);
+    assert_eq!(m.panel.settings.mixer.curve(), [0; 13]);
+    assert_eq!(m.panel.settings.value("retriever"), 0);
+
+    // Narrow to 50% -> negative HF air contour, Retriever Off.
+    m.apply(Act::Menu(Command::Delta("stereo_width", -10)), 0, 0);
+    assert_eq!(m.panel.settings.value("stereo_width"), 50);
+    assert!(m.panel.settings.mixer.gain(11) < 0 && m.panel.settings.mixer.gain(12) < 0);
+    assert_eq!(m.panel.settings.value("retriever"), 0);
+
+    // Widen to 140% -> positive HF air contour, Retriever Mode 2.
+    m.apply(Act::Menu(Command::Delta("stereo_width", 18)), 0, 0);
+    assert_eq!(m.panel.settings.value("stereo_width"), 140);
+    assert!(m.panel.settings.mixer.gain(11) > 0 && m.panel.settings.mixer.gain(12) > 0);
+    assert_eq!(m.panel.settings.value("retriever"), 2);
+
+    // Surround virtualizer Studio/Wide while Dolby is Off also drives GEQ + Retriever.
+    m.apply(Act::Menu(Command::Delta("stereo_width", -8)), 0, 0); // back to 100%
+    assert_eq!(m.panel.settings.mixer.curve(), [0; 13]);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_virtualizer")), 720);
+    hit(&mut m, Act::Menu(Command::Choose("dolby_virtualizer", 2)), 750);
+    assert!(m.panel.settings.mixer.gain(11) > 0 && m.panel.settings.mixer.gain(12) > 0);
+    assert_eq!(m.panel.settings.value("retriever"), 2);
+
+    // 5. Rear delay is local-only (must NEVER mutate speaker gain in Standard or Network mode).
+    m.native_actions.clear();
+    m.apply(Act::Menu(Command::Delta("rear_lag", 3)), 0, 0);
+    assert_eq!(m.panel.settings.value("rear_lag"), 3);
+    assert!(m.native_actions.is_empty());
+
+    // 6. Listening position emits AVH_ACT_LISTEN_POS from both stereo and stage pages.
+    hit(&mut m, Act::Menu(Command::Tap("seat")), 780);
+    hit(&mut m, Act::Menu(Command::Choose("seat", 1)), 810);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_LISTEN_POS, 1, 0)));
+
+    // 7. Reset soundstage resets space/seat/rear_lag/stereo_width/dolby_virtualizer & restores Pioneer DSP.
+    m.apply(Act::Menu(Command::Delta("stereo_width", 6)), 0, 0); // 130%
+    // Verify standalone virtualizer survives subsequent width edits without disappearing.
+    assert_eq!(m.panel.settings.value("retriever"), 2);
+    m.native_actions.clear();
+    let reset_flags = hit(&mut m, Act::Menu(Command::Tap("restore_space")), 840);
+    assert_ne!(reset_flags & SOUND, 0);
+    assert_eq!(m.panel.settings.value("space"), 0);
+    assert_eq!(m.panel.settings.value("seat"), 0);
+    assert_eq!(m.panel.settings.value("rear_lag"), 0);
+    assert_eq!(m.panel.settings.value("stereo_width"), 100);
+    assert_eq!(m.panel.settings.value("dolby_virtualizer"), 0);
+    assert_eq!(m.panel.settings.mixer.curve(), [0; 13]);
+    assert_eq!(m.panel.settings.value("retriever"), 0);
+    let reset_acts: Vec<_> = m.native_actions.drain(..).collect();
+    assert_eq!(reset_acts, vec![(AVH_ACT_LISTEN_POS, 0, 0)]);
+
+    // 8. Custom EQ does NOT accumulate on repeated edits, and Dolby Off restores exact base EQ & tone.
+    hit(&mut m, Act::Menu(Command::Back), 850);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("atmos"))), 855);
+    m.panel.settings.set("boost", 2);
+    let mut base_t = m.panel.settings.mixer.tuning();
+    base_t.gains[6] = 12; // test +12 dB clamp-safe restoration
+    m.panel.settings.mixer.apply(base_t);
+    m.dsp_base_eq = [None; 2];
+    m.dsp_base_tone = None;
+    m.dsp_active = false;
+    hit(&mut m, Act::Menu(Command::Tap("dolby_enable")), 860);
+    hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), 862);
+    hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 5)), 864); // Custom
+    hit(&mut m, Act::Menu(Command::Tap("dolby_dialogue")), 865);
+    hit(&mut m, Act::Menu(Command::Choose("dolby_dialogue", 3)), 866); // High
+    let after_dialog = m.panel.settings.mixer.curve();
+    hit(&mut m, Act::Menu(Command::Tap("dolby_leveler")), 867);
+    assert_eq!(
+        m.panel.settings.mixer.curve(),
+        after_dialog,
+        "Custom EQ accumulated on Leveler toggle"
+    );
+    assert_eq!(m.panel.settings.value("boost"), 2, "Existing Bass Boost was clobbered");
+    hit(&mut m, Act::Menu(Command::Tap("dolby_enable")), 868); // Dolby Off -> restores exact base
+    assert_eq!(m.panel.settings.mixer.curve(), base_t.gains);
+    assert_eq!(m.panel.settings.value("boost"), 2);
+    assert_eq!(m.panel.settings.value("leveler"), 0);
+
+    // Also verify seat emits cleanly from Sound -> Fader & balance (stage) page.
+    hit(&mut m, Act::Show(Page::Settings), 870);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(sound))), 900);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("stage"))), 930);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "native-stage-page");
+    hit(&mut m, Act::Menu(Command::Tap("seat")), 960);
+    hit(&mut m, Act::Menu(Command::Choose("seat", 3)), 990);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_LISTEN_POS, 3, 0)));
+}
+
+#[test]
+fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources() {
+    use crate::media::{Now, BAND, PAUSED, PLAYBACK, PLAYING, PRESETS, REPEAT, SCAN, SEEK, SHUFFLE, SKIP, STEP};
+
+    let mut m = native_opened();
+    let focus = m.focus;
+    hit(&mut m, Act::Source(2), 10);
+
+    let mut track_a = Now {
+        session: m.status().session,
+        source: 2,
+        item: 1,
+        state: PLAYING,
+        caps: PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT,
+        modes: SHUFFLE | REPEAT,
+        position_ms: 45_000,
+        duration_ms: 240_000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    track_a.title[..12].copy_from_slice(b"Midnight Run");
+    track_a.artist[..10].copy_from_slice(b"Synth Wave");
+    assert_eq!(m.playback(focus, track_a), Ok(FRAME));
+    let frame_a_art = {
+        let f = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(f, "player-bt-playing-a");
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Previous)), Some((429, 312)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Pause)), Some((592, 312)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Next)), Some((755, 312)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Shuffle)), Some((478, 432)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Repeat)), Some((706, 432)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Seek)), Some((592, 201)));
+        assert_eq!(f.center(Act::MasterVol(-1)), Some((154, 438)));
+        assert_eq!(f.center(Act::MasterMute), Some((234, 438)));
+        assert_eq!(f.center(Act::MasterVol(1)), Some((314, 438)));
+        assert_eq!(f.center(Act::OpenPioneerSource), Some((547, 39)));
+        f.p.pixels.pixel(140, 110).unwrap()
+    };
+
+    // Different track title/artist dynamically shifts Material You album art palette.
+    let mut track_b = Now {
+        item: 2,
+        state: PAUSED,
+        title: [0; 96],
+        artist: [0; 96],
+        ..track_a
+    };
+    track_b.title[..14].copy_from_slice(b"Golden Horizon");
+    track_b.artist[..11].copy_from_slice(b"Solar Drift");
+    assert_eq!(m.playback(focus, track_b), Ok(FRAME));
+    let frame_b_art = {
+        let f = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(f, "player-bt-paused-b");
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Play)), Some((592, 312)));
+        f.p.pixels.pixel(140, 110).unwrap()
+    };
+    assert_ne!(frame_a_art, frame_b_art);
+
+    // Native USB with ALL capabilities (PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT) + Folder/Browse.
+    hit(&mut m, Act::Show(Page::Home), 30);
+    hit(&mut m, Act::Source(4), 40);
+    let mut usb_full = Now {
+        session: m.status().session,
+        source: 4,
+        item: 3,
+        state: PLAYING,
+        caps: PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT,
+        modes: SHUFFLE | REPEAT,
+        position_ms: 97_000,
+        duration_ms: 244_000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    usb_full.title[..18].copy_from_slice(b"Light on the Water");
+    assert_eq!(m.playback(focus, usb_full), Ok(FRAME));
+    assert_eq!(usb_full.position(crate::ui::map_seek_x(702)), 183_000);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(f, "player-usb-full-modes");
+        assert!(f.center(Act::Media(crate::media::Transport::Shuffle)).is_some());
+        assert!(f.center(Act::Media(crate::media::Transport::Repeat)).is_some());
+        assert!(f.center(Act::FolderStep(-1)).is_some());
+        assert!(f.center(Act::MediaList).is_some());
+        assert!(f.center(Act::FolderStep(1)).is_some());
+        assert!(f.center(Act::MasterVol(-1)).is_some());
+        assert!(f.center(Act::MasterMute).is_some());
+        assert!(f.center(Act::MasterVol(1)).is_some());
+    }
+
+    // Interactive Radio Tuner with all 6 presets, Seek-/Band/Seek+, Step-/Step+.
+    hit(&mut m, Act::Show(Page::Home), 50);
+    hit(&mut m, Act::Source(3), 80);
+    let mut radio = Now {
+        session: m.status().session,
+        source: 3,
+        item: 5,
+        state: PLAYING,
+        caps: STEP | SCAN | BAND | PRESETS,
+        modes: 0,
+        position_ms: 0,
+        duration_ms: 0,
+        band: 0,
+        khz: 98300,
+        presets: [88300, 91100, 94300, 98300, 101900, 106700],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    radio.title[..10].copy_from_slice(b"Radio City");
+    assert_eq!(m.playback(focus, radio), Ok(FRAME));
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(f, "player-radio-interactive");
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Down)), Some((410, 152)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Up)), Some((774, 152)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::ScanDown)), Some((441, 244)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Band)), Some((592, 244)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::ScanUp)), Some((743, 244)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Recall(0))), Some((441, 337)));
+        assert_eq!(f.center(Act::Media(crate::media::Transport::Recall(5))), Some((743, 429)));
+    }
+
+    // Portable AUX compact volume pod hitboxes match receiver_capture.
+    let mut p = opened();
+    hit(&mut p, Act::Source(5), 10);
+    {
+        let f = p.frame.as_ref().unwrap();
+        assert_eq!(f.center(Act::Level(-1)), Some((154, 438)));
+        assert_eq!(f.center(Act::Menu(Command::Tap("monitor_mute"))), Some((234, 438)));
+    }
+    hit(&mut p, Act::Level(-1), 30);
+    {
+        let f = p.frame.as_ref().unwrap();
+        assert_eq!(f.center(Act::Level(1)), Some((314, 438)));
+    }
 }

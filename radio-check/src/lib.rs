@@ -46,6 +46,12 @@ pub fn broadcom_sdio(vendor: Option<&str>, device: Option<&str>) -> bool {
     vendor == Some("02d0") && matches!(device, Some("4335" | "4339"))
 }
 
+fn text_attr(node: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(node.join(key)).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+}
+
 pub fn usb_wifi(node: &Path) -> Option<&'static str> {
     Some(
         match (
@@ -58,6 +64,15 @@ pub fn usb_wifi(node: &Path) -> Option<&'static str> {
             ("0bda", "c811" | "c820") => "RTL8821CU",
             ("0e8d" | "148f", "7610") => "MT7610U",
             ("0cf3", "9271") => "AR9271 (2.4 GHz only)",
+            ("a69c", "8d80") => "AIC8800D80 (firmware loader)",
+            ("a69c", "8d81" | "88dc") => "AIC8800D80 (Wi-Fi 6 2.4/5 GHz)",
+            ("a69c", "5721" | "5723" | "5724") => "AIC8800 (mass storage; needs modeswitch)",
+            ("1111", "1111")
+                if text_attr(node, "manufacturer").is_some_and(|v| v.contains("aic"))
+                    || text_attr(node, "product").is_some_and(|v| v.contains("88m80")) =>
+            {
+                "AIC8800D80 (88M80 mass storage; needs modeswitch)"
+            }
             _ => return None,
         },
     )

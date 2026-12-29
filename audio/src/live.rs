@@ -1,7 +1,10 @@
 //! Interleaved stereo s16le in, interleaved s16le out. Reload complete panel
 //! snapshots in a worker. Preserve channel count for the lifetime of the stream.
-use super::{Result, Tuning, HEADROOM};
-use avh_controls::dsp::cabin::{Mixer, Scene, Speakers};
+use super::{dolby_config, Result, Tuning, HEADROOM};
+use avh_controls::dsp::{
+    cabin::{Mixer, Scene, Speakers},
+    dolby::DolbyConfig,
+};
 use avh_state::Settings;
 use std::{
     fs,
@@ -64,10 +67,10 @@ struct Live {
     duration: u32,
 }
 impl Live {
-    fn new(t: Tuning, rate: u32, scene: Scene) -> Result<Self> {
+    fn new(t: Tuning, rate: u32, scene: Scene, dolby: DolbyConfig) -> Result<Self> {
         Ok(Self {
             current: Box::new(
-                Mixer::new(rate, t, scene)
+                Mixer::new_with_dolby(rate, t, scene, dolby)
                     .ok_or("Unsupported sample rate or speaker configuration")?,
             ),
             incoming: None,
@@ -142,8 +145,12 @@ fn pump(
 pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
     let mode = Routing::parse(mode)?;
     let settings = Settings::load(path)?;
-    let mut tuning = (settings.mixer.tuning(), settings.scene());
-    let dsp = Live::new(tuning.0, rate, tuning.1)?;
+    let mut tuning = (
+        settings.mixer.tuning(),
+        settings.scene(),
+        dolby_config(&settings),
+    );
+    let dsp = Live::new(tuning.0, rate, tuning.1, tuning.2)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let (stop, wait) = mpsc::channel::<()>();
     thread::scope(|scope| -> Result<()> {
@@ -163,9 +170,13 @@ pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
                 let Ok(settings) = Settings::load(path) else {
                     continue;
                 };
-                let next = (settings.mixer.tuning(), settings.scene());
+                let next = (
+                    settings.mixer.tuning(),
+                    settings.scene(),
+                    dolby_config(&settings),
+                );
                 if next != tuning {
-                    let Some(fresh) = Mixer::new(rate, next.0, next.1) else {
+                    let Some(fresh) = Mixer::new_with_dolby(rate, next.0, next.1, next.2) else {
                         continue;
                     };
                     if tx.try_send(Box::new(fresh)).is_err() {
@@ -206,7 +217,7 @@ mod tests {
             pump(
                 ByteReader(&bytes),
                 &mut output,
-                Live::new(Tuning::FLAT, 48000, Scene::FLAT).unwrap(),
+                Live::new(Tuning::FLAT, 48000, Scene::FLAT, DolbyConfig::OFF).unwrap(),
                 routing,
                 &rx,
             )
@@ -222,7 +233,7 @@ mod tests {
         assert!(pump(
             ByteReader(&bytes[1..]),
             Vec::new(),
-            Live::new(Tuning::FLAT, 48000, Scene::FLAT).unwrap(),
+            Live::new(Tuning::FLAT, 48000, Scene::FLAT, DolbyConfig::OFF).unwrap(),
             Routing::Stereo,
             &rx
         )
@@ -230,7 +241,7 @@ mod tests {
     }
     #[test]
     fn transition_is_continuous_and_finishes() {
-        let mut dsp = Live::new(Tuning::FLAT, 48000, Scene::FLAT).unwrap();
+        let mut dsp = Live::new(Tuning::FLAT, 48000, Scene::FLAT, DolbyConfig::OFF).unwrap();
         dsp.start(Box::new(
             Mixer::new(
                 48000,

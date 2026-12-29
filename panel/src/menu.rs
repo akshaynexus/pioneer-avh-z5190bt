@@ -303,7 +303,7 @@ impl Panel {
                                     DolbyConfig::for_profile(DolbyProfile::from_index(index));
                                 s.set("dolby_ieq", i16::from(preset.ieq.as_index()));
                                 s.set("dolby_dialogue", i16::from(preset.dialogue));
-                                s.set("dolby_bass", i16::from(preset.bass_enhancer));
+                                // Preserve user's current Bass Enhancer toggle.
                                 s.set("dolby_leveler", i16::from(preset.volume_leveler));
                                 s.set("dolby_virtualizer", i16::from(preset.virtualizer));
                             }
@@ -346,7 +346,7 @@ impl Panel {
                     "undo" => s.mixer.undo(),
                     "copy" => s.mixer.copy_slot(),
                     "restore_space" => {
-                        for id in ["space", "seat", "rear_lag"] {
+                        for id in ["space", "seat", "rear_lag", "dolby_virtualizer"] {
                             s.details.remove(id);
                         }
                         s.mixer.set_width(100);
@@ -415,7 +415,7 @@ impl Panel {
                             let preset = DolbyConfig::for_profile(DolbyProfile::Dynamic);
                             s.set("dolby_ieq", i16::from(preset.ieq.as_index()));
                             s.set("dolby_dialogue", i16::from(preset.dialogue));
-                            s.set("dolby_bass", i16::from(preset.bass_enhancer));
+                            // Preserve user's current Bass Enhancer toggle.
                             s.set("dolby_leveler", i16::from(preset.volume_leveler));
                             s.set("dolby_virtualizer", i16::from(preset.virtualizer));
                         }
@@ -525,7 +525,9 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "volume" => "Use the Player bottom bar or steering keys for Pioneer amplifier master volume.",
         "atmos" => "Evolution X Dolby Atmos DSP drives Pioneer 13-band GEQ, tone and PCM processing.",
         "joc_render" => "Local JOC speaker render preview. Pioneer hardware receives 2-channel stereo.",
-        "stereo" => "Surround virtualizer drives Dolby Atmos DSP. Width and delay stay local.",
+        "stereo" => {
+            "All controls drive Pioneer DSP (GEQ air, Sound Retriever, rear blend & seat). Tap Pioneer TA for ms delay."
+        }
         "formats" => "USB phone audio is stereo. Dolby Atmos DSP shapes Pioneer 13-band EQ and tone.",
         "speakers" => "Speaker level edits go to Pioneer DSP. Use Subwoofer for live sub level.",
         "timing" => "Listening position sends to Pioneer DSP. Tap Time alignment for Pioneer TA setup.",
@@ -785,8 +787,8 @@ impl Frame {
                 "Center balance"
             }
             "preamp" if m.factory_home => "Preamp (local)",
-            "seat" if m.factory_home => "Listening position (local)",
-            "space" if m.factory_home => "Stereo ambience (local)",
+            "seat" if m.factory_home => "Listening position",
+            "space" if m.factory_home => "Stereo ambience",
             "subwoofer" if m.factory_home && m.menu.current() == Some(View::Leaf("filters")) => {
                 "Subwoofer cutoff & phase"
             }
@@ -1413,6 +1415,11 @@ impl Frame {
                     self.add(r, Act::DiscOpen);
                 }
             }
+        } else if m.factory_home && id == "stereo" {
+            let r = Area(574, 10, 166, 60);
+            self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
+            self.p.label(r, "Pioneer TA", 17, t.on_shade);
+            self.cmd(r, Command::Tap("time_align"));
         } else if m.factory_home
             && matches!(id, "speaker_output" | "measure")
             && m.telemetry.as_ref().is_some_and(|tel| tel.front_source != 1)

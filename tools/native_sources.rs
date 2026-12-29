@@ -832,7 +832,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert!(calls.is_empty(), "queued Radio tap dispatched after camera takeover: {calls:?}");
         assert_eq!(f.b.s(FOCUS), 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site, 2000);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         let (_, calls) = f.intercept(None, || {
             f.b.dispatch_swallowed(ms, 0, TILE_CARPLAY.0, TILE_CARPLAY.1);
@@ -846,7 +846,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         f.b.d.put(WM_DEPTH, 1);
         f.b.d.put(WM_STACK_BASE + 4, 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site, 2000);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         let (_, calls) = f.intercept(None, || {
             f.b.dispatch_swallowed(ms, 0, TILE_USB.0, TILE_USB.1);
@@ -858,7 +858,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert_eq!(f.b.s(FOCUS), 0);
         f.b.d.put(REDRAW_INHIBIT, 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site, 2000);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         // Popup arriving between DOWN and UP suppresses continuation UP with 0 switches.
         let (_, calls) = f.intercept(None, || {
@@ -873,7 +873,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         });
         assert!(calls.is_empty(), "interrupted tap UP dispatched source switch: {calls:?}");
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site, 2000);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         // 6. Gesture cancel (out-of-bounds MOVE, stale >3000ms press), wrong format, and explicit LOST.
         let (_, calls) = f.intercept(None, || {
@@ -912,7 +912,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert_eq!(f.b.s(FOCUS), 0);
         f.b.d.put(desc + 4, orig_fmt);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site, 2000);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         let (_, calls) = f.intercept(None, || {
             f.b.dispatch_swallowed(ms, 0, TILE_RADIO.0, TILE_RADIO.1);
@@ -923,7 +923,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
         assert!(calls.is_empty(), "explicit LOST state still dispatched source switch: {calls:?}");
         assert_eq!(f.b.s(FOCUS), 0);
         ms += 100;
-        f.reenter_home_after_release(&mut ms, &mut site, 2000);
+        f.reenter_home_after_release(&mut ms, &mut site, 250);
 
         // 7. No dispatch while holding controller busy lease; clean dispatch after release.
         let focus = f.b.s(FOCUS);
@@ -1002,7 +1002,7 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
         assert!(playing != waiting);
         f.assert_player(focus);
 
-        for (x, op, next_state) in [(464, 4, 2), (464, 2, 3), (619, 0, 3), (309, 1, 3)] {
+        for (x, op, next_state) in [(592, 4, 2), (592, 2, 3), (755, 0, 3), (429, 1, 3)] {
             ms += 100;
             let mut commands = Vec::new();
             let mut messages = Vec::new();
@@ -1019,7 +1019,7 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
                         |_| {
                             messages.push(d.bytes(d.reg(R0), 4));
                         },
-                        || f.tap_raw(&mut ms, (x, 325), None),
+                        || f.tap_raw(&mut ms, (x, 312), None),
                     )
                 },
             );

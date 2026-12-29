@@ -171,32 +171,32 @@ impl Task {
                         assert_eq!(self.info[11], 65);
                         assert_eq!(&self.info[17..], [request, 0]);
                     }
-                    self.expect_command(464, 325, toggle, 0);
-                    self.expect_command(309, 325, 1, 0);
-                    self.expect_command(619, 325, 4, 0);
-                    self.expect_command(184, 325, 6, u32::from(source == 4));
-                    self.expect_command(730, 325, 7, u32::from(source == 2));
-                    self.event(1, 312, 223);
-                    self.event(2, 624, 223);
+                    self.expect_command(592, 312, toggle, 0);
+                    self.expect_command(429, 312, 1, 0);
+                    self.expect_command(755, 312, 4, 0);
+                    self.expect_command(478, 432, 6, u32::from(source == 4));
+                    self.expect_command(706, 432, 7, u32::from(source == 2));
+                    self.event(1, 482, 201);
+                    self.event(2, 702, 201);
                     if source == 2 {
                         self.capture("seek");
                     }
-                    self.event(3, 624, 223);
+                    self.event(3, 702, 201);
                     assert_eq!(&self.info[17..], [5, 183000]);
                     assert_eq!(self.info[11], 65);
-                    self.event(1, 464, 325);
+                    self.event(1, 592, 312);
                     self.report(session, 2);
-                    self.event(3, 464, 325);
+                    self.event(3, 592, 312);
                     assert_eq!(self.info[11] & 64, 0);
                 }
                 3 => {
                     for (x, y, kind, arg) in [
-                        (228, 163, 8, 0),
-                        (700, 163, 9, 0),
-                        (224, 245, 10, 0),
-                        (704, 245, 11, 0),
-                        (172, 331, 13, 0),
-                        (464, 245, 12, 1),
+                        (410, 152, 8, 0),
+                        (774, 152, 9, 0),
+                        (441, 244, 10, 0),
+                        (743, 244, 11, 0),
+                        (441, 337, 13, 0),
+                        (592, 244, 12, 1),
                     ] {
                         self.expect_command(x, y, kind, arg);
                     }
@@ -204,8 +204,8 @@ impl Task {
                     assert_eq!(self.info[17], 11);
                     self.report(session, 2);
                     self.capture("am");
-                    self.expect_command(464, 245, 12, 0);
-                    self.tap(719, 40);
+                    self.expect_command(592, 244, 12, 0);
+                    self.tap(721, 39);
                     assert_eq!(self.info[9], 4);
                     self.key(6);
                     assert_eq!(self.info[9], 7);
@@ -215,8 +215,8 @@ impl Task {
                         self.key(key);
                         assert_eq!(self.info[11], 1 | 2 | 32);
                     }
-                    for x in [310, 532, 720, 720] {
-                        self.tap(x, 431);
+                    for x in [154, 314, 234, 234] {
+                        self.tap(x, 438);
                         assert_eq!(self.info[11], 1 | 2 | 32);
                     }
                 }

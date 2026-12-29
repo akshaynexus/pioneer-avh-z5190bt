@@ -148,7 +148,7 @@ impl DolbyProfile {
                 2.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0,
             ],
             Self::Movie => [
-                3.0, 3.0, 2.0, 1.0, 0.0, -1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 2.0, 2.0,
+                2.0, 2.0, 1.5, 1.0, 0.0, -1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 2.0, 2.0,
             ],
             Self::Music => [
                 2.0, 2.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0,
@@ -218,15 +218,28 @@ impl DolbyIeq {
         let mut out = [0.0; 20];
         let mut idx = 0;
         while idx < 20 {
-            let mut diff_q4 = (target[idx] as f64 - IEQ_PINK_REF_Q4[idx] as f64) - level_offset;
-            if matches!(self, Self::Warm) && idx >= 15 {
-                // Preserve Warm's natural high-frequency rolloff relative to Balanced.
-                let warm_hf = (IEQ_WARM_Q4[idx] - IEQ_BALANCED_Q4[idx]) as f64;
-                if warm_hf < diff_q4 {
-                    diff_q4 = warm_hf;
-                }
+            let mut db =
+                ((target[idx] as f64 - IEQ_PINK_REF_Q4[idx] as f64) - level_offset) / 16.0;
+            if matches!(self, Self::Warm) {
+                // Tame sub-bass bloat (47-141 Hz), preserve smooth upper-bass/lower-mid warmth
+                // (+1.0..+2.0 dB across 125-315 Hz), and apply gentle HF softening (-1.0..-2.5 dB
+                // across 5k-12.5k Hz) so Warm sounds balanced rather than boomy in-cabin.
+                db = match idx {
+                    0 => (db * 0.15).clamp(-0.5, 0.25),
+                    1 => (db * 0.55).clamp(0.8, 1.4),
+                    2 => (db * 0.72).clamp(1.2, 1.9),
+                    3 => db.clamp(1.0, 1.6),
+                    4 => (db * 0.55).clamp(0.6, 1.2),
+                    5..=12 => (db * 0.45).clamp(-1.5, 0.2),
+                    13 => -1.0,
+                    14 => -1.4,
+                    15 => -1.8,
+                    16 => -2.1,
+                    17 => -2.4,
+                    _ => -2.5,
+                };
             }
-            out[idx] = (diff_q4 / 16.0).clamp(-4.5, 4.5);
+            out[idx] = db.clamp(-4.5, 4.5);
             idx += 1;
         }
         out
@@ -267,6 +280,8 @@ impl DolbyConfig {
     };
 
     /// Evolution X default tuning preset for each Dolby Atmos profile.
+    /// Bass Enhancer always defaults to `false` so enabling Dolby or switching profiles
+    /// never force-enables hardware bass boost.
     pub const fn for_profile(profile: DolbyProfile) -> Self {
         match profile {
             DolbyProfile::Off => Self::OFF,
@@ -275,7 +290,7 @@ impl DolbyConfig {
                 profile,
                 ieq: DolbyIeq::Balanced,
                 dialogue: 1,
-                bass_enhancer: true,
+                bass_enhancer: false,
                 volume_leveler: true,
                 virtualizer: 1,
             },
@@ -284,7 +299,7 @@ impl DolbyConfig {
                 profile,
                 ieq: DolbyIeq::Balanced,
                 dialogue: 2,
-                bass_enhancer: true,
+                bass_enhancer: false,
                 volume_leveler: true,
                 virtualizer: 2,
             },
@@ -293,7 +308,7 @@ impl DolbyConfig {
                 profile,
                 ieq: DolbyIeq::Balanced,
                 dialogue: 0,
-                bass_enhancer: true,
+                bass_enhancer: false,
                 volume_leveler: false,
                 virtualizer: 1,
             },
@@ -494,42 +509,60 @@ pub fn compose_hardware_dsp(cfg: DolbyConfig, base_bands: [i8; 13]) -> HardwareD
             0.0
         };
 
+        // Surround Virtualizer upper-mid/air soundstage contour (1.25k-12.5k Hz).
+        let virt_scale = if matches!(cfg.ieq, DolbyIeq::Warm) {
+            0.35
+        } else {
+            1.0
+        };
+        let virt_off = match cfg.virtualizer {
+            1 => match freq {
+                2000 | 3150 => 0.6 * virt_scale,
+                5000 => 1.0 * virt_scale,
+                8000 | 12500 => 1.2 * virt_scale,
+                _ => 0.0,
+            },
+            2 => match freq {
+                1250 => 0.8 * virt_scale,
+                2000 | 3150 => 1.2 * virt_scale,
+                5000 => 1.5 * virt_scale,
+                8000 | 12500 => 1.8 * virt_scale,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        };
+
         let total = if matches!(cfg.profile, DolbyProfile::Custom) {
-            let combined_offset = (ieq_off + dialog_off + bass_off).clamp(-6.0, 6.0);
+            let combined_offset = (ieq_off + dialog_off + bass_off + virt_off).clamp(-6.0, 6.0);
             start + combined_offset
         } else {
-            start + ieq_off + dialog_off + bass_off
+            start + ieq_off + dialog_off + bass_off + virt_off
         };
         bands[i] = clamp_even_db(total);
     }
 
-    let bass_base: u8 = match cfg.profile {
-        DolbyProfile::Off | DolbyProfile::Voice | DolbyProfile::Custom => 0,
-        DolbyProfile::Dynamic | DolbyProfile::Music => 1,
-        DolbyProfile::Movie => 2,
+    let bass_boost: u8 = if !cfg.bass_enhancer {
+        0
+    } else {
+        match cfg.profile {
+            DolbyProfile::Off => 0,
+            DolbyProfile::Movie => 3,
+            DolbyProfile::Dynamic
+            | DolbyProfile::Music
+            | DolbyProfile::Voice
+            | DolbyProfile::Custom => 2,
+        }
     };
-    let bass_boost = (bass_base
-        + if cfg.bass_enhancer { 2 } else { 0 }
-        + if matches!(cfg.ieq, DolbyIeq::Warm) && !matches!(cfg.profile, DolbyProfile::Voice) {
-            1
-        } else {
-            0
-        })
-    .min(6);
 
-    let loudness_base: u8 = match cfg.profile {
-        DolbyProfile::Off | DolbyProfile::Voice => 0,
-        DolbyProfile::Dynamic | DolbyProfile::Music => 1,
-        DolbyProfile::Movie => 2,
-        DolbyProfile::Custom => u8::from(cfg.bass_enhancer),
+    let loudness: u8 = if !cfg.bass_enhancer {
+        0
+    } else {
+        match cfg.profile {
+            DolbyProfile::Off | DolbyProfile::Voice => 0,
+            DolbyProfile::Dynamic | DolbyProfile::Music | DolbyProfile::Custom => 1,
+            DolbyProfile::Movie => 2,
+        }
     };
-    let loudness = (loudness_base
-        + if matches!(cfg.ieq, DolbyIeq::Warm) && !matches!(cfg.profile, DolbyProfile::Voice) {
-            1
-        } else {
-            0
-        })
-    .min(3);
 
     let leveler = if !cfg.volume_leveler {
         0
@@ -1071,16 +1104,88 @@ mod tests {
         assert!(det[13] > warm[13] + 2.0, "Detailed 4.7k {} vs Warm {}", det[13], warm[13]);
         assert!(warm[1] > det[1] + 2.0, "Warm 141Hz {} vs Detailed {}", warm[1], det[1]);
 
-        // Profile index roundtrips and defaults.
+        // Profile index roundtrips and defaults: Bass Enhancer is ALWAYS off by default.
         for idx in 0..=5 {
             let p = DolbyProfile::from_index(idx);
             assert_eq!(p.as_index(), idx as u8);
             let cfg = DolbyConfig::for_profile(p);
             assert!(cfg.valid());
             assert_eq!(cfg.is_active(), p != DolbyProfile::Off);
+            assert!(
+                !cfg.bass_enhancer,
+                "profile {p:?} must not force-enable bass_enhancer"
+            );
+            let hw = compose_hardware_dsp(cfg, [0; 13]);
+            assert_eq!(
+                hw.bass_boost, 0,
+                "profile {p:?} with bass_enhancer=false must produce bass_boost=0"
+            );
+            assert!(
+                hw.loudness <= u8::from(p == DolbyProfile::Movie),
+                "profile {p:?} with bass_enhancer=false must not force loudness up (got {})",
+                hw.loudness
+            );
         }
         for idx in 0..=3 {
             assert_eq!(DolbyIeq::from_index(idx).as_index(), idx as u8);
+        }
+    }
+
+    #[test]
+    fn warm_ieq_is_balanced_bounded_and_never_forces_bass_boost() {
+        let warm = DolbyIeq::Warm.differential_db();
+        // Sub-bass (47 Hz) stays tame; upper-bass/warmth (141-328 Hz) sits in +1.0..+2.0 dB.
+        assert!(warm[0] <= 0.5, "47 Hz sub-bass should stay tame, got {}", warm[0]);
+        assert!(
+            (1.0..=2.0).contains(&warm[1])
+                && (1.0..=2.0).contains(&warm[2])
+                && (1.0..=2.0).contains(&warm[3]),
+            "Warm 141-328 Hz should sit in +1.0..+2.0 dB, got {:?}",
+            &warm[1..=3]
+        );
+        // Gentle HF rolloff across 4.7k-13.9k Hz (-1.0..-2.5 dB).
+        for (i, &v) in warm[13..=18].iter().enumerate() {
+            assert!(
+                (-2.5..=-1.0).contains(&v),
+                "Warm HF band {} expected in -2.5..-1.0 dB, got {v}",
+                13 + i
+            );
+        }
+
+        // Across every active profile with Warm IEQ and Bass Enhancer OFF:
+        // bass_boost == 0, 50/80 Hz <= +2 dB, and HF rolls off compared to Detailed.
+        for p_idx in 1..=5 {
+            let profile = DolbyProfile::from_index(p_idx);
+            let cfg_warm = DolbyConfig {
+                ieq: DolbyIeq::Warm,
+                bass_enhancer: false,
+                ..DolbyConfig::for_profile(profile)
+            };
+            let hw_warm = compose_hardware_dsp(cfg_warm, [0; 13]);
+            assert_eq!(hw_warm.bass_boost, 0, "{profile:?} + Warm must keep bass_boost=0");
+            assert!(
+                hw_warm.bands[0] <= 2 && hw_warm.bands[1] <= 2,
+                "{profile:?} + Warm 50/80 Hz must stay <= +2 dB, got {:?}",
+                &hw_warm.bands[0..2]
+            );
+            let cfg_det = DolbyConfig {
+                ieq: DolbyIeq::Detailed,
+                ..cfg_warm
+            };
+            let hw_det = compose_hardware_dsp(cfg_det, [0; 13]);
+            assert!(
+                hw_warm.bands[11] < hw_det.bands[11] || hw_warm.bands[12] < hw_det.bands[12],
+                "{profile:?} + Warm should have gentler HF than Detailed"
+            );
+
+            // When Bass Enhancer is explicitly enabled, Pioneer bass_boost activates cleanly.
+            let cfg_bass = DolbyConfig {
+                bass_enhancer: true,
+                ..cfg_warm
+            };
+            let hw_bass = compose_hardware_dsp(cfg_bass, [0; 13]);
+            let expected_boost = if profile == DolbyProfile::Movie { 3 } else { 2 };
+            assert_eq!(hw_bass.bass_boost, expected_boost, "{profile:?} + Bass Enhancer");
         }
     }
 

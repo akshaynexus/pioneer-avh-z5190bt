@@ -422,6 +422,16 @@ mod tests {
         assert_eq!(status.state, NoWifiDetected);
         let usb = f.0.join("sys/bus/usb/devices/1-1");
         fs::create_dir_all(&usb).unwrap();
+        fs::write(usb.join("idVendor"), "1111").unwrap();
+        fs::write(usb.join("idProduct"), "1111").unwrap();
+        fs::write(usb.join("manufacturer"), "AIC").unwrap();
+        fs::write(usb.join("product"), "88M80").unwrap();
+        assert!(pick.find(&f.0, &mut status, false, &available).is_err());
+        assert_eq!((status.state, status.bus), (DriverUnavailable, "usb"));
+        fs::write(usb.join("idVendor"), "a69c").unwrap();
+        fs::write(usb.join("idProduct"), "8d80").unwrap();
+        assert!(pick.find(&f.0, &mut status, false, &available).is_err());
+        assert_eq!((status.state, status.bus), (DriverUnavailable, "usb"));
         fs::write(usb.join("idVendor"), "148f").unwrap();
         fs::write(usb.join("idProduct"), "5572").unwrap();
         assert!(pick.find(&f.0, &mut status, false, &available).is_err());

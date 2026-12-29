@@ -4,7 +4,10 @@ mod live;
 mod spatial;
 mod wave;
 use avh_controls::{
-    dsp::cabin::{Mixer, Scene},
+    dsp::{
+        cabin::{Mixer, Scene},
+        dolby::{DolbyConfig, DolbyIeq, DolbyProfile},
+    },
     Tuning,
 };
 #[cfg(test)]
@@ -19,9 +22,30 @@ avh-audio cabin INPUT.ec3 SETTINGS.json A|B OUTPUT.wav
 avh-audio monitor INPUT.ec3 SETTINGS.json > stereo-s16le-48k.pcm
 Use --features joc for the last three. Output must be a new file.";
 use avh_state::spatial::HEADROOM;
-fn preset(path: &str, slot: &str) -> Result<(Tuning, Scene)> {
-    select(avh_state::Settings::load(path)?, slot)
+pub(crate) fn dolby_config(s: &avh_state::Settings) -> DolbyConfig {
+    let enabled = s.value("dolby_enable") != 0;
+    let profile = DolbyProfile::from_index(s.value("dolby_profile"));
+    if !enabled || profile == DolbyProfile::Off {
+        return DolbyConfig::OFF;
+    }
+    DolbyConfig {
+        enabled,
+        profile,
+        ieq: DolbyIeq::from_index(s.value("dolby_ieq")),
+        dialogue: s.value("dolby_dialogue").clamp(0, 3) as u8,
+        bass_enhancer: s.value("dolby_bass") != 0,
+        volume_leveler: s.value("dolby_leveler") != 0,
+        virtualizer: s.value("dolby_virtualizer").clamp(0, 2) as u8,
+    }
 }
+
+fn preset_with_dolby(path: &str, slot: &str) -> Result<(Tuning, Scene, DolbyConfig)> {
+    let s = avh_state::Settings::load(path)?;
+    let dolby = dolby_config(&s);
+    let (t, scene) = select(s, slot)?;
+    Ok((t, scene, dolby))
+}
+
 fn select(mut settings: avh_state::Settings, slot: &str) -> Result<(Tuning, Scene)> {
     settings.mixer.select_slot(match slot {
         "A" => 0,
@@ -38,7 +62,12 @@ fn parse_settings(value: &Value, slot: &str) -> Result<(Tuning, Scene)> {
     )
 }
 
-fn tune(input: &str, (t, scene): (Tuning, Scene), mode: &str, output: &str) -> Result<()> {
+fn tune(
+    input: &str,
+    (t, scene, dolby): (Tuning, Scene, DolbyConfig),
+    mode: &str,
+    output: &str,
+) -> Result<()> {
     let labels: &[&str] = match mode {
         "stereo" => &["FL", "FR"],
         "2.1" => &["FL", "FR", "LFE"],
@@ -55,7 +84,7 @@ fn tune(input: &str, (t, scene): (Tuning, Scene), mode: &str, output: &str) -> R
         return Err("Choose a stereo input WAV".into());
     }
     let rate = fmt.sample_rate;
-    let mut dsp = Mixer::new(rate, t, scene).ok_or("Unsupported sample rate")?;
+    let mut dsp = Mixer::new_with_dolby(rate, t, scene, dolby).ok_or("Unsupported sample rate")?;
     let mut out = Wave::new(output, rate, labels)?;
     let mut feed = |left: f32, right: f32| -> Result<()> {
         if !left.is_finite() || !right.is_finite() {
@@ -101,7 +130,7 @@ fn main() -> Result<()> {
     match *args.as_slice() {
         ["stream", settings, rate, mode] => live::run(settings, rate.parse()?, mode),
         ["tune", input, settings, slot, mode, output] => {
-            tune(input, preset(settings, slot)?, mode, output)
+            tune(input, preset_with_dolby(settings, slot)?, mode, output)
         }
         #[cfg(feature = "joc")]
         ["joc", input, layout, output] => spatial::decode(input, layout, None, output),

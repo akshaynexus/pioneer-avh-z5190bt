@@ -279,6 +279,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
+        ("listen_pos", 0x2038_439c),
         ("ta_mode", 0x2038_43b4),
         ("autoeq_enabled", 0x2038_43cc),
         ("autoeq_mic", 0x2038_43e4),

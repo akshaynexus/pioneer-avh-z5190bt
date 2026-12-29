@@ -39,6 +39,25 @@ Only an authorized session may request loading the installed SDIO module.
 USB needs an OS-provided driver and firmware. The receiver never installs a
 module or changes RF limits.
 
+### AIC8800D80 (`AIC 88M80`) USB adapter notes
+
+`radio-check` and `avh-receiver` recognize the `AIC 88M80` Wi-Fi 6 (2.4/5 GHz)
+USB adapter across its three enumeration states:
+
+1. Initial virtual CD-ROM / mass-storage state: `1111:1111` (manufacturer `AIC`,
+   product `88M80`; other AIC8800 revisions use `a69c:5721`/`5723`/`5724`).
+   Mode-switch requires the dual vendor SCSI CBW sequence (`0xf3` then `0xf2`):
+   `usb_modeswitch -v 1111 -p 1111 -M "555342438765432100000000000010fd0000000000000000000000000000f3" -2 "555342438765432100000000000010fd0000000000000000000000000000f2"`.
+2. Firmware-loader state: `a69c:8d80` (`aicsemi AIC Wlan`, 500 mA, bulk `0x01`/`0x82`).
+3. Operational WLAN state: `a69c:8d81` / `a69c:88dc` after `aic_load_fw.ko` and
+   `aic8800_fdrv.ko` upload firmware and register a `cfg80211` PHY.
+
+Until `aic_load_fw.ko` + `aic8800_fdrv.ko` are compiled against the receiver's
+Linux `3.14.19` kernel ABI and packaged into Part 1 Linux alongside a
+modeswitcher and `hostapd`, `avh-receiver` reports `DriverUnavailable` on `"usb"`
+when `1111:1111` (AIC `88M80`) or `a69c:8d80` is detected without a bound
+`cfg80211` interface.
+
 ## Supervision
 
 The daemon publishes owner-only JSON to `/run/avh-wireless.status`. Set
