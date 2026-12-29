@@ -1,41 +1,61 @@
 # Pioneer firmware and the USB updater
 
-**Material 06 is a replacement display application. No bootable Pioneer update has been produced.** Keep `Builds/receiver-latest` and all earlier experimental images off USB. The [board guide](RECEIVER.md) describes the required startup and device code, the complete application assembler and what still needs physical verification.
+> [!WARNING]
+> **There is no qualified, recommended, or supported custom USB update in this repository.** Keep **all** local build outputs off USB:
+>
+> * **Material 07 (`Builds/native-latest/CVJ2791-G.avh.candidate`)** is an unqualified engineering candidate linked into the local India 8.11 stock controller image. Do not rename it or copy it to USB ([NATIVE.md](NATIVE.md)).
+> * **Material 06 (`Builds/receiver-latest/`)** is a portable ARM application link kit, not a firmware container ([RECEIVER.md](RECEIVER.md)).
+> * **Linux workbench 05 (`out/experimental-container/CVJ2791-G.avh`, `Builds/latest/`)** is an isolated Linux emulator experiment whose filename matches Pioneer's file only for container-layout checks.
 
-**Do not copy `out/experimental-container/CVJ2791-G.avh` to a USB drive.** The experimental file shares Pioneer's filename so the tools can check the real package layout. Its contents differ. A successful local test does not establish that the updater will accept it or that the receiver will recover if it fails. The new Linux startup hook opens Material on the virtual receiver. The factory application still owns the physical screen and touch input.
+This page covers flashing steps **only for Pioneer's unmodified official India `/XNID` 8.11 stock file**. No custom flashing procedure or candidate naming is provided or endorsed. Read [Recovery boundaries](RECOVERY.md) alongside this page.
 
-## Run the earlier Linux build locally
+## Why UI handback does not reflash a dead unit
 
-The [local install and restore guide](RESTORE.md) uses a single launcher for both images. Its target is a regular file on the development computer. It can restore exactly the downloaded India 8.11 Linux image and show that its startup sequence runs. The receiver's updater and the physical display are outside that test. See [the startup test](STARTUP.md) for details.
+Material 07 includes cooperative runtime controls: a **2-second grace window** on Pioneer Home, touching Pioneer's Home screen to stay stock for that boot, a **Pioneer** button to return to factory Home, and automatic abandonment on faults or non-Home windows.
 
-## Identify the original update
+Those controls run **only in RAM after the controller has already booted its kernel and UI task**. They cannot repair a corrupted flash image, recover from an interrupted update, unbrick a receiver that hangs before the UI task starts, or restore Pioneer's update menu. A verified stock copy or local byte round-trip check is not a physical recovery procedure. See [RECOVERY.md](RECOVERY.md).
 
-Pioneer's [India model list](https://pioneer-india.in/download-center/firmwares/avh-z5190bt/), [8.11 release notes](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) and [official installation PDF](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf) identify **AVH-Z5190BT/XNID**, **8.11**, **CVJ2791-G.avh**. The release addresses Bluetooth audio power loss with Android, a Pixel 3 recognition problem and one-character iPod titles. The PDF's version checklist repeats an A-series row. Use the Z5190BT/XNID model tables and product-specific page.
+## Run the earlier Linux workbench locally
 
-The front bezel identifies the model. It cannot establish the sales suffix or current version. Confirm both before using any official update. If the suffix or provenance is unclear, stop and confirm the exact regional package with Pioneer.
+The [local install and restore guide](RESTORE.md) operates on a single regular file on the development PC for the earlier Linux workbench 05 images. The receiver's physical updater and display controller are outside that test ([STARTUP.md](STARTUP.md)).
 
-## Stock update only
+## Identify the original stock update
 
-1. Park safely with the parking brake engaged. Arrange uninterrupted power and record your settings because an update resets them. Disconnect external phones. From Home open Settings → System (wrench) → System Information → Firmware Information. Proceed only for a confirmed Indian /XNID unit with firmware older than 8.11.
-2. Read the [official installation PDF](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf) in full. Use the original from [Pioneer India](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) or obtain and check it in the source project with `tools/get-firmware.sh`. The project keeps the original in `firmware/`.
-3. Verify the extracted stock file. From the source directory on Linux run the following. Both checks must report OK.
+Pioneer's [India model list](https://pioneer-india.in/download-center/firmwares/avh-z5190bt/), [8.11 release notes](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) and [official installation PDF](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf) identify **AVH-Z5190BT/XNID**, **8.11**, **CVJ2791-G.avh**. The release addresses Bluetooth audio power loss with Android, a Pixel 3 recognition issue and one-character iPod titles. Use the Z5190BT/XNID model tables and product-specific page (page 2 of the PDF repeats an A-series line in its checklist).
+
+The front bezel identifies the model only—confirm the regional `/XNID` suffix on the chassis and the current version in the menu before using any official update. If either is unclear, stop and confirm the exact regional package with Pioneer.
+
+## Official stock update only
+
+1. Park safely with the parking brake engaged, arrange uninterrupted power, record your settings (an update resets them), and disconnect phones. Open **Home → Settings → System (wrench) → System Information → Firmware Information**. Proceed **only** on a confirmed Indian `/XNID` unit running firmware **older than 8.11**.
+2. Read the [official installation PDF](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf) in full. Download the original file from [Pioneer India](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) or obtain and verify it locally with `tools/get-firmware.sh` (`firmware/`).
+3. Verify the extracted stock file from the project root on Linux; both checks must report `OK`:
 
 ```sh
 (cd firmware && md5sum --check CVJ2791-G.md5)
 printf '%s  %s\n' f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269 firmware/CVJ2791-G.avh | sha256sum --check
 ```
 
-4. Use an empty FAT32 USB drive of at least 2 GB. Copy only the verified stock `firmware/CVJ2791-G.avh` to its top level. Check the SHA-256 again on the drive. The expected byte count is 56,409,088. File size alone cannot distinguish the two files.
-5. Connect the drive. Turn the audio source off. Open Home → Settings → System → System Information → Firmware Update → Continue. Read the warning and verify the model and version before selecting Start.
-6. Leave the touchscreen, power and USB drive alone through progress, any black screen, completion and automatic restart. After normal startup confirm 8.11 in Firmware Information. For an error, follow the official PDF or contact Pioneer with the exact error and model. Never use a different model's package as a fallback.
+4. Copy **only** the verified stock `firmware/CVJ2791-G.avh` to the root of an empty FAT32 USB drive (≥ 2 GB) and re-check the SHA-256 directly on the drive. Expected size is 56,409,088 bytes; size alone cannot distinguish stock from a modified container.
+5. Connect the drive, set the audio source to **OFF**, and open **Home → Settings → System → System Information → Firmware Update → Continue**. Confirm the displayed model and version before selecting **Start**.
+6. Do not touch the screen, power, or USB drive through progress, black screens, completion, and automatic restart. After normal startup, verify `8.11` in Firmware Information. On any error, follow the official PDF or contact Pioneer. Never cross-flash another model's or region's file.
 
-These steps install **Pioneer's original software**. They do not add the Material interface or wireless projection. The guide does not document using an 8.11 file to replace another 8.11 installation, rolling back to an older release, or restoring a receiver that cannot enter the menu. Both images in the local kit identify as 8.11. Ask [Pioneer India support](https://pioneer-india.in/reach-us/) for a supported reinstallation or recovery method for the exact suffix and installed version.
+### Official boundaries
 
-## What would make a custom field test possible
+These steps install **Pioneer's original software only**—they do not add Material, wireless projection ([NATIVE-WIRELESS.md](NATIVE-WIRELESS.md)), or Dolby Atmos ([NATIVE-AUDIO.md](NATIVE-AUDIO.md)). Pioneer's guide does **not** document:
 
-* Establish a supported development and recovery method for this exact hardware revision. A byte-for-byte stock copy is useful for comparison. It cannot recover a unit that cannot enter its updater.
-* Confirm the storage layout, allowed update version, compression support in the actual boot path, space and updater requirements on a spare authorized bench unit. The lab build retains version 8.11. Acceptance of a changed or same-version container is unknown.
-* Link Material 06 to a real board startup task, display owner, touch, Bluetooth and audio services. The old Linux experiment would separately need the GStreamer adapter. Verify fallback to stock UI, boot and shutdown, reverse camera priority, hands-free calls, volume, steering controls and power interruption recovery on the bench.
-* Require successful cold starts, phone projection, media, touch, reconnect and recovery tests before calling any candidate ready for a vehicle. Record the exact hashes and hardware identity.
+* Reinstalling `8.11` over an existing `8.11` installation (same-version acceptance is unknown, and `8.11` is the latest published India release).
+* Downgrading to an older release.
+* Restoring a receiver that cannot reach its Firmware Update menu.
 
-There is no validated custom USB-flash procedure for this build. Use the [receiver build](RECEIVER.md) to evaluate the app or the [earlier isolated tests](INSTALL.md) for Linux.
+Ask [Pioneer India support](https://pioneer-india.in/reach-us/) whether reinstallation or service recovery is available for your exact suffix and version.
+
+## What can be checked without installing Material
+
+**Do not install a custom image or put a candidate on USB.** You can check the receiver identity, installed version and official file hashes above without starting an update. On a PC, [`native-original`](RECOVERY.md#what-you-can-verify-now) reconstructed the exact India 8.11 file from a tested Material 07 bundle. It cannot back up or restore a receiver. See [NATIVE.md](NATIVE.md) for CPU results and the scope of each build.
+
+**Before considering a professional bench evaluation**, identify a matching spare and confirm [independent recovery if Home is unavailable](RECOVERY.md#preparation-and-possible-bench-outcomes). Keep the installed unit out of testing.
+
+**A later authorized evaluation** would determine whether the updater accepts the candidate, the spare boots from cold and through normal ignition cycles, and the unit can be restored to stock. Physical behavior remains unverified, including [display, touch and backlight](LIGHT.md), reverse-camera and hands-free call priority, steering-wheel controls, [source handoff and return](SOURCE-ROUTING.md) and [live audio controls](NATIVE-AUDIO.md).
+
+For earlier local work, see [the portable Material 06 kit](RECEIVER.md) or [the Linux workbench](INSTALL.md).

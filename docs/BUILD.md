@@ -1,10 +1,11 @@
 # Build, test and reproduce the package
 
-## Receiver app by default
+## Build targets at a glance
 
-`./build.sh` and `./build.sh receiver` build the freestanding application and publish `Builds/receiver-latest`. See [the smaller tool list and board contract](RECEIVER.md). The default build runs without Pioneer downloads, a Linux system image or a guest kernel. A complete controller image separately requires a board-linked ELF and ROM. [Board assembly requirements](RECEIVER.md#when-a-complete-board-build-exists)
-
-The remaining sections cover the optional Linux workbench and its tools. A saved Material 05 source archive has its own earlier build script.
+* `./build.sh` and `./build.sh receiver` (default) build the vendor-free **portable Material 06** kit into `Builds/receiver-latest/` without Pioneer downloads or a Linux guest ([RECEIVER.md](RECEIVER.md)).
+* `./build.sh receiver-native` (and `./build.sh receiver-image` without `AVH_BOARD`) links **native Material 07** into the pinned local India 8.11 controller image and publishes `Builds/native-latest/` (`source.zip`, `CVJ2791-G.avh.candidate`, `image.json`, `SHA256SUMS`, logs, and emulated screenshots). Keep `CVJ2791-G.avh.candidate` off USB. See [NATIVE.md](NATIVE.md), [NATIVE-STARTUP.md](NATIVE-STARTUP.md), [NATIVE-TOUCH.md](NATIVE-TOUCH.md), [SOURCE-ROUTING.md](SOURCE-ROUTING.md), [LIGHT.md](LIGHT.md), [NATIVE-AUDIO.md](NATIVE-AUDIO.md), [NATIVE-WIRELESS.md](NATIVE-WIRELESS.md), and [RECOVERY.md](RECOVERY.md).
+* `AVH_BOARD=<board-dir> ./build.sh receiver-image` runs the external full-board integrator assembler requiring `application.elf` and `application.rom` ([RECEIVER.md](RECEIVER.md#when-a-complete-board-build-exists)).
+* `./build.sh release` builds the earlier **Linux workbench 05** into `Builds/latest/`. The host and emulator sections below cover that optional workbench. A saved Material 05 source archive carries its own earlier build script.
 
 ## Host
 
@@ -12,7 +13,7 @@ This build was developed on **x86-64 Arch Linux**, using Rust 1.100.1 and GNU ma
 
 * Use Rust stable with Cargo, rustup, the three targets below, rustfmt and Clippy. Use the version in `BUILD.json` for a close comparison.
 * Install GNU make 4.3 or later, GCC, glibc development files, GNU binutils, GMP headers, Perl, bc, Bash, GNU coreutils, findutils, grep, sed, awk, file, util-linux, GNU tar, gzip, xz with liblzma, zstd, cpio, patch, curl, libarchive's bsdtar, zip, unzip and jq. The Linux 3.14 build also expects a writable executable `/tmp`. No elevated privileges are used.
-* Install Clang, LLVM with `llvm-objcopy`, `llvm-objdump` and `llvm-ar`, LLD, SDL2 with development files, FFmpeg with ffprobe and QEMU user emulation with `qemu-arm`. The browser checks separately need Node, Playwright and Chromium.
+* Install Clang, LLVM with `llvm-objcopy`, `llvm-objdump`, `llvm-readelf` and `llvm-ar`, LLD, SDL2 with development files, FFmpeg with ffprobe and QEMU user emulation with `qemu-arm`. The browser checks separately need Node, Playwright and Chromium.
 * The scripts extract pinned x86-64 Arch builds of QEMU system emulation, SquashFS tools, Unicorn and binwalk under `tools/`. See `tools/packages.txt` and `tools/qemu-packages.txt`. The host must supply compatible shared libraries. These programs are local copies and do not change system packages. Reserve several GiB for compilation, archives, temporary Linux trees and test outputs.
 
 ```sh
@@ -50,8 +51,10 @@ If the offline archive is present, the build checks its contents, points Cargo a
 ./build.sh compression           # Compare stock ARM XZ output with liblzma
 ./build.sh firmware              # Assemble, check XZ and run both ARM guest tests
 ./build.sh replay                # Run the current packaged runtime again
-./build.sh receiver              # Default. Build and check the freestanding application
-./build.sh release               # Build Linux, check audio and package locally
+./build.sh receiver              # Default. Portable Material 06 kit (no vendor files)
+./build.sh receiver-native       # Native Material 07 linked into local India 8.11 (Builds/native-latest)
+./build.sh receiver-image        # Native Material 07 by default, or external board link when AVH_BOARD is set
+./build.sh release               # Earlier Linux workbench 05, audio check and local bench package
 JOBS=4 ./build.sh ui             # Optional concurrency limit
 OFFLINE_KIT=1 ./build.sh release # Also save local inputs for future builds
 ```
@@ -64,7 +67,49 @@ The initial driver build downloads a 78 MB Linux archive. Its downloader allows 
 
 To supply specific downloads, set `AVH_CACHE` to a directory containing the original pinned filenames from the download lists, the driver SHA-256 manifests, `CVJ2791-G.zip` and both Pioneer PDFs. A first build without a local archive needs network access to Cargo and the listed download sites. Creating an offline archive additionally needs the sources for every target in Cargo.lock. `cargo fetch --locked` can prefetch these. The optional wireless comparison images are separate from the build inputs.
 
-## Local installation and rollback
+## Reproducing the native Material 07 build
+
+Install the Linux host tools listed in [NATIVE.md](NATIVE.md) and add the Rust target with `rustup target add armv7a-none-eabi`. Run these commands from `Pioneer firmware` in a checkout or a fresh extraction of `Builds/native-latest/source.zip`.
+
+```sh
+./build.sh receiver-native
+(cd Builds/native-latest && sha256sum --quiet --check SHA256SUMS)
+```
+
+On a busy host, `JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native` gives GNU Make 32 jobs and caps the concurrent Unicorn scenario workers in `native-check` at four. Normally the worker count follows `JOBS` (default `nproc`) up to 16. The optional positive cap leaves all 19 scenarios, the other checks and the receiver code unchanged.
+
+For live scenario timings, run `AVH_NATIVE_PROGRESS=out/native/progress-j32-01.log JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native`. In another terminal at the same project root, run `tail -n +1 -F out/native/progress-j32-01.log`. The file appears when `native-check` starts. Choose a fresh filename each run. Existing files and symlinks are refused. The final `PASS native-check` covers all scenarios and seven frame checks. Packaging follows. The build never reuses or packages this log.
+
+Unicorn 2.1.4 can switch the process-wide clock during initialization, causing a running test to time out early. [`native-check`](../tools/native-check.rs) takes a write lock during initialization and shared read locks during emulation, so workers still run in parallel. Timing starts after lock acquisition. Each `Cpu::go` call retains the 30-second and 450,000,000-instruction limits and requires both a zero return code and the expected PC. On failure, check the console for the start, actual and expected PCs, LR, return code, `UC_QUERY_TIMEOUT`, wall time and available thread CPU time. These timings reflect the host.
+
+For an offline rebuild, cache Cargo’s locked crates and supply six pinned files in `AVH_CACHE`.
+
+* `tools/get-firmware.sh` lists `CVJ2791-G.zip`, `Pioneer-update-instructions.pdf` and `Pioneer-AVH-Z5190BT-manual.pdf`.
+* `tools/packages.txt` lists `binwalk-3.1.0-2-x86_64.pkg.tar.zst`, `squashfs-tools-4.7.5-1-x86_64.pkg.tar.zst` and `unicorn-2.1.4-2-x86_64.pkg.tar.zst`.
+
+```sh
+AVH_CACHE="/path/to/avh-cache" AVH_STRICT_OFFLINE=1 CARGO_NET_OFFLINE=true ./build.sh receiver-native
+```
+
+Downloaded Pioneer files stay local and are excluded from Git and `source.zip`.
+
+### Reading the native package
+
+[NATIVE.md](NATIVE.md) records the exact run. To check a particular build, use the files together under `Builds/native-latest/`.
+
+| Evidence | What to check |
+| --- | --- |
+| `image.json`, `logs/native-assemble.log`, `logs/build-inputs.txt` | Input and image identities, linked addresses, five integration sites, memory reservation, block sums and undo check |
+| `logs/package-tests.log` | Results of the Rust `package::` tests |
+| `logs/light-check.log`, `logs/sound-check.log`, `logs/sources-check.log` | Isolated checks of the stock service adapters |
+| `logs/compact-stress.log` | ARM page and choice coverage, actual render count, peak heap, free margin and stack use against the [native budgets](NATIVE-STARTUP.md) |
+| `logs/native-check.log` | Results of the 19 Unicorn scenarios on the assembled candidate, including startup guards, touch, presentation, clock and stock services |
+
+The [capture guide](native/README.md) distinguishes two sources. Unicorn runs the candidate for seven frames in `screens/` (`logs/native-check.log` and `logs/encode-native.log`). A separate `qemu-arm` run of the compact harness uses synthetic inputs for the 61 settings pages and `home-with-clock.png` in `screens/details/` (`logs/compact-gallery.log`). All 69 images are emulated.
+
+**Keep `CVJ2791-G.avh.candidate` off USB.** It is not installable. These checks cannot establish [updater acceptance](FLASHING.md) or [independent hardware recovery](RECOVERY.md).
+
+## Local installation and rollback (earlier Linux workbench 05)
 
 A full build now requires a [successful switch in both directions](RESTORE.md). It stages Material in a disposable directory, cold-boots the edited filesystem, exercises the UI across a restart, then installs and boots the original 8.11 filesystem. The release step checks both installed digests against the build reports. The original firmware stays in `firmware/` inside the private build. Both images and the optional offline input archive are excluded from Git and `source.zip`.
 

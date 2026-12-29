@@ -2,12 +2,15 @@
 # Receiver application and offline lab. No mounted volumes, USB or flash writes.
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay]" >&2;exit 2;fi
+if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay]" >&2;exit 2;fi
 goal=${1:-receiver}
 case "$goal" in
-    receiver|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay) ;;
+    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay) ;;
     *) echo "Unknown build goal: $goal" >&2;exit 2;;
 esac
+if [[ "$goal" == receiver-image && -z ${AVH_BOARD:-} ]];then
+    goal=receiver-native
+fi
 export JOBS=${JOBS:-$(nproc)}
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo 'JOBS must be a positive integer.' >&2;exit 2; }
 if [[ -n ${AVH_CACHE:-} ]];then

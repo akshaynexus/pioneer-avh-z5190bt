@@ -20,6 +20,25 @@ fn hit(m: &mut Home, act: Act, ms: u32) -> i32 {
         .unwrap()
 }
 #[test]
+fn native_return_control_needs_a_matching_grant_and_does_not_edit_preferences() {
+    let mut m = opened();
+    assert!(m.frame.as_ref().unwrap().center(Act::Pioneer).is_none());
+    m.panel.factory_home = true;
+    m.paint();
+    let old = m.snapshot().unwrap();
+    assert_eq!(m.frame.as_ref().unwrap().center(Act::Pioneer), Some((545, 42)));
+    assert!(m.frame.as_ref().unwrap().center(Act::Clock).is_none());
+    let f = m.focus;
+    m.input(f, Input::Down(545, 42), 1).unwrap();
+    m.release(f).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.input(f, Input::Up(545, 42), 25), Err(STALE));
+    assert_eq!(hit(&mut m, Act::Pioneer, 50), FACTORY);
+    assert_eq!(m.snapshot().unwrap(), old);
+    assert_eq!(m.wallpaper(&[0; 1]), Err(SPACE));
+}
+
+#[test]
 fn navigation_survives_an_interruption_without_committing_input() {
     let mut m = opened();
     let f = m.focus;
@@ -326,4 +345,1418 @@ fn board_can_read_every_editable_catalog_value_with_one_revision() {
     hit(&mut m, Act::Level(-1), 53);
     assert_eq!(m.setting(rev, "monitor_db"), Err(STALE));
     assert_eq!(m.setting(m.revision, "monitor_db"), Ok(-1));
+}
+
+fn native_opened() -> Home {
+    let mut m = Home::start(&[], 0, None).unwrap();
+    m.panel.factory_home = true;
+    m.acquire().unwrap();
+    m
+}
+
+fn assert_compact_frame_clean(frame: &Frame, label: &str) {
+    // 1. Every hitbox must be reasonably sized, non-overlapping, and inside the
+    //    visible 800x480 viewport (columns 20..819) except the left rail whose
+    //    visible band is 20..88 while preserving physical tap center x=44.
+    for (i, (r, act)) in frame.hits.iter().enumerate() {
+        let is_rail = r.0 == 0 && r.2 == 88;
+        if is_rail {
+            assert!(r.1 >= 0 && r.1 + r.3 <= 480 && r.3 >= 56, "{label} {act:?} {r:?}");
+        } else {
+            assert!(
+                r.0 >= 20
+                    && r.1 >= 0
+                    && r.0 + r.2 <= 820
+                    && r.1 + r.3 <= 480
+                    && r.2 >= 54
+                    && r.3 >= 56,
+                "{label} {act:?} outside 800x480 visible bounds or too small: {r:?}"
+            );
+        }
+        for (b, other) in &frame.hits[..i] {
+            assert!(
+                r.0 + r.2 <= b.0 || b.0 + b.2 <= r.0 || r.1 + r.3 <= b.1 || b.1 + b.3 <= r.1,
+                "{label} {act:?} {r:?} overlaps {other:?} {b:?}"
+            );
+        }
+    }
+    // 2. Cropped bezel strips (columns 0..19 on the left, 820..839 on the right)
+    //    must contain only uniform rail / canvas background pixels — no clipped
+    //    text, pills, icons, or controls.
+    let pixels = frame.p.pixels.data();
+    let rail_px = [
+        (frame.p.t.rail >> 16) as u8,
+        (frame.p.t.rail >> 8) as u8,
+        frame.p.t.rail as u8,
+        255,
+    ];
+    let canvas_px = [
+        (frame.p.t.canvas >> 16) as u8,
+        (frame.p.t.canvas >> 8) as u8,
+        frame.p.t.canvas as u8,
+        255,
+    ];
+    for y in 0..480usize {
+        for x in 0..20usize {
+            let idx = (y * 840 + x) * 4;
+            assert_eq!(
+                &pixels[idx..idx + 4],
+                &rail_px,
+                "{label}: clipped left-bezel pixel at ({x},{y})"
+            );
+        }
+        for x in 820..840usize {
+            let idx = (y * 840 + x) * 4;
+            assert_eq!(
+                &pixels[idx..idx + 4],
+                &canvas_px,
+                "{label}: clipped right-bezel pixel at ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_compact_viewport_preserves_tap_centers_and_avoids_clipping_or_overlap() {
+    let mut m = native_opened();
+    // Preserved physical tap centers on Home
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_eq!(f.center(Act::Show(Page::Home)), Some((44, 51)));
+        assert_eq!(f.center(Act::Show(Page::Eq)), Some((44, 144)));
+        assert_eq!(f.center(Act::Show(Page::Sub)), Some((44, 237)));
+        assert_eq!(f.center(Act::Show(Page::Light)), Some((44, 330)));
+        assert_eq!(f.center(Act::Show(Page::Settings)), Some((44, 423)));
+        assert_eq!(f.center(Act::Pioneer), Some((545, 42)));
+        assert_compact_frame_clean(f, "home");
+    }
+
+    // Home arrange mode keeps Pioneer escape and clean viewport
+    hit(&mut m, Act::Arrange, 20);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_eq!(f.center(Act::Pioneer), Some((545, 42)));
+        assert_compact_frame_clean(f, "home-arrange");
+    }
+    hit(&mut m, Act::Arrange, 40);
+
+    // Equalizer: Band 0 stays at x=128, Band 12 stays inside columns 20..819
+    let f_tok = m.focus;
+    m.input(f_tok, Input::Down(44, 144), 60).unwrap();
+    m.input(f_tok, Input::Up(44, 144), 70).unwrap();
+    assert_eq!(m.panel.page, Page::Eq);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_eq!(f.center(Act::Band(0)).map(|(x, _)| x), Some(128));
+        assert!(f.center(Act::Band(12)).is_some_and(|(x, _)| x < 800));
+        assert_compact_frame_clean(f, "eq-quick");
+    }
+    // Sweep Band 0 vertically at x=128
+    m.input(f_tok, Input::Down(128, 141), 100).unwrap();
+    m.input(f_tok, Input::Move(128, 109), 115).unwrap();
+    m.input(f_tok, Input::Up(128, 109), 130).unwrap();
+    assert_eq!(m.panel.settings.mixer.gain(0), 8);
+    assert!(m.panel.fine);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "eq-fine");
+
+    // Subwoofer (off & on)
+    m.input(f_tok, Input::Down(44, 237), 160).unwrap();
+    m.input(f_tok, Input::Up(44, 237), 170).unwrap();
+    assert_eq!(m.panel.page, Page::Sub);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "sub-off");
+    hit(&mut m, Act::Sub, 200);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "sub-on");
+
+    // Display (dark & sunlight)
+    m.input(f_tok, Input::Down(44, 330), 230).unwrap();
+    m.input(f_tok, Input::Up(44, 330), 240).unwrap();
+    assert_eq!(m.panel.page, Page::Light);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "display-dark");
+    hit(&mut m, Act::Sunlight, 270);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "display-sunlight");
+    hit(&mut m, Act::Sunlight, 300);
+
+    // Phone & Player offline screens
+    for src in 0..6 {
+        m.input(f_tok, Input::Down(44, 51), 320 + src as u32 * 40).unwrap();
+        m.input(f_tok, Input::Up(44, 51), 330 + src as u32 * 40).unwrap();
+        hit(&mut m, Act::Source(src), 340 + src as u32 * 40);
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Pioneer).is_some(), "source {src} missing Pioneer escape");
+        assert_compact_frame_clean(f, &format!("source-{src}"));
+    }
+}
+
+#[test]
+fn native_all_61_settings_pages_keep_tile_centers_and_compact_bounds() {
+    let mut m = native_opened();
+    let f_tok = m.focus;
+    let mut visited = 0usize;
+    let tap_xy = |m: &mut Home, x: u16, y: u16, ms: u32| {
+        m.input(f_tok, Input::Down(x, y), ms).unwrap();
+        m.input(f_tok, Input::Up(x, y), ms + 10).unwrap()
+    };
+    let tile_xy = |i: usize, n: usize| -> (u16, u16) {
+        let h = (388 / n.div_ceil(2) as i32).min(96);
+        (
+            (284 + 360 * (i as i32 % 2)) as u16,
+            (78 + h * (i as i32 / 2) + h / 2) as u16,
+        )
+    };
+    let mut ms = 10;
+    for (group_idx, group) in catalog::groups().iter().enumerate() {
+        tap_xy(&mut m, 44, 423, ms);
+        ms += 30;
+        assert_eq!(m.panel.page, Page::Settings);
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), "settings-root");
+        let (gx, gy) = tile_xy(group_idx, catalog::groups().len() + 1);
+        tap_xy(&mut m, gx, gy, ms);
+        ms += 30;
+        assert_eq!(m.panel.menu.current(), Some(View::Category(group_idx)));
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("cat-{}", group.id));
+        for (page_idx, section) in group.sections.iter().enumerate() {
+            let (px, py) = tile_xy(page_idx, group.sections.len());
+            tap_xy(&mut m, px, py, ms);
+            ms += 30;
+            visited += 1;
+            assert_eq!(m.panel.menu.current(), Some(View::Leaf(&section.id)));
+            assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("leaf-{}", section.id));
+            hit(&mut m, Act::Menu(Command::Back), ms);
+            ms += 30;
+        }
+    }
+    assert_eq!(visited, 61);
+    // Favorites tile at its existing center
+    tap_xy(&mut m, 44, 423, ms);
+    ms += 30;
+    let (fx, fy) = tile_xy(9, 10);
+    tap_xy(&mut m, fx, fy, ms);
+    assert_eq!(m.panel.menu.current(), Some(View::Favorites));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "favorites-empty");
+
+    // Calibration view, Code view, and Reset confirmation stay clean in compact viewport
+    let open_leaf = |m: &mut Home, cat_id: &str, leaf_id: &'static str, ms: &mut u32| {
+        let cat_idx = catalog::groups()
+            .iter()
+            .position(|g| g.id == cat_id)
+            .unwrap();
+        hit(m, Act::Show(Page::Settings), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Category(cat_idx))), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Leaf(leaf_id))), *ms);
+        *ms += 30;
+    };
+    open_leaf(&mut m, "visual", "touch", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("calibrate")), ms);
+    ms += 30;
+    for step in 0..4 {
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("cal-{step}"));
+        let (tx, ty) = m
+            .frame
+            .as_ref()
+            .unwrap()
+            .center(Act::Menu(Command::Target))
+            .unwrap();
+        tap_xy(&mut m, tx as u16, ty as u16, ms);
+        ms += 30;
+    }
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "cal-done");
+
+    open_leaf(&mut m, "video", "codes", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("code_0")), ms);
+    ms += 30;
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "code-entry");
+
+    open_leaf(&mut m, "system", "reset", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("reset_all")), ms);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "reset-confirm");
+}
+
+#[test]
+fn stale_zero_time_blocks_1970_clock_and_false_schedule_until_rtc_arrives() {
+    let mut m = native_opened();
+    assert!(m.panel.time_unset);
+    assert!(!m.panel.settings.mixer.night());
+
+    // Setting dimmer trigger to Schedule while local == 0 must NOT flip to Night
+    // (1970-01-01 00:00 would otherwise fall inside 18:00..07:00).
+    m.panel.settings.set("trigger", 1);
+    m.environment();
+    assert!(!m.panel.settings.mixer.night());
+
+    let cat_index = |id: &str| catalog::groups().iter().position(|g| g.id == id).unwrap();
+    let open_leaf = |m: &mut Home, cat_id: &str, leaf_id: &'static str, ms: &mut u32| {
+        hit(m, Act::Show(Page::Settings), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Category(cat_index(cat_id)))), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Leaf(leaf_id))), *ms);
+        *ms += 30;
+    };
+
+    // Date & time and Set date and time must not expose active 1970 controls.
+    let mut ms = 10;
+    open_leaf(&mut m, "system", "date_time", &mut ms);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Menu(Command::Tap("clock"))).is_none());
+        assert!(f.center(Act::Menu(Command::Tap("date_order"))).is_none());
+        assert!(f.center(Act::Menu(Command::Tap("sync_clock"))).is_none());
+        assert_compact_frame_clean(f, "date-time-unset");
+    }
+    hit(&mut m, Act::Menu(Command::Tap("set_clock")), ms);
+    ms += 30;
+    {
+        let f = m.frame.as_ref().unwrap();
+        for field in ["time_year", "time_month", "time_day", "time_hour", "time_min"] {
+            assert!(
+                f.center(Act::Menu(Command::Slide(field))).is_none(),
+                "{field} should be blocked when RTC time is 0"
+            );
+        }
+        assert_compact_frame_clean(f, "set-clock-unset");
+    }
+
+    // Brightness blocks RTC-only sunset/sunrise and disables Schedule choice while
+    // keeping Manual and Headlights selectable for stock illumination readback.
+    open_leaf(&mut m, "visual", "brightness", &mut ms);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Menu(Command::Tap("trigger"))).is_some());
+        assert!(f.center(Act::Menu(Command::Slide("sunset"))).is_none());
+        assert!(f.center(Act::Menu(Command::Slide("sunrise"))).is_none());
+        assert_compact_frame_clean(f, "brightness-unset");
+    }
+    hit(&mut m, Act::Menu(Command::Tap("trigger")), ms);
+    ms += 30;
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Menu(Command::Choose("trigger", 0))).is_some());
+        assert!(f.center(Act::Menu(Command::Choose("trigger", 1))).is_none());
+        assert!(f.center(Act::Menu(Command::Choose("trigger", 2))).is_some());
+        assert_compact_frame_clean(f, "trigger-choices-unset");
+    }
+    // Selecting Headlights works with stock illumination even while time_unset == true.
+    hit(&mut m, Act::Menu(Command::Choose("trigger", 2)), ms);
+    ms += 30;
+    assert_eq!(m.clock(0, Some(true)).unwrap() & (PROFILE | LIGHT), PROFILE | LIGHT);
+    assert!(m.panel.time_unset);
+    assert!(m.panel.settings.mixer.night());
+
+    // Once a real board RTC time arrives, time controls recover cleanly.
+    m.panel.settings.set("trigger", 0);
+    assert_ne!(m.clock(NOW, Some(false)).unwrap() & FRAME, 0);
+    assert!(!m.panel.time_unset);
+    open_leaf(&mut m, "system", "set_clock", &mut ms);
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Slide("time_year")))
+        .is_some());
+}
+
+#[test]
+fn native_pioneer_escape_is_stable_across_modes_and_rejects_drifted_or_stale_touches() {
+    let mut m = native_opened();
+    let initial = m.snapshot().unwrap();
+    let f = m.focus;
+
+    // Drifted touch off Pioneer button must cancel without returning FACTORY.
+    m.input(f, Input::Down(545, 42), 10).unwrap();
+    m.input(f, Input::Move(610, 42), 25).unwrap();
+    assert_eq!(m.input(f, Input::Up(610, 42), 40).unwrap(), 0);
+    assert_eq!(m.snapshot().unwrap(), initial);
+
+    // Pioneer escape stays at (545, 42) even while arranging tiles.
+    hit(&mut m, Act::Arrange, 60);
+    assert_eq!(m.frame.as_ref().unwrap().center(Act::Pioneer), Some((545, 42)));
+    assert_eq!(hit(&mut m, Act::Pioneer, 90), FACTORY);
+    assert_eq!(m.snapshot().unwrap(), initial);
+
+    // Pioneer escape works from CarPlay offline, Radio offline, and Settings root
+    // without changing profile state.
+    hit(&mut m, Act::Arrange, 120);
+    hit(&mut m, Act::Source(0), 150);
+    assert_eq!(m.panel.page, Page::Phone(Mode::Apple));
+    let before = m.snapshot().unwrap();
+    assert_eq!(hit(&mut m, Act::Pioneer, 180), FACTORY);
+    assert_eq!(m.snapshot().unwrap(), before);
+
+    hit(&mut m, Act::Show(Page::Home), 210);
+    hit(&mut m, Act::Source(3), 240);
+    assert_eq!(m.panel.page, Page::Player);
+    let before = m.snapshot().unwrap();
+    assert_eq!(hit(&mut m, Act::Pioneer, 270), FACTORY);
+    assert_eq!(m.snapshot().unwrap(), before);
+
+    hit(&mut m, Act::Show(Page::Settings), 300);
+    assert_eq!(hit(&mut m, Act::Pioneer, 330), FACTORY);
+    assert_eq!(m.snapshot().unwrap(), before);
+}
+
+#[test]
+fn native_background_choices_omit_unsupported_image_import() {
+    let mut m = native_opened();
+    let visual = catalog::groups()
+        .iter()
+        .position(|g| g.id == "visual")
+        .unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(visual))), 40);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("theme"))), 70);
+    hit(&mut m, Act::Menu(Command::Tap("home_background")), 100);
+    let f = m.frame.as_ref().unwrap();
+    assert!(f.center(Act::Menu(Command::Choose("home_background", 2))).is_some());
+    assert!(f.center(Act::Menu(Command::Choose("home_background", 3))).is_none());
+    assert_compact_frame_clean(f, "choices-home-bg");
+}
+
+#[test]
+fn native_spatial_atmos_is_discoverable_at_leaf_8_without_fake_toggle() {
+    let mut m = native_opened();
+    let spatial = catalog::groups()
+        .iter()
+        .position(|g| g.id == "spatial")
+        .unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(spatial))), 40);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "cat-spatial");
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("atmos"))), 70);
+    assert_eq!(m.status().detail, 8);
+    {
+        let f = m.frame.as_ref().unwrap();
+        // No fake active Atmos toggle on native controller; local mix controls stay available.
+        assert!(f.center(Act::Menu(Command::Tap("atmos_mode"))).is_none());
+        assert!(f.center(Act::Menu(Command::Tap("joc_layout"))).is_some());
+        assert!(f.center(Act::Menu(Command::Slide("center_db"))).is_some());
+        assert!(f.center(Act::Menu(Command::Slide("height_db"))).is_some());
+        assert!(f.center(Act::Menu(Command::Slide("surround_db"))).is_some());
+        assert_compact_frame_clean(f, "native-atmos");
+    }
+    hit(&mut m, Act::Menu(Command::Back), 100);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("formats"))), 130);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "native-formats");
+}
+
+#[test]
+fn native_explicit_brightness_confirmations_emit_light_even_at_default_step_48() {
+    // Native mode: default session requests step 48 (100), while factory duty may be lower.
+    let mut m = native_opened();
+    let f = m.focus;
+    assert_eq!(m.panel.settings.step(), 48);
+    assert_eq!(m.status().brightness, 100);
+
+    // Navigation to Display never arms hardware brightness.
+    assert_eq!(hit(&mut m, Act::Show(Page::Light), 10), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "display-no-readback");
+
+    // Reporting a lower factory duty repaints without emitting LIGHT or claiming luminance rose.
+    assert_eq!(m.display(f, 52, 0), Ok(FRAME));
+    assert_eq!(m.panel.reported_light, Some(52));
+    assert_eq!(m.status().brightness, 100);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "display-reported-52");
+
+    // Unrelated settings (Contrast, Palette) do not emit LIGHT.
+    assert_eq!(hit(&mut m, Act::Contrast, 40) & LIGHT, 0);
+    assert_eq!(hit(&mut m, Act::Contrast, 70) & LIGHT, 0);
+
+    // Drifted/cancelled light-slider gesture does not emit LIGHT.
+    let rev = m.revision;
+    m.input(f, Input::Down(746, 247), 100).unwrap();
+    m.input(f, Input::Move(746, 320), 115).unwrap();
+    assert_eq!(m.input(f, Input::Up(746, 320), 130).unwrap() & LIGHT, 0);
+    assert_eq!(m.revision, rev);
+
+    // Explicit Daylight preset (Act::Max) at default step 48 emits LIGHT without bumping revision.
+    let flags = hit(&mut m, Act::Max, 160);
+    assert_eq!(flags, FRAME | LIGHT);
+    assert_eq!(m.revision, rev);
+    assert_eq!(m.status().brightness, 100);
+    assert_eq!(m.panel.reported_light, Some(52));
+
+    // Deliberate direct light-slider confirmation at step 48 also emits LIGHT without bumping revision.
+    m.input(f, Input::Down(746, 247), 200).unwrap();
+    let slide_flags = m.input(f, Input::Up(746, 247), 220).unwrap();
+    assert_eq!(slide_flags, FRAME | LIGHT);
+    assert_eq!(m.revision, rev);
+    assert_eq!(m.status().brightness, 100);
+    assert_eq!(m.panel.reported_light, Some(52));
+
+    // A settled clamp changes only the daylight row, even at unchanged live duty.
+    assert_eq!(m.display(f, 60, 0), Ok(FRAME));
+    let plain = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    let hits = m.frame.as_ref().unwrap().hits.clone();
+    assert_eq!(m.display_report(f, 60, 0, 60), Ok(FRAME));
+    assert_eq!(m.display_report(f, 60, 0, 60), Ok(0));
+    assert_eq!(m.panel.thermal_limit, Some(60));
+    assert_eq!(m.panel.refresh_millihz, None);
+    assert_eq!((m.revision, m.status().brightness, m.status().dark), (rev, 100, 1));
+    let capped = m.frame.as_ref().unwrap();
+    assert_eq!(capped.hits, hits);
+    assert_compact_frame_clean(capped, "display-capped");
+    let pixels = capped.p.pixels.data();
+    let row = 394 * 840 * 4..458 * 840 * 4;
+    assert!(pixels[row.clone()] != plain[row.clone()]);
+    assert!(pixels[..row.start] == plain[..row.start] && pixels[row.end..] == plain[row.end..]);
+    assert_eq!(m.display_report(f, 60, 0, 0), Ok(FRAME));
+    assert!(m.frame.as_ref().unwrap().p.pixels.data() == plain);
+    assert_eq!(m.display_report(f, 60, 0, 60), Ok(FRAME));
+    assert_eq!(m.display_report(f, 60, 0, 59), Ok(FRAME));
+    assert_eq!(m.panel.thermal_limit, None);
+    assert_eq!(m.display_report(f, 60, 0, 60), Ok(FRAME));
+    assert_eq!(m.display_report(f, u32::MAX, 0, 0), Ok(FRAME));
+    assert_eq!((m.panel.reported_light, m.panel.thermal_limit), (None, None));
+    assert_eq!(m.display_report(f, 60, 0, 60), Ok(FRAME));
+    assert_eq!(hit(&mut m, Act::Max, 240), FRAME | LIGHT);
+    assert_eq!(hit(&mut m, Act::Sunlight, 270), FRAME | LIGHT);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "display-sunlight-capped");
+    assert_eq!((m.revision, m.status().brightness, m.status().dark), (rev, 100, 0));
+    assert_eq!(hit(&mut m, Act::Sunlight, 300), FRAME | LIGHT);
+    m.release(f).unwrap();
+    assert_eq!(m.panel.thermal_limit, None);
+    assert_eq!(m.display_report(f, 60, 0, 60), Err(STALE));
+
+    // Portable mode (factory_home = false) keeps unchanged behavior: no extra LIGHT when unchanged.
+    let mut p = opened();
+    let prev = p.revision;
+    hit(&mut p, Act::Show(Page::Light), 10);
+    assert_eq!(hit(&mut p, Act::Max, 40), FRAME);
+    assert_eq!(p.revision, prev);
+}
+
+#[test]
+fn native_all_six_sources_emit_select_source_query_and_honest_readonly_feedback() {
+    use crate::media::{Now, PAUSED, PLAYING, READY};
+
+    let mut m = native_opened();
+    // Exact tap centers on native Home for all six sources.
+    let expected = [
+        (0u32, (220, 168), 5u32),
+        (1, (456, 168), 6),
+        (2, (692, 168), 7),
+        (3, (220, 348), 7),
+        (4, (456, 348), 7),
+        (5, (692, 348), 7),
+    ];
+    let mut ms = 10;
+    for (src, (tx, ty), expected_page) in expected {
+        {
+            let f = m.frame.as_ref().unwrap();
+            assert_eq!(f.center(Act::Source(src as usize)), Some((tx, ty)));
+        }
+        let focus = m.focus;
+        m.input(focus, Input::Down(tx as u16, ty as u16), ms).unwrap();
+        let flags = m.input(focus, Input::Up(tx as u16, ty as u16), ms + 10).unwrap();
+        ms += 40;
+        assert_eq!(flags & (FRAME | SOURCE | QUERY), FRAME | SOURCE | QUERY, "source {src}");
+        assert_eq!(flags & POLICY, 0, "source {src} must never emit wireless policy");
+        let st = m.status();
+        assert_eq!((st.source, st.page, st.policy), (src, expected_page, 0));
+        if src >= 2 {
+            assert_ne!(st.session, 0, "source {src} needs live query session");
+            assert_eq!(st.item, 0);
+            assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("pending-src-{src}"));
+
+            // Fail-closed unavailable snapshot (state == 0) repaints honestly.
+            let unavail = Now {
+                session: st.session,
+                source: src,
+                item: 0,
+                state: 0,
+                caps: 0,
+                modes: 0,
+                position_ms: 0,
+                duration_ms: 0,
+                band: 0,
+                khz: 0,
+                presets: [0; 6],
+                title: [0; 96],
+                artist: [0; 96],
+            };
+            assert_eq!(m.playback(focus, unavail), Ok(FRAME));
+            assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("unavail-src-{src}"));
+
+            // Read-only live snapshot (caps == 0) never fabricates transport controls.
+            let mut live = Now {
+                item: 100 + src,
+                state: match src {
+                    3 => PLAYING,
+                    2 => PAUSED,
+                    4 => PLAYING,
+                    _ => READY,
+                },
+                ..unavail
+            };
+            if src == 3 {
+                live.band = 0;
+                live.khz = 96300;
+                live.title[..9].copy_from_slice(b"Studio FM");
+            } else if src == 2 {
+                live.title[..10].copy_from_slice(b"Night Road");
+                live.artist[..8].copy_from_slice(b"Test Art");
+            }
+            assert_eq!(m.playback(focus, live), Ok(FRAME));
+            let f = m.frame.as_ref().unwrap();
+            assert!(f.center(Act::Pioneer).is_some());
+            assert!(f.center(Act::Source(src as usize)).is_some());
+            assert!(f.center(Act::Media(crate::media::Transport::Play)).is_none());
+            assert!(f.center(Act::Media(crate::media::Transport::ScanUp)).is_none());
+            assert_compact_frame_clean(f, &format!("readonly-src-{src}"));
+
+            // Tapping Open/Retry re-emits MATERIAL_SELECT_SOURCE and rotates session.
+            let retry_flags = hit(&mut m, Act::Source(src as usize), ms);
+            ms += 40;
+            assert_eq!(retry_flags & (FRAME | SOURCE | QUERY), FRAME | SOURCE | QUERY);
+            assert_ne!(m.status().session, st.session);
+        }
+
+        // Suspending after Pioneer takes over and resuming must return to native Home.
+        m.release(focus).unwrap();
+        let resume_flags = m.acquire().unwrap();
+        assert_eq!(resume_flags, FRAME | LIGHT | QUERY);
+        assert_eq!(m.status().page, 0);
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("resumed-home-{src}"));
+    }
+}
+
+fn native_tone_page() -> Home {
+    let mut m = native_opened();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    let sound = catalog::groups()
+        .iter()
+        .position(|g| g.id == "sound")
+        .unwrap();
+    hit(&mut m, Act::Menu(Command::Open(View::Category(sound))), 40);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("tone"))), 70);
+    m
+}
+
+#[test]
+fn native_tone_requires_both_masks_per_row_and_keeps_preamp_local() {
+    let mut m = native_tone_page();
+    let rows = [
+        Command::Slide("boost"),
+        Command::Tap("loudness"),
+        Command::Tap("leveler"),
+        Command::Tap("retriever"),
+    ];
+    for (valid, editable) in [(0, 0), (0, 15), (15, 0), (15, 5), (10, 15), (15, 15)] {
+        m.panel.native_tone_valid = valid;
+        m.panel.native_tone_editable = editable;
+        m.paint();
+        let frame = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(frame, "tone");
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(
+                frame.center(Act::Menu(*row)).is_some(),
+                valid & editable & (1 << index) != 0,
+                "{row:?} valid={valid} editable={editable}"
+            );
+        }
+        assert!(frame.center(Act::Menu(Command::Slide("preamp"))).is_some());
+    }
+
+    m.panel.native_tone_editable = 0;
+    m.paint();
+    hit(&mut m, Act::Menu(Command::Delta("preamp", -1)), 100);
+    assert_eq!(m.panel.settings.value("preamp"), -1);
+    let before = m.snapshot().unwrap();
+    for cmd in [
+        Command::Delta("boost", 1),
+        Command::Slide("boost"),
+        Command::Tap("loudness"),
+        Command::Open(View::Choices("leveler")),
+        Command::Choose("retriever", 1),
+    ] {
+        m.panel.menu_action(cmd, 672);
+        assert_eq!(m.panel.menu.current(), Some(View::Leaf("tone")));
+    }
+    assert_eq!(m.snapshot().unwrap(), before);
+}
+
+#[test]
+fn native_tone_rechecks_locks_during_drag_and_open_choices() {
+    let mut m = native_tone_page();
+    let focus = m.focus;
+    m.panel.native_tone_valid = 15;
+    m.panel.native_tone_editable = 15;
+    m.paint();
+    let (x, y) = m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Slide("boost")))
+        .unwrap();
+    m.input(focus, Input::Down(x as u16, y as u16), 100)
+        .unwrap();
+    m.panel.native_tone_editable &= !1;
+    // The old hitbox may still exist when the release is delivered.
+    let flags = m.input(focus, Input::Up(x as u16, y as u16), 120).unwrap();
+    assert_eq!(flags & (PROFILE | SOUND), 0);
+    assert_eq!(m.panel.settings.value("boost"), 0);
+    m.panel.native_tone_editable |= 1;
+    m.paint();
+    hit(&mut m, Act::Menu(Command::Delta("boost", 1)), 160);
+    assert_eq!(m.panel.settings.value("boost"), 1);
+
+    for (i, id) in ["loudness", "leveler", "retriever"].into_iter().enumerate() {
+        let ms = 300 + i as u32 * 300;
+        let bit = 2 << i;
+        hit(&mut m, Act::Menu(Command::Tap(id)), ms);
+        let choice = Act::Menu(Command::Choose(id, 1));
+        let (x, y) = m.frame.as_ref().unwrap().center(choice).unwrap();
+        m.input(focus, Input::Down(x as u16, y as u16), ms + 40)
+            .unwrap();
+        m.panel.native_tone_valid &= !bit;
+        let flags = m
+            .input(focus, Input::Up(x as u16, y as u16), ms + 60)
+            .unwrap();
+        assert_eq!(flags & (PROFILE | SOUND), 0);
+        assert_eq!(m.panel.menu.current(), Some(View::Choices(id)));
+        assert_eq!(m.panel.settings.value(id), 0);
+        m.panel.native_tone_valid |= bit;
+        m.panel.native_tone_editable &= !bit;
+        m.paint();
+        let frame = m.frame.as_ref().unwrap();
+        assert_compact_frame_clean(frame, id);
+        assert!(!frame
+            .hits
+            .iter()
+            .any(|(_, act)| matches!(act, Act::Menu(Command::Choose(..)))));
+        assert_eq!(m.apply(choice, 0, 0) & (PROFILE | SOUND), 0);
+        m.panel.native_tone_editable |= bit;
+        m.paint();
+        hit(&mut m, choice, ms + 200);
+        assert_eq!(m.panel.settings.value(id), 1);
+        assert_eq!(m.panel.menu.current(), Some(View::Leaf("tone")));
+    }
+}
+
+#[test]
+fn native_profiles_and_resets_preserve_pioneer_tone_readback() {
+    let mut p = native_opened().panel;
+    p.native_tone_valid = 15;
+    p.native_tone_editable = 5;
+    let values = [
+        ("boost", 5),
+        ("loudness", 3),
+        ("leveler", 1),
+        ("retriever", 2),
+    ];
+    p.settings.save_sound();
+    for (key, value) in values {
+        p.settings.set(key, value);
+    }
+    for action in ["load_audio", "reset_audio", "reset_all"] {
+        p.settings.set("preamp", -3);
+        p.menu_action(Command::Confirm(action), 0);
+        assert_eq!(p.settings.value("preamp"), 0);
+        for (key, value) in values {
+            assert_eq!(p.settings.value(key), value, "{action} changed {key}");
+        }
+    }
+}
+
+#[test]
+fn native_picture_dimmer_and_reset_can_request_light_without_selecting_a_source() {
+    let mut m = native_opened();
+    let edit = |m: &mut Home, cmd| m.apply(Act::Menu(cmd), 0, 0) & (LIGHT | SOURCE);
+    assert_eq!(edit(&mut m, Command::Delta("black", 1)), 0);
+    assert_eq!(edit(&mut m, Command::Delta("picture_step", -12)), LIGHT);
+    assert_eq!(edit(&mut m, Command::Confirm("reset_picture")), LIGHT);
+    m.panel.settings.set("picture_source", 7);
+    assert_eq!(edit(&mut m, Command::Delta("picture_step", -12)), 0);
+    assert_eq!(edit(&mut m, Command::Confirm("reset_picture")), 0);
+}
+
+#[test]
+fn native_menu_distinguishes_usb_sessions_from_unmeasured_status() {
+    let mut m = native_opened();
+    let read =
+        |p: &Panel, id: &str| p.menu_readout(catalog::item(id).unwrap(), p.settings.value(id));
+    assert_eq!(read(&m.panel, "picture_source"), "Local · Apple CarPlay");
+    m.panel.settings.mixer.choose_source(3);
+    assert_eq!(read(&m.panel, "picture_source"), "Local · Radio");
+    m.panel.settings.set("picture_source", 2);
+    assert_eq!(read(&m.panel, "picture_source"), "Android Auto");
+
+    for (status, carplay, android) in [
+        (None, "No USB session", "No USB session"),
+        (Some([1, 1, 1, 1, 3]), "USB connected", "No USB session"),
+        (Some([1, 1, 0, 1, 3]), "USB blocked", "No USB session"),
+        (Some([1, 2, 2, 2, 3]), "No USB session", "USB connected"),
+        (Some([1, 2, 0, 2, 3]), "No USB session", "USB blocked"),
+        (Some([1, 1, 1, 1, 4]), "No USB session", "No USB session"),
+    ] {
+        m.phone(status.map(|bytes| Status::decode(bytes).unwrap()));
+        assert_eq!(read(&m.panel, "carplay"), carplay);
+        assert_eq!(read(&m.panel, "android"), android);
+        for id in ["wifi", "wifi_status"] {
+            assert_eq!(read(&m.panel, id), "Unavailable");
+        }
+        for id in ["frame_rate", "resolution"] {
+            assert_eq!(read(&m.panel, id), "Not measured");
+        }
+    }
+    assert_eq!(read(&m.panel, "version"), "Check in Pioneer");
+    assert_eq!(read(&m.panel, "custom_ready"), "Not supported");
+    assert_eq!(read(&m.panel, "bt_store"), "Check in Pioneer");
+    assert_eq!(read(&m.panel, "run_measure"), "Use Pioneer");
+}
+
+#[test]
+fn native_slope_choices_start_unselected_and_both_send_explicit_edits() {
+    let selected = |m: &Home| {
+        let frame = m.frame.as_ref().unwrap();
+        [0, 1].map(|index| {
+            let (x, y) = frame
+                .center(Act::Menu(Command::Choose("lp_order", index)))
+                .unwrap();
+            // Sample the selected tile's background, clear of the label and check.
+            let px = frame.p.pixels.pixel(x as u32, y as u32).unwrap();
+            u32::from_be_bytes([0, px.red(), px.green(), px.blue()]) == frame.p.t.shade
+        })
+    };
+    let mut m = native_opened();
+    m.panel.settings.mixer.set_sub(1);
+    m.apply(Act::Show(Page::Settings), 0, 0);
+    m.apply(Act::Menu(Command::Open(View::Leaf("filters"))), 0, 0);
+    hit(&mut m, Act::Menu(Command::Tap("lp_order")), 20);
+    assert_eq!(selected(&m), [false, false]);
+    for (index, ms) in [(1, 200), (0, 500)] {
+        let flags = hit(&mut m, Act::Menu(Command::Choose("lp_order", index)), ms);
+        assert_ne!(flags & SOUND, 0);
+        assert_eq!(m.sound_intent.flags, INTENT_SUB_SLOPE);
+        assert_eq!(m.panel.settings.value("lp_order"), index);
+        hit(&mut m, Act::Menu(Command::Tap("lp_order")), ms + 150);
+        assert_eq!(selected(&m), [index == 0, index == 1]);
+    }
+}
+
+#[test]
+fn native_subwoofer_shortcuts_show_the_quantity_for_each_page() {
+    let mut p = native_opened().panel;
+    p.settings.mixer.set_trim(-4);
+    p.settings.mixer.set_delay(20);
+    p.settings.mixer.set_cutoff(1);
+    for (leaf, expected) in [
+        ("speakers", "-4 dB"),
+        ("timing", "1.46 ms"),
+        ("filters", "31.5 Hz"),
+    ] {
+        p.menu_action(Command::Open(View::Leaf(leaf)), 0);
+        let row = catalog::page(leaf)
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.id == "subwoofer")
+            .unwrap();
+        p.settings.mixer.set_sub(1);
+        assert_eq!(p.menu_readout(row, 0), expected);
+        p.settings.mixer.set_sub(0);
+        assert_eq!(p.menu_readout(row, 0), "Off");
+    }
+}
+
+#[test]
+fn native_usb_projection_discovery_never_exposes_wireless_policy_controls() {
+    let mut m = native_opened();
+    let cp_usb = Status::decode([1, 1, 1, 1, 3]).unwrap();
+    let aa_usb = Status::decode([1, 2, 2, 2, 3]).unwrap();
+    let aa_blocked = Status::decode([1, 2, 0, 2, 3]).unwrap();
+
+    // Discovery on Home repaints to show USB status cleanly without clipping.
+    assert_eq!(m.phone(Some(cp_usb)), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-cp-usb");
+    assert_eq!(m.phone(Some(aa_blocked)), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-aa-blocked");
+
+    // Active allowed USB CarPlay page exposes Open USB session + Pioneer, never Allow/Pause.
+    m.phone(Some(cp_usb));
+    let flags = hit(&mut m, Act::Source(0), 20);
+    assert_eq!(flags & (FRAME | SOURCE | QUERY), FRAME | SOURCE | QUERY);
+    assert_eq!(flags & POLICY, 0);
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Allow(Mode::Apple, true)).is_none());
+        assert!(f.center(Act::Allow(Mode::Apple, false)).is_none());
+        assert!(f.center(Act::Menu(Command::Tap("carplay"))).is_some());
+        assert!(f.center(Act::Pioneer).is_some());
+        assert_compact_frame_clean(f, "phone-cp-usb-connected");
+    }
+    // Re-opening USB session from Page::Phone emits SOURCE | QUERY and never POLICY.
+    let reopen = hit(&mut m, Act::Menu(Command::Tap("carplay")), 60);
+    assert_eq!(reopen & (FRAME | SOURCE | QUERY), FRAME | SOURCE | QUERY);
+    assert_eq!(reopen & POLICY, 0);
+
+    // Direct Allow action in factory_home must fail closed with zero POLICY emission.
+    let allow_flags = m.apply(Act::Allow(Mode::Apple, false), 0, 0);
+    assert_eq!(allow_flags & POLICY, 0);
+    assert_eq!(m.status().policy, 0);
+
+    // Switching projection to Android Auto blocked / allowed / disconnected stays clean.
+    assert_eq!(m.phone(Some(aa_usb)), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "phone-cp-while-aa-active");
+    hit(&mut m, Act::Show(Page::Home), 100);
+    hit(&mut m, Act::Source(1), 130);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "phone-aa-usb-connected");
+    assert_eq!(m.phone(Some(aa_blocked)), FRAME);
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Tap("android")))
+        .is_none());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "phone-aa-usb-blocked");
+    assert_eq!(m.phone(None), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "phone-aa-usb-none");
+
+    // Settings -> Phone & Bluetooth -> Projection & Device stay clean on USB projection updates.
+    let phones = catalog::groups()
+        .iter()
+        .position(|g| g.id == "phones")
+        .unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 170);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(phones))), 200);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("projection"))), 230);
+    assert_eq!(m.phone(Some(cp_usb)), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "settings-projection-usb");
+    hit(&mut m, Act::Menu(Command::Back), 260);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("device"))), 290);
+    assert_eq!(m.phone(Some(aa_usb)), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "settings-device-usb");
+}
+
+#[test]
+fn native_home_selection_requires_confirmed_state_and_preserves_arrangement() {
+    let badge_drawn = |frame: &Frame, slot: usize| -> bool {
+        let cx = 220 + 236 * (slot % 3);
+        let cy = 168 + 180 * (slot / 3);
+        let y = cy - 20;
+        let pixels = frame.p.pixels.data();
+        let canvas = [
+            (frame.p.t.canvas >> 16) as u8,
+            (frame.p.t.canvas >> 8) as u8,
+            frame.p.t.canvas as u8,
+            255,
+        ];
+        // Sample the outer edge of the checkmark badge (outside main radius 36, above label).
+        (y + 23..=y + 29).any(|py| {
+            (cx + 29..=cx + 35).any(|px| {
+                let idx = (py * 840 + px) * 4;
+                pixels[idx..idx + 4] != canvas
+            })
+        })
+    };
+
+    // 1. Default boot (active_source == 0, connection == None, now == None):
+    //    no tile shows a checked/active badge without confirmed evidence.
+    let mut m = native_opened();
+    let default_home = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    for slot in 0..6 {
+        assert!(!badge_drawn(m.frame.as_ref().unwrap(), slot), "slot {slot} unexpectedly checked at boot");
+    }
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-default-unconfirmed");
+
+    // 2. Previously tapped source (Radio = 3) after suspend/resume without confirmed playback
+    //    must still show no checked tile on native Home.
+    hit(&mut m, Act::Source(3), 20);
+    let f = m.focus;
+    m.release(f).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.panel.page, Page::Home);
+    assert_eq!(m.frame.as_ref().unwrap().p.pixels.data(), default_home.as_slice());
+
+    // 3. Blocked wired Android Auto (step = Transport, allowed = 0) shows subtitle only, no check.
+    let aa_blocked = Status::decode([1, 2, 0, 2, 3]).unwrap();
+    assert_eq!(m.phone(Some(aa_blocked)), FRAME);
+    assert_ne!(m.frame.as_ref().unwrap().p.pixels.data(), default_home.as_slice());
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 0));
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 1));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-aa-blocked-no-check");
+
+    // 4. Confirmed active & allowed wired CarPlay / Android Auto marks only the confirmed tile.
+    let cp_usb = Status::decode([1, 1, 1, 1, 3]).unwrap();
+    assert_eq!(m.phone(Some(cp_usb)), FRAME);
+    assert!(badge_drawn(m.frame.as_ref().unwrap(), 0));
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 1));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-cp-active-checked");
+
+    let aa_usb = Status::decode([1, 2, 2, 2, 3]).unwrap();
+    assert_eq!(m.phone(Some(aa_usb)), FRAME);
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 0));
+    assert!(badge_drawn(m.frame.as_ref().unwrap(), 1));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-aa-active-checked");
+
+    // Clearing projection clears the active check again.
+    assert_eq!(m.phone(None), FRAME);
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 0));
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 1));
+
+    // 5. Arrangement mode still highlights the selected tile to swap and exits cleanly.
+    hit(&mut m, Act::Arrange, 60);
+    hit(&mut m, Act::Source(0), 90);
+    assert_eq!(m.panel.first, Some(0));
+    assert!(badge_drawn(m.frame.as_ref().unwrap(), 0));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-arrange-selected");
+    hit(&mut m, Act::Source(1), 120);
+    assert_eq!(m.panel.settings.mixer.source_at(0), 1);
+    assert_eq!(m.panel.settings.mixer.source_at(1), 0);
+    hit(&mut m, Act::Arrange, 150);
+    assert!(!m.panel.arranging);
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 0));
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 1));
+
+    // Portable mode (factory_home = false) still marks active_source on Home as before.
+    let p = opened();
+    assert!(p.frame.as_ref().unwrap().center(Act::Pioneer).is_none());
+}
+
+#[test]
+fn native_home_av_badge_repaints_only_on_availability_toggle() {
+    let badge_drawn = |frame: &Frame, slot: usize| -> bool {
+        let cx = 220 + 236 * (slot % 3);
+        let cy = 168 + 180 * (slot / 3);
+        let y = cy - 20;
+        let pixels = frame.p.pixels.data();
+        let canvas = [
+            (frame.p.t.canvas >> 16) as u8,
+            (frame.p.t.canvas >> 8) as u8,
+            frame.p.t.canvas as u8,
+            255,
+        ];
+        (y + 23..=y + 29).any(|py| {
+            (cx + 29..=cx + 35).any(|px| {
+                let idx = (py * 840 + px) * 4;
+                pixels[idx..idx + 4] != canvas
+            })
+        })
+    };
+
+    // Select Radio (source 3), suspend, and resume onto native Home with a live Radio session.
+    let mut m = native_opened();
+    hit(&mut m, Act::Source(3), 20);
+    let old_focus = m.focus;
+    m.release(old_focus).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.panel.page, Page::Home);
+    let focus = m.focus;
+    let session = m.status().session;
+    assert_ne!(session, 0);
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 3));
+
+    // Confirmed availability (state 0 -> PLAYING) repaints native Home and draws Radio badge.
+    let mut r = crate::media::Now {
+        session,
+        source: 3,
+        item: 1,
+        state: crate::media::PLAYING,
+        caps: 0,
+        modes: 0,
+        position_ms: 0,
+        duration_ms: 0,
+        band: 0,
+        khz: 98300,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    assert_eq!(m.playback(focus, r), Ok(FRAME));
+    assert!(badge_drawn(m.frame.as_ref().unwrap(), 3));
+
+    // Exact duplicate and metadata-only updates (state stays non-zero) do not repaint.
+    assert_eq!(m.playback(focus, r), Ok(0));
+    r.item = 2;
+    r.khz = 101100;
+    r.state = crate::media::READY;
+    assert_eq!(m.playback(focus, r), Ok(0));
+    assert!(badge_drawn(m.frame.as_ref().unwrap(), 3));
+
+    // Availability toggle back to unavailable repaints, clears badge, and preserves active contact.
+    m.input(focus, Input::Down(100, 100), 40).unwrap();
+    assert!(m.pressed.is_some());
+    r.item = 0;
+    r.state = 0;
+    r.khz = 0;
+    assert_eq!(m.playback(focus, r), Ok(FRAME));
+    assert!(!badge_drawn(m.frame.as_ref().unwrap(), 3));
+    assert_eq!(m.focus, focus);
+    assert!(m.pressed.is_some());
+
+    // Duplicate unavailable update does not repaint.
+    assert_eq!(m.playback(focus, r), Ok(0));
+
+    // Portable path (factory_home = false) remains unchanged (no Home repaint on playback).
+    let mut p = opened();
+    hit(&mut p, Act::Source(3), 20);
+    hit(&mut p, Act::Show(Page::Home), 50);
+    let pf = p.focus;
+    let ps = p.status().session;
+    assert_eq!(p.panel.page, Page::Home);
+    let pr = crate::media::Now {
+        session: ps,
+        source: 3,
+        item: 1,
+        state: crate::media::PLAYING,
+        caps: 0,
+        modes: 0,
+        position_ms: 0,
+        duration_ms: 0,
+        band: 0,
+        khz: 98300,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    assert_eq!(p.playback(pf, pr), Ok(0));
+}
+
+#[test]
+fn native_clock_home_pill_offsets_and_valid_lost_transitions() {
+    // 1. Saved profile with Schedule trigger must NOT trigger scheduled dimming at local == 0.
+    let mut preset = Settings::default();
+    preset.set("trigger", 1);
+    let mut start_zero = Home::start(&preset.encode().unwrap(), 0, None).unwrap();
+    start_zero.panel.factory_home = true;
+    start_zero.acquire().unwrap();
+    assert!(start_zero.panel.time_unset);
+    assert!(!start_zero.panel.settings.mixer.night());
+    assert!(start_zero.frame.as_ref().unwrap().center(Act::Clock).is_none());
+
+    // 2. Native start with valid RTC time (10:08 daytime), default clock = Off.
+    let mut m = native_opened();
+    assert_eq!(m.clock(NOW, Some(false)).unwrap(), 0);
+    assert!(!m.panel.time_unset);
+    assert!(m.frame.as_ref().unwrap().center(Act::Clock).is_none());
+
+    let cat_index = |id: &str| catalog::groups().iter().position(|g| g.id == id).unwrap();
+    let open_leaf = |m: &mut Home, cat_id: &str, leaf_id: &'static str, ms: &mut u32| {
+        hit(m, Act::Show(Page::Settings), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Category(cat_index(cat_id)))), *ms);
+        *ms += 30;
+        hit(m, Act::Menu(Command::Open(View::Leaf(leaf_id))), *ms);
+        *ms += 30;
+    };
+
+    // With clock = Off, clock_style is blocked (no inert control).
+    let mut ms = 10;
+    open_leaf(&mut m, "visual", "wallpaper", &mut ms);
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Tap("clock_style")))
+        .is_none());
+
+    // Enable 12-hour clock + date order + dial style.
+    open_leaf(&mut m, "system", "date_time", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("clock")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Choose("clock", 1)), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Tap("date_order")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Choose("date_order", 1)), ms);
+    ms += 30;
+    open_leaf(&mut m, "visual", "wallpaper", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("clock_style")), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Choose("clock_style", 1)), ms);
+    ms += 30;
+
+    // Return to Home: compact clock appears before Pioneer; existing controls stay exact.
+    hit(&mut m, Act::Show(Page::Home), ms);
+    ms += 30;
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert_eq!(f.center(Act::Clock), Some((394, 42)));
+        assert_eq!(f.center(Act::Pioneer), Some((545, 42)));
+        assert_eq!(f.center(Act::Palette), Some((662, 42)));
+        assert_eq!(f.center(Act::Arrange), Some((758, 42)));
+        assert_compact_frame_clean(f, "home-native-clock-dial");
+    }
+
+    // Minute advance repaints native Home clock.
+    assert_eq!(m.clock(NOW + 1, Some(false)).unwrap(), FRAME);
+
+    // Arrange mode hides extra clock text and preserves Pioneer.
+    hit(&mut m, Act::Arrange, ms);
+    ms += 30;
+    {
+        let f = m.frame.as_ref().unwrap();
+        assert!(f.center(Act::Clock).is_none());
+        assert_eq!(f.center(Act::Pioneer), Some((545, 42)));
+        assert_compact_frame_clean(f, "home-native-arrange-no-clock");
+    }
+    hit(&mut m, Act::Arrange, ms);
+    ms += 30;
+
+    // Tapping compact clock opens date_time; Material offset edits and sync_clock resets it.
+    hit(&mut m, Act::Clock, ms);
+    ms += 30;
+    assert_eq!(m.panel.page, Page::Settings);
+    assert_eq!(m.panel.menu.current(), Some(View::Leaf("date_time")));
+    hit(&mut m, Act::Menu(Command::Tap("set_clock")), ms);
+    ms += 30;
+    let base_hour = m.setting(m.revision, "time_hour").unwrap();
+    hit(&mut m, Act::Menu(Command::Delta("time_hour", 1)), ms);
+    ms += 30;
+    assert_eq!(m.setting(m.revision, "time_hour").unwrap(), base_hour + 1);
+    hit(&mut m, Act::Menu(Command::Back), ms);
+    ms += 30;
+    hit(&mut m, Act::Menu(Command::Tap("sync_clock")), ms);
+    ms += 30;
+    assert_eq!(m.setting(m.revision, "time_hour").unwrap(), base_hour);
+
+    // Valid -> lost transition on Home repaints and removes the compact clock.
+    hit(&mut m, Act::Show(Page::Home), ms);
+    ms += 30;
+    assert_eq!(m.frame.as_ref().unwrap().center(Act::Clock), Some((394, 42)));
+    assert_eq!(m.clock(0, Some(false)).unwrap(), FRAME);
+    assert!(m.panel.time_unset);
+    assert!(m.frame.as_ref().unwrap().center(Act::Clock).is_none());
+
+    // Lost -> valid transition on Home repaints and restores the compact clock.
+    assert_eq!(m.clock(NOW, Some(false)).unwrap(), FRAME);
+    assert_eq!(m.frame.as_ref().unwrap().center(Act::Clock), Some((394, 42)));
+    // Valid -> lost transition while inside Dimmer trigger chooser repaints and disables Schedule.
+    open_leaf(&mut m, "visual", "brightness", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("trigger")), ms);
+    ms += 30;
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Choose("trigger", 1)))
+        .is_some());
+    assert_eq!(m.clock(0, Some(false)).unwrap(), FRAME);
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Choose("trigger", 1)))
+        .is_none());
+    // Direct Choose("trigger", 1) while invalid must fail closed without changing trigger or LIGHT.
+    let before_rev = m.revision;
+    let choose_flags = m.apply(Act::Menu(Command::Choose("trigger", 1)), 0, 0);
+    assert_eq!(choose_flags & (PROFILE | LIGHT), 0);
+    assert_eq!(m.revision, before_rev);
+    assert_eq!(m.panel.settings.value("trigger"), 0);
+
+    // Valid -> lost transition while inside Home clock chooser repaints and disables all choices.
+    assert_eq!(m.clock(NOW, Some(false)).unwrap(), FRAME);
+    open_leaf(&mut m, "system", "date_time", &mut ms);
+    hit(&mut m, Act::Menu(Command::Tap("clock")), ms);
+    assert!(m
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Choose("clock", 2)))
+        .is_some());
+    assert_eq!(m.clock(0, Some(false)).unwrap(), FRAME);
+    for idx in 0..3 {
+        assert!(m
+            .frame
+            .as_ref()
+            .unwrap()
+            .center(Act::Menu(Command::Choose("clock", idx)))
+            .is_none());
+    }
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "choices-clock-lost");
+}
+
+#[test]
+fn native_trigger_switch_arms_light_even_when_brightness_unchanged() {
+    let mut m = Home::start(&[], NOW, Some(false)).unwrap();
+    m.panel.factory_home = true;
+    m.acquire().unwrap();
+    assert_eq!((m.status().brightness, m.status().night), (100, 0));
+
+    let visual = catalog::groups()
+        .iter()
+        .position(|g| g.id == "visual")
+        .unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(visual))), 40);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("brightness"))), 70);
+
+    // Switching to Schedule during daytime keeps night=0 & brightness=100, yet emits LIGHT.
+    hit(&mut m, Act::Menu(Command::Tap("trigger")), 100);
+    let sched_flags = hit(&mut m, Act::Menu(Command::Choose("trigger", 1)), 130);
+    assert_eq!(sched_flags & (FRAME | PROFILE | LIGHT), FRAME | PROFILE | LIGHT);
+    assert_eq!((m.status().brightness, m.status().night), (100, 0));
+
+    // Switching to Headlights while lights=Some(false) keeps night=0 & brightness=100, yet emits LIGHT.
+    hit(&mut m, Act::Menu(Command::Tap("trigger")), 160);
+    let head_flags = hit(&mut m, Act::Menu(Command::Choose("trigger", 2)), 190);
+    assert_eq!(head_flags & (FRAME | PROFILE | LIGHT), FRAME | PROFILE | LIGHT);
+    assert_eq!((m.status().brightness, m.status().night), (100, 0));
+}
+
+#[test]
+fn native_brightness_slider_lateral_drift_tolerance_and_cancellation() {
+    let mut m = native_opened();
+    let f = m.focus;
+    hit(&mut m, Act::Show(Page::Light), 10);
+    assert_eq!(m.panel.settings.step(), 48);
+
+    // 1. Deliberate long lateral swipe with 42 px vertical drift succeeds at default 32 px tolerance.
+    m.input(f, Input::Down(650, 247), 40).unwrap();
+    m.input(f, Input::Move(520, 265), 60).unwrap();
+    m.input(f, Input::Move(350, 289), 80).unwrap();
+    let flags = m.input(f, Input::Up(350, 289), 100).unwrap();
+    assert_eq!(flags & (FRAME | PROFILE | LIGHT), FRAME | PROFILE | LIGHT);
+    let after_step = m.panel.settings.step();
+    assert!(after_step < 25, "expected lower step, got {after_step}");
+
+    // 2. Excessive vertical drift (52 px > 44 px limit) still cancels cleanly.
+    let rev = m.revision;
+    m.input(f, Input::Down(350, 247), 140).unwrap();
+    m.input(f, Input::Move(550, 299), 160).unwrap();
+    assert_eq!(m.input(f, Input::Up(600, 299), 180).unwrap() & (PROFILE | LIGHT), 0);
+    assert_eq!((m.revision, m.panel.settings.step()), (rev, after_step));
+
+    // 3. Short non-lateral vertical slip (dx = 10, dy = 38 > 32) still cancels.
+    m.input(f, Input::Down(500, 247), 220).unwrap();
+    m.input(f, Input::Move(510, 285), 240).unwrap();
+    assert_eq!(m.input(f, Input::Up(510, 285), 260).unwrap() & (PROFILE | LIGHT), 0);
+    assert_eq!((m.revision, m.panel.settings.step()), (rev, after_step));
+
+    // 4. Strict tolerance (24 px, setting 1) is respected: 30 px drift cancels even on long swipe.
+    m.panel.settings.set("tolerance", 1);
+    let rev2 = m.revision;
+    m.input(f, Input::Down(650, 247), 300).unwrap();
+    m.input(f, Input::Move(350, 277), 320).unwrap();
+    assert_eq!(m.input(f, Input::Up(350, 277), 340).unwrap() & (PROFILE | LIGHT), 0);
+    assert_eq!((m.revision, m.panel.settings.step()), (rev2, after_step));
+
+    // 5. EQ sliders remain at strict 32 px tolerance (38 px drift cancels).
+    m.panel.settings.set("tolerance", 2);
+    hit(&mut m, Act::Show(Page::Eq), 380);
+    let eq_rev = m.revision;
+    m.input(f, Input::Down(468, 264), 410).unwrap();
+    m.input(f, Input::Move(618, 302), 430).unwrap();
+    assert_eq!(m.input(f, Input::Up(618, 302), 450).unwrap() & (PROFILE | SOUND), 0);
+    assert_eq!(m.revision, eq_rev);
+
+    // 6. Portable mode brightness slider keeps strict 32 px tolerance (38 px drift cancels).
+    let mut p = opened();
+    let pf = p.focus;
+    hit(&mut p, Act::Show(Page::Light), 10);
+    let p_rev = p.revision;
+    p.input(pf, Input::Down(650, 247), 40).unwrap();
+    p.input(pf, Input::Move(350, 285), 60).unwrap();
+    assert_eq!(p.input(pf, Input::Up(350, 285), 80).unwrap() & (PROFILE | LIGHT), 0);
+    assert_eq!(p.revision, p_rev);
+}
+
+#[test]
+fn native_eq_band_down_gives_immediate_feedback_without_mutating_state_or_rerendering_duplicates() {
+    let mut m = native_opened();
+    let f = m.focus;
+    hit(&mut m, Act::Show(Page::Eq), 10);
+    assert!(!m.panel.fine);
+    let baseline = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    let base_rev = m.revision;
+    let base_sound_rev = m.sound_revision;
+    let base_profile = m.snapshot().unwrap();
+
+    // 1. Left compact edge (Band 0 at x=128): immediate visual feedback on DOWN, zero state edits.
+    assert_eq!(m.input(f, Input::Down(128, 141), 40), Ok(FRAME));
+    let held_band0 = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_ne!(held_band0, baseline);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "eq-band0-down");
+    assert_eq!((m.revision, m.sound_revision, m.panel.fine), (base_rev, base_sound_rev, false));
+    assert_eq!(m.snapshot().unwrap(), base_profile);
+
+    // Repeated identical / tiny-jitter samples while held do NOT re-render.
+    assert_eq!(m.input(f, Input::Move(128, 141), 165), Ok(0));
+    assert_eq!(m.input(f, Input::Move(130, 144), 290), Ok(0));
+
+    // Cancel returns cleanly to the exact prior frame with zero state changes.
+    assert_eq!(m.input(f, Input::Cancel, 310), Ok(FRAME));
+    assert_eq!(m.frame.as_ref().unwrap().p.pixels.data(), baseline.as_slice());
+    assert_eq!(m.input(f, Input::Cancel, 320), Ok(0));
+    assert_eq!((m.revision, m.sound_revision), (base_rev, base_sound_rev));
+
+    // 2. Right compact edge (Band 12 at x=776): DOWN highlights cleanly; sideways drift cancels.
+    assert_eq!(m.input(f, Input::Down(776, 141), 350), Ok(FRAME));
+    assert_ne!(m.frame.as_ref().unwrap().p.pixels.data(), baseline.as_slice());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "eq-band12-down");
+    assert_eq!(m.input(f, Input::Move(730, 141), 475), Ok(FRAME));
+    assert_eq!(m.frame.as_ref().unwrap().p.pixels.data(), baseline.as_slice());
+    assert_eq!(m.input(f, Input::Up(730, 141), 500), Ok(0));
+    assert_eq!((m.revision, m.sound_revision, m.panel.fine), (base_rev, base_sound_rev, false));
+    assert_eq!(m.snapshot().unwrap(), base_profile);
+
+    // 3. Clean tap on Band 12 selects it with zero gain or revision change.
+    assert_eq!(m.input(f, Input::Down(776, 141), 540), Ok(FRAME));
+    assert_eq!(m.input(f, Input::Up(776, 141), 560), Ok(FRAME));
+    assert_eq!((m.panel.band, m.panel.fine, m.panel.settings.mixer.gain(12)), (12, true, 0));
+    assert_eq!((m.revision, m.sound_revision), (base_rev, base_sound_rev));
+
+    // 4. Vertical drag on Band 0 previews quantized steps without duplicate renders and commits on UP.
+    assert_eq!(m.input(f, Input::Down(128, 141), 600), Ok(FRAME));
+    assert_eq!(m.input(f, Input::Move(128, 109), 725), Ok(FRAME));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "eq-band0-drag-preview");
+    // Same quantized +8 dB step (dy 32 -> 33) avoids redundant repaint; state still uncommitted.
+    assert_eq!(m.input(f, Input::Move(128, 108), 850), Ok(0));
+    assert_eq!((m.revision, m.sound_revision, m.panel.settings.mixer.gain(0)), (base_rev, base_sound_rev, 0));
+    let commit = m.input(f, Input::Up(128, 108), 900).unwrap();
+    assert_eq!(commit, FRAME | PROFILE | SOUND);
+    assert_eq!(m.panel.settings.mixer.gain(0), 8);
+    assert_ne!(m.revision, base_rev);
+    assert_ne!(m.sound_revision, base_sound_rev);
+
+    // 5. Portable mode (factory_home = false) remains unchanged: DOWN does not preview.
+    let mut p = opened();
+    let pf = p.focus;
+    hit(&mut p, Act::Show(Page::Eq), 10);
+    assert_eq!(p.input(pf, Input::Down(128, 141), 40), Ok(0));
+}
+
+#[test]
+fn native_display_slider_has_64px_touch_height_without_overlap() {
+    let mut m = native_opened();
+    let f = m.focus;
+    hit(&mut m, Act::Show(Page::Light), 10);
+    {
+        let frame = m.frame.as_ref().unwrap();
+        let rect = frame
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Act::Slide(crate::ui::Knob::Light))
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert_eq!(rect, crate::draw::Area(176, 215, 576, 64));
+        assert_compact_frame_clean(frame, "display-64px-slider");
+    }
+    // Tap on expanded top (y=216) and bottom (y=278) edges both commit cleanly.
+    m.input(f, Input::Down(300, 216), 40).unwrap();
+    let top_flags = m.input(f, Input::Up(300, 216), 60).unwrap();
+    assert_eq!(top_flags & (FRAME | PROFILE | LIGHT), FRAME | PROFILE | LIGHT);
+    let step_low = m.panel.settings.step();
+    assert!(step_low < 20);
+
+    m.input(f, Input::Down(650, 278), 100).unwrap();
+    let bot_flags = m.input(f, Input::Up(650, 278), 120).unwrap();
+    assert_eq!(bot_flags & (FRAME | PROFILE | LIGHT), FRAME | PROFILE | LIGHT);
+    assert!(m.panel.settings.step() > 35);
+
+    // Portable mode preserves 56 px slider hitbox height.
+    let mut p = opened();
+    hit(&mut p, Act::Show(Page::Light), 10);
+    let p_rect = p
+        .frame
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .find(|(_, a)| *a == Act::Slide(crate::ui::Knob::Light))
+        .map(|(r, _)| *r)
+        .unwrap();
+    assert_eq!(p_rect, crate::draw::Area(176, 219, 576, 56));
 }

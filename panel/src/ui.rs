@@ -77,6 +77,7 @@ pub enum Act {
     Palette,
     Sunlight,
     Clock,
+    Pioneer,
     Return,
     Slide(Knob),
     Max,
@@ -86,10 +87,15 @@ pub enum Act {
 #[derive(Default, Clone)]
 pub struct Panel {
     pub receiver_build: bool,
+    /// A stock window manager is available as a live return destination.
+    pub factory_home: bool,
+    /// Receiver passed placeholder minute 0 instead of a valid board RTC time.
+    pub time_unset: bool,
     /// Temporary, never serialized. The owner's measured values are
     /// independent of the requested backlight and palette.
     pub sunlight: bool,
     pub reported_light: Option<u8>,
+    pub thermal_limit: Option<u8>,
     pub refresh_millihz: Option<u32>,
     pub now: Option<Now>,
     pub source_settings: bool,
@@ -99,6 +105,17 @@ pub struct Panel {
     pub connection: Option<Status>,
     pub fine: bool,
     pub band: usize,
+    /// Transient native EQ band held on DOWN before release/commit (never serialized).
+    pub held_band: Option<usize>,
+    /// Session-only live stock stage availability bitflags (never serialized; 0 = unseeded).
+    pub native_stage: u8,
+    /// A supported sub slope was read or explicitly selected during this grant.
+    pub native_slope_known: bool,
+    /// The in-memory sound copy contains a meaningful slope, not a placeholder.
+    pub native_saved_slope_known: bool,
+    /// Session-only stock tone masks. Bits 0..3 are boost, loudness, leveler and retriever.
+    pub native_tone_valid: u8,
+    pub native_tone_editable: u8,
     pub arranging: bool,
     pub headlights: Option<bool>,
     pub wallpaper: Option<Arc<[u8]>>,
@@ -265,6 +282,7 @@ impl Panel {
             Reset => c.reset_bass(),
             Center => c.set_width(100),
             Night(v) => self.settings.manual_light(v),
+            Pioneer => return None, // The owner consumes this request.
             Clock => {
                 self.page = Page::Settings;
                 self.menu = Default::default();
@@ -355,6 +373,13 @@ impl Panel {
         let Some((a, x)) = drag else {
             return self.render();
         };
+        if self.factory_home {
+            if let Act::Band(i) = a {
+                let mut next = self.clone();
+                next.held_band = Some(i.min(12));
+                return next.render();
+            }
+        }
         if !a.is_slider() {
             return self.render();
         }
@@ -363,6 +388,11 @@ impl Panel {
             now.position_ms = now.position(x);
         } else {
             next.apply(a, x);
+            if self.factory_home {
+                if let Act::TuneBand(i) = a {
+                    next.held_band = Some(i.min(12));
+                }
+            }
         }
         next.render()
     }
@@ -433,22 +463,43 @@ impl Frame {
             let selected = page == m.page
                 || page == Page::Home && matches!(m.page, Page::Phone(_) | Page::Player);
             let r = Area(0, 5 + 93 * i as i32, 88, 92);
-            if selected {
-                self.p.block(Area(13, r.cy() - 28, 62, 36), 18, t.shade)
+            if m.factory_home {
+                // Physical 800x480 panel views columns 20..819; center rail visuals in 20..88
+                // while keeping hit rect center at x=44.
+                if selected {
+                    self.p.block(Area(23, r.cy() - 28, 62, 36), 18, t.shade)
+                }
+                self.p.icon(
+                    icon,
+                    54,
+                    r.cy() - 10,
+                    26,
+                    if selected { t.on_shade } else { t.hint },
+                );
+                self.p.label(
+                    Area(22, r.cy() + 10, 64, 22),
+                    name,
+                    14,
+                    if selected { t.text } else { t.hint },
+                );
+            } else {
+                if selected {
+                    self.p.block(Area(13, r.cy() - 28, 62, 36), 18, t.shade)
+                }
+                self.p.icon(
+                    icon,
+                    44,
+                    r.cy() - 10,
+                    26,
+                    if selected { t.on_shade } else { t.hint },
+                );
+                self.p.label(
+                    Area(2, r.cy() + 10, 84, 22),
+                    name,
+                    14,
+                    if selected { t.text } else { t.hint },
+                );
             }
-            self.p.icon(
-                icon,
-                44,
-                r.cy() - 10,
-                26,
-                if selected { t.on_shade } else { t.hint },
-            );
-            self.p.label(
-                Area(2, r.cy() + 10, 84, 22),
-                name,
-                14,
-                if selected { t.text } else { t.hint },
-            );
             self.add(
                 r,
                 if returning {
@@ -478,13 +529,67 @@ impl Frame {
     fn home(&mut self, m: &Panel) {
         let c = &m.settings.mixer;
         let t = self.p.t;
-        self.title(match (m.arranging, m.first) {
+        let style = m.settings.value("clock");
+        let native_clock = m.factory_home && !m.arranging && !m.time_unset && style != 0;
+        let heading = match (m.arranging, m.first) {
             (false, _) => "Audio sources",
             (true, None) => "Move a source",
             (true, Some(_)) => "Swap with…",
-        });
-        let style = m.settings.value("clock");
-        if style != 0 {
+        };
+        if native_clock {
+            self.p
+                .text(Area(116, 8, 200, 68), heading, 30, t.text, false, false);
+        } else {
+            self.title(heading);
+        }
+        if m.factory_home {
+            if native_clock {
+                let stamp = m.settings.clock();
+                let date = stamp.date(m.settings.value("date_order"));
+                let dial = m.settings.value("clock_style") == 1;
+                let r = Area(324, 10, 140, 64);
+                self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.rail);
+                let (start, width) = if dial { (365, 93) } else { (332, 124) };
+                if date.is_empty() {
+                    self.p
+                        .label(Area(start, 18, width, 48), &stamp.time(style), 17, t.text);
+                } else {
+                    self.p
+                        .label(Area(start, 18, width, 26), &stamp.time(style), 16, t.text);
+                    self.p
+                        .label(Area(start, 42, width, 22), &date, 13, t.hint);
+                }
+                if dial {
+                    self.p.dot(346, 42, 15., t.shade);
+                    let [_, _, _, h, min] = stamp.0;
+                    for (turns, len) in [
+                        (f32::from(h % 12 * 60 + min) / 720., 8.),
+                        (f32::from(min) / 60., 12.),
+                    ] {
+                        let a = turns * core::f32::consts::TAU;
+                        self.p.guide_line(
+                            &[
+                                (346, 42),
+                                (
+                                    346 + libm::roundf(libm::sinf(a) * len) as i32,
+                                    42 - libm::roundf(libm::cosf(a) * len) as i32,
+                                ),
+                            ],
+                            2.,
+                            t.on_shade,
+                        );
+                    }
+                    self.p.dot(346, 42, 2., t.on_shade);
+                }
+                self.add(r, Act::Clock);
+            }
+            let r = Area(470, 10, 150, 64);
+            self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
+            self.p.icon(Icon::Back, r.0 + 24, r.cy(), 22, t.on_shade);
+            self.p
+                .label(Area(r.0 + 38, r.1, r.2 - 46, r.3), "Pioneer", 18, t.on_shade);
+            self.add(r, Act::Pioneer);
+        } else if style != 0 && !m.time_unset {
             let stamp = m.settings.clock();
             let date = stamp.date(m.settings.value("date_order"));
             let dial = m.settings.value("clock_style") == 1;
@@ -522,6 +627,9 @@ impl Frame {
             }
             self.add(Area(470, 10, 150, 64), Act::Clock);
         }
+        if m.factory_home {
+            self.p.dot(662, 42, 22., t.rail);
+        }
         self.p.icon(
             if t.night { Icon::Day } else { Icon::Night },
             662,
@@ -535,19 +643,42 @@ impl Frame {
         } else {
             (Icon::Edit, "Edit")
         };
+        if m.factory_home {
+            self.p.block(Area(708, 18, 104, 48), 24, t.rail);
+        }
         self.p.icon(icon, 737, 42, 24, t.key);
         self.p.label(Area(751, 14, 61, 56), label, 17, t.key);
         self.add(Area(704, 10, 108, 64), Act::Arrange);
         for i in 0..6 {
             let id = c.source_at(i) as u8;
-            let r = Area(
-                106 + 240 * (i % 3) as i32,
-                84 + 190 * (i / 3) as i32,
-                236,
-                186,
-            );
+            let r = if m.factory_home {
+                Area(
+                    104 + 236 * (i % 3) as i32,
+                    80 + 180 * (i / 3) as i32,
+                    232,
+                    176,
+                )
+            } else {
+                Area(
+                    106 + 240 * (i % 3) as i32,
+                    84 + 190 * (i / 3) as i32,
+                    236,
+                    186,
+                )
+            };
             let selected = if m.arranging {
                 Some(i) == m.first
+            } else if m.factory_home {
+                if id < 2 {
+                    let mode = if id == 0 { Mode::Apple } else { Mode::Android };
+                    m.connection.is_some_and(|s| {
+                        s.active == Some(mode) && s.step == Step::Transport && s.allowed(mode)
+                    })
+                } else {
+                    m.now
+                        .as_ref()
+                        .is_some_and(|v| v.state != 0 && v.source == u32::from(id))
+                }
             } else {
                 id == c.active_source() && (!m.receiver_build || m.source_enabled(id))
             };
@@ -560,16 +691,24 @@ impl Frame {
             if m.arranging {
                 self.p.block(r, 26, if selected { t.shade } else { t.rail })
             }
-            let (x, y) = (r.cx(), r.cy() - 18);
-            self.p.dot(x, y, 40., well);
-            self.p.icon(Icon::Source(id), x, y, 44, ink);
+            let (x, y) = if m.factory_home {
+                (r.cx(), r.cy() - 20)
+            } else {
+                (r.cx(), r.cy() - 18)
+            };
+            let radius = if m.factory_home { 36. } else { 40. };
+            let icon_size = if m.factory_home { 40 } else { 44 };
+            let badge = if m.factory_home { 26 } else { 28 };
+            self.p.dot(x, y, radius, well);
+            self.p.icon(Icon::Source(id), x, y, icon_size, ink);
             if selected {
-                self.p.dot(x + 28, y + 28, 15., t.canvas);
-                self.p.dot(x + 28, y + 28, 12., t.key);
-                self.p.icon(Icon::Check, x + 28, y + 28, 18, t.on_key)
+                self.p.dot(x + badge, y + badge, 15., t.canvas);
+                self.p.dot(x + badge, y + badge, 12., t.key);
+                self.p.icon(Icon::Check, x + badge, y + badge, 18, t.on_key)
             }
+            let label_y = if m.factory_home { y + 43 } else { y + 49 };
             self.p.label(
-                Area(r.0, y + 49, r.2, 36),
+                Area(r.0, label_y, r.2, 36),
                 if m.receiver_build && id == 3 && m.settings.value("radio_band") == 3 {
                     "AM radio"
                 } else {
@@ -585,10 +724,39 @@ impl Frame {
                 },
             );
             if m.receiver_build && !m.source_enabled(id) {
+                let off_y = if m.factory_home { y + 76 } else { y + 84 };
                 self.p
-                    .label(Area(r.0, y + 84, r.2, 24), "Off · Set up", 15, t.key);
+                    .label(Area(r.0, off_y, r.2, 24), "Off · Set up", 15, t.key);
+            } else if m.factory_home && id < 2 {
+                let mode = if id == 0 { Mode::Apple } else { Mode::Android };
+                if let Some(s) = m
+                    .connection
+                    .filter(|s| s.active == Some(mode) && s.step == Step::Transport)
+                {
+                    let (note, ink) = if s.allowed(mode) {
+                        ("USB connected", t.key)
+                    } else {
+                        ("USB blocked", t.hint)
+                    };
+                    self.p.label(Area(r.0, y + 76, r.2, 24), note, 15, ink);
+                }
             }
             self.add(r, Act::Source(i));
+        }
+        if m.factory_home {
+            self.p.block(Area(106, 440, 702, 1), 0, t.edge);
+            self.p.text(
+                Area(106, 444, 702, 30),
+                if m.arranging {
+                    "Order resets on exit  ·  Tap two tiles to swap"
+                } else {
+                    "Session only  ·  Pioneer returns to factory Home"
+                },
+                15,
+                t.hint,
+                false,
+                true,
+            );
         }
     }
     fn presets(&mut self, m: &Panel, eq: bool) {
@@ -625,7 +793,7 @@ impl Frame {
             self.add(Area(724, 14, 88, 56), Act::Undo)
         }
     }
-    fn slider(&mut self, k: Knob, y: i32, position: i32, steps: i32, enabled: bool) {
+    fn slider(&mut self, k: Knob, y: i32, position: i32, steps: i32, enabled: bool, native: bool) {
         let t = self.p.t;
         let (left, right) = if k == Knob::Light {
             (182, 746)
@@ -644,7 +812,11 @@ impl Frame {
         self.p.block(Area(marker - 7, y - 20, 14, 40), 6, t.canvas);
         self.p.block(Area(marker - 3, y - 18, 6, 36), 3, ink);
         if enabled {
-            self.add(Area(left - 6, y - 28, right - left + 12, 56), Act::Slide(k))
+            let track_h = if native && k == Knob::Light { 64 } else { 56 };
+            self.add(
+                Area(left - 6, y - track_h / 2, right - left + 12, track_h),
+                Act::Slide(k),
+            )
         }
         for (x, delta, icon) in [(left - 36, -1, Icon::Minus), (right + 36, 1, Icon::Plus)] {
             let live = enabled
@@ -653,6 +825,9 @@ impl Frame {
                 } else {
                     position < steps
                 };
+            if native && live {
+                self.p.dot(x, y, 22., t.rail);
+            }
             self.p.icon(
                 icon,
                 x,
@@ -696,9 +871,14 @@ impl Frame {
             false,
             false,
         );
-        self.slider(k, y, position, steps, enabled);
+        self.slider(k, y, position, steps, enabled, m.factory_home);
+        let readout_area = if m.factory_home {
+            Area(712, y - 24, 100, 48)
+        } else {
+            Area(714, y - 24, 110, 48)
+        };
         self.p.label(
-            Area(714, y - 24, 110, 48),
+            readout_area,
             &readout,
             18,
             if enabled { t.key } else { t.hint },
@@ -709,46 +889,75 @@ impl Frame {
         let t = self.p.t;
         self.title("Equalizer");
         if m.receiver_build {
-            let hint = if m.fine {
-                format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)))
+            if m.factory_home {
+                if let Some(i) = m.held_band {
+                    let hint = format!("{} Hz    {}", HZ[i], db(c.gain(i)));
+                    self.p.left(Area(273, 13, 202, 56), &hint, 17, t.key);
+                } else {
+                    let hint = if m.fine {
+                        format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)))
+                    } else {
+                        "Drag band · Sends on edit".into()
+                    };
+                    self.p.note(Area(273, 13, 202, 56), &hint, 16);
+                }
             } else {
-                "Drag a band to tune".into()
-            };
-            self.p.note(Area(273, 13, 202, 56), &hint, 16);
+                let hint = if m.fine {
+                    format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)))
+                } else {
+                    "Drag a band to tune".into()
+                };
+                self.p.note(Area(273, 13, 202, 56), &hint, 16);
+            }
         }
         self.presets(m, true);
+        let (band_start, band_step) = if m.factory_home { (101, 54) } else { (100, 56) };
         let mut pts = [(0, 0); 13];
         for (i, pt) in pts.iter_mut().enumerate() {
-            let r = Area(100 + 56 * i as i32, 78, 56, 156);
+            let r = Area(band_start + band_step * i as i32, 78, band_step, 156);
+            let held = m.factory_home && m.held_band == Some(i);
             let selected = m.fine && i == m.band;
-            if selected {
+            if held {
+                self.p.block(r, 14, tint(t.key, t.canvas, 18));
+                self.p.block(Area(r.0 + 10, r.1 + 4, r.2 - 20, 3), 2, t.key);
+            } else if selected {
                 self.p.block(r, 14, tint(t.key, t.canvas, 8))
             }
             self.p.text(
                 Area(r.0, 201, r.2, 31),
                 BANDS[i],
                 15,
-                if selected { t.key } else { t.hint },
-                selected,
+                if held || selected { t.key } else { t.hint },
+                held || selected,
                 true,
             );
             *pt = (r.cx(), 141 - (i32::from(c.gain(i)) * 27 / 7));
             self.add(r, Act::Band(i));
         }
+        let guide_w = 12 * band_step;
         for y in [95, 141, 187] {
-            self.p.block(Area(128, y, 672, 1), 0, t.edge)
+            self.p.block(Area(128, y, guide_w, 1), 0, t.edge)
         }
         self.p.response(&pts);
         for (i, &(x, y)) in pts.iter().enumerate() {
+            let held = m.factory_home && m.held_band == Some(i);
             let selected = m.fine && m.band == i;
-            if selected {
-                self.p.dot(x, y, 14., tint(t.key, t.canvas, 25))
+            if held {
+                self.p.dot(x, y, 18., tint(t.key, t.canvas, 34));
+                self.p.dot(x, y, 8., t.key);
+            } else {
+                if selected {
+                    self.p.dot(x, y, 14., tint(t.key, t.canvas, 25))
+                }
+                self.p.dot(x, y, if selected { 7. } else { 5. }, t.key);
             }
-            self.p.dot(x, y, if selected { 7. } else { 5. }, t.key);
         }
         if m.fine {
             for (x, d, i) in [(292, -1, Icon::Previous), (636, 1, Icon::Next)] {
                 let enabled = if d < 0 { m.band > 0 } else { m.band < 12 };
+                if m.factory_home && enabled {
+                    self.p.dot(x, 279, 24., t.rail);
+                }
                 self.p
                     .icon(i, x, 279, 32, if enabled { t.key } else { t.edge });
                 if enabled {
@@ -798,6 +1007,9 @@ impl Frame {
         self.title("Subwoofer");
         self.switch(297, 42, c.sub());
         self.add(Area(108, 10, 228, 64), Act::Sub);
+        if m.factory_home {
+            self.p.note(Area(342, 14, 196, 56), "Sub sends on edit", 15);
+        }
         self.presets(m, false);
         self.rule(84);
         for (i, (k, label)) in [
@@ -861,6 +1073,11 @@ impl Frame {
                 20,
                 t.text,
             );
+        } else if m.factory_home {
+            self.p
+                .note(Area(386, 134, 240, 32), "Reported backlight", 16);
+            self.p
+                .left(Area(386, 163, 240, 32), "No readback", 20, t.hint);
         }
         self.p.block(Area(556, 15, 256, 54), 27, t.rail);
         for (x, mode, icon, name) in [
@@ -899,7 +1116,14 @@ impl Frame {
             20,
             t.key,
         );
-        self.slider(Knob::Light, 247, i32::from(m.step()) - 1, 47, true);
+        self.slider(
+            Knob::Light,
+            247,
+            i32::from(m.step()) - 1,
+            47,
+            true,
+            m.factory_home,
+        );
         self.rule(294);
         self.rule(382);
         self.p.icon(Icon::Contrast, 132, 338, 25, t.hint);
@@ -915,7 +1139,7 @@ impl Frame {
         self.add(Area(116, 296, 696, 84), Act::Contrast);
         self.p.icon(Icon::Day, 132, 426, 25, t.hint);
         self.p.text(
-            Area(164, 394, 425, 64),
+            Area(164, 394, 248, 64),
             if m.sunlight {
                 "Temporary daylight mode"
             } else {
@@ -926,6 +1150,14 @@ impl Frame {
             false,
             false,
         );
+        if let Some(limit) = m.thermal_limit {
+            self.p.left(
+                Area(430, 394, 190, 64),
+                &format!("Thermal limit · {limit}%"),
+                20,
+                t.key,
+            );
+        }
         self.p.block(Area(634, 401, 178, 50), 25, t.key);
         self.p
             .label(Area(634, 392, 178, 68), "Set maximum", 17, t.on_key);
@@ -933,6 +1165,9 @@ impl Frame {
     }
     fn phone(&mut self, m: &Panel, mode: Mode) {
         let t = self.p.t;
+        if m.factory_home {
+            self.p.dot(135, 42, 22., t.rail);
+        }
         self.p.icon(Icon::Back, 135, 42, 26, t.key);
         self.add(
             Area(104, 10, 64, 64),
@@ -949,6 +1184,109 @@ impl Frame {
         };
         self.p
             .text(Area(178, 10, 576, 64), name, 30, t.text, false, false);
+        if m.factory_home {
+            let usb_active = m
+                .connection
+                .filter(|s| s.active == Some(mode) && s.step == Step::Transport);
+            let usb_ready = usb_active.is_some_and(|s| s.allowed(mode));
+            let (status, caption) = match m.connection {
+                Some(s) if s.active == Some(mode) && s.step == Step::Transport && s.allowed(mode) => {
+                    (
+                        if mode == Mode::Apple {
+                            "USB CarPlay connected"
+                        } else {
+                            "USB Android Auto connected"
+                        },
+                        "Existing USB session ready on Pioneer. Wireless projection is unsupported.",
+                    )
+                }
+                Some(s) if s.active == Some(mode) && s.step == Step::Transport => (
+                    if mode == Mode::Apple {
+                        "USB CarPlay blocked"
+                    } else {
+                        "USB Android Auto blocked"
+                    },
+                    "USB phone detected, but projection is currently disallowed by Pioneer.",
+                ),
+                Some(s) if s.active.is_some() && s.active != Some(mode) => (
+                    if mode == Mode::Apple {
+                        "USB Android Auto active"
+                    } else {
+                        "USB CarPlay active"
+                    },
+                    "Disconnect the active USB phone session before switching.",
+                ),
+                _ => (
+                    if mode == Mode::Apple {
+                        "No USB CarPlay session"
+                    } else {
+                        "No USB Android Auto session"
+                    },
+                    "Connect a compatible phone by USB. Wireless projection is not supported.",
+                ),
+            };
+            let src_id = if mode == Mode::Apple { 0 } else { 1 };
+            self.p.dot(464, 152, 42., t.rail);
+            self.p.icon(
+                Icon::Source(src_id),
+                464,
+                152,
+                44,
+                if usb_ready { t.key } else { t.hint },
+            );
+            self.p
+                .text(Area(130, 206, 668, 44), status, 24, t.text, false, true);
+            self.p
+                .text(Area(130, 255, 668, 48), caption, 18, t.hint, false, true);
+            self.rule(366);
+            if usb_ready {
+                let open_id = if mode == Mode::Apple {
+                    "carplay"
+                } else {
+                    "android"
+                };
+                let r = Area(116, 386, 260, 68);
+                self.p.block(Area(r.0 + 4, r.cy() - 26, r.2 - 8, 52), 26, t.key);
+                self.p.label(r, "Open USB session", 18, t.on_key);
+                self.add(r, Act::Menu(crate::menu::Command::Tap(open_id)));
+                self.text_action(
+                    Area(392, 386, 198, 68),
+                    "Pioneer",
+                    Act::Pioneer,
+                    true,
+                );
+                self.text_action(
+                    Area(606, 386, 198, 68),
+                    "Equalizer",
+                    Act::Show(Page::Eq),
+                    true,
+                );
+            } else {
+                let r = Area(116, 386, 260, 68);
+                self.p.block(Area(r.0 + 4, r.cy() - 26, r.2 - 8, 52), 26, t.key);
+                self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_key);
+                self.p.label(
+                    Area(r.0 + 48, r.1, r.2 - 58, r.3),
+                    "Return to Pioneer",
+                    18,
+                    t.on_key,
+                );
+                self.add(r, Act::Pioneer);
+                self.text_action(
+                    Area(392, 386, 198, 68),
+                    "Equalizer",
+                    Act::Show(Page::Eq),
+                    true,
+                );
+                self.text_action(
+                    Area(606, 386, 198, 68),
+                    "Display",
+                    Act::Show(Page::Light),
+                    true,
+                );
+            }
+            return;
+        }
         let (status, caption) = match m.connection {
             None => (
                 "Wireless receiver offline",

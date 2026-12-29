@@ -18,6 +18,9 @@
 
 # Local input images, test installations, profiles and private exports
 *.avh
+*.candidate
+*.rgba
+*.su
 *.squashfs
 *.img
 *.ko

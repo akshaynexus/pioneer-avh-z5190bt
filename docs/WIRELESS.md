@@ -4,7 +4,7 @@ The [Material 06 app](RECEIVER.md) receives phone status through `MATERIAL_PHONE
 
 ## What is physically known
 
-The India [AVH-Z5190BT manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) describes wired phone projection. The [AVH-Z9190BT manual](https://pioneer-india.in/media/download-center/avh-z9190bt-user-manual.pdf) describes Bluetooth and Wi-Fi pairing. The [India product comparison](https://pioneer-india.in/media/download-center/avh-z9190bt-catalogue.pdf#page=6) also distinguishes the models.
+The India [AVH-Z5190BT manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) describes wired phone projection. The [AVH-Z9190BT manual](https://pioneer-india.in/media/download-center/avh-z9190bt-user-manual.pdf) describes Bluetooth and Wi-Fi pairing. The [India product comparison](https://pioneer-india.in/media/download-center/avh-z9190bt-catalogue.pdf#page=6) also distinguishes the models. For the stock-hardware assessment of native integrated wireless CarPlay and Android Auto on the India AVH-Z5190BT (`CVJ2791-G` 8.11), see [NATIVE-WIRELESS.md](NATIVE-WIRELESS.md).
 
 The downloaded 8.11 filesystem contains `bcm4339_sta.bin`, firmware version 6.37.39.15, and an NVRAM file explicitly labeled as a sample. It has generic Linux wireless support, a UART Bluetooth patch and USB-oriented projection components. The software scan did not establish a working Broadcom host driver, a populated SDIO radio, antenna, qualifying calibration or a Wi-Fi boot configuration for this unit. An existing Bluetooth connection alone cannot confirm Wi-Fi.
 

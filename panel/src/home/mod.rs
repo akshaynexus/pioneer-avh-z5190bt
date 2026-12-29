@@ -32,6 +32,7 @@ pub const LIGHT: i32 = 16;
 pub const SOUND: i32 = 32;
 pub const TRANSPORT: i32 = 64;
 pub const QUERY: i32 = 128;
+pub const FACTORY: i32 = 256;
 pub const INVALID: i32 = -1;
 pub const STATE: i32 = -2;
 pub const BUSY: i32 = -3;
@@ -83,6 +84,129 @@ pub struct StatusReport {
     pub transport: u32,
     pub argument: u32,
 }
+pub(super) const INTENT_EQ_PARTIAL: u16 = 1 << 0;
+pub(super) const INTENT_EQ_BULK: u16 = 1 << 1;
+pub(super) const INTENT_SLOT_SWITCH: u16 = 1 << 2;
+pub(super) const INTENT_SUB_EN: u16 = 1 << 3;
+pub(super) const INTENT_SUB_CUTOFF: u16 = 1 << 4;
+pub(super) const INTENT_SUB_SLOPE: u16 = 1 << 5;
+pub(super) const INTENT_SUB_PHASE: u16 = 1 << 6;
+pub(super) const INTENT_SUB_LEVEL: u16 = 1 << 7;
+pub(super) const INTENT_UNDO: u16 = 1 << 8;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct SoundIntent {
+    pub eq_mask: u16,
+    pub flags: u16,
+}
+
+impl SoundIntent {
+    fn band_range(first: usize, last: usize) -> u16 {
+        let mut mask = 0u16;
+        let end = last.min(12);
+        let mut i = first;
+        while i <= end {
+            mask |= 1u16 << i;
+            i += 1;
+        }
+        mask
+    }
+
+    fn for_action(act: Act) -> Self {
+        use crate::ui::Knob;
+        match act {
+            Act::TuneBand(i) => Self {
+                eq_mask: 1u16 << i.min(12),
+                flags: INTENT_EQ_PARTIAL,
+            },
+            Act::Adjust(Knob::Equalize(a, b), _) | Act::Slide(Knob::Equalize(a, b)) => Self {
+                eq_mask: Self::band_range(a, b),
+                flags: INTENT_EQ_PARTIAL,
+            },
+            Act::Flat | Act::Menu(Command::Choose("recipe", _)) => Self {
+                eq_mask: 0x1fff,
+                flags: INTENT_EQ_BULK,
+            },
+            Act::Preset(_) | Act::Menu(Command::Choose("slot", _)) => Self {
+                eq_mask: 0,
+                flags: INTENT_SLOT_SWITCH,
+            },
+            Act::Menu(Command::Tap("copy")) => Self {
+                eq_mask: 0x1fff,
+                flags: INTENT_EQ_BULK | INTENT_SLOT_SWITCH,
+            },
+            Act::Menu(Command::Confirm("load_audio" | "reset_audio" | "reset_all")) => Self {
+                eq_mask: 0x1fff,
+                flags: INTENT_EQ_BULK
+                    | INTENT_SLOT_SWITCH
+                    | INTENT_SUB_EN
+                    | INTENT_SUB_CUTOFF
+                    | INTENT_SUB_SLOPE
+                    | INTENT_SUB_PHASE
+                    | INTENT_SUB_LEVEL,
+            },
+            Act::Undo | Act::Menu(Command::Tap("undo")) => Self {
+                eq_mask: 0,
+                flags: INTENT_UNDO,
+            },
+            Act::Sub => Self {
+                eq_mask: 0,
+                flags: INTENT_SUB_EN,
+            },
+            Act::Adjust(Knob::Cutoff, _) | Act::Slide(Knob::Cutoff) => Self {
+                eq_mask: 0,
+                flags: INTENT_SUB_CUTOFF,
+            },
+            Act::Menu(Command::Choose("lp_order", 0 | 1)) => Self {
+                eq_mask: 0,
+                flags: INTENT_SUB_SLOPE,
+            },
+            Act::Phase => Self {
+                eq_mask: 0,
+                flags: INTENT_SUB_PHASE,
+            },
+            Act::Adjust(Knob::Trim, _) | Act::Slide(Knob::Trim) => Self {
+                eq_mask: 0,
+                flags: INTENT_SUB_LEVEL,
+            },
+            Act::Reset => Self {
+                eq_mask: 0,
+                flags: INTENT_SUB_EN | INTENT_SUB_CUTOFF | INTENT_SUB_PHASE | INTENT_SUB_LEVEL,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+pub(super) const STAGE_INTENT_BALANCE: u8 = 1 << 0;
+pub(super) const STAGE_INTENT_FADER: u8 = 1 << 1;
+pub(super) const STAGE_INTENT_CENTER: u8 = 1 << 2;
+
+fn stage_intent_for_action(act: Act) -> u8 {
+    match act {
+        Act::Menu(Command::Slide("balance") | Command::Delta("balance", _)) => STAGE_INTENT_BALANCE,
+        Act::Menu(Command::Slide("fader") | Command::Delta("fader", _)) => STAGE_INTENT_FADER,
+        Act::Menu(Command::Tap("center")) => STAGE_INTENT_CENTER,
+        _ => 0,
+    }
+}
+
+// One physical release edits at most one field. Loading settings, switching
+// EQ slots and undoing other controls never imply a tone request.
+fn tone_edit(act: Act) -> Option<(&'static str, u8)> {
+    match act {
+        Act::Menu(Command::Slide("boost") | Command::Delta("boost", _)) => Some(("boost", 1)),
+        Act::Menu(Command::Choose("loudness", _)) => Some(("loudness", 2)),
+        Act::Menu(Command::Choose("leveler", _)) => Some(("leveler", 4)),
+        Act::Menu(Command::Choose("retriever", _)) => Some(("retriever", 8)),
+        _ => None,
+    }
+}
+
+// The low four bits of blocked_sound_edits correspond to the tone fields.
+// Stage shares their permission gate but may be available without any of them.
+const BLOCK_STAGE: u8 = 1 << 4;
+
 pub struct Home {
     panel: Panel,
     frame: Option<Frame>,
@@ -95,6 +219,13 @@ pub struct Home {
     generation: u32,
     policy: u32,
     sound_revision: u32,
+    sound_intent: SoundIntent,
+    sound_captured_rev: u32,
+    stage_intent: u8,
+    stage_captured_rev: u32,
+    tone_intent: u8,
+    tone_edit_revision: u32,
+    blocked_sound_edits: u8,
     session: u32,
     command: (u32, u32),
 }
@@ -110,6 +241,7 @@ impl Home {
         };
         let mut panel = Panel::new(settings);
         panel.receiver_build = true;
+        panel.time_unset = local == 0;
         panel.headlights = lights;
         let mut result = Self {
             panel,
@@ -123,6 +255,13 @@ impl Home {
             generation: 0,
             policy: 0,
             sound_revision: token(),
+            sound_intent: SoundIntent::default(),
+            sound_captured_rev: 0,
+            stage_intent: 0,
+            stage_captured_rev: 0,
+            tone_intent: 0,
+            tone_edit_revision: 0,
+            blocked_sound_edits: 0,
             session: 0,
             command: (0, 0),
         };
@@ -211,6 +350,8 @@ impl Home {
     fn cancel(&mut self) {
         self.touch = Contact::surface();
         self.pressed = None;
+        self.blocked_sound_edits = 0;
+        self.tone_intent = 0;
     }
     pub fn acquire(&mut self) -> Reply<i32> {
         if self.focus != 0 {
@@ -218,7 +359,10 @@ impl Home {
         }
         self.cancel();
         self.focus = token();
-        let query = self.new_session();
+        let mut query = self.new_session();
+        if self.panel.factory_home {
+            query |= QUERY;
+        }
         Ok(self.paint() | LIGHT | query)
     }
     pub fn release(&mut self, focus: u32) -> Reply<i32> {
@@ -229,11 +373,22 @@ impl Home {
         self.frame = None;
         self.policy = 0;
         self.panel.reported_light = None;
+        self.panel.thermal_limit = None;
         self.panel.refresh_millihz = None;
         self.panel.connection = None;
         self.session = 0;
         self.command = (0, 0);
         self.panel.now = None;
+        if self.panel.factory_home && matches!(self.panel.page, Page::Player | Page::Phone(_)) {
+            self.panel.page = Page::Home;
+            self.panel.source_settings = false;
+        }
+        self.panel.native_stage = 0;
+        self.panel.native_slope_known = false;
+        self.sound_intent.flags &= !INTENT_SUB_SLOPE;
+        self.stage_intent = 0;
+        self.panel.native_tone_valid = 0;
+        self.panel.native_tone_editable = 0;
         self.cancel();
         Ok(0)
     }
@@ -266,22 +421,35 @@ impl Home {
         if self.panel.now == Some(report) {
             return Ok(0);
         }
+        let was_available = self.panel.now.is_some_and(|old| old.state != 0);
         let stable = self.panel.now.is_some_and(|old| old.same_controls(&report));
         self.panel.now = Some(report);
-        if self.panel.page != Page::Player {
-            return Ok(0);
+        if self.panel.page == Page::Player {
+            if !stable {
+                self.cancel();
+            }
+            return Ok(self.paint());
         }
-        if !stable {
-            self.cancel();
+        if self.panel.factory_home
+            && self.panel.page == Page::Home
+            && !self.panel.arranging
+            && was_available != (report.state != 0)
+        {
+            return Ok(self.paint());
         }
-        Ok(self.paint())
+        Ok(0)
     }
     fn environment(&mut self) {
         self.panel.sync_illumination();
-        self.panel.settings.schedule((self.local % 1440) as i16);
+        if !self.panel.time_unset {
+            self.panel.settings.schedule((self.local % 1440) as i16);
+        }
         self.panel.sunlight &= self.panel.can_use_sunlight();
     }
     pub fn display(&mut self, focus: u32, light: u32, millihz: u32) -> Reply<i32> {
+        self.display_report(focus, light, millihz, 0)
+    }
+    fn display_report(&mut self, focus: u32, light: u32, millihz: u32, limit: u32) -> Reply<i32> {
         self.require(focus)?;
         let actual = match light {
             0..=100 => Some(light as u8),
@@ -293,14 +461,18 @@ impl Home {
             1..=1000000 => Some(millihz),
             _ => return Err(INVALID),
         };
+        let limit = actual.filter(|&duty| {
+            self.panel.factory_home && (1..100).contains(&duty) && u32::from(duty) == limit
+        });
         let repaint = match self.panel.page {
-            Page::Light => actual != self.panel.reported_light,
+            Page::Light => actual != self.panel.reported_light || limit != self.panel.thermal_limit,
             Page::Settings if self.panel.menu.current() == Some(View::Leaf("screen")) => {
                 hz != self.panel.refresh_millihz
             }
             _ => false,
         };
         self.panel.reported_light = actual;
+        self.panel.thermal_limit = limit;
         self.panel.refresh_millihz = hz;
         Ok(if repaint { self.paint() } else { 0 })
     }
@@ -314,11 +486,53 @@ impl Home {
         if new.request() != old.request() || new.mixer.night() != old.mixer.night() {
             effects |= LIGHT;
         }
-        if audio::changed(new, old) {
+        if audio::changed(new, old)
+            || (self.panel.factory_home && new.mixer.slot() != old.mixer.slot())
+        {
             self.sound_revision = token();
             effects |= SOUND;
         }
         effects
+    }
+    fn record_sound_intent(&mut self, fresh: bool, intent: SoundIntent) {
+        if fresh {
+            self.sound_intent = intent;
+        } else {
+            self.sound_intent.eq_mask |= intent.eq_mask;
+            self.sound_intent.flags |= intent.flags;
+            if (self.sound_intent.flags & INTENT_EQ_BULK) != 0 {
+                self.sound_intent.eq_mask = 0x1fff;
+            }
+        }
+    }
+    fn record_stage_intent(&mut self, fresh: bool, intent: u8) {
+        if fresh {
+            self.stage_intent = intent;
+        } else {
+            self.stage_intent |= intent;
+        }
+    }
+    fn sync_global_sub_slots(&mut self, before: &Settings) {
+        let cur = self.panel.settings.mixer.tuning();
+        let prev = before.mixer.tuning();
+        if cur.sub_enabled == prev.sub_enabled
+            && cur.cutoff == prev.cutoff
+            && cur.sub_db == prev.sub_db
+            && cur.reversed == prev.reversed
+        {
+            return;
+        }
+        let slot = self.panel.settings.mixer.slot();
+        let other = slot ^ 1;
+        self.panel.settings.mixer.select_slot(other);
+        let mut t = self.panel.settings.mixer.tuning();
+        t.sub_enabled = cur.sub_enabled;
+        t.cutoff = cur.cutoff;
+        t.sub_db = cur.sub_db;
+        t.reversed = cur.reversed;
+        self.panel.settings.mixer.apply(t);
+        self.panel.settings.mixer.clear_undo();
+        self.panel.settings.mixer.select_slot(slot);
     }
     pub fn clock(&mut self, local: u32, lights: Option<bool>) -> Reply<i32> {
         if Date::from_minutes(local).is_none() {
@@ -328,9 +542,12 @@ impl Home {
         if !minute_change && lights == self.panel.headlights {
             return Ok(0);
         }
+        let was_unset = self.panel.time_unset;
+        let was_clock_visible = self.panel.clock_visible();
         let was_sun = self.panel.sunlight;
         let could_use_sun = self.panel.can_use_sunlight();
         self.local = local;
+        self.panel.time_unset = local == 0;
         self.panel.headlights = lights;
         let was = self.panel.settings.clone();
         self.environment();
@@ -338,8 +555,18 @@ impl Home {
         if was_sun != self.panel.sunlight {
             flags |= LIGHT;
         }
+        let unset_changed = was_unset != self.panel.time_unset;
+        let time_menu = self.panel.page == Page::Settings
+            && matches!(
+                self.panel.menu.current(),
+                Some(
+                    View::Leaf("brightness" | "date_time" | "set_clock" | "theme" | "wallpaper")
+                        | View::Choices("trigger" | "clock" | "date_order" | "clock_style")
+                )
+            );
         if flags != 0
-            || minute_change && self.panel.clock_visible()
+            || minute_change && (was_clock_visible || self.panel.clock_visible())
+            || unset_changed && (was_clock_visible || self.panel.clock_visible() || time_menu)
             || self.panel.page == Page::Light && could_use_sun != self.panel.can_use_sunlight()
         {
             flags |= self.paint();
@@ -356,9 +583,22 @@ impl Home {
             self.cancel();
             return self.paint();
         }
+        if self.panel.factory_home
+            && (self.panel.page == Page::Home
+                || (self.panel.page == Page::Settings
+                    && matches!(
+                        self.panel.menu.current(),
+                        Some(View::Leaf("projection" | "device"))
+                    )))
+        {
+            return self.paint();
+        }
         0
     }
     pub fn wallpaper(&mut self, rgb: &[u8]) -> Reply<i32> {
+        if self.panel.factory_home && !rgb.is_empty() {
+            return Err(SPACE);
+        }
         if !rgb.is_empty() && rgb.len() != IMAGE_BYTES {
             return Err(INVALID);
         }
@@ -381,6 +621,25 @@ impl Home {
         }
     }
     fn apply(&mut self, act: Act, x: i32, y: i32) -> i32 {
+        self.tone_intent = 0;
+        let tone = tone_edit(act).filter(|_| self.panel.factory_home);
+        let stage = stage_intent_for_action(act);
+        let tone_blocked = tone.is_some_and(|(_, bit)| {
+            let enabled = self.panel.native_tone_valid & self.panel.native_tone_editable;
+            self.focus == 0 || enabled & bit == 0 || self.blocked_sound_edits & bit != 0
+        });
+        // Reject before apply_position: Center also resets seat and ambience,
+        // and a pending stock request can defer readback past the next press.
+        if tone_blocked || (self.blocked_sound_edits & BLOCK_STAGE != 0 && stage != 0) {
+            return if self.preview_visible {
+                self.paint()
+            } else {
+                0
+            };
+        }
+        if act == Act::Pioneer && self.panel.factory_home {
+            return FACTORY;
+        }
         let was_sun = self.panel.sunlight;
         let before = self.panel.settings.clone();
         let select = match act {
@@ -398,27 +657,116 @@ impl Home {
         }
         let change =
             Date::on_receiver(self.local, || self.panel.apply_position(act, x, y)).flatten();
+        let mut intent = SoundIntent::for_action(act);
+        if matches!(act, Act::Menu(cmd) if self.panel.preserve_native_slope(cmd)) {
+            intent.flags &= !INTENT_SUB_SLOPE;
+        }
+        let stage_act = if self.panel.factory_home {
+            use crate::menu::{
+                stage_balance_editable, stage_center_editable, stage_fader_editable,
+                STAGE_UI_BAL_OOR, STAGE_UI_FADER_AVAIL, STAGE_UI_FAD_OOR, STAGE_UI_HAS_BALANCE,
+                STAGE_UI_HAS_FADER,
+            };
+            match stage {
+                STAGE_INTENT_BALANCE if stage_balance_editable(self.panel.native_stage) => stage,
+                STAGE_INTENT_FADER if stage_fader_editable(self.panel.native_stage) => stage,
+                STAGE_INTENT_CENTER if stage_center_editable(self.panel.native_stage) => {
+                    self.panel.native_stage =
+                        (self.panel.native_stage & !STAGE_UI_BAL_OOR) | STAGE_UI_HAS_BALANCE;
+                    if (self.panel.native_stage & STAGE_UI_FADER_AVAIL) != 0 {
+                        self.panel.native_stage =
+                            (self.panel.native_stage & !STAGE_UI_FAD_OOR) | STAGE_UI_HAS_FADER;
+                    }
+                    stage
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if self.panel.factory_home
+            && intent.flags != 0
+            && (intent.flags & (INTENT_SLOT_SWITCH | INTENT_EQ_BULK)) != INTENT_SLOT_SWITCH
+            && self.panel.settings.mixer.slot() == before.mixer.slot()
+        {
+            self.sync_global_sub_slots(&before);
+        }
         let active = self.panel.settings.mixer.active_source();
         if select && matches!(self.panel.page, Page::Player | Page::Phone(_)) {
-            self.new_session();
+            let query = self.new_session();
             flags |= SOURCE;
+            if self.panel.factory_home {
+                flags |= query | QUERY;
+            }
         } else if active != before.mixer.active_source()
             || (active >= 2 && (self.session != 0) != self.panel.source_enabled(active))
         {
             flags |= self.new_session();
         }
         if let Some((mode, allow)) = change {
-            self.policy = match mode {
-                Mode::Apple => 1,
-                Mode::Android => 2,
-            } | (u32::from(allow) << 8);
-            flags |= POLICY;
+            if !self.panel.factory_home {
+                self.policy = match mode {
+                    Mode::Apple => 1,
+                    Mode::Android => 2,
+                } | (u32::from(allow) << 8);
+                flags |= POLICY;
+            }
         }
         self.environment();
-        if was_sun != self.panel.sunlight {
+        let explicit_light = self.panel.factory_home
+            && match act {
+                Act::Max
+                | Act::Slide(crate::ui::Knob::Light)
+                | Act::Adjust(crate::ui::Knob::Light, _) => true,
+                Act::Menu(Command::Choose("trigger", 1)) => !self.panel.time_unset,
+                Act::Menu(Command::Choose("trigger", 2)) => true,
+                _ => false,
+            };
+        if was_sun != self.panel.sunlight || explicit_light {
             flags |= LIGHT;
         }
-        flags | self.changes(&before) | self.paint()
+        let fresh_intent = self.sound_captured_rev == self.sound_revision;
+        let fresh_stage = self.stage_captured_rev == self.sound_revision;
+        let mut effects = self.changes(&before);
+        if self.panel.factory_home {
+            if intent.flags != 0 {
+                let explicit_force = matches!(
+                    act,
+                    Act::Flat | Act::Menu(Command::Choose("recipe" | "lp_order", _))
+                );
+                if (effects & SOUND) == 0 && explicit_force {
+                    self.revision = token();
+                    self.sound_revision = token();
+                    effects |= PROFILE | SOUND;
+                }
+            }
+            if stage_act != 0 && (effects & SOUND) == 0 && stage_act == STAGE_INTENT_CENTER {
+                self.revision = token();
+                self.sound_revision = token();
+                effects |= PROFILE | SOUND;
+            }
+            if (effects & SOUND) != 0 {
+                if let Some((id, bit)) = tone {
+                    if self.panel.settings.value(id) != before.value(id) {
+                        self.tone_intent = bit;
+                        self.tone_edit_revision = self.sound_revision;
+                    }
+                }
+                if intent.flags != 0 {
+                    self.record_sound_intent(fresh_intent, intent);
+                } else if fresh_intent {
+                    self.sound_intent = SoundIntent::default();
+                }
+            }
+            if stage_act != 0 && effects & SOUND != 0 {
+                self.record_stage_intent(fresh_stage, stage_act);
+            } else if fresh_stage {
+                // A reset that preserves stage may have no sound delta. Do not
+                // expose a previously captured edit as a request from that reset.
+                self.stage_intent = 0;
+            }
+        }
+        flags | effects | self.paint()
     }
     /// Logical media keys routed by the owner (front panel or steering).
     /// Keep tuning active even while another app page has the user's focus.
@@ -456,6 +804,10 @@ impl Home {
     pub fn input(&mut self, focus: u32, event: Input, ms: u32) -> Reply<i32> {
         self.require(focus)?;
         use Input::*;
+        self.tone_intent = 0;
+        if matches!(event, Down(..)) {
+            self.blocked_sound_edits = 0;
+        }
         let (x, y) = match event {
             Down(x, y) | Move(x, y) | Up(x, y) => (x, y),
             Cancel => {
@@ -494,6 +846,7 @@ impl Home {
         };
         let raw = self.panel.page == Page::Settings && self.panel.menu.calibrating();
         self.touch.configure(&self.panel.settings, raw);
+        self.touch.set_native(self.panel.factory_home);
         let last = self.touch.preview();
         let commit = self.touch.point_at(
             x,
@@ -502,14 +855,17 @@ impl Home {
             self.frame.as_ref().ok_or(STATE)?,
             ms,
         );
-        if let Some((act, x)) = commit {
-            return Ok(self.apply(act, x, self.touch.last_y()));
-        }
-        Ok(if self.touch.preview() != last {
+        let flags = if let Some((act, x)) = commit {
+            self.apply(act, x, self.touch.last_y())
+        } else if self.touch.preview() != last {
             self.paint()
         } else {
             0
-        })
+        };
+        if matches!(event, Up(..)) {
+            self.blocked_sound_edits = 0;
+        }
+        Ok(flags)
     }
     pub fn copy_frame(
         &self,

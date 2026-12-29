@@ -52,6 +52,9 @@ impl Frame {
             4 => ("USB audio", "Playback", "volume"),
             _ => ("AUX", "Input settings", "input"),
         };
+        if m.factory_home {
+            self.p.dot(135, 42, 22., t.rail);
+        }
         self.p.icon(Icon::Back, 135, 42, 26, t.key);
         self.add(Area(104, 10, 64, 64), Act::Show(Page::Home));
         self.p
@@ -66,47 +69,119 @@ impl Frame {
             .now
             .as_ref()
             .filter(|v| v.state != 0 && v.source == u32::from(src));
+        let slot = (0..6).find(|&i| m.settings.mixer.source_at(i) as u8 == src);
         match (src, live) {
+            (3, Some(n)) if m.factory_home && n.caps == 0 => self.native_tuner(n, slot),
+            (2 | 4, Some(n)) if m.factory_home && n.caps == 0 => self.native_track(src, n, slot),
+            (5, Some(_)) if m.factory_home => {
+                self.p.dot(464, 142, 38., t.rail);
+                self.p.icon(Icon::Source(src), 464, 142, 40, t.key);
+                self.p.text(
+                    Area(126, 192, 676, 40),
+                    "AUX active on Pioneer",
+                    24,
+                    t.text,
+                    false,
+                    true,
+                );
+                self.p.text(
+                    Area(126, 236, 676, 38),
+                    "Control playback on the connected device or in Pioneer.",
+                    17,
+                    t.hint,
+                    false,
+                    true,
+                );
+                self.native_player_actions("Open AUX", slot);
+            }
             (3, Some(n)) => self.tuner(n),
             (2 | 4, Some(n)) => self.track(n),
             _ => {
-                let (title, note) = match (src, live) {
-                    (5, Some(_)) => (
-                        "Line input active",
-                        "Use the connected device to control playback.",
-                    ),
-                    (5, _) => (
-                        "No AUX signal reported",
-                        "Check the cable and the volume on the source device.",
-                    ),
-                    (2, _) => (
-                        "Waiting for Bluetooth audio",
-                        "Choose an audio device to start playback.",
-                    ),
-                    (3, _) => (
-                        "Tuner unavailable",
-                        "Stations appear when the radio reports a signal.",
-                    ),
-                    _ => (
-                        "Waiting for USB audio",
-                        "Connect a compatible storage device to start playback.",
-                    ),
-                };
-                self.p.dot(464, 160, 46., t.rail);
-                self.p.icon(Icon::Source(src), 464, 160, 48, t.key);
-                self.p
-                    .text(Area(126, 219, 676, 48), title, 26, t.text, false, true);
-                self.p
-                    .text(Area(126, 268, 676, 44), note, 18, t.hint, false, true);
+                if m.factory_home && live.is_none() {
+                    let reported_unavailable = m
+                        .now
+                        .as_ref()
+                        .is_some_and(|v| v.state == 0 && v.source == u32::from(src));
+                    let (title, note) = if reported_unavailable {
+                        match src {
+                            2 => (
+                                "Bluetooth audio unavailable",
+                                "Connect a Bluetooth device or enable BT audio in Pioneer.",
+                            ),
+                            3 => (
+                                "Radio unavailable",
+                                "Tuner is unavailable or locked out right now. Check Pioneer.",
+                            ),
+                            4 => (
+                                "USB audio unavailable",
+                                "Connect a USB drive not used by Android Auto, or check Pioneer.",
+                            ),
+                            _ => (
+                                "AUX unavailable",
+                                "AUX input is unavailable right now. Check cable or Pioneer.",
+                            ),
+                        }
+                    } else {
+                        (
+                            "Waiting for Pioneer status",
+                            "Opening source in Pioneer if available, or tap Pioneer below.",
+                        )
+                    };
+                    self.p.dot(464, 142, 38., t.rail);
+                    self.p.icon(Icon::Source(src), 464, 142, 40, t.key);
+                    self.p
+                        .text(Area(126, 192, 676, 40), title, 24, t.text, false, true);
+                    self.p
+                        .text(Area(126, 236, 676, 38), note, 17, t.hint, false, true);
+                    self.native_player_actions("Try again", slot);
+                } else {
+                    let (title, note) = match (src, live) {
+                        (5, Some(_)) => (
+                            "Line input active",
+                            "Use the connected device to control playback.",
+                        ),
+                        (5, _) => (
+                            "No AUX signal reported",
+                            "Check the cable and the volume on the source device.",
+                        ),
+                        (2, _) => (
+                            "Waiting for Bluetooth audio",
+                            "Choose an audio device to start playback.",
+                        ),
+                        (3, _) => (
+                            "Tuner unavailable",
+                            "Stations appear when the radio reports a signal.",
+                        ),
+                        _ => (
+                            "Waiting for USB audio",
+                            "Connect a compatible storage device to start playback.",
+                        ),
+                    };
+                    self.p.dot(464, 160, 46., t.rail);
+                    self.p.icon(Icon::Source(src), 464, 160, 48, t.key);
+                    self.p
+                        .text(Area(126, 219, 676, 48), title, 26, t.text, false, true);
+                    self.p
+                        .text(Area(126, 268, 676, 44), note, 18, t.hint, false, true);
+                }
             }
         }
         self.rule(383);
         let muted = m.settings.value("monitor_mute") != 0;
         let level = m.settings.value("monitor_db");
-        self.p
-            .left(Area(118, 394, 170, 70), "Media level", 19, t.text);
+        if m.factory_home {
+            self.p
+                .left(Area(116, 396, 150, 38), "Local level", 18, t.text);
+            self.p.note(Area(116, 434, 150, 26), "Not amp volume", 14);
+        } else {
+            self.p
+                .left(Area(118, 394, 170, 70), "Media level", 19, t.text);
+        }
         for (delta, x, icon) in [(-1, 312, Icon::Minus), (1, 532, Icon::Plus)] {
             let enabled = (-60..=0).contains(&(level + delta));
+            if m.factory_home && enabled {
+                self.p.dot(x, 431, 22., t.rail);
+            }
             self.p
                 .icon(icon, x, 431, 29, if enabled { t.key } else { t.edge });
             if enabled {
@@ -115,12 +190,124 @@ impl Frame {
         }
         self.p
             .label(Area(354, 395, 136, 72), &format!("{level} dB"), 23, t.text);
+        let mute_area = if m.factory_home {
+            Area(634, 395, 174, 72)
+        } else {
+            Area(638, 395, 174, 72)
+        };
         self.text_action(
-            Area(638, 395, 174, 72),
+            mute_area,
             if muted { "Unmute" } else { "Mute" },
             Act::Menu(Command::Tap("monitor_mute")),
             muted,
         );
+    }
+
+    fn native_player_actions(&mut self, retry_label: &str, slot: Option<usize>) {
+        let t = self.p.t;
+        if let Some(i) = slot {
+            self.text_action(
+                Area(196, 294, 240, 64),
+                retry_label,
+                Act::Source(i),
+                true,
+            );
+            let r = Area(456, 294, 260, 64);
+            self.p.block(Area(r.0 + 4, r.cy() - 26, r.2 - 8, 52), 26, t.key);
+            self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_key);
+            self.p.label(
+                Area(r.0 + 48, r.1, r.2 - 58, r.3),
+                "Return to Pioneer",
+                18,
+                t.on_key,
+            );
+            self.add(r, Act::Pioneer);
+        } else {
+            let r = Area(314, 294, 300, 64);
+            self.p.block(Area(r.0 + 6, r.cy() - 26, r.2 - 12, 52), 26, t.key);
+            self.p.icon(Icon::Back, r.0 + 40, r.cy(), 22, t.on_key);
+            self.p.label(
+                Area(r.0 + 54, r.1, r.2 - 64, r.3),
+                "Return to Pioneer",
+                18,
+                t.on_key,
+            );
+            self.add(r, Act::Pioneer);
+        }
+    }
+
+    fn native_track(&mut self, src: u8, n: &Now, slot: Option<usize>) {
+        let t = self.p.t;
+        let state_text = if n.state == media::PLAYING {
+            "Playing on Pioneer"
+        } else if n.state == media::PAUSED {
+            "Paused on Pioneer"
+        } else {
+            "Ready on Pioneer"
+        };
+        let fallback_title = if src == 2 {
+            "Bluetooth audio"
+        } else {
+            "USB audio"
+        };
+        let title = if n.title().is_empty() {
+            fallback_title
+        } else {
+            n.title()
+        };
+        self.p.text(
+            Area(132, 92, 664, 52),
+            &short(title, 36),
+            29,
+            t.text,
+            true,
+            true,
+        );
+        let subtitle = if !n.artist().is_empty() {
+            short(n.artist(), 48)
+        } else {
+            state_text.into()
+        };
+        self.p.text(
+            Area(132, 146, 664, 40),
+            &subtitle,
+            20,
+            t.hint,
+            false,
+            true,
+        );
+        let note = if !n.artist().is_empty() {
+            format!("{state_text} · Control playback in Pioneer")
+        } else {
+            "Read-only status · Control playback in Pioneer".into()
+        };
+        self.p
+            .text(Area(126, 206, 676, 40), &note, 17, t.hint, false, true);
+        self.native_player_actions("Open in Pioneer", slot);
+    }
+
+    fn native_tuner(&mut self, n: &Now, slot: Option<usize>) {
+        let t = self.p.t;
+        let band = ["FM1", "FM2", "FM3", "AM"][n.band as usize];
+        let unit = if n.band == 3 { "kHz" } else { "MHz" };
+        let title = if n.title().is_empty() {
+            format!("{band}  ·  {unit}")
+        } else {
+            format!("{}  ·  {unit}", short(n.title(), 26))
+        };
+        self.p
+            .text(Area(224, 81, 480, 40), &title, 19, t.hint, false, true);
+        self.p
+            .label(Area(302, 119, 324, 91), &frequency(n.khz), 67, t.text);
+        self.p.text(
+            Area(126, 224, 676, 38),
+            "Read-only tuner status · Control tuning in Pioneer",
+            17,
+            t.hint,
+            false,
+            true,
+        );
+        self.native_player_actions("Open Radio", slot);
     }
 
     fn track(&mut self, n: &Now) {

@@ -227,6 +227,8 @@ struct Decoder {
     reset: bool,
     start: Option<(Act, i32, i32)>,
     sweep: bool,
+    lateral: bool,
+    native: bool,
     cancelled: bool,
     cal: [i16; 4],
     grid: Option<[[i16; 2]; 16]>,
@@ -289,7 +291,18 @@ impl Decoder {
             return None;
         }
         let target = self.control(a, y, self.correct_x()?, self.correct_y()?);
-        target.0.is_slider().then_some(target)
+        if target.0.is_slider() {
+            if self.native && matches!(target.0, Act::TuneBand(_)) {
+                let travel = target.1.clamp(-96, 96);
+                let delta = travel.signum() * ((travel.abs() + 4) / 8) * 2;
+                return Some((target.0, delta * 4));
+            }
+            return Some(target);
+        }
+        if self.native && matches!(a, Act::Band(_)) {
+            return Some((a, 0));
+        }
+        None
     }
     fn control(&self, act: Act, old_y: i32, x: i32, y: i32) -> (Act, i32) {
         if let Act::Band(i) = act {
@@ -322,6 +335,8 @@ impl Decoder {
             reset: false,
             start: None,
             sweep: false,
+            lateral: false,
+            native: false,
             cancelled: false,
             cal: [0; 4],
             grid: None,
@@ -339,7 +354,9 @@ impl Decoder {
         }
         match (ty, code) {
             (0, 3) => {
+                let native = self.native;
                 *self = Self::new(self.x, self.y);
+                self.native = native;
                 self.reset = true;
             }
             (3, 47) => self.slot = v,
@@ -364,7 +381,24 @@ impl Decoder {
                                 self.cancelled = true;
                             }
                         } else if a.is_slider() {
-                            if (oy - y).abs() > self.tolerance {
+                            let dy = (oy - y).abs();
+                            let dx = (ox - x).abs();
+                            let y_limit = if self.native
+                                && a == Act::Slide(crate::ui::Knob::Light)
+                                && self.tolerance >= 32
+                            {
+                                if dx >= 48 && (dy <= self.tolerance || dx >= 2 * dy) {
+                                    self.lateral = true;
+                                }
+                                if self.lateral {
+                                    (self.tolerance + 12).min(48)
+                                } else {
+                                    self.tolerance
+                                }
+                            } else {
+                                self.tolerance
+                            };
+                            if dy > y_limit {
                                 self.cancelled = true
                             }
                         } else if Some(a) != target
@@ -375,11 +409,13 @@ impl Decoder {
                         }
                         if !self.touched {
                             self.start = None;
+                            self.lateral = false;
                             return (!core::mem::take(&mut self.cancelled))
                                 .then_some(self.control(a, oy, x, y));
                         }
                     } else if self.touched {
                         self.sweep = false;
+                        self.lateral = false;
                         if let Some(a) = target {
                             self.start = Some((a, x, y))
                         } else {
@@ -389,6 +425,7 @@ impl Decoder {
                 }
                 if !self.touched {
                     self.cancelled = false;
+                    self.lateral = false;
                     self.start = None;
                 }
             }
@@ -492,6 +529,9 @@ impl Contact {
         } else {
             [0, 80, 150, 250][s.value("debounce") as usize]
         };
+    }
+    pub fn set_native(&mut self, native: bool) {
+        self.decoder.native = native;
     }
     pub fn last_y(&self) -> i32 {
         self.decoder.correct_y().unwrap_or(0)

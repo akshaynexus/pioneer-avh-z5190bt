@@ -1,6 +1,10 @@
-# Material 06 for the Pioneer AVH-Z5190BT
+# Material 06 · Portable receiver application kit
 
-**Development application for board integration. Keep it off USB.** The zip contains a relocatable ARM object, its C interface, editable source, test results and real renders of the app. A Pioneer-compatible board startup program must link the object and supply the devices. There is no independent recovery procedure for a failed boot.
+**Vendor-free relocatable application for board integration. Keep it off USB.** This guide covers the default `./build.sh` / `./build.sh receiver` output (`Builds/receiver-latest/`): a standalone ARMv7-A object, its C interface, editable source, test results and 90 real renders of the app with no Pioneer firmware files inside.
+
+* Looking for the **native Material 07** link into the pinned local India 8.11 stock controller image (`./build.sh receiver-native`, `Builds/native-latest/`)? See [NATIVE.md](NATIVE.md), [SOURCE-ROUTING.md](SOURCE-ROUTING.md), [LIGHT.md](LIGHT.md), [NATIVE-AUDIO.md](NATIVE-AUDIO.md), and [NATIVE-WIRELESS.md](NATIVE-WIRELESS.md).
+* Looking for physical rollback and failure-recovery limits? See [RECOVERY.md](RECOVERY.md) and [FLASHING.md](FLASHING.md).
+* Looking for the earlier QEMU/VExpress **Linux workbench 05** (`./build.sh release`, `Builds/latest/`)? See [INSTALL.md](INSTALL.md) and [RESTORE.md](RESTORE.md).
 
 ## Build it
 
@@ -14,7 +18,7 @@ sha256sum --quiet --check SHA256SUMS
 cat receiver.json
 ```
 
-`./build.sh` defaults to `receiver`. It uses the available CPUs or the `JOBS` override. GNU make runs the target and host builds under a shared job limit. This target does not fetch a Pioneer image or compile a guest kernel. The earlier Linux development environment remains available through `./build.sh release` and has a separate `Builds/latest` link.
+`./build.sh` defaults to `receiver`. It uses the available CPUs or the `JOBS` override. GNU make runs the target and host builds under a shared job limit. This target does not fetch a Pioneer image or compile a guest kernel. The native Material 07 local controller link is built with `./build.sh receiver-native` (`Builds/native-latest/`), and the earlier Linux workbench 05 remains available through `./build.sh release` (`Builds/latest/`).
 
 The application archive is named `Builds/AVH-Z5190BT-Material06-<id>-application.zip`. Its identifier covers the manifest. To rebuild from the included `source.zip`, extract it into an empty folder, enter `Pioneer firmware` and run the same build. `tools/source.sh --digest` gives the source fingerprint. Only the listed source inputs are included. The fingerprint is recorded in the object as the 64 ASCII bytes of `MATERIAL_SOURCE`. It identifies inputs and is independent of any vendor authorization.
 
@@ -35,7 +39,9 @@ Tap a frequency on the EQ to fine-tune it. Drag vertically from the curve for a 
 
 ## Board integration
 
-The display application and the Linux system are separate parts of the India reference. The former must give the new task its layer, touch queue and access to existing services at boot. The Linux startup experiment alone has no verified ownership of that layer. No working Pioneer board support package or callable controller startup interface is included here.
+The controller owns the display layer, touch queue and receiver services. Linux runs separately. The [Material 07 link](NATIVE.md) in `panel/port/avh811/` targets the pinned India 8.11 controller. It uses stock services for [brightness](LIGHT.md), [EQ, subwoofer, Stage and tone](NATIVE-AUDIO.md) and [source routing](SOURCE-ROUTING.md). Its CPU checks do not establish hardware operation. Keep the native candidate off USB.
+
+The following steps apply to **portable Material 06**. Its vendor-free kit leaves Pioneer addresses, startup vectors and board files to the external integrator.
 
 1. Link the ARM object into a compatible board build. Reserve a permanent private, 16-byte-aligned arena of at least 6 MiB. Call `material_memory` once. Provide a nonreturning `material_board_fault` which yields the layer to independent board supervision without reentering the app or allocating memory. Reserve task stack, display buffers and a separate 64 KiB profile scratch buffer outside the arena. The recorded peak is a test measurement.
 2. Initialize `material_port` with the ABI, size, callbacks and context from the header. Load profile bytes into scratch or use length zero for defaults. Pass local minutes since 1970, up to 2099, and an illumination state. Run `material_run` from one task. Keep all buffers and callbacks live until return. Do not call this code from interrupt context.
@@ -65,11 +71,13 @@ The independent C caller in `panel/tests/receiver_link.c` links the delivered AR
 
 ## When a complete board build exists
 
-`AVH_BOARD=/private/path ./build.sh receiver-image` invokes an engineering assembler for the [Pioneer India 8.11 reference](https://pioneer-india.in/download-center/firmwares/avh-z5190bt/). The presumed /XNID suffix and installed version have yet to be checked on the unit. The command requires both of the following outputs from a real board build.
+Running `./build.sh receiver-image` **without** `AVH_BOARD` runs the cooperative **Material 07** native link against the pinned local India 8.11 image (`./build.sh receiver-native`, publishing `Builds/native-latest/`; see [NATIVE.md](NATIVE.md)).
+
+Setting `AVH_BOARD=<board-dir> ./build.sh receiver-image` instead invokes the full-controller integrator assembler (`src/package/controller.rs`) for the [Pioneer India 8.11 reference](https://pioneer-india.in/download-center/firmwares/avh-z5190bt/). The presumed `/XNID` suffix and installed version must still be checked on the unit. That full-board mode requires both of the following outputs from an external board build:
 
 * `application.elf` must be a static ARM32 little-endian executable with symbols, startup code at the reference base 0x20100000, the Material task, its matching source tag and a fault handler. Preserve the public entry points and source tag when linking.
 * `application.rom` must be the matching 31 MiB controller image including board startup, tasks, drivers, resources and the unchanged product and version trailer. Each changed byte must belong to a loadable segment and all file-backed segments must match the ROM. All other bytes must match the reference. Renaming or padding a relocatable object cannot produce these inputs.
 
 The assembler checks the pinned stock file, replaces the complete application region, updates 31 block sums, validates all 37 sums, reads the result back and checks reconstruction of the original file. It leaves the Linux payload and version unchanged. It emits no AVH without the linked board inputs. Even successful structural checks cannot establish execution, hardware compatibility, update acceptance or rollback.
 
-**There is no established custom USB installation or downgrade path.** The [official guide](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf#page=2) applies to Pioneer's own matching release. Before a physical trial, confirm the receiver’s label and installed version, test an independent recovery method for an unavailable update menu, then verify boot, touch, camera and call priority, audio, ignition cycles and restoration on a service bench. The local byte comparison cannot restore a receiver.
+**There is no qualified custom USB installation or downgrade path.** The [official guide](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf#page=2) applies strictly to Pioneer's own matching unmodified release ([FLASHING.md](FLASHING.md)). Before any physical trial, confirm the receiver’s label and installed version, establish an independent recovery method for a dead or non-menu unit ([RECOVERY.md](RECOVERY.md)), then verify cold boot, touch, camera and call priority, audio, ignition cycles and restoration on a service bench. A local byte comparison or in-memory UI handback cannot restore a dead receiver.

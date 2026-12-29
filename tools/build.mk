@@ -15,7 +15,10 @@ LOCAL := tools/bin/unsquashfs tools/bin/mksquashfs tools/bin/binwalk tools/lib/l
   tools/qemu/qemu-system-arm $(addprefix tools/qemu/lib/,libdaxctl.so.1 libfdt.so.1 libibverbs.so.1 \
   librdmacm.so.1 libslirp.so.0 libvdeplug.so.3 libxdp.so.1)
 
-.PHONY: receiver receiver-image home-arm home-host
+.PHONY: receiver receiver-native receiver-image home-arm home-host unicorn \
+  native-package-tests native-light-check native-sound-check native-sources-check \
+  native-compact-stress-bin native-compact-stress
+NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_services.rs tools/native_sources.rs tools/native_touch.rs tools/native_clock.rs tools/native_crop.rs tools/build.mk
 # Cross-compile the freestanding display task and the independent host tools.
 # No Linux image, driver build or system VM is needed.
 home-arm:
@@ -23,12 +26,86 @@ home-arm:
 home-host: host
 	+cargo build --locked --release -p avh-panel --example receiver_capture
 	+cargo test --locked --release -p avh-panel -p avh-state -p avh-controls -p pioneer -p avh-audio --all-features -- --skip module_layout::tests::reference_layout \
-		--skip package::tests::local_stock_if_available --skip package::controller::tests::controller_container_roundtrip_in_memory | tee out/receiver-tests.log
+		--skip package::tests::local_stock_if_available --skip package::controller::tests::controller_container_roundtrip_in_memory \
+		--skip package::controller::native::tests::native_stock_preimages_and_rollback | tee out/receiver-tests.log
 receiver: home-arm home-host
 	tools/receiver.sh
+unicorn:
+	@test -f tools/lib/libunicorn.so && test -r tools/lib/libunicorn.so && test -x tools/bin/unsquashfs || tools/get-tools.sh --inspect-only
+out/native/light-check: tools/light-check.rs tools/arm_cpu.rs tools/build.mk | unicorn
+	mkdir -p out/native
+	rm -f $@.tmp
+	rustc --edition=2021 -L tools/lib -O -D warnings $< -o $@.tmp
+	mv -f $@.tmp $@
+out/native/sound-check: tools/sound-check.rs tools/arm_cpu.rs tools/build.mk | unicorn
+	mkdir -p out/native
+	rm -f $@.tmp
+	rustc --edition=2021 -L tools/lib -O -D warnings $< -o $@.tmp
+	mv -f $@.tmp $@
+out/native/sources-check: tools/sources-check.rs tools/arm_cpu.rs tools/build.mk | unicorn
+	mkdir -p out/native
+	rm -f $@.tmp
+	rustc --edition=2021 -L tools/lib -O -D warnings $< -o $@.tmp
+	mv -f $@.tmp $@
+out/native/native-check: $(NATIVE_CHECK_DEPS) | unicorn
+	mkdir -p out/native
+	rm -f $@.tmp $@.inputs
+	rustc --edition=2021 -L tools/lib -O -D warnings $< -o $@.tmp
+	mv -f $@.tmp $@
+	sha256sum $(NATIVE_CHECK_DEPS) tools/lib/libunicorn.so $@ > $@.inputs
+native-package-tests: home-host stock
+	rm -f out/native-package-tests.log
+	+cargo test --locked --release -p pioneer package:: | tee out/native-package-tests.log
+native-light-check: out/native/light-check stock | unicorn
+	rm -f out/native/light-check.log out/native/light-check.stamp
+	tmp=$$(mktemp -d out/native/.light.XXXXXXXX); trap 'rm -rf -- "$$tmp"' EXIT; \
+		LD_LIBRARY_PATH=tools/lib out/native/light-check "$$tmp/harness" < firmware/CVJ2791-G.avh | tee "$$tmp/log"; \
+		mv -f "$$tmp/log" out/native/light-check.log; \
+		printf '%s %s\n' "$${AVH_HOME_SOURCE:-}" "$$(sha256sum out/native/light-check.log | cut -d' ' -f1)" > out/native/light-check.stamp
+native-sound-check: out/native/sound-check stock | unicorn
+	rm -f out/native/sound-check.log out/native/sound-check.stamp
+	tmp=$$(mktemp -d out/native/.sound.XXXXXXXX); trap 'rm -rf -- "$$tmp"' EXIT; \
+		LD_LIBRARY_PATH=tools/lib out/native/sound-check "$$tmp/harness" | tee "$$tmp/log"; \
+		mv -f "$$tmp/log" out/native/sound-check.log; \
+		printf '%s %s\n' "$${AVH_HOME_SOURCE:-}" "$$(sha256sum out/native/sound-check.log | cut -d' ' -f1)" > out/native/sound-check.stamp
+native-sources-check: out/native/sources-check stock | unicorn
+	rm -f out/native/sources-check.log out/native/sources-check.stamp
+	tmp=$$(mktemp -d out/native/.sources.XXXXXXXX); trap 'rm -rf -- "$$tmp"' EXIT; \
+		LD_LIBRARY_PATH=tools/lib out/native/sources-check --work "$$tmp/harness" --firmware firmware/CVJ2791-G.avh | tee "$$tmp/log"; \
+		mv -f "$$tmp/log" out/native/sources-check.log; \
+		printf '%s %s\n' "$${AVH_HOME_SOURCE:-}" "$$(sha256sum out/native/sources-check.log | cut -d' ' -f1)" > out/native/sources-check.stamp
+native-compact-stress-bin: home-host
+	+cargo build --locked --release -p avh-panel --example compact_stress
+native-compact-stress: home-arm native-compact-stress-bin panel/tests/compact_harness.c panel/examples/compact_stress.rs
+	mkdir -p out/native
+	rm -f out/native/compact-stress.log out/native/compact-stress.stamp
+	tmp=$$(mktemp -d out/native/.compact.XXXXXXXX); trap 'rm -rf -- "$$tmp"' EXIT; \
+		clang --target=armv7a-none-eabi -std=c11 -marm -mfloat-abi=soft \
+			-mno-unaligned-access -ffreestanding -fno-builtin -Werror -Wall -Wextra -O2 \
+			-c panel/tests/compact_harness.c -o "$$tmp/compact_harness.o"; \
+		llvm-readelf -A "$$tmp/compact_harness.o" | awk '/TagName: CPU_unaligned_access/{if(getline<=0||$$0!~/Description: Not Permitted/)exit 1;ok=1}END{exit !ok}'; \
+		input=target/armv7a-none-eabi/receiver/libavh_panel.a; \
+		if [[ -n "$${AVH_HOME_SOURCE:-}" && -f Builds/receiver-latest/application/material-home.o ]] && \
+			grep -aFq -- "$$AVH_HOME_SOURCE" Builds/receiver-latest/application/material-home.o; then \
+			input=Builds/receiver-latest/application/material-home.o; \
+		elif [[ -n "$${AVH_HOME_SOURCE:-}" ]]; then \
+			grep -aFq -- "$$AVH_HOME_SOURCE" "$$input"; \
+		fi; \
+		ld.lld -m armelf -static -e _start --no-undefined --gc-sections \
+			"$$tmp/compact_harness.o" "$$input" -o "$$tmp/compact-stress"; \
+		target/release/examples/compact_stress "$$tmp/compact-stress" | tee "$$tmp/log"; \
+		mv -f "$$tmp/log" out/native/compact-stress.log; \
+		printf '%s %s\n' "$${AVH_HOME_SOURCE:-}" "$$(sha256sum out/native/compact-stress.log | cut -d' ' -f1)" > out/native/compact-stress.stamp
+receiver-native: receiver stock unicorn native-package-tests out/native/native-check \
+  native-light-check native-sound-check native-sources-check native-compact-stress
+	tools/native.sh
+ifeq ($(strip $(AVH_BOARD)),)
+receiver-image: receiver-native
+else
 receiver-image: receiver stock
 	+cargo test --locked --release -p pioneer package::
 	target/release/pioneer receiver-image
+endif
 release: firmware audio-test panel-test boot-test
 	tools/release.sh
 startup: bench

@@ -131,7 +131,7 @@ static int32_t next(void *ctx, struct material_msg *msg) {
             return 0;
     }
 }
-__attribute__((noreturn)) void _start(void) {
+__attribute__((used, noinline)) static void exercise(void) {
     REQUIRE(material_abi() == MATERIAL_ABI_V1);
     REQUIRE(material_memory(arena + 1, sizeof(arena) - 1) == MATERIAL_INVALID);
     REQUIRE(material_memory(arena, sizeof(arena)) == 0);
@@ -155,5 +155,32 @@ __attribute__((noreturn)) void _start(void) {
     REQUIRE(material_suspend(s.focus) == 0 && material_stop() == 0);
     transfer(0, &saved_size, sizeof saved_size);
     transfer(0, saved, saved_size);
+}
+
+/* A high-water mark for the entire independent consumer, including its
+ * callbacks. This measures touched words, not an upper bound on stack usage.
+ * Only the test process has a private 256 KiB area below its initial SP.
+ * Paint and scan in assembly so measuring does not add a C stack frame. */
+__attribute__((used, noreturn)) static void measured(uint32_t used) {
+    REQUIRE(used > 0 && used < 256 * 1024);
+    transfer(0, &used, sizeof used);
     quit(0);
+}
+__attribute__((naked, noreturn)) void _start(void) {
+    __asm__ volatile("sub r0, sp, #262144\n"
+                     "1: mvn r1, r0\n"
+                     "str r1, [r0], #4\n"
+                     "cmp r0, sp\n"
+                     "blo 1b\n"
+                     "bl exercise\n"
+                     "sub r0, sp, #262144\n"
+                     "2: mvn r1, r0\n"
+                     "ldr r2, [r0]\n"
+                     "cmp r1, r2\n"
+                     "bne 3f\n"
+                     "add r0, r0, #4\n"
+                     "cmp r0, sp\n"
+                     "blo 2b\n"
+                     "3: sub r0, sp, r0\n"
+                     "b measured\n");
 }

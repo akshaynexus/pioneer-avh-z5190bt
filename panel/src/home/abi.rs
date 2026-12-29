@@ -11,6 +11,18 @@ use spin::Mutex;
 static APP: Mutex<Option<Home>> = Mutex::new(None);
 static AUDIO: Mutex<Option<MixerState>> = Mutex::new(None);
 
+#[cfg(any(test, target_os = "none"))]
+use super::{token, SoundIntent};
+#[cfg(any(test, target_os = "none"))]
+#[path = "native_sound.rs"]
+mod native_sound;
+#[cfg(test)]
+#[path = "native_sound_ui_tests.rs"]
+mod native_sound_ui_tests;
+#[cfg(any(test, target_os = "none"))]
+#[path = "native_tone.rs"]
+mod native_tone;
+
 /// Plain provenance tag for a downstream board link. This is not a signature.
 #[no_mangle]
 pub static MATERIAL_SOURCE: [u8; 64] = {
@@ -62,6 +74,45 @@ unsafe fn input<'a>(p: *const u8, len: usize, max: usize) -> Reply<&'a [u8]> {
 pub extern "C" fn material_abi() -> u32 {
     0x0001_0000
 }
+
+/// # Safety
+/// For the cooperative controller port only. The owner must keep this
+/// allocation exclusive for the lifetime of the controller process.
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub unsafe extern "C" fn material_native_start(base: *mut u8, bytes: usize, minutes: u32) -> i32 {
+    // SAFETY: the board holds this entire arena until power down.
+    let code = unsafe { crate::heap::initialize(base, bytes, true) };
+    if code != 0 {
+        return code;
+    }
+    // SAFETY: no profile is supplied at first start.
+    let code = unsafe { material_start(minutes, 0, ptr::null(), 0) };
+    if code != 0 {
+        return code;
+    }
+    with(|home| {
+        home.panel.factory_home = true;
+        Ok(0)
+    })
+}
+
+/// The board owns the surface exclusively between UI calls. Its presenter
+/// can exchange the pixels with its inactive slot for a reversible handoff.
+/// It must restore RGBA before the next UI call or retire the whole frame.
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub extern "C" fn material_native_pixels(focus: u32, frame: u32) -> *mut u8 {
+    let Some(mut guard) = APP.try_lock() else {
+        return ptr::null_mut();
+    };
+    guard
+        .as_mut()
+        .filter(|h| h.panel.factory_home && h.require(focus).is_ok() && h.generation == frame)
+        .and_then(|h| h.frame.as_mut())
+        .map_or(ptr::null_mut(), |f| f.p.pixels.data_mut().as_mut_ptr())
+}
+
 /// # Safety
 /// profile must be readable for len bytes, or null with zero length.
 #[no_mangle]
@@ -149,6 +200,13 @@ pub extern "C" fn material_media_key(focus: u32, key: u32, session: u32, item: u
 #[no_mangle]
 pub extern "C" fn material_display_report(focus: u32, backlight: u32, refresh_millihz: u32) -> i32 {
     with(|s| s.display(focus, backlight, refresh_millihz))
+}
+/// Controller-only duty and settled thermal limit (zero means no limit).
+/// The 8.11 controller has no refresh-rate telemetry.
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub extern "C" fn material_native_display_report(focus: u32, backlight: u32, limit: u32) -> i32 {
+    with(|s| s.display_report(focus, backlight, 0, limit))
 }
 #[no_mangle]
 pub extern "C" fn material_projection(configured: u8, allowed: u8, active: u8, step: u8) -> i32 {

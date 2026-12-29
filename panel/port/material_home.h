@@ -32,7 +32,8 @@ enum material_change {
     MATERIAL_LIGHT = 16,
     MATERIAL_SOUND = 32,
     MATERIAL_TRANSPORT = 64,
-    MATERIAL_QUERY = 128
+    MATERIAL_QUERY = 128,
+    MATERIAL_FACTORY = 256 /* Only the dedicated stock-window integration. */
 };
 enum material_input {
     MATERIAL_DOWN = 1,

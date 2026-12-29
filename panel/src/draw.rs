@@ -128,21 +128,28 @@ fn rgb(ink: Ink) -> Color {
 }
 pub struct Canvas {
     pub pixels: Pixmap,
-    fonts: [FontRef<'static>; 3],
+    fonts: [&'static FontRef<'static>; 3],
     pub t: Theme,
+}
+
+// Each parsed font has a sizeable table of references to the embedded file.
+// Keep one copy for the whole boot. Construct one at a time so a paint never
+// carries three font parsers through the UI task's stack.
+#[inline(never)]
+fn font(slot: usize) -> &'static FontRef<'static> {
+    static PARSED: [spin::Once<FontRef<'static>>; 3] = [const { spin::Once::new() }; 3];
+    static BYTES: [&[u8]; 3] = [
+        include_bytes!("../../third_party/material/roboto-400.ttf"),
+        include_bytes!("../../third_party/material/roboto-500.ttf"),
+        include_bytes!("../../third_party/material/symbols.ttf"),
+    ];
+    PARSED[slot].call_once(|| FontRef::try_from_slice(BYTES[slot]).unwrap())
 }
 impl Canvas {
     pub fn new(t: Theme) -> Self {
         let mut pixels = Pixmap::new(W, H).unwrap();
         pixels.fill(rgb(t.canvas));
-        let fonts = [
-            FontRef::try_from_slice(include_bytes!("../../third_party/material/roboto-400.ttf"))
-                .unwrap(),
-            FontRef::try_from_slice(include_bytes!("../../third_party/material/roboto-500.ttf"))
-                .unwrap(),
-            FontRef::try_from_slice(include_bytes!("../../third_party/material/symbols.ttf"))
-                .unwrap(),
-        ];
+        let fonts = [font(0), font(1), font(2)];
         Self { pixels, fonts, t }
     }
     fn paint(c: Ink) -> Paint<'static> {
@@ -231,7 +238,7 @@ impl Canvas {
         font_index: usize,
         center: bool,
     ) {
-        let face = &self.fonts[font_index];
+        let face = self.fonts[font_index];
         let scale = pt as f32 * face.height_unscaled() / face.units_per_em().unwrap_or(1000.);
         let mut font = face.as_scaled(scale);
         let measure = |f: &ab_glyph::PxScaleFont<&FontRef<'_>>| -> f32 {

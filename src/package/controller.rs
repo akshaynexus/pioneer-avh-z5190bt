@@ -1,6 +1,7 @@
 //! Optional final assembly for a board integrator. A UI object, stock image,
 //! screenshots, and test executables are never accepted as a controller ROM.
 //! Layout and provenance checks cannot prove execution or update acceptance.
+pub mod native;
 use super::{check, sha, sums, verify, word, Result, NAME, PARTS};
 use object::{
     elf::{PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD},

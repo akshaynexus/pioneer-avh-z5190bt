@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Exercise the exporter in a private, Git-free tree with an independent manifest.
+set -euo pipefail
+unset CDPATH ZIP ZIPOPT UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
+export LC_ALL=C TZ=UTC
+work=$(mktemp -d "${TMPDIR:-/tmp}/avh-source-test.XXXXXXXX")
+work=$(realpath "$work")
+trap 'rm -rf -- "$work"' EXIT
+root="$work/project with spaces"
+mkdir -p "$root/tools"
+cp "$(dirname "$0")/source.sh" "$root/tools/"
+cd "$root"
+
+public=(.gitignore Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
+    "docs/guide with spaces [1].md" docs/receiver/settings/theme.png docs/screenshots/pioneer/home.png
+    docs/licenses/NOTICE.txt src/main.rs controls/src/lib.rs state/{pages,coverage}.json
+    radio-check/src/main.rs panel/src/home/mod.rs panel/port/avh811/task.S prototype/panel.html.in
+    panel/src/home/native_tone.rs panel/port/avh811/tone.h
+    audio/src/main.rs receiver/platform/profiles.rs wireless/src/boot.rs viewer/src/main.rs
+    fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
+    fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
+    tools/{probe.rs,build.mk,packages.txt,test-source.sh}
+    drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
+    third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
+    third_party/libm/LICENSE.txt third_party/musl/COPYRIGHT
+    third_party/livi/{src/lib.rs,sdp/AA.xml,NOTICE,LICENSE,Cargo.toml,Cargo.lock}
+    third_party/livi/iap2-mfi/{src/lib.rs,Cargo.toml})
+private=(settings.json board.json avh-profile-1.json wallpaper.rgb headunit.html
+    docs/{.env,.env.local,qa.key,qa.pem,qa.log,qa.avh,qa.candidate,qa.zip} panel/qa.rgba
+    docs/nested/{.ENV.PROD,app.Env,app.env.toml,.envrc,.netrc,.git-credentials,credentials.TXT}
+    docs/nested/{API_KEY.txt,client_secret.txt,auth-token.txt,debug.txt,controller.dump.txt}
+    docs/nested/{id_rsa,id_ed25519,secret.P12,secret.PFX,private.KEY,CERT.PEM,LICENSE.key}
+    docs/nested/{image.AVH,stock.CANDIDATE,chip.BIN,flash.dump,disk.IMG,root.squashfs}
+    panel/src/{debug.LOG,debug.log.1,debug.LOG.txt,frame.RGBA,wallpaper.RGB,board.JSON}
+    panel/src/{app.ko,app.o,app.elf,app.su,archive.ZIP,offline.tar.zst,boot.cpio.gz}
+    fixtures/{AVH-SETTINGS.JSON,avh-settings-2.json,avh-profile.json,profile.json,settings.json}
+    src/{.cargo/config.toml,.ssh/config,.git/config,TaRgEt/build.rs,node_modules/index.js}
+    tools/generated.sh/note.txt docs/home/.config/client.toml
+    docs/{out,Builds,offline,firmware,analysis,.avh-inputs.tmp,private,logs}/note.txt
+    tools/{home.override.sh,HOME-OVERRIDE.txt,local.env.sh} drivers/debug.log.txt
+    third_party/livi/src/target/generated.rs third_party/material/.env.png)
+for path in "${public[@]}" "${private[@]}"; do
+    mkdir -p "$(dirname "$path")"
+    printf 'test file %s\n' "$path" > "$path"
+done
+ln -s ../settings.json docs/linked.txt
+ln -s private docs/linked-dir
+public+=(tools/source.sh)
+check_list(){
+    printf '%s\0' "${public[@]}" | sort -z > "$work/expected"
+    tools/source.sh --list > "$work/actual"
+    cmp "$work/expected" "$work/actual"
+}
+
+# Test absent, partial and complete native galleries with synthetic IDs so
+# an exporter hard-coding the current product catalog cannot pass.
+jq -n '[{sections: [range(61) | {id: "page_\(.)"}]}]' > state/pages.json
+check_list
+mkdir -p docs/native/details/nested docs/native/other
+unapproved=(docs/native/{capture,HOME,home-with-clock,page_0,other/home}.png
+    docs/native/details/{page_61,Page_0,capture,nested/page_0,home,eq}.png
+    docs/native/home.PNG docs/native/details/page_0.PNG docs/native/home.rgba)
+private+=("${unapproved[@]}")
+touch "${unapproved[@]}" docs/native/home.png docs/native/details/page_0.png
+ln -s ../home.png docs/native/details/page_1.png
+public+=(docs/native/home.png docs/native/details/page_0.png)
+check_list
+rm docs/native/details/page_1.png
+gallery=(docs/native/{equalizer,subwoofer,display,settings,spatial,atmos}.png
+    docs/native/details/{page_{1..60},home-with-clock}.png)
+touch "${gallery[@]}"
+public+=("${gallery[@]}")
+check_list
+digest=$(xargs -0 sha256sum < "$work/expected" | sha256sum | cut -d' ' -f1)
+[[ $(tools/source.sh --digest) == "$digest" ]]
+archive="$work/source copy.zip"
+ZIPOPT=-0 tools/source.sh "$archive"
+tr '\0' '\n' < "$work/expected" | sed 's|^|Pioneer firmware/|' > "$work/names"
+unzip -Z1 "$archive" | cmp "$work/names" -
+unzip -q "$archive" -d "$work"
+(
+    cd "$work/Pioneer firmware"
+    [[ $(tools/source.sh --digest) == "$digest" ]]
+    tools/source.sh "$work/rebuilt.zip"
+)
+cmp "$archive" "$work/rebuilt.zip"
+echo changed >> docs/qa.log
+[[ $(tools/source.sh --digest) == "$digest" ]]
+echo changed >> src/main.rs
+[[ $(tools/source.sh --digest) != "$digest" ]]
+
+expect_failure(){
+    if tools/source.sh "$1" > "$work/stdout" 2> "$work/stderr"; then
+        echo "Expected source export to fail for $1" >&2
+        exit 1
+    fi
+    [[ ! -s "$work/stdout" ]]
+}
+expect_failure "$archive"
+cmp "$archive" "$work/rebuilt.zip"
+mv state/pages.json "$work/catalog"
+expect_failure --list
+ln -s "$work/catalog" state/pages.json
+expect_failure --digest
+rm state/pages.json
+for filter in '.[0].sections |= .[1:]' '.[0].sections[0].id = "page_1"' \
+    '.[0].sections[0].id = "../capture"' '.[0].sections[0].id = "capture\n"' \
+    '.[0].sections[0].id = "*"' '.[0].sections[0].id = null' '., .'; do
+    jq "$filter" "$work/catalog" > state/pages.json
+    expect_failure --list
+done
+printf 'invalid JSON\n' > state/pages.json
+expect_failure "$work/invalid-catalog.zip"
+[[ ! -e "$work/invalid-catalog.zip" ]]
+mv "$work/catalog" state/pages.json
+for path in $'docs/bad\nname.md' 'docs/back\slash.txt'; do
+    touch "$path"
+    expect_failure --list
+    expect_failure --digest
+    expect_failure "$work/invalid.zip"
+    [[ ! -e "$work/invalid.zip" ]]
+    rm -- "$path"
+done
+mv third_party/livi "$work/vendor"
+ln -s "$work/vendor" third_party/livi
+expect_failure --list
+rm third_party/livi
+mv "$work/vendor" third_party/livi
+rm Cargo.lock
+expect_failure --list
+expect_failure --digest
+expect_failure "$work/missing.zip"
+[[ ! -e "$work/missing.zip" ]]
+printf 'Source export OK: %d public files, %d private files excluded, reproducible ZIP.\n' \
+    "${#public[@]}" "${#private[@]}"

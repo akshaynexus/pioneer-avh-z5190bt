@@ -1,0 +1,947 @@
+/* Per-slot framebuffer ownership and verified handback for CVJ2791-G 8.11.
+ * Included at the tail of panel/port/avh811/controller.c in place of colors(),
+ * wait_idle(), settle_tainted(), and avh_present().
+ *
+ * Design invariants:
+ * - Stock 0x20333154 normally dispatches synchronously on Task 31. Task 30
+ *   is a secondary stack stress case. The presenter dispatches no UI services.
+ * - Never writes to an active front slot, changed-format slot, fresh priority
+ *   pixels, or service slot 3 (0xa9d38ae0).
+ * - Tracks both hardware slots (0: 0xa9a252e0, 1: 0xa9baeee0) independently
+ *   across successful flips, interrupted copies, loss, bypass, disabled, and
+ *   unobserved direct flips (e.g. stock service mode 0x20c87c/0x20cc50).
+ * - Partitions all 840x480 pixels into 56x32 = 1792 disjoint tiles aligned
+ *   exactly to stock compact-panel crop boundaries (0x22c618..0x22c678):
+ *     * tx=0: [0,20) left gutter; tx=55: [820,840) right gutter.
+ *     * tx=1..54: [20,820) exact 800 visible compact columns (widths 14/15,
+ *       symmetric around x=420 so every lower-half tile overlaps both full
+ *       and 800-col cropped RGB565 rows by >= 5 32-bit words/row).
+ *     * Any untouched 30x30 patch inside [20,820)x[0,480) encloses >= 1 full
+ *       tile; top 16 tile-rows (tiles 0..895) equal exactly 0xc4e00 bytes.
+ * - Separate gutter bits (PT_SLOT_GUTTER_LO/HI) allow fresh 800-col compact
+ *   redraws (x=20..819) to pass without starvation while retaining gutter tile
+ *   hashes so a later switch to 840-wide scanout still blocks stale edges.
+ * - Uses stock presenter rect strictly as negative evidence after validating
+ *   the pointer lies in mapped controller RAM.
+ * - Exposes state.tainted nonzero ONLY to preserve a saved stock frame in
+ *   state.arena or to request an unresolved full stock redraw—never merely
+ *   because a legitimate Material front buffer exists.
+ */
+
+enum {
+    PT_TH = 15u,
+    PT_COLS = 56u,
+    PT_ROWS = HEIGHT / PT_TH,
+    PT_HALF_ROWS = PT_ROWS / 2u,
+    PT_TILES = PT_COLS * PT_ROWS,
+    PT_HALF_TILES = PT_COLS * PT_HALF_ROWS,
+    PT_PACKED_BYTES = (PT_TILES / 4u) * 11u,
+    PT_MASK_WORDS = PT_TILES / 32u,
+    PT_RGB565_FMT = (7u << 16) | WIDTH,
+    PT_SLOT_MAT_LO = 1u << 0,    /* visible cols tx=1..54 in rows 0..15 (0..0xc4e00) hold Material */
+    PT_SLOT_MAT_HI = 1u << 1,    /* visible cols tx=1..54 in rows 16..31 (0xc4e00..0x189c00) hold Material */
+    PT_SLOT_MAT_ALL = PT_SLOT_MAT_LO | PT_SLOT_MAT_HI,
+    PT_SLOT_SAVED = 1u << 2,     /* state.arena holds saved_stock for this slot */
+    PT_SLOT_GUTTER_LO = 1u << 3, /* gutter cols tx=0,55 in rows 0..15 may still hold Material */
+    PT_SLOT_GUTTER_HI = 1u << 4, /* gutter cols tx=0,55 in rows 16..31 may still hold Material */
+    PT_SLOT_GUTTER_ALL = PT_SLOT_GUTTER_LO | PT_SLOT_GUTTER_HI,
+    PT_SLOT_ANY_MAT = PT_SLOT_MAT_ALL | PT_SLOT_GUTTER_ALL
+};
+
+_Static_assert(WIDTH == 840u && HEIGHT == PT_ROWS * PT_TH,
+               "tile grid requires 840x480 geometry");
+_Static_assert((PT_TILES & 3u) == 0u && (PT_TILES & 31u) == 0u,
+               "tile count must be divisible by 4 and 32");
+_Static_assert(PT_HALF_ROWS * PT_TH * WIDTH * 4u == 0xc4e00u,
+               "top half of tile grid must match exact RGB565 frame size");
+
+struct present_slot_meta {
+    uint32_t flags;
+    uint32_t h1, h2;
+    uint16_t nonu_lo, nonu_hi; /* non-uniform tile counts in visible cols tx=1..54 */
+    uint8_t tiles[PT_PACKED_BYTES]; /* 4 tiles per 11 bytes: [20:0]=hash21, [21]=nonu */
+};
+
+static struct present_slot_meta present_slots[2];
+static uint32_t present_unif_mask[PT_MASK_WORDS];
+static uint32_t present_reach_mask[PT_MASK_WORDS];
+static uint32_t present_need_redraw;
+
+static uint32_t colors(uint32_t p) {
+    return (p & 0xff00ff00u) | ((p & 255u) << 16) | ((p >> 16) & 255u);
+}
+
+static int idle(void) {
+    return (word(0x9c100008u) & 0x505u) == 0x505u && (word(0x9c110008u) & 0x8080u) == 0x8080u;
+}
+
+static inline uint16_t halfword(uintptr_t a) {
+    return *(volatile const uint16_t *)a;
+}
+
+/* Matches stock 0x22c500 (0x22c618..0x22c678): compact scanout crops 20px on
+ * each side (visible x=20..819) iff compact flag==1, vp_width==840, vp_x==0. */
+static int present_is_compact_crop(void) {
+    return word(0xa00096e0u) == 1u && halfword(0xa031da38u) == WIDTH && word(0xa031da30u) == 0u;
+}
+
+static inline unsigned pt_col_x0(unsigned tx) {
+    if (tx == 0u)
+        return 0u;
+    if (tx <= 5u)
+        return 20u + (tx - 1u) * 14u;
+    if (tx <= 49u)
+        return 90u + (tx - 6u) * 15u;
+    if (tx <= 54u)
+        return 750u + (tx - 50u) * 14u;
+    return 820u;
+}
+
+static inline unsigned pt_col_w(unsigned tx) {
+    if (tx == 0u || tx == 55u)
+        return 20u;
+    if (tx <= 5u || tx >= 50u)
+        return 14u;
+    return 15u;
+}
+
+static uintptr_t present_slot_addr(uint32_t slot) {
+    return slot ? 0xa9baeee0u : 0xa9a252e0u;
+}
+
+static int wait_idle(uintptr_t dst) {
+    for (unsigned n = 0; n < IDLE_SPINS; ++n) {
+        if (back() != dst)
+            return 0;
+        if (idle())
+            return 1;
+    }
+    return back() == dst && idle();
+}
+
+static int present_rgb565_slot(uint32_t slot) {
+    if (slot > 1u || word(0xa031de14u) != slot || word(0xa031de10u) != 1u - slot)
+        return 0;
+    if (word(0xa031de2cu) != 0xa031da5cu || word(0xa031da60u) != WIDTH ||
+        word(0xa031da64u) != HEIGHT)
+        return 0;
+    uint32_t pfmt = word(0xa031da70u);
+    if (pfmt != 7u && pfmt != 9u)
+        return 0;
+    uintptr_t desc = 0xa0641da8u + (uintptr_t)slot * 8u;
+    return word(desc) == (uint32_t)present_slot_addr(slot) &&
+           (word(desc + 4u) & 0xffffffu) == PT_RGB565_FMT;
+}
+
+static int wait_idle_rgb565(uint32_t slot) {
+    for (unsigned n = 0; n < IDLE_SPINS; ++n) {
+        if (!present_rgb565_slot(slot))
+            return 0;
+        if (idle())
+            return 1;
+    }
+    return present_rgb565_slot(slot) && idle();
+}
+
+/* Contamination flags relevant to the active scanout/format of `slot`. */
+static uint32_t present_required_flags(uint32_t slot) {
+    if (slot > 1u)
+        return 0u;
+    uintptr_t expected = present_slot_addr(slot);
+    if (back() == expected)
+        return present_is_compact_crop() ? PT_SLOT_MAT_ALL : PT_SLOT_ANY_MAT;
+    if (present_rgb565_slot(slot))
+        return PT_SLOT_MAT_LO;
+    return PT_SLOT_ANY_MAT;
+}
+
+static int present_slot_needs_settle(uint32_t slot) {
+    if (slot > 1u)
+        return 0;
+    return (present_slots[slot].flags & present_required_flags(slot)) != 0u;
+}
+
+static inline uint32_t pt_mix21(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return h & 0x1fffffu;
+}
+
+static inline void pt_set(uint8_t *buf, unsigned t, uint32_t val22) {
+    uint8_t *b = buf + (t >> 2) * 11u;
+    switch (t & 3u) {
+    case 0u:
+        b[0] = (uint8_t)(val22 & 0xffu);
+        b[1] = (uint8_t)((val22 >> 8) & 0xffu);
+        b[2] = (uint8_t)((b[2] & 0xc0u) | ((val22 >> 16) & 0x3fu));
+        break;
+    case 1u:
+        b[2] = (uint8_t)((b[2] & 0x3fu) | ((val22 & 0x03u) << 6));
+        b[3] = (uint8_t)((val22 >> 2) & 0xffu);
+        b[4] = (uint8_t)((val22 >> 10) & 0xffu);
+        b[5] = (uint8_t)((b[5] & 0xf0u) | ((val22 >> 18) & 0x0fu));
+        break;
+    case 2u:
+        b[5] = (uint8_t)((b[5] & 0x0fu) | ((val22 & 0x0fu) << 4));
+        b[6] = (uint8_t)((val22 >> 4) & 0xffu);
+        b[7] = (uint8_t)((val22 >> 12) & 0xffu);
+        b[8] = (uint8_t)((b[8] & 0xfcu) | ((val22 >> 20) & 0x03u));
+        break;
+    default:
+        b[8] = (uint8_t)((b[8] & 0x03u) | ((val22 & 0x3fu) << 2));
+        b[9] = (uint8_t)((val22 >> 6) & 0xffu);
+        b[10] = (uint8_t)((val22 >> 14) & 0xffu);
+        break;
+    }
+}
+
+static inline uint32_t pt_get(const uint8_t *buf, unsigned t) {
+    const uint8_t *b = buf + (t >> 2) * 11u;
+    switch (t & 3u) {
+    case 0u:
+        return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | (((uint32_t)b[2] & 0x3fu) << 16);
+    case 1u:
+        return ((uint32_t)b[2] >> 6) | ((uint32_t)b[3] << 2) | ((uint32_t)b[4] << 10) |
+               (((uint32_t)b[5] & 0x0fu) << 18);
+    case 2u:
+        return ((uint32_t)b[5] >> 4) | ((uint32_t)b[6] << 4) | ((uint32_t)b[7] << 12) |
+               (((uint32_t)b[8] & 0x03u) << 20);
+    default:
+        return ((uint32_t)b[8] >> 2) | ((uint32_t)b[9] << 6) | ((uint32_t)b[10] << 14);
+    }
+}
+
+static inline int pt_bit_get(const uint32_t *m, unsigned t) {
+    return (int)((m[t >> 5] >> (t & 31u)) & 1u);
+}
+
+static inline void pt_bit_set(uint32_t *m, unsigned t) {
+    m[t >> 5] |= 1u << (t & 31u);
+}
+
+/* Recompute state.tainted: nonzero ONLY when a saved stock arena must be
+ * preserved or an unresolved stock redraw has been requested. */
+static void present_sync_tainted(void) {
+    uint32_t cur = word(0xa031de14u);
+    /* An unobserved flip or rotation invalidates saved_stock for any slot that
+     * is no longer BACK_SLOT (we must never restore into an active front slot),
+     * while preserving MAT_LO/MAT_HI/GUTTER ownership bits on that slot. */
+    for (uint32_t s = 0; s < 2u; ++s) {
+        if ((present_slots[s].flags & PT_SLOT_SAVED) && cur <= 1u && cur != s)
+            present_slots[s].flags &= ~PT_SLOT_SAVED;
+    }
+    if (present_slots[0].flags & PT_SLOT_SAVED) {
+        store(&state.tainted, (uint32_t)present_slot_addr(0u));
+        return;
+    }
+    if (present_slots[1].flags & PT_SLOT_SAVED) {
+        store(&state.tainted, (uint32_t)present_slot_addr(1u));
+        return;
+    }
+    if (present_need_redraw) {
+        uint32_t target = (cur <= 1u && (present_slots[cur].flags & PT_SLOT_ANY_MAT))
+                              ? (uint32_t)present_slot_addr(cur)
+                              : (present_slots[0].flags & PT_SLOT_ANY_MAT)
+                                    ? (uint32_t)present_slot_addr(0u)
+                                    : (present_slots[1].flags & PT_SLOT_ANY_MAT)
+                                          ? (uint32_t)present_slot_addr(1u)
+                                          : 0u;
+        if (!target)
+            present_need_redraw = 0u;
+        store(&state.tainted, target);
+        return;
+    }
+    store(&state.tainted, 0u);
+}
+
+/* Negative-evidence check on stock presenter rect {x0, y0, x1, y1}.
+ * Only dereferences pointers strictly within mapped controller RAM.
+ * Empty/invalid/NULL rects return 0 (inconclusive, never assumed full). */
+static int present_rect_is_partial(const void *rect) {
+    uintptr_t p = (uintptr_t)rect;
+    if (p < 0xa0005000u || p > 0xa0d92398u || (p & 3u) != 0u)
+        return 0;
+    const volatile int32_t *r = (const volatile int32_t *)p;
+    int32_t x0 = r[0], y0 = r[1], x1 = r[2], y1 = r[3];
+    if (x0 < 0 || y0 < 0 || x1 > (int32_t)WIDTH || y1 > (int32_t)HEIGHT || x0 >= x1 || y0 >= y1)
+        return 0;
+    int compact = present_is_compact_crop();
+    int32_t vx0 = compact ? 20 : 0;
+    int32_t vx1 = compact ? 820 : (int32_t)WIDTH;
+    return x0 > vx0 || y0 > 0 || x1 < vx1 || y1 < (int32_t)HEIGHT;
+}
+
+/* Check whether neighbor tile (ny, nx) shares color `c` on its immediate edge
+ * bordering (ty, tx). */
+static int present_neighbor_edge_has(const volatile uint32_t *out, unsigned ty, unsigned tx,
+                                     unsigned ny, unsigned nx, uint32_t c) {
+    unsigned x0 = pt_col_x0(tx);
+    unsigned tw = pt_col_w(tx);
+    if (ny < ty) {
+        unsigned y = ty * PT_TH - 1u;
+        for (unsigned dx = 0u; dx < tw; ++dx)
+            if (out[y * WIDTH + x0 + dx] == c)
+                return 1;
+    } else if (ny > ty) {
+        unsigned y = (ty + 1u) * PT_TH;
+        for (unsigned dx = 0u; dx < tw; ++dx)
+            if (out[y * WIDTH + x0 + dx] == c)
+                return 1;
+    } else if (nx < tx) {
+        unsigned x = x0 - 1u;
+        unsigned y0 = ty * PT_TH;
+        for (unsigned dy = 0u; dy < PT_TH; ++dy)
+            if (out[(y0 + dy) * WIDTH + x] == c)
+                return 1;
+    } else if (nx > tx) {
+        unsigned x = x0 + tw;
+        unsigned y0 = ty * PT_TH;
+        for (unsigned dy = 0u; dy < PT_TH; ++dy)
+            if (out[(y0 + dy) * WIDTH + x] == c)
+                return 1;
+    }
+    return 0;
+}
+
+/* Verify that every uniform tile in `present_unif_mask` within
+ * [ty_start, ty_end) x [tx_start, tx_end) is continuous with a newly
+ * overwritten neighbor sharing the exact same color `c`. */
+static int present_verify_uniform_matches(const volatile uint32_t *out, unsigned ty_start,
+                                          unsigned ty_end, unsigned tx_start, unsigned tx_end) {
+    for (unsigned w = 0u; w < PT_MASK_WORDS; ++w)
+        present_reach_mask[w] = 0u;
+
+    for (unsigned ty = ty_start; ty < ty_end; ++ty) {
+        for (unsigned tx = tx_start; tx < tx_end; ++tx) {
+            unsigned t = ty * PT_COLS + tx;
+            if (!pt_bit_get(present_unif_mask, t))
+                continue;
+            uint32_t c = out[(ty * PT_TH) * WIDTH + pt_col_x0(tx)];
+            int ok = 0;
+            if (ty > ty_start && !pt_bit_get(present_unif_mask, t - PT_COLS) &&
+                present_neighbor_edge_has(out, ty, tx, ty - 1u, tx, c))
+                ok = 1;
+            else if (ty + 1u < ty_end && !pt_bit_get(present_unif_mask, t + PT_COLS) &&
+                     present_neighbor_edge_has(out, ty, tx, ty + 1u, tx, c))
+                ok = 1;
+            else if (tx > tx_start && !pt_bit_get(present_unif_mask, t - 1u) &&
+                     present_neighbor_edge_has(out, ty, tx, ty, tx - 1u, c))
+                ok = 1;
+            else if (tx + 1u < tx_end && !pt_bit_get(present_unif_mask, t + 1u) &&
+                     present_neighbor_edge_has(out, ty, tx, ty, tx + 1u, c))
+                ok = 1;
+            if (ok)
+                pt_bit_set(present_reach_mask, t);
+        }
+    }
+
+    for (unsigned pass = 0u; pass < PT_COLS + PT_ROWS; ++pass) {
+        int progressed = 0;
+        for (unsigned ty = ty_start; ty < ty_end; ++ty) {
+            for (unsigned tx = tx_start; tx < tx_end; ++tx) {
+                unsigned t = ty * PT_COLS + tx;
+                if (!pt_bit_get(present_unif_mask, t) || pt_bit_get(present_reach_mask, t))
+                    continue;
+                uint32_t c = out[(ty * PT_TH) * WIDTH + pt_col_x0(tx)];
+                int ok = 0;
+                if (ty > ty_start && pt_bit_get(present_reach_mask, t - PT_COLS) &&
+                    out[((ty - 1u) * PT_TH) * WIDTH + pt_col_x0(tx)] == c)
+                    ok = 1;
+                else if (ty + 1u < ty_end && pt_bit_get(present_reach_mask, t + PT_COLS) &&
+                         out[((ty + 1u) * PT_TH) * WIDTH + pt_col_x0(tx)] == c)
+                    ok = 1;
+                else if (tx > tx_start && pt_bit_get(present_reach_mask, t - 1u) &&
+                         out[(ty * PT_TH) * WIDTH + pt_col_x0(tx - 1u)] == c)
+                    ok = 1;
+                else if (tx + 1u < tx_end && pt_bit_get(present_reach_mask, t + 1u) &&
+                         out[(ty * PT_TH) * WIDTH + pt_col_x0(tx + 1u)] == c)
+                    ok = 1;
+                if (ok) {
+                    pt_bit_set(present_reach_mask, t);
+                    progressed = 1;
+                }
+            }
+        }
+        if (!progressed)
+            break;
+    }
+
+    for (unsigned w = 0u; w < PT_MASK_WORDS; ++w) {
+        if ((present_unif_mask[w] & ~present_reach_mask[w]) != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+/* Settle a Material-contaminated BACK_SLOT before allowing stock_present().
+ * `locked` indicates whether the caller already holds state.busy via enter().
+ * `keep_focus` preserves LOST=0/REPAINT=1 on clean pass-through during a
+ * transient !idle() while Home still owns the display.
+ * Never modifies a changed-format slot, active front slot, service slot, busy
+ * slot, or new priority pixels. Returns the avh_present() return value. */
+static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked, int keep_focus) {
+    struct present_slot_meta *s = &present_slots[slot];
+    uintptr_t expected = present_slot_addr(slot);
+    uintptr_t dst = back();
+    int is_fmt9 = (dst == expected);
+    int is_rgb565 = (!is_fmt9 && present_rgb565_slot(slot));
+
+    if (!is_fmt9 && !is_rgb565) {
+        store(&state.visible, 0u);
+        store(&state.lost, 1u);
+        present_need_redraw = 1u;
+        present_sync_tainted();
+        if (locked)
+            leave();
+        return 1u;
+    }
+
+    if (is_rgb565 && !(s->flags & PT_SLOT_MAT_LO)) {
+        s->flags &= ~PT_SLOT_SAVED;
+        store(&state.visible, 0u);
+        store(&state.lost, load(&state.focus) ? 1u : 0u);
+        present_sync_tainted();
+        if (locked)
+            leave();
+        return stock_present(rect);
+    }
+
+    /* Bounded wait for accelerator idle. Even if still busy after bound, a
+     * read-only tile scan can still distinguish a fully overwritten clean stock
+     * frame (zero writes) from untouched/partial Material (which blocks); writes
+     * (saved_stock restore) strictly require is_fmt9 && idle(). */
+    int is_idle = is_fmt9 ? wait_idle(expected) : wait_idle_rgb565(slot);
+
+    if ((s->flags & PT_SLOT_SAVED) && !locked) {
+        if (!enter()) {
+            store(&state.visible, 0u);
+            store(&state.lost, 1u);
+            present_need_redraw = 1u;
+            present_sync_tainted();
+            return 1u;
+        }
+        locked = 1;
+    }
+
+    /* Re-validate slot, descriptor, and compact scanout mode right before scan. */
+    dst = back();
+    is_fmt9 = (dst == expected);
+    is_rgb565 = (!is_fmt9 && present_rgb565_slot(slot));
+    if (!is_fmt9 && !is_rgb565) {
+        store(&state.visible, 0u);
+        store(&state.lost, 1u);
+        present_need_redraw = 1u;
+        present_sync_tainted();
+        if (locked)
+            leave();
+        return 1u;
+    }
+    if (is_idle)
+        is_idle = idle();
+
+    int compact = is_fmt9 && present_is_compact_crop();
+    unsigned ty_start = 0u, ty_end = PT_ROWS;
+    int check_lo = 0, check_hi = 0;
+    if (is_rgb565) {
+        ty_start = 0u;
+        ty_end = PT_HALF_ROWS;
+        check_lo = 1;
+    } else {
+        uint32_t lo_bits = compact ? PT_SLOT_MAT_LO : (PT_SLOT_MAT_LO | PT_SLOT_GUTTER_LO);
+        uint32_t hi_bits = compact ? PT_SLOT_MAT_HI : (PT_SLOT_MAT_HI | PT_SLOT_GUTTER_HI);
+        check_lo = (s->flags & lo_bits) != 0u;
+        check_hi = (s->flags & hi_bits) != 0u;
+        if (!check_lo && !check_hi) {
+            /* Clean for the current scanout mode (e.g. only invisible compact
+             * gutters remain while compact crop is active). */
+            s->flags &= ~PT_SLOT_SAVED;
+            present_need_redraw = 0u;
+            present_sync_tainted();
+            store(&state.visible, 0u);
+            if (!keep_focus)
+                store(&state.lost, load(&state.focus) ? 1u : 0u);
+            if (locked)
+                leave();
+            return stock_present(rect);
+        }
+        ty_start = check_lo ? 0u : PT_HALF_ROWS;
+        ty_end = check_hi ? PT_ROWS : PT_HALF_ROWS;
+    }
+
+    int check_full_saved = is_fmt9 && is_idle && ((s->flags & PT_SLOT_SAVED) != 0u) &&
+                           ty_start == 0u && ty_end == PT_ROWS;
+    /* In compact mode we require visible columns [1..55) to be clean, while
+     * still scanning gutters [0,55] to detect untouched saved Material and to
+     * clear PT_SLOT_GUTTER_* opportunistically when stock writes all 840 cols. */
+    unsigned req_tx_start = compact ? 1u : 0u;
+    unsigned req_tx_end = compact ? (PT_COLS - 1u) : PT_COLS;
+    int checking_vis = is_rgb565 || ((check_lo && (s->flags & PT_SLOT_MAT_LO)) ||
+                                     (check_hi && (s->flags & PT_SLOT_MAT_HI)));
+
+    for (unsigned w = 0u; w < PT_MASK_WORDS; ++w)
+        present_unif_mask[w] = 0u;
+
+    const volatile uint32_t *out = (const volatile uint32_t *)expected;
+    uint32_t h1 = 2166136261u, h2 = 0x9e3779b9u;
+    uint32_t req_first = 0u;
+    int req_first_set = 0;
+    int req_all_uniform = 1;
+    unsigned matched_full_all = 0u;
+    unsigned req_matched_all = 0u, req_matched_nonu = 0u, req_matched_unif = 0u;
+    unsigned gut_lo_matched = 0u, gut_hi_matched = 0u;
+
+    for (unsigned ty = ty_start; ty < ty_end; ++ty) {
+        int in_lo = (ty < PT_HALF_ROWS);
+        int half_has_vis = is_rgb565 || ((s->flags & (in_lo ? PT_SLOT_MAT_LO : PT_SLOT_MAT_HI)) != 0u);
+        int half_has_gut = is_rgb565 || ((s->flags & (in_lo ? PT_SLOT_GUTTER_LO : PT_SLOT_GUTTER_HI)) != 0u);
+        for (unsigned tx = 0u; tx < PT_COLS; ++tx) {
+            unsigned t = ty * PT_COLS + tx;
+            unsigned x0 = pt_col_x0(tx);
+            unsigned tw = pt_col_w(tx);
+            int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
+            int in_req_cols = (tx >= req_tx_start && tx < req_tx_end);
+            int tile_req = in_req_cols && (is_gutter ? half_has_gut : half_has_vis);
+
+            uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
+            uint32_t first = 0u;
+            uint32_t nonu = 0u;
+            for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                unsigned row_base = (ty * PT_TH + dy) * WIDTH + x0;
+                for (unsigned dx = 0u; dx < tw; ++dx) {
+                    uint32_t bgra = out[row_base + dx];
+                    if (dy == 0u && dx == 0u)
+                        first = bgra;
+                    else if (bgra != first)
+                        nonu = 1u;
+                    if (in_req_cols) {
+                        if (!req_first_set) {
+                            req_first = bgra;
+                            req_first_set = 1;
+                        } else if (bgra != req_first) {
+                            req_all_uniform = 0;
+                        }
+                    }
+                    th = (th ^ bgra) * 16777619u;
+                    if (check_full_saved) {
+                        h1 = (h1 ^ bgra) * 16777619u;
+                        h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
+                    }
+                }
+            }
+            uint32_t stored = pt_get(s->tiles, t);
+            uint32_t cur_val = pt_mix21(th) | (nonu << 21);
+            if (cur_val == stored) {
+                ++matched_full_all;
+                if (is_gutter) {
+                    if (in_lo)
+                        ++gut_lo_matched;
+                    else
+                        ++gut_hi_matched;
+                }
+                if (tile_req) {
+                    ++req_matched_all;
+                    if (stored >> 21) {
+                        ++req_matched_nonu;
+                    } else {
+                        ++req_matched_unif;
+                        pt_bit_set(present_unif_mask, t);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Case 1: Exact untouched Material in format 9 with saved_stock in arena.
+     * Restore original stock frame byte-for-byte while slot & idle still hold. */
+    if (check_full_saved && h1 == s->h1 && h2 == s->h2 && matched_full_all == PT_TILES) {
+        if (!state.arena || back() != expected || !idle()) {
+            store(&state.visible, 0u);
+            store(&state.lost, 1u);
+            present_need_redraw = 1u;
+            present_sync_tainted();
+            if (locked)
+                leave();
+            return 1u;
+        }
+        volatile uint32_t *wout = (volatile uint32_t *)expected;
+        const uint32_t *saved = (const uint32_t *)state.arena;
+        for (unsigned i = 0u; i < PIXELS; ++i)
+            wout[i] = saved[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+        int ok = (back() == expected && idle());
+        if (ok) {
+            s->flags = 0u;
+            present_need_redraw = 0u;
+        } else {
+            present_need_redraw = 1u;
+        }
+        present_sync_tainted();
+        store(&state.visible, 0u);
+        store(&state.lost, 1u);
+        state.pixels = 0;
+        if (locked)
+            leave();
+        return ok ? stock_present(rect) : 1u;
+    }
+
+    /* Case 2: Determine whether the required region is a verified clean full
+     * overwrite. Negative evidence from rect or any untouched non-uniform tile
+     * in the required scanout immediately rejects as partial. */
+    unsigned expected_vis_nonu = 0u;
+    if (check_lo && (is_rgb565 || (s->flags & PT_SLOT_MAT_LO)))
+        expected_vis_nonu += s->nonu_lo;
+    if (check_hi && (s->flags & PT_SLOT_MAT_HI))
+        expected_vis_nonu += s->nonu_hi;
+    int nonu_ok = !checking_vis || (expected_vis_nonu > 0u);
+
+    int clean = 0;
+    if (!present_rect_is_partial(rect) && req_matched_nonu == 0u) {
+        if (req_matched_all == 0u) {
+            clean = 1;
+        } else if (nonu_ok && req_all_uniform) {
+            clean = 1;
+        } else if (nonu_ok && req_matched_unif > 0u &&
+                   present_verify_uniform_matches(out, ty_start, ty_end, req_tx_start, req_tx_end)) {
+            clean = 1;
+        }
+    }
+
+    /* Re-verify descriptor and scanout crop mode before flipping (zero writes). */
+    int still_valid = is_fmt9 ? (back() == expected && present_is_compact_crop() == compact)
+                              : present_rgb565_slot(slot);
+    if (clean && still_valid) {
+        if (is_rgb565) {
+            /* Service/RGB565 cleanly overwrote bytes 0..0xc4e00; retain MAT_HI
+             * and GUTTER bits so a later 32-bit return (compact or 840-wide)
+             * never promotes stale upper-half or gutter bytes. */
+            s->flags &= ~(PT_SLOT_MAT_LO | PT_SLOT_SAVED);
+        } else {
+            if (check_lo) {
+                s->flags &= ~PT_SLOT_MAT_LO;
+                if (!compact || gut_lo_matched == 0u)
+                    s->flags &= ~PT_SLOT_GUTTER_LO;
+            }
+            if (check_hi) {
+                s->flags &= ~PT_SLOT_MAT_HI;
+                if (!compact || gut_hi_matched == 0u)
+                    s->flags &= ~PT_SLOT_GUTTER_HI;
+            }
+            s->flags &= ~PT_SLOT_SAVED;
+        }
+        present_need_redraw = 0u;
+        present_sync_tainted();
+        store(&state.visible, 0u);
+        if (!keep_focus)
+            store(&state.lost, load(&state.focus) ? 1u : 0u);
+        if (locked)
+            leave();
+        return stock_present(rect);
+    }
+
+    /* Partial draw, busy interruption, or untouched retired Material slot:
+     * never overwrite new owner's pixels and never flip stale Material. */
+    if (matched_full_all < (ty_end - ty_start) * PT_COLS) {
+        /* Slot was partially modified: saved_stock must no longer be restored
+         * over a new owner's partial draw. */
+        s->flags &= ~PT_SLOT_SAVED;
+    }
+    present_need_redraw = 1u;
+    present_sync_tainted();
+    store(&state.visible, 0u);
+    store(&state.lost, 1u);
+    if (locked)
+        leave();
+    return 1u;
+}
+
+/* The presenter and every avh_call() hold state.busy exclusively. Presentation
+ * runs on the caller's stock stack and never enters Rust, so the top 7 KiB of
+ * the idle private stack can hold one exact color per tile until leave().
+ * avh_construct() checks the 48 KiB extent and the guard stays at its floor. */
+_Static_assert(PT_TILES * sizeof(uint32_t) + sizeof(GUARD) <= 49152u,
+               "tile colors must fit above the private stack guard");
+
+/* Only the lease holder writes s->tiles. Bit 21 records full-word inequality
+ * during this copy, independent of the hash. Stock can change a slot during
+ * the flip, so never expand a post-flip sample into a whole tile. Use the
+ * original color for uniform tiles and retain per-pixel reads for mixed ones.
+ * Restore both gutters, even when the current scanout crops them. */
+static void present_restore_canvas(uint32_t *src, const volatile uint32_t *out,
+                                   const struct present_slot_meta *s, const uint32_t *tile_colors) {
+    for (unsigned ty = 0; ty < PT_ROWS; ++ty) {
+        for (unsigned tx = 0; tx < PT_COLS; ++tx) {
+            unsigned t = ty * PT_COLS + tx;
+            unsigned start = ty * PT_TH * WIDTH + pt_col_x0(tx);
+            unsigned tw = pt_col_w(tx);
+            if (pt_get(s->tiles, t) >> 21) {
+                for (unsigned dy = 0; dy < PT_TH; ++dy) {
+                    unsigned row = start + dy * WIDTH;
+                    for (unsigned dx = 0; dx < tw; ++dx)
+                        src[row + dx] = colors(out[row + dx]);
+                }
+            } else {
+                uint32_t rgba = colors(tile_colors[t]);
+                for (unsigned dy = 0; dy < PT_TH; ++dy) {
+                    unsigned row = start + dy * WIDTH;
+                    for (unsigned dx = 0; dx < tw; ++dx)
+                        src[row + dx] = rgba;
+                }
+            }
+        }
+    }
+}
+
+/* The only writes to display memory are to the validated inactive slot.
+ * The original presenter remains the only flipper. */
+uint32_t avh_present(const void *rect) {
+    if (!reserved())
+        return stock_present(rect);
+    if (!word(0xa00096e4u))
+        return stock_present(rect);
+
+    uint32_t cur_slot = word(0xa031de14u);
+
+    /* Reconcile unobserved rotations away from any previously saved slot. */
+    if ((present_slots[0].flags & PT_SLOT_SAVED) || (present_slots[1].flags & PT_SLOT_SAVED))
+        present_sync_tainted();
+
+    /* If BACK_SLOT requires settlement for the active scanout/format and either
+     * has a saved arena, an unresolved redraw request, or Material is not
+     * eligible to present, settle it first (incl. disabled/bypass/lost/!focus). */
+    if (present_slot_needs_settle(cur_slot) &&
+        ((present_slots[cur_slot].flags & PT_SLOT_SAVED) || present_need_redraw || !ready() ||
+         load(&state.bypass) || load(&state.lost) || !load(&state.focus))) {
+        return present_settle_slot(cur_slot, rect, 0, 0);
+    }
+
+    if (!ready() || load(&state.bypass))
+        return stock_present(rect);
+
+    if (!enter()) {
+        store(&state.visible, 0u);
+        uint32_t r = owner();
+        uint32_t f = load(&state.focus);
+        int keep = 0;
+        if (f && r && r == load(&state.root) && back()) {
+            if (load(&state.pressed))
+                store(&state.cancel, 1u);
+            store(&state.repaint, 1u);
+            keep = 1;
+        } else if (f) {
+            store(&state.lost, 1u);
+        }
+        cur_slot = word(0xa031de14u);
+        if (present_slot_needs_settle(cur_slot))
+            return present_settle_slot(cur_slot, rect, 0, keep);
+        return stock_present(rect);
+    }
+
+    uintptr_t dst = back();
+    uint32_t root = owner();
+    uint32_t focus = load(&state.focus);
+    if (load(&state.disabled) || load(&state.bypass) || load(&state.lost) || !dst || !root ||
+        root != load(&state.root) || !focus || !state.pixels) {
+        if (focus)
+            store(&state.lost, 1u);
+        store(&state.visible, 0u);
+        cur_slot = word(0xa031de14u);
+        if (present_slot_needs_settle(cur_slot))
+            return present_settle_slot(cur_slot, rect, 1, 0);
+        present_sync_tainted();
+        leave();
+        return stock_present(rect);
+    }
+
+    if (!idle()) {
+        if (load(&state.pressed))
+            store(&state.cancel, 1u);
+        store(&state.repaint, 1u);
+        store(&state.visible, 0u);
+        cur_slot = word(0xa031de14u);
+        if (present_slot_needs_settle(cur_slot))
+            return present_settle_slot(cur_slot, rect, 1, 1);
+        leave();
+        return stock_present(rect);
+    }
+
+    /* Copy Material into validated inactive BACK_SLOT in tile order, saving
+     * previous slot pixels into exclusively leased state.pixels. If this slot
+     * previously held Material, simultaneously verify whether the pre-copy
+     * pixels were clean stock for the current scanout mode before trusting
+     * them for a mid-copy restore. */
+    uint32_t *src = (uint32_t *)state.pixels;
+    uint32_t *tile_colors = (uint32_t *)(uintptr_t)(STACK_TOP - PT_TILES * sizeof(uint32_t));
+    volatile uint32_t *out = (volatile uint32_t *)dst;
+    uint32_t slot = (dst == 0xa9baeee0u) ? 1u : 0u;
+    struct present_slot_meta *s = &present_slots[slot];
+    uint32_t prior_flags = s->flags & PT_SLOT_ANY_MAT;
+    int compact_now = present_is_compact_crop();
+    int prev_clean_vis = 1;
+    int prev_clean_gut_lo = 1;
+    int prev_clean_gut_hi = 1;
+    uint32_t h1 = 2166136261u, h2 = 0x9e3779b9u;
+    uint16_t nonu_lo = 0u, nonu_hi = 0u;
+
+    /* Clear any stale SAVED flag on the other slot since state.arena is reused. */
+    present_slots[1u - slot].flags &= ~PT_SLOT_SAVED;
+
+    for (unsigned ty = 0u; ty < PT_ROWS; ++ty) {
+        int in_lo = (ty < PT_HALF_ROWS);
+        int prior_vis = (prior_flags & (in_lo ? PT_SLOT_MAT_LO : PT_SLOT_MAT_HI)) != 0u;
+        int prior_gut = (prior_flags & (in_lo ? PT_SLOT_GUTTER_LO : PT_SLOT_GUTTER_HI)) != 0u;
+        for (unsigned tx = 0u; tx < PT_COLS; ++tx) {
+            unsigned t = ty * PT_COLS + tx;
+            unsigned x0 = pt_col_x0(tx);
+            unsigned tw = pt_col_w(tx);
+            int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
+            int check_prior = is_gutter ? prior_gut : prior_vis;
+            uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
+            uint32_t first = 0u;
+            uint32_t nonu = 0u;
+            uint32_t old_th = th;
+            uint32_t old_first = 0u;
+            uint32_t old_nonu = 0u;
+            for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                unsigned row_base = (ty * PT_TH + dy) * WIDTH + x0;
+                for (unsigned dx = 0u; dx < tw; ++dx) {
+                    unsigned idx = row_base + dx;
+                    uint32_t p = src[idx];
+                    uint32_t bgra = colors(p);
+                    uint32_t prev = out[idx];
+                    src[idx] = prev;
+                    out[idx] = bgra;
+                    if (dy == 0u && dx == 0u) {
+                        first = bgra;
+                        old_first = prev;
+                    } else {
+                        if (bgra != first)
+                            nonu = 1u;
+                        if (prev != old_first)
+                            old_nonu = 1u;
+                    }
+                    th = (th ^ bgra) * 16777619u;
+                    h1 = (h1 ^ bgra) * 16777619u;
+                    h2 = ((h2 << 5) ^ (h2 >> 27) ^ bgra) * 2246822519u;
+                    if (check_prior)
+                        old_th = (old_th ^ prev) * 16777619u;
+                }
+            }
+            if (check_prior) {
+                uint32_t old_stored = pt_get(s->tiles, t);
+                uint32_t old_val = pt_mix21(old_th) | (old_nonu << 21);
+                if (old_val == old_stored) {
+                    if (is_gutter) {
+                        if (in_lo)
+                            prev_clean_gut_lo = 0;
+                        else
+                            prev_clean_gut_hi = 0;
+                    } else if (old_stored >> 21) {
+                        prev_clean_vis = 0;
+                    }
+                }
+            }
+            pt_set(s->tiles, t, pt_mix21(th) | (nonu << 21));
+            tile_colors[t] = first;
+            if (nonu && !is_gutter) {
+                if (in_lo)
+                    ++nonu_lo;
+                else
+                    ++nonu_hi;
+            }
+        }
+    }
+    s->h1 = h1;
+    s->h2 = h2;
+    s->nonu_lo = nonu_lo;
+    s->nonu_hi = nonu_hi;
+    s->flags = PT_SLOT_ANY_MAT;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    if (owner() != root || back() != dst || load(&state.lost) || load(&state.bypass) ||
+        load(&state.disabled) || !idle()) {
+        store(&state.lost, 1u);
+        store(&state.visible, 0u);
+        /* Bounded restore ONLY if pre-copy slot held clean stock for the
+         * current scanout mode and slot/idle still hold. */
+        int prev_ok = prev_clean_vis && (compact_now || (prev_clean_gut_lo && prev_clean_gut_hi));
+        int restore = 0;
+        if (prev_ok && wait_idle(dst)) {
+            for (unsigned i = 0u; i < PIXELS; ++i)
+                out[i] = src[i];
+            __asm__ volatile("dsb sy" ::: "memory");
+            restore = (back() == dst && idle() && present_is_compact_crop() == compact_now);
+        }
+        if (restore) {
+            s->flags = 0u;
+            if (!prev_clean_gut_lo || !prev_clean_gut_hi) {
+                /* Re-hash the restored gutter columns (tx=0,55) so s->tiles
+                 * matches the restored pre-copy gutters if scanout later
+                 * switches to 840-wide mode. */
+                for (unsigned ty = 0u; ty < PT_ROWS; ++ty) {
+                    int in_lo = (ty < PT_HALF_ROWS);
+                    if ((in_lo && prev_clean_gut_lo) || (!in_lo && prev_clean_gut_hi))
+                        continue;
+                    for (unsigned g = 0u; g < 2u; ++g) {
+                        unsigned tx = g ? (PT_COLS - 1u) : 0u;
+                        unsigned t = ty * PT_COLS + tx;
+                        unsigned x0 = pt_col_x0(tx);
+                        unsigned tw = pt_col_w(tx);
+                        uint32_t th = 2166136261u ^ (t * 0x9e3779b9u);
+                        uint32_t first = 0u, nonu = 0u;
+                        for (unsigned dy = 0u; dy < PT_TH; ++dy) {
+                            unsigned row_base = (ty * PT_TH + dy) * WIDTH + x0;
+                            for (unsigned dx = 0u; dx < tw; ++dx) {
+                                uint32_t px = src[row_base + dx];
+                                if (dy == 0u && dx == 0u)
+                                    first = px;
+                                else if (px != first)
+                                    nonu = 1u;
+                                th = (th ^ px) * 16777619u;
+                            }
+                        }
+                        pt_set(s->tiles, t, pt_mix21(th) | (nonu << 21));
+                    }
+                }
+                if (!prev_clean_gut_lo)
+                    s->flags |= PT_SLOT_GUTTER_LO;
+                if (!prev_clean_gut_hi)
+                    s->flags |= PT_SLOT_GUTTER_HI;
+            }
+            present_need_redraw = 0u;
+        } else {
+            s->flags = prev_ok ? (PT_SLOT_ANY_MAT | PT_SLOT_SAVED) : PT_SLOT_ANY_MAT;
+            present_need_redraw = 1u;
+        }
+        present_sync_tainted();
+        state.pixels = 0;
+        leave();
+        return restore ? stock_present(rect) : 1u;
+    }
+
+    uint32_t result = stock_present(rect);
+    uintptr_t next = back();
+    int flipped = (result == 1u && next && next != dst);
+    int shown = flipped && owner() == root && !load(&state.lost) && !load(&state.bypass) &&
+                !load(&state.disabled);
+    if (shown) {
+        present_restore_canvas(src, out, s, tile_colors);
+        shown = owner() == root && back() == next && !load(&state.lost) && !load(&state.bypass) &&
+                !load(&state.disabled);
+    }
+    if (shown) {
+        state.pending = 0u;
+        store(&state.repaint, 0u);
+        store(&state.ever_visible, 1u);
+        store(&state.visible, 1u);
+        present_need_redraw = 0u;
+    } else {
+        store(&state.visible, 0u);
+        store(&state.lost, 1u);
+        state.pixels = 0;
+        present_need_redraw = flipped ? 0u : 1u;
+    }
+    present_sync_tainted();
+    leave();
+    return result;
+}

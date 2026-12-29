@@ -97,24 +97,7 @@ impl Task {
         self.key(100);
         let mut pixels = vec![0; 840 * 480 * 4];
         self.rx.read_exact(&mut pixels).unwrap();
-        assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
-        assert!(
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|p| p[0] > 180)
-                .count()
-                > 300
-        );
-        if name == "home" {
-            assert_eq!(pixels[3356..3360], [17, 19, 24, 255]);
-        }
-        let size = tiny_skia::IntSize::from_wh(840, 480).unwrap();
-        let image = tiny_skia::Pixmap::from_vec(pixels, size).unwrap();
-        image
-            .save_png(self.root.join(format!("{name}.png")))
-            .unwrap();
+        encode_rgba(pixels, name, &self.root.join(format!("{name}.png")));
         self.images += 1;
     }
     fn report(&mut self, session: u32, track: u32) {
@@ -249,6 +232,11 @@ impl Task {
         assert!((1..=65536).contains(&len));
         let mut bytes = vec![0; len];
         self.rx.read_exact(&mut bytes).unwrap();
+        let mut stack = [0; 4];
+        self.rx.read_exact(&mut stack).unwrap();
+        let touched = u32::from_le_bytes(stack);
+        assert!((4..256 * 1024).contains(&touched) && touched.is_multiple_of(4));
+        println!("ARM  stack high-water mark {touched} bytes");
         assert!(self.arm.wait().unwrap().success());
         let s = Settings::parse(&bytes).unwrap();
         assert!(s.dark() && s.mixer.sub() && s.mixer.gain(0) > 0);
@@ -256,9 +244,70 @@ impl Task {
         assert_eq!(s.request(), 100);
     }
 }
+const NATIVE_CAPTURES: [&str; 7] = [
+    "home",
+    "equalizer",
+    "subwoofer",
+    "display",
+    "settings",
+    "spatial",
+    "atmos",
+];
+
+fn encode_rgba(pixels: Vec<u8>, name: &str, out_png: &Path) {
+    assert_eq!(pixels.len(), 840 * 480 * 4, "unexpected RGBA size for {name}");
+    assert!(
+        pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        "transparent pixel in {name}"
+    );
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 180)
+            .count()
+            > 300,
+        "blank capture for {name}"
+    );
+    if name == "home" {
+        assert_eq!(pixels[3356..3360], [17, 19, 24, 255]);
+    }
+    let size = tiny_skia::IntSize::from_wh(840, 480).unwrap();
+    let image = tiny_skia::Pixmap::from_vec(pixels, size).unwrap();
+    image.save_png(out_png).unwrap();
+}
+
+fn encode_native(dir: &Path) {
+    assert!(
+        fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false),
+        "expected an existing capture directory: {}",
+        dir.display()
+    );
+    let mut seen = BTreeSet::new();
+    for name in NATIVE_CAPTURES {
+        let raw = dir.join(format!("{name}.rgba"));
+        let pixels = fs::read(&raw).unwrap_or_else(|e| panic!("failed to read {}: {e}", raw.display()));
+        assert!(seen.insert(pixels.clone()), "duplicate native capture for {name}");
+        encode_rgba(pixels, name, &dir.join(format!("{name}.png")));
+    }
+    println!(
+        "Encoded {} native application captures to PNG in {}",
+        NATIVE_CAPTURES.len(),
+        dir.display()
+    );
+}
+
 fn main() {
     let mut args = env::args_os().skip(1);
-    let elf = PathBuf::from(args.next().expect("ARM consumer"));
+    let first = args.next().expect("ARM consumer or --encode-native");
+    if first == "--encode-native" {
+        let dir = PathBuf::from(args.next().expect("native capture directory"));
+        assert!(args.next().is_none(), "expected only --encode-native <directory>");
+        encode_native(&dir);
+        return;
+    }
+    let elf = PathBuf::from(first);
     let root = PathBuf::from(args.next().expect("fresh output directory"));
     assert!(args.next().is_none());
     let mut t = Task::start(&elf, root);

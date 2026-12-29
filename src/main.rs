@@ -294,6 +294,8 @@ fn main() -> Result<()> {
     match env::args().nth(1).as_deref(){
         Some("verify")=>verify(),
         Some("layout")=>package::stock(),
+        Some("native-assemble")=>{verify()?;package::controller::native::build()},
+        Some("native-original")=>package::controller::native::original(),
         Some("receiver-image")=>{verify()?;package::controller::build()},
         Some("pack")=>{verify()?;stage::stage()?;package::create()},
         Some("check-pack")=>package::check_saved(),
@@ -320,6 +322,6 @@ fn main() -> Result<()> {
             else{println!("Reference images absent. Skipping the optional donor comparison.")}
             vm::boot()
         },
-        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|receiver-image|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm|probe|driver|bench|all]".into())
+        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|native-assemble|native-original|receiver-image|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm|probe|driver|bench|all]".into())
     }
 }

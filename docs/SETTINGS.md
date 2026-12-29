@@ -1,25 +1,75 @@
 # Finding settings in Material
 
-[Browse every settings page from the Material 06 ARM build](receiver/README.md#every-settings-page). The same menu catalog is used by the previous Linux workbench and browser. The freestanding build adds source controls and reports actual capabilities separately.
+Material 07 (native India 8.11 controller link), Material 06 (portable ARM application), the earlier Linux workbench (05), and the browser preview share the same 61-page settings catalog. What each setting actually drives depends on the target.
 
-In the receiver app, **Display → Sunlight** temporarily uses high contrast, a light palette and the highest daytime request. Exit returns to the saved choices. Sunlight is unavailable during the night profile or when headlights are reported on. The display shows hardware feedback only if the owner provides it. A source’s playback controls appear after its service reports support.
+## Material 07 · native controller behavior
 
-**New profiles use Dark at full daytime brightness.** Change the palette under **Settings → Display & touch → Theme & clock → Appearance**. Follow dimmer switches between the light and dark palettes. The sun or moon on Home switches between light and dark colors. This leaves brightness unchanged and overrides Follow dimmer. Open **Display** to choose Day or Night and adjust its brightness. The default daylight request is 48 of 48. The physical backlight has not been measured.
+All 61 settings pages are available in Material 07. Only some controls on those pages can request changes from Pioneer. Others affect this session or show information only.
 
-## Start with sound
+**Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Material keeps preferences, up to 12 starred **Favorites** and source tile order in memory for this boot only. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
 
-1. Open **Settings → Spatial audio → Dolby Atmos**. In Material 06 select Multichannel for already decoded speaker PCM, or stereo for two channels. In the separate Linux player select Auto · JOC for a local raw E-AC-3 JOC file, or Off · stereo for conventional playback. Select a 5.1.4 or 5.1 render before starting the next track. Adjust Center and Surrounds while listening. Height mix applies to 5.1.4.
-2. Open **Stereo soundstage** for width, ambience, rear delay and seat. Reset soundstage returns those four controls to their defaults. **Audio formats** describes the available paths. A stereo source has no Atmos objects to recover.
-3. Use the **Equalizer** and **Subwoofer** rail shortcuts. In Material 06 drag a frequency up or down, then release for a single undo step. Under **Sound → Equalizer & presets**, compare presets A and B. Copy replaces the other preset, including its bass settings, and selects it. Undo works within the current session. Use **Save & load sound** to keep a full tuning setup for later recall.
-4. Tap a star to pin a detailed page. Reopen it under **Settings → Favorites**. Up to 12 pages fit. Reorder the main sources with **Edit** on the home screen.
+For factory-only options, tap **Pioneer** at the top of **Sources** or the main **Settings** screen. This [returns to factory Home](NATIVE.md) for the rest of the boot. Touching Pioneer Home during the initial two-second wait also keeps it active.
 
-The Linux ARM player and the desktop command-line tool render local JOC files. The freestanding controller accepts previously decoded 5.1 and 5.1.4 channels. The browser exports the same preferences and auditions stereo. The desktop sends the cabin mix to two speakers. The physical amplifier and Apple Music over CarPlay and Android Auto remain unverified. See [how to play a local file](INSTALL.md) and [the audio path](ENGINEERING.md).
+### Sound and speaker setup
+
+* **Equalizer** on the rail and **Sound → Equalizer & presets → Graphic equalizer** open the same graph. Tap a band to select it without changing gain. Drag vertically and release, or nudge **Gain** with −/+ in 2 dB steps. Use **Quick controls** to move a group together. If you edit again or tap **Undo** before Pioneer confirms the previous gains, Material waits for confirmation, then merges the edit with the latest curve. Untouched bands keep their live values.
+* **Active preset** maps A to Custom1 and B to Custom2. Switching selects the preset and reads its confirmed curve without overwriting it. Edits from a factory preset first select the chosen Custom slot. **Flat** zeros all 13 bands. Choosing a curve in **Sound profiles** replaces all bands with a Material approximation. **Copy to other preset** overwrites the other curve and selects it. **Undo**, when available, reverses one tuning edit and can update Pioneer.
+* **Subwoofer** on the rail controls on/off, **Crossover** (25–250 Hz), **Level** (−24 to +10 dB) and **Phase** across both presets. Turn it on to adjust them. Pioneer must confirm each 1 dB step. If you tap **Undo** mid-adjustment, Material waits for the last step before reversing. One sequence stops after 34 steps total, counting both directions.
+* **Speaker setup → Crossover filters → Sub low-pass slope** shows **Unknown or unlisted** with neither choice selected when Material lacks a matching slope. To keep the current slope, adjust only **Crossover**. Material preserves any valid slope, even an unlisted one. To replace it, turn the subwoofer on and choose **12 dB/oct** or **24 dB/oct**. This keeps the current cutoff.
+* Three **Speaker setup** shortcuts open **Subwoofer**. **Speaker levels → Subwoofer level** shows dB, **Crossover filters → Subwoofer cutoff & phase** shows Hz and **Time alignment → Extra sub delay** shows ms. All three show **Off** when the subwoofer is disabled. **Delay** and **Width** stay local.
+* **Sound → Fader & balance** requires valid readings and Pioneer’s permission. Standard mode with rear speakers allows **Balance (Pioneer)** and **Fader (Pioneer)**. Network mode or a rear output assigned to the subwoofer allows balance only. Editing one axis preserves the other, even if it is locked outside ±15. **Center the sound** zeros both axes, including out-of-range values. **Center balance** leaves the fader alone. Both actions also reset **Listening position (local)** and **Stereo ambience (local)**.
+* **Sound → Bass, loudness & tone** offers **Bass boost** (levels 0–6), **Loudness** (Off, Low, Mid, High), **Auto level control** and **Sound Retriever** (each Off, Mode 1 or Mode 2). **Unavailable** means the row lacks a valid live reading. **Locked by Pioneer** means the receiver is blocking edits. Each explicit change requests only that setting. **Preamp (local)** stays in this session.
+* If Pioneer confirms one **Bass boost** change while you hold **+** again, release to request the next step. If Material detects a lock on tone, fader or balance during a press, release and try again once the control is available. The interrupted press won’t send a change.
+* **Sound → Save & load sound** keeps one session copy. **Load saved sound** and **Restore initial sound** can send a full EQ curve and subwoofer changes. So can **Reset speaker tuning** and **Restore all preferences** under **System → Restore settings**. Loading applies a slope only if both the saved and current slopes are known. Resets leave an unknown or unlisted slope alone. These actions preserve Pioneer’s tone, balance, fader and edit restrictions. They cannot factory-reset the unit. See [native audio controls](NATIVE-AUDIO.md).
+
+### Display, dimmer and clock
+
+Material starts in **Dark** with Day at 48/48 and Night at 14/48. **Display & touch → Theme & clock → Appearance** controls the palette independently. The Home sun/moon button overrides **Follow dimmer**.
+
+1. Open **Display** on the rail. Select **Day** or **Night** and adjust each level. Either button selects **Manual**. Brightness edits request a new level from Pioneer. **Sunlight** temporarily requests 48 with a light, high-contrast palette. **Exit sunlight** restores your choices. Night mode or a Night illumination report disables Sunlight.
+2. Under **Display & touch → Brightness & dimmer → Dimmer trigger**, choose **Headlights** to follow Pioneer’s reported Day/Night mode or **Schedule** to follow Material time. Give **Night starts** and **Day starts** different times. Selecting either trigger requests the current level. Reselect it after returning from Pioneer to resume automatic requests.
+3. Tap the Home clock if enabled or open **System → Date & time**. Receiver time is read-only. **Set date and time** offsets Material’s display and schedule only. **Use receiver clock** clears the offset. If time is invalid or the minute stays unchanged for over 90 seconds, the clock disappears and scheduling pauses without changing brightness. Correct receiver time in Pioneer.
+
+**Set maximum** selects Manual Day and requests Pioneer’s highest stock step, **48/48**, even when the slider already shows 48. **Backlight request** shows Material’s target. **Reported backlight** shows Pioneer’s live drive duty or **No readback** if unavailable. Material cannot force a higher output or change the panel refresh rate, which remains unknown.
+
+The simulated **Thermal limit · 60%** example shows a cap on backlight drive duty. Panel luminance is unmeasured. The AVH-Z5190BT reference table allows 100% in all eight [thermal zones](LIGHT.md). Pioneer retains control of the active limit.
+
+The label appears only after the dimmer has initialized and the brightness ramp has stopped. Stable readings must show that Pioneer’s cached request exceeds the active cap and that both the clamped target and live duty equal that cap. A lower reading alone never triggers the label. If the limit ends or the readings become unavailable or inconsistent, the next report clears it. Reports wait while a touch is held or a frame awaits display. Leaving Material clears the readings.
+
+**Picture by source** keeps picture adjustments local. Editing or clearing the active source’s **Dimmer** override or resetting display preferences can request a brightness change from Pioneer.
+
+### Sources and phone projection
+
+Tap **Bluetooth**, **FM radio**, **USB** or **AUX** on **Sources** to request Pioneer’s player or tuner. Pioneer handles playback and station selection. Press the hardware Home key and wait two seconds for Material to return.
+
+**Phone & Bluetooth → Phone projection** reports USB status. Tap **Apple CarPlay** or **Android Auto** here or on **Sources** to [open an existing, permitted wired session](SOURCE-ROUTING.md). If the connected status screen remains visible, tap **Open USB session** to retry. **USB blocked** and **No USB session** give status only. Driver position and auto-launch stay local. Use Pioneer for pairing and permissions. [Wireless projection](NATIVE-WIRELESS.md) is unavailable.
+
+### Other settings by category
+
+| Under Settings | Session only | Unavailable in Material 07 |
+| --- | --- | --- |
+| Sound · Spatial audio | Preamp, Source levels, More source levels, Playback volume, Dolby Atmos mix preview and Stereo soundstage | Master volume, mute and native Atmos decoding. Audio formats explains the two-channel projection limit. |
+| Speaker setup | Other speaker levels, Time alignment, Speaker distances, Calculated delays, high-pass filters, Output & muting and Network crossover | Speaker routing. Neither **Auto EQ & time alignment** nor **Auto EQ & measurement** can run a microphone test or load results. |
+| Display & touch | Background & clock, Touch response and calibration, Key illumination preview, Screen format and Picture adjustment | Image import, physical key colors and video processing |
+| Phone & Bluetooth | Bluetooth devices, Pairing & PIN preferences, Phone calls and Phone & guidance audio | Discovery, Device connections, PIN entry, clearing Bluetooth memory, calls and guidance mixing. Device information lacks hardware addresses. |
+| Sources & radio | Input & output, Radio tuning, RDS & interrupts, Alerts & audio, band and program type in Tuner & station memory, MIXTRAX and Flash pattern | Tuning, station memory and effects. Enabling a Bluetooth or AUX tile cannot enable the input in Pioneer. |
+| Camera | Rear camera, Camera view and Parking guide layout previews | Camera feed, reverse trigger changes and calibration. Never use the illustration for parking. |
+| Video & DVD | Video signal, DVD playback, DVD languages, DVD language codes, Photos & screen fit and Parental controls | Disc control, PIN entry and rating enforcement |
+| System | System preferences, Keyboard language and Steering wheel preferences | Steering controls cannot learn buttons. System information, Licenses and Firmware update show reference information only. Installed version is unknown. Keep the development image off USB. |
+
+## Material 06, browser preview, and earlier Linux workbench (05)
+
+[Browse every settings page from the Material 06 ARM build](receiver/README.md#every-settings-page). In Material 06, the browser preview, and the earlier Linux workbench (05), preferences are saved in a portable JSON profile (or browser export) with no Pioneer controller service calls:
+
+* **Theme & Display**: New profiles start in Dark mode at full daytime request (`48` of `48`). Change palette under **Settings → Display & touch → Theme & clock → Appearance** or via the Home sun/moon toggle (which overrides Follow dimmer without changing brightness). Hardware duty and refresh appear only when a host/board caller reports them; **Sunlight** exits back to saved choices and never saves itself.
+* **Local sound & Atmos clips**: Under **Settings → Spatial audio → Dolby Atmos**, Material 06 accepts already decoded 5.1 or 5.1.4 PCM channels via its audio API, while the earlier Linux workbench (`avh-audio`) decodes local raw E-AC-3 JOC clips (`Auto · JOC` or `Off · stereo`, 5.1.4 or 5.1 before starting the next track, with live Center, Surrounds, and Height mix trims). **Stereo soundstage** adjusts width, ambience, rear delay, and seat locally (`Reset soundstage` restores defaults); a stereo mix has no Atmos objects to recover. The browser previews settings and auditions stereo only. See [INSTALL.md](INSTALL.md) and [ENGINEERING.md](ENGINEERING.md).
+* **Shortcuts & organization**: Drag a band on the Material 06 EQ curve and release for one session undo step, compare or copy presets A and B under **Sound → Equalizer & presets**, star up to 12 pages into **Settings → Favorites**, and reorder Home source tiles with **Edit**.
 
 ## Cross-reference
 
-The [Pioneer India owner’s manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) uses printed page numbers. The table groups the documented settings by their new locations. It covers all 61 detailed pages, with 72 choice lists and 273 rows including links, status and repeated controls. Favorites and the main shortcuts are separate.
+The [Pioneer India owner’s manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) uses printed page numbers. The table groups all 61 detailed pages, with 72 choice lists and 273 rows including links, status and repeated controls. Favorites and the main rail shortcuts are separate. The rightmost column summarizes the shared catalog baseline; see **Material 07 · native controller behavior** above for which controls invoke Pioneer 8.11 stock services.
 
-A saved preference can be edited and recalled even when a source is disconnected. Device status and operations that require a receiver stay read-only. There is no claim of equivalent factory behavior, identical DSP curves or coverage of undocumented service functions. Neither the profile nor the browser export holds a Bluetooth PIN, an Apple account or a DVD lock code.
+Preferences can be edited even when a source is disconnected, while receiver-only status rows stay read-only. Neither profiles nor browser exports store a Bluetooth PIN, Apple account, or DVD lock code.
 
 | Manual pages | Under Settings | Pages in the redesign | What you can use |
 | --- | --- | --- | --- |
@@ -52,4 +102,4 @@ A saved preference can be edited and recalled even when a source is disconnected
 
 ## How coverage is checked
 
-Both interfaces read `state/pages.json`. The coverage test compares every page with `state/coverage.json` and this table. It rejects a missing, duplicated or renamed page. The native tests exercise navigation and touch regions. The offline browser tests check the same pages and lists at widths of 840, 728, 600, 475 and 360 pixels. At 840 and 360 pixels the option test selects 339 choices, checks 36 switches and 53 sliders and opens all 12 favorite slots. Those checks establish software coverage. A camera feed, tuner, phone link, actual amplifier outputs and the updater still need hardware tests.
+All targets read `state/pages.json`. The Rust coverage test (`state/src/catalog.rs`) verifies every page against `state/coverage.json` and the table above, rejecting missing, duplicated, or renamed entries. Native tests exercise navigation and touch hitboxes, and offline browser tests check the same pages and lists at widths from 840 down to 360 pixels (339 choices, 36 switches, 53 sliders, and all 12 favorite slots). Those checks verify UI and catalog coverage only; physical hardware behavior still requires bench testing on a receiver.

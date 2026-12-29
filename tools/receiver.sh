@@ -19,10 +19,10 @@ mkdir -p Builds
 scratch=$(mktemp -d "$PWD/Builds/.receiver.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 kit="$scratch/kit"
-mkdir -p "$kit"/{application,verification,licenses}
+mkdir -p "$kit"/{application,verification}
 lib=target/armv7a-none-eabi/receiver/libavh_panel.a
 obj="$kit/application/material-home.o"
-roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run} MATERIAL_SOURCE)
+roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run,native_start,native_pixels,native_sound,native_seed,native_stage,native_stage_seed,native_tone,native_tone_seed,native_display_report} MATERIAL_SOURCE)
 printf '%s\n' "${roots[@]}" | sort > "$scratch/exports"
 ld.lld -m armelf -r --gc-sections --strip-debug "${roots[@]/#/-u}" "$lib" -o "$scratch/raw.o"
 # Keep ARM relocations and the public API while making compiler-builtins
@@ -45,8 +45,7 @@ jq '[.[] | .sections[].rows[] | select(.kind=="range" or .kind=="choice" or .kin
     | if .id=="contrast" then .kind="toggle"|.initial=0 else . end] | unique_by(.id)' \
     state/pages.json > "$kit/application/settings.json"
 cp docs/RECEIVER.md "$kit/README.md"
-cp third_party/material/{LICENSE,OFL.txt,SOURCES.md} "$kit/licenses/"
-cp third_party/libm/LICENSE.txt "$kit/licenses/libm.txt"
+tools/arm-notices.sh "$kit"
 
 # This independent C consumer is compiled *after* the object is sealed. It
 # receives test coordinates and returns RGBA pixels, status and saved bytes.
@@ -66,6 +65,7 @@ if ! diff -qr -x README.md docs/receiver "$kit/screens"; then
 fi
 settings=$(jq length "$kit/application/settings.json")
 peak=$(awk '/peak heap/{print $(NF-1)}' "$kit/verification/receiver.txt")
+stack=$(awk '/stack high-water mark/{print $(NF-1)}' "$kit/verification/receiver.txt")
 passed=$(awk '/^test result: ok\./{n+=$4}END{print n+0}' out/receiver-tests.log)
 grep -q '^test home::tests::every_category_and_choice_uses_actual_touch_hitboxes .* ok$' out/receiver-tests.log ||
     fail "Missing choice navigation test."
@@ -73,7 +73,7 @@ read -r code data bss < <(llvm-size "$obj" | awk 'NR==2{print $1,$2,$3}')
 tools/source.sh "$kit/source.zip"
 consistent
 jq -n --arg source "$AVH_HOME_SOURCE" --arg object "$(digest "$obj")" \
-    --argjson peak "$peak" --argjson passed "$passed" --argjson captures "$captures" \
+    --argjson peak "$peak" --argjson stack "$stack" --argjson passed "$passed" --argjson captures "$captures" \
     --argjson settings "$settings" --argjson code "$code" --argjson data "$data" --argjson bss "$bss" \
     --arg rust "$(rustc --version)" '{
     product:"Material 06",receiver:"Pioneer AVH-Z5190BT",kind:"receiver application link kit",
@@ -81,7 +81,8 @@ jq -n --arg source "$AVH_HOME_SOURCE" --arg object "$(digest "$obj")" \
     entry:"material_run",format:"ELF32 ARM relocatable",abi:1,arena_min_bytes:6291456,
     object_sections_bytes:{text:$code,data:$data,bss:$bss},
     verification:{rust_tests:$passed,execution:"ARM user-mode instruction emulation, separate C caller",
-        peak_test_heap_bytes:$peak,screen_captures:$captures,detail_pages:61,choice_lists:72,readable_settings:$settings,
+        peak_test_heap_bytes:$peak,stack_high_water_bytes:$stack,
+        screen_captures:$captures,detail_pages:61,choice_lists:72,readable_settings:$settings,
         matches_gallery:true,profile_round_trip:true,stale_gesture_rejected:true},
     audio:{input:"stereo or already decoded 5.1 / 5.1.4 PCM",apple_music_atmos:false},
     hardware_validated:false,flashable:false,updater_acceptance:null,physical_recovery:null,

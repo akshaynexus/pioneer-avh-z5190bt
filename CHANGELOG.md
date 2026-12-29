@@ -1,5 +1,15 @@
 # Changes · AVH-Z5190BT 8.11
 
+## Material 07 · native controller Home
+
+* Linked a dark ARM32 Home screen into the local Pioneer India 8.11 controller at five sites. The link binds 72 stock services, enforces strict ARM alignment and makes one early memory reservation. [Startup and limits](docs/NATIVE-STARTUP.md)
+* Added a two-second wait on Pioneer Home, touch bypass, a **Pioneer** button and automatic handback on interruptions. [Source selection](docs/SOURCE-ROUTING.md) opens eligible Pioneer screens, including existing, allowed wired USB CarPlay and Android Auto sessions. Wi-Fi and wireless projection remain unavailable.
+* Connected [Custom EQ, subwoofer, Stage and four tone controls](docs/NATIVE-AUDIO.md) without volume or mute commands. Single-axis changes preserve the other axis. Interrupted edits respect Pioneer locks. Profile loads and resets preserve live balance, fader and tone. Unknown slopes stay unselected and speaker shortcuts show the correct units.
+* Added read-only receiver time, dimmer scheduling and [backlight feedback](docs/LIGHT.md) with Pioneer thermal limits. The [69 emulated captures](docs/native/README.md) include all 61 settings pages. [The settings guide](docs/SETTINGS.md) distinguishes live controls from session preferences and audio previews. Apple Music Dolby Atmos over projection remains unsupported.
+* Added `./build.sh receiver-native` and `Builds/native-latest/` with editable source, checksums and [build evidence](docs/NATIVE.md#required-build-checks). The default target remains Material 06. Linux workbench 05 stays separate.
+* [One engineering build](docs/NATIVE.md#measured-results) passed all 19 ARM scenarios and the isolated service checks. The compact stress run completed 1,029 renders. All 122 package checksums and 37 block sums matched. Local reconstruction reproduced the original India 8.11 file byte for byte.
+* **Engineering build. Keep it off USB.** Cold boot, abnormal restart, camera and call priority, real hardware behavior, updater acceptance and [physical recovery](docs/RECOVERY.md) remain unverified.
+
 ## Material 06 · receiver application
 
 * Changed the default `./build.sh` target to the [ARM receiver application](docs/RECEIVER.md). Use `./build.sh release` for the Linux workbench. Outputs and latest links are separate.
