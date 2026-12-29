@@ -15,10 +15,12 @@ also needs the pinned Pioneer files and Rust dependencies.
 
 The SDL window appears after the boot checks. Click or drag to operate the
 touchscreen. To try the factory menus from Material, select **Pioneer UI**,
-tap the gear and choose the tools tab. Close Settings with **×**. Press
-**H** or **Home** on factory Home to return to Material in the same session.
-From another window the shortcut first requests factory Home. **Esc** quits.
-Exit before starting another build in this tree.
+tap the gear and choose the tools tab. Close Settings with **×**. On factory
+Home or the expanded factory AV source grid, tap the **Material UI** pill on
+the right sidebar (between the Settings gear and Phone icon) — or press **H**
+/ **Home** — to return immediately to Material in the same session. From
+another window the shortcut first requests factory Home. **Esc** quits. Exit
+before starting another build in this tree.
 
 ## What the tests check
 

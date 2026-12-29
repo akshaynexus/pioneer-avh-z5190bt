@@ -42,6 +42,15 @@ enum {
     TELEMETRY_POLL_MS = 1000,
     IDLE_SPINS = 64
 };
+/* Touchscreen Material UI return pill on Pioneer Factory Home & AV Grid.
+ * Sits in the empty right sidebar between Settings gear and Phone icon. */
+enum {
+    PILL_X = 706,
+    PILL_Y = 190,
+    PILL_W = 106,
+    PILL_H = 84,
+    PILL_R = 18
+};
 _Static_assert(ARENA == 0x1c0000u && ARENA >= PIXELS * 4u, "arena must hold 840x480 RGBA surface");
 _Static_assert(FIRST == 0xa11b0ec8u && LOCAL == 0xa11b0f00u && FIRST < LOCAL, "local RAM follows heap start");
 _Static_assert(STACK_TOP == 0xa11c0f00u && (STACK_TOP & 15u) == 0u, "16-byte aligned arena base");
@@ -163,6 +172,8 @@ static struct {
     uint32_t export_ms, volume_hud_ms;
     uint8_t export_sent, volume_key;
     uint8_t dap_seq;
+    uint8_t pioneer_pill_down;
+    uint32_t pioneer_pill_ms;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -357,6 +368,7 @@ static void abandon(void) {
     state.frame = state.pending = state.pending_report_only = state.tracking = state.ignoring = 0;
     state.taint_inval = 0;
     state.return_home = 0;
+    state.pioneer_pill_down = 0;
     deactivate_services();
     if (!word(0xa018b194))
         invalidate();
@@ -585,9 +597,15 @@ static void release(void) {
     state.pixels = 0;
 }
 
+static int pioneer_return_eligible(void) {
+    return state.pioneer_mode && !load(&state.disabled) && !load(&state.bypass) &&
+           !load(&state.tainted) && !load(&state.focus) && owner() != 0;
+}
+
 static void enter_pioneer_mode(uint32_t now) {
     state.pioneer_mode = 1;
     state.pioneer_left_home = 0;
+    state.pioneer_pill_down = 0;
     state.return_home = 0;
     release();
     invalidate();
@@ -1479,6 +1497,34 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         return stock_dispatch(ctx, msg);
     uint32_t kind = msg->kind;
     uint32_t now = stock_tick();
+    if (state.pioneer_pill_down && now - state.pioneer_pill_ms > 3000u)
+        state.pioneer_pill_down = 0;
+    if (state.pioneer_pill_down) {
+        if (kind == 1) {
+            uint32_t home = pioneer_return_eligible() ? owner() : 0;
+            state.pioneer_pill_down = 0;
+            if (home && msg->x >= PILL_X - 12 && msg->x < PILL_X + PILL_W + 12 &&
+                msg->y >= PILL_Y - 12 && msg->y < PILL_Y + PILL_H + 12) {
+                state.pioneer_mode = 0;
+                state.return_home = RETURN_TO_HOME;
+                state.tracking = 1;
+                store(&state.root, home);
+                state.origin = now - STOCK_GRACE_MS;
+                log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, 1, home);
+                state.pioneer_left_home = 0;
+            }
+        } else {
+            state.pioneer_pill_ms = now;
+        }
+        return 0;
+    }
+    if (kind == 0 && pioneer_return_eligible() &&
+        msg->x >= PILL_X - 6 && msg->x < PILL_X + PILL_W + 6 &&
+        msg->y >= PILL_Y - 6 && msg->y < PILL_Y + PILL_H + 6) {
+        state.pioneer_pill_down = 1;
+        state.pioneer_pill_ms = now;
+        return 0;
+    }
     if (state.claimed && now - state.claimed_ms > 3000)
         state.claimed = 0;
     /* Stock sends kind==0 for both initial press and repeated drag samples.

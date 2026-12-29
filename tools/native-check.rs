@@ -758,6 +758,58 @@ impl Board {
     }
 
     /// Standard presentation on synchronous UI Task 31 stack (0x6004 B).
+    fn present_pioneer_home(&self, site: usize) -> Vec<u8> {
+        const PILL_X: usize = 706;
+        const PILL_Y: usize = 190;
+        const PILL_W: usize = 106;
+        const PILL_H: usize = 84;
+        let d = &self.d;
+        let slot = d.get(BACK_SLOT);
+        let old = FRAMES[1 - slot as usize];
+        let buffer = FRAMES[slot as usize];
+        let front = d.bytes(old, PIXELS);
+        d.write(buffer, &vec![0x55; PIXELS]);
+        d.put(PENDING, 1);
+        let pc = PRESENT[site];
+        let result = if site == 0 {
+            self.present_via_stock_wrapper()
+        } else {
+            self.call_on_task(self.ui, pc, pc + 4, &[0])
+        };
+        assert_eq!(result, 1);
+        assert_eq!(d.get(FRONT_SLOT), slot);
+        assert_eq!(d.get(BACK_SLOT), 1 - slot);
+        assert_eq!(d.get(0xa031_da5c + 28), 1 - slot);
+        assert_eq!(d.get(PENDING), 0);
+        assert_eq!(self.s(VISIBLE), 0);
+        assert!(d.bytes(old, PIXELS) == front, "wrote into the active buffer");
+        let screen = d.bytes(buffer, PIXELS);
+        let mut pill_drawn = 0usize;
+        for y in 0..480usize {
+            for x in 0..840usize {
+                let off = (y * 840 + x) * 4;
+                let px = &screen[off..off + 4];
+                let in_pill = x >= PILL_X && x < PILL_X + PILL_W && y >= PILL_Y && y < PILL_Y + PILL_H;
+                if in_pill {
+                    if px != [0x55; 4] {
+                        pill_drawn += 1;
+                    }
+                } else {
+                    assert_eq!(
+                        px,
+                        &[0x55; 4],
+                        "Pioneer return pill wrote outside its bounds at ({x},{y})"
+                    );
+                }
+            }
+        }
+        assert!(
+            pill_drawn > PILL_W * PILL_H * 3 / 4,
+            "Pioneer return pill did not render inside expected rect ({pill_drawn} px)"
+        );
+        screen
+    }
+
     fn present(&self, site: usize, material: bool) -> Vec<u8> {
         self.present_on_task(self.ui, site, material)
     }
@@ -954,7 +1006,9 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     b.present(1, true);
     assert_eq!(b.s(PAGE), 0);
 
-    // Pioneer mode persists across idle drains and ordinary hardware keys.
+    // Pioneer mode persists across idle drains and ordinary hardware keys,
+    // renders only the right-sidebar Material UI return pill on Factory Home,
+    // hides it on Camera, and supports both touchscreen pill and physical HOME return.
     let old_focus = b.s(FOCUS);
     b.touch(6300, 0, 545, 42);
     b.touch(6380, 1, 545, 42);
@@ -962,35 +1016,51 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
         (b.s(DISABLED), b.s(FOCUS), b.s(VISIBLE), b.s(SURFACE)),
         (0, 0, 0, 0)
     );
-    b.present(0, false);
+    b.present_pioneer_home(0);
     b.tick(20000);
-    b.present(1, false);
+    b.present_pioneer_home(1);
     b.write_msg(5, 0, 13, 0);
     b.forward(5);
     b.forward(0);
     b.tick(20020);
     assert_eq!(b.s(FOCUS), 0);
-    // HOME belongs to stock during camera ownership.
+    // Camera owns the screen: no pill drawn, and HOME / pill coordinates pass to stock.
     b.d.put(TOP, 17);
+    b.present(0, false);
     b.write_msg(5, 0, 14, 0);
     b.forward(5);
+    b.write_msg(0, 0, 759, 232);
+    b.forward(0);
     b.tick(20040);
     assert_eq!(b.s(FOCUS), 0);
     b.d.put(TOP, 43);
     b.tick(20060);
     assert_eq!(b.s(FOCUS), 0);
-    // On Pioneer Home the very next drain must re-open without the boot grace.
-    b.dispatch_raw_swallowed(20080, 5, 14, 0);
-    b.tick(20080);
+    // Tapping the touchscreen Material UI pill on Pioneer Home returns immediately.
+    b.dispatch_swallowed(20070, 0, 759, 232);
+    b.dispatch_swallowed(20075, 1, 759, 232);
+    b.tick(20075);
     assert_ne!(b.s(FOCUS), 0);
     assert_ne!(b.s(FOCUS), old_focus);
     assert_eq!((b.s(DISABLED), b.s(PAGE)), (0, 0));
-    b.present(0, true);
+    b.present(1, true);
+    // Enter Pioneer mode a second time and verify hardware HOME key return too.
+    let mid_focus = b.s(FOCUS);
+    b.touch(20076, 0, 545, 42);
+    b.touch(20078, 1, 545, 42);
+    assert_eq!(b.s(FOCUS), 0);
+    b.present_pioneer_home(0);
+    b.dispatch_raw_swallowed(20080, 5, 14, 0);
+    b.tick(20080);
+    assert_ne!(b.s(FOCUS), 0);
+    assert_ne!(b.s(FOCUS), mid_focus);
+    assert_eq!((b.s(DISABLED), b.s(PAGE)), (0, 0));
+    b.present(1, true);
     b.write_msg(5, 0, 14, 0);
     b.forward(5);
     b.check_uninitialized_bindings_untouched();
     format!(
-        "Home, synchronous Task 31 (0x20333154), both display calls and synthetic Task 30 (4 KiB), physical-coordinate EQ edit, interrupted drag, camera ID, reversible Pioneer mode and immediate hardware HOME return. Stack high water {} bytes, arena peak {} bytes.",
+        "Home, synchronous Task 31 (0x20333154), both display calls and synthetic Task 30 (4 KiB), physical-coordinate EQ edit, interrupted drag, camera ID, reversible Pioneer mode with touchscreen Material UI pill and hardware HOME return. Stack high water {} bytes, arena peak {} bytes.",
         b.check_stack(),
         b.s(PEAK)
     )

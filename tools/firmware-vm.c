@@ -674,6 +674,15 @@ static void exercise(void) {
   tap(765, 45);
   verify(home(), "Settings closed to Home");
   if (state) {
+    // Expand Pioneer's Factory AV source grid and return via the Material UI pill.
+    tap(646, 414);
+    verify(home() && !material() && text_pixels(200) > 100,
+           "Factory AV source grid in Pioneer mode");
+    tap(759, 232);
+    verify(home() && material(), "Material UI pill returned from Factory AV grid");
+    // Second round-trip verifies physical HOME key return as well.
+    tap(544, 43);
+    verify(home() && !material(), "Pioneer UI handback (second)");
     home_key();
     advance(800);
     verify(home() && material(), "Home key returned to Material");

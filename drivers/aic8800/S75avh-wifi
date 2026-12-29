@@ -1,0 +1,15 @@
+#!/bin/sh
+# Start the non-blocking AIC 88M80 USB Wi-Fi watcher after udev and CDP-IC.
+# Honors /tmp/avh-bypass and never blocks boot or fails rcS.
+
+case "$1" in
+    start)
+        if [ ! -e /tmp/avh-bypass ] && [ -x /usr/sbin/avh-wifi-setup.sh ]; then
+            /usr/sbin/avh-wifi-setup.sh || true
+        fi
+        ;;
+    stop)
+        ;;
+esac
+
+exit 0

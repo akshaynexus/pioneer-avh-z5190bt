@@ -489,8 +489,11 @@ fn pack(tmp: &str, lab: bool) -> Result<()> {
 /// Repack stock `analysis/resources/rootfs.squashfs` (128 KiB XZ) with the
 /// native ARMv7 hard-float real-time ALSA PCM Spatial/Dolby library
 /// (`libavh_dap.so`), `funcmng` ISC bridge (`libavh_isc_bridge.so`), CLI tool
-/// (`avh-dap-ctl`), and five same-basename `execve` wrappers while keeping
-/// every stock binary byte-identical under `/usr/lib/avh/real/<name>`.
+/// (`avh-dap-ctl`), five same-basename `execve` wrappers (keeping every stock
+/// binary byte-identical under `/usr/lib/avh/real/<name>`), and — when built
+/// via `./drivers/aic8800/build.sh` — the ABI-verified Linux 3.14.19 AIC8800D80
+/// USB Wi-Fi 6 kernel modules, U02 firmware, `aic-modeswitch` helper, and
+/// non-blocking `S75avh-wifi` boot watcher.
 pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
     const WRAPPED: [&str; 5] = [
         "airplayclient",
@@ -523,6 +526,80 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             Path::new(src).is_file(),
             &format!("Missing ARMv7 Linux DAP artifact {src} (run make -C linux-dap arm)"),
         )?;
+    }
+
+    let wifi_artifacts: [(&str, &str, &str); 12] = [
+        (
+            "lib/firmware/aic8800D80/aic_userconfig_8800d80.txt",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/aic_userconfig_8800d80.txt",
+            "644",
+        ),
+        (
+            "lib/firmware/aic8800D80/fmacfw_8800d80_h_u02.bin",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/fmacfw_8800d80_h_u02.bin",
+            "644",
+        ),
+        (
+            "lib/firmware/aic8800D80/fmacfw_8800d80_u02.bin",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/fmacfw_8800d80_u02.bin",
+            "644",
+        ),
+        (
+            "lib/firmware/aic8800D80/fw_adid_8800d80_u02.bin",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/fw_adid_8800d80_u02.bin",
+            "644",
+        ),
+        (
+            "lib/firmware/aic8800D80/fw_patch_8800d80_u02.bin",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/fw_patch_8800d80_u02.bin",
+            "644",
+        ),
+        (
+            "lib/firmware/aic8800D80/fw_patch_8800d80_u02_ext0.bin",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/fw_patch_8800d80_u02_ext0.bin",
+            "644",
+        ),
+        (
+            "lib/firmware/aic8800D80/fw_patch_table_8800d80_u02.bin",
+            "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/fw_patch_table_8800d80_u02.bin",
+            "644",
+        ),
+        (
+            "lib/modules/3.14.19/extra/aic_load_fw.ko",
+            "drivers/aic8800/out/rootfs/lib/modules/3.14.19/extra/aic_load_fw.ko",
+            "644",
+        ),
+        (
+            "lib/modules/3.14.19/extra/aic8800_fdrv.ko",
+            "drivers/aic8800/out/rootfs/lib/modules/3.14.19/extra/aic8800_fdrv.ko",
+            "644",
+        ),
+        (
+            "usr/sbin/aic-modeswitch",
+            "drivers/aic8800/out/rootfs/usr/sbin/aic-modeswitch",
+            "755",
+        ),
+        (
+            "usr/sbin/avh-wifi-setup.sh",
+            "drivers/aic8800/out/rootfs/usr/sbin/avh-wifi-setup.sh",
+            "755",
+        ),
+        (
+            "etc/init.d/S75avh-wifi",
+            "drivers/aic8800/S75avh-wifi",
+            "755",
+        ),
+    ];
+    let include_wifi = Path::new("drivers/aic8800/out/rootfs").is_dir();
+    if include_wifi {
+        for (_, src, _) in wifi_artifacts {
+            check(
+                Path::new(src).is_file(),
+                &format!(
+                    "Incomplete AIC8800D80 Wi-Fi overlay: missing {src} (run ./drivers/aic8800/build.sh)"
+                ),
+            )?;
+        }
     }
 
     let tmp = format!("out/staging-dap-{}", std::process::id());
@@ -614,16 +691,24 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         for (dst, src) in artifacts {
             builder.args(["-p", &format!("{dst} F 1542223442 755 0 0 cat {src}")]);
         }
+        if include_wifi {
+            builder.args(["-p", "lib/firmware/aic8800D80 D 1542223442 755 0 0"]);
+            for (dst, src, mode) in wifi_artifacts {
+                builder.args(["-p", &format!("{dst} F 1542223442 {mode} 0 0 cat {src}")]);
+            }
+        }
         run(&mut builder)?;
 
-        // Verify exact readback of all 5 relocated stock ELFs and all 8 new ARMv7 binaries.
+        // Verify exact readback of all 5 relocated stock ELFs, all 8 DAP binaries,
+        // and (when present) all 12 AIC8800D80 Wi-Fi driver/firmware/watcher files.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
+        let extra = 10 + if include_wifi { 13 } else { 0 };
         check(
-            built.len() == original.len() + 10, // 2 dirs + 3 libs/tools + 5 wrappers (all 5 stock ELFs relocated)
+            built.len() == original.len() + extra,
             &format!(
                 "Unexpected Linux DAP rootfs entry count: {} vs expected {}",
                 built.len(),
-                original.len() + 10
+                original.len() + extra
             ),
         )?;
         for name in WRAPPED {
@@ -641,6 +726,19 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 got == fs::read(src)?,
                 &format!("Added ARMv7 binary {dst} failed readback"),
             )?;
+        }
+        if include_wifi {
+            for (dst, src, _) in wifi_artifacts {
+                let got = inspect::squash(&["-cat", &candidate, dst])?;
+                check(
+                    got == fs::read(src)?,
+                    &format!("Added AIC8800D80 Wi-Fi file {dst} failed readback"),
+                )?;
+            }
+            println!(
+                "Verified AIC8800D80 USB Wi-Fi overlay ({} files + S75avh-wifi).",
+                wifi_artifacts.len()
+            );
         }
         let actual = fs::read(&candidate)?;
         let span = 0x354b400 - 0x225f400;

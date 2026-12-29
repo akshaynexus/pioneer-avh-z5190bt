@@ -385,6 +385,89 @@ static int present_verify_uniform_matches(const volatile uint32_t *out, unsigned
  * transient !idle() while Home still owns the display.
  * Never modifies a changed-format slot, active front slot, service slot, busy
  * slot, or new priority pixels. Returns the avh_present() return value. */
+static void present_draw_glyph2x(volatile uint32_t *out, int x0, int y0,
+                                   const uint8_t rows[7], uint32_t fg) {
+    for (int gy = 0; gy < 7; ++gy) {
+        uint8_t bits = rows[gy];
+        for (int gx = 0; gx < 5; ++gx) {
+            if (!(bits & (uint8_t)(0x10u >> gx)))
+                continue;
+            int px = x0 + gx * 2;
+            int py = y0 + gy * 2;
+            out[(unsigned)py * WIDTH + (unsigned)px] = fg;
+            out[(unsigned)py * WIDTH + (unsigned)(px + 1)] = fg;
+            out[(unsigned)(py + 1) * WIDTH + (unsigned)px] = fg;
+            out[(unsigned)(py + 1) * WIDTH + (unsigned)(px + 1)] = fg;
+        }
+    }
+}
+
+/* Draw a crisp Material You return pill onto Pioneer's Factory Home and
+ * expanded Factory AV Source Grid while state.pioneer_mode == 1.
+ * Strictly writes only inside [PILL_X, PILL_X+PILL_W) x [PILL_Y, PILL_Y+PILL_H)
+ * on the validated inactive format-9 back slot when hardware is idle. */
+__attribute__((noinline))
+static void present_draw_pioneer_return_button(uintptr_t dst) {
+    static const uint8_t glyphs[8][7] = {
+        {0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11}, /* 0: M */
+        {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}, /* 1: A */
+        {0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, /* 2: T */
+        {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f}, /* 3: E */
+        {0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11}, /* 4: R */
+        {0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e}, /* 5: I */
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f}, /* 6: L */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}, /* 7: U */
+    };
+    static const uint8_t word_material[8] = {0, 1, 2, 3, 4, 5, 1, 6};
+    static const uint8_t word_ui[2] = {7, 5};
+    if (!pioneer_return_eligible() || !dst || back() != dst || !idle())
+        return;
+    volatile uint32_t *out = (volatile uint32_t *)dst;
+    int pressed = state.pioneer_pill_down != 0;
+    uint32_t fill = pressed ? 0xff2a5a8fu : 0xff1c3d63u;
+    uint32_t border = pressed ? 0xffc2dcffu : 0xff8ab4f8u;
+    uint32_t accent = 0xffa8c7fau;
+    uint32_t fg = 0xffeef4ffu;
+    int r2_out = PILL_R * PILL_R;
+    int r2_in = (PILL_R - 2) * (PILL_R - 2);
+    for (int dy = 0; dy < PILL_H; ++dy) {
+        int vy = (dy < PILL_R) ? (PILL_R - 1 - dy)
+                               : (dy >= PILL_H - PILL_R ? dy - (PILL_H - PILL_R) : 0);
+        int wy = PILL_Y + dy;
+        for (int dx = 0; dx < PILL_W; ++dx) {
+            int vx = (dx < PILL_R) ? (PILL_R - 1 - dx)
+                                   : (dx >= PILL_W - PILL_R ? dx - (PILL_W - PILL_R) : 0);
+            int d2 = vx * vx + vy * vy;
+            if (d2 > r2_out)
+                continue;
+            int is_border = (dx < 2 || dx >= PILL_W - 2 || dy < 2 || dy >= PILL_H - 2 ||
+                             d2 > r2_in);
+            out[(unsigned)wy * WIDTH + (unsigned)(PILL_X + dx)] = is_border ? border : fill;
+        }
+    }
+    /* 2x2 Material grid icon centered above text. */
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            int bx = PILL_X + 42 + col * 13;
+            int by = PILL_Y + 12 + row * 13;
+            for (int dy = 0; dy < 9; ++dy) {
+                for (int dx = 0; dx < 9; ++dx) {
+                    if ((dx == 0 || dx == 8) && (dy == 0 || dy == 8))
+                        continue;
+                    out[(unsigned)(by + dy) * WIDTH + (unsigned)(bx + dx)] = accent;
+                }
+            }
+        }
+    }
+    /* "MATERIAL" (8 chars * 11 - 1 = 87 px) and "UI" (24 px) centered. */
+    for (unsigned i = 0; i < 8u; ++i)
+        present_draw_glyph2x(out, PILL_X + 9 + (int)(i * 11u), PILL_Y + 42,
+                             glyphs[word_material[i]], fg);
+    present_draw_glyph2x(out, PILL_X + 41, PILL_Y + 62, glyphs[word_ui[0]], fg);
+    present_draw_glyph2x(out, PILL_X + 55, PILL_Y + 62, glyphs[word_ui[1]], fg);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked, int keep_focus) {
     struct present_slot_meta *s = &present_slots[slot];
     uintptr_t expected = present_slot_addr(slot);
@@ -585,6 +668,8 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
         store(&state.visible, 0u);
         store(&state.lost, 1u);
         state.pixels = 0;
+        if (ok)
+            present_draw_pioneer_return_button(expected);
         if (locked)
             leave();
         return ok ? stock_present(rect) : 1u;
@@ -639,6 +724,8 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
         store(&state.visible, 0u);
         if (!keep_focus)
             store(&state.lost, load(&state.focus) ? 1u : 0u);
+        if (is_fmt9)
+            present_draw_pioneer_return_button(expected);
         if (locked)
             leave();
         return stock_present(rect);
@@ -807,6 +894,7 @@ uint32_t avh_present(const void *rect) {
         if (present_slot_needs_settle(cur_slot))
             return present_settle_slot(cur_slot, rect, 1, 0);
         present_sync_tainted();
+        present_draw_pioneer_return_button(dst);
         leave();
         return stock_present(rect);
     }
