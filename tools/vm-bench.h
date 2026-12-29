@@ -1,0 +1,191 @@
+// Measurement loop for the same VBlank, stock input and SDL conversion path
+// as the interactive VM. Only the SDL driver is headless. Never count a buffer
+// rotation or a new generation as motion without comparing the visible pixels.
+struct samples {
+  unsigned n, changed, late;
+  double ms[2048];
+};
+static int by_time(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+static void record(struct samples *s, double ms, bool changed) {
+  if (s->n >= sizeof s->ms / sizeof s->ms[0])
+    abort();
+  s->ms[s->n++] = ms;
+  s->changed += changed;
+  s->late += ms > 1000.0 / 60;
+}
+static void report(const char *name, struct samples *s) {
+  unsigned n = s->n;
+  if (!n) {
+    printf("  %-20s no samples\n", name);
+    return;
+  }
+  qsort(s->ms, n, sizeof(double), by_time);
+  printf("  %-20s n=%3u changed=%3u over_budget=%3u p50=%6.2f p95=%6.2f "
+         "p99=%6.2f max=%6.2f ms\n",
+         name, n, s->changed, s->late, s->ms[(n - 1) / 2],
+         s->ms[(n * 95 - 1) / 100], s->ms[(n * 99 - 1) / 100], s->ms[n - 1]);
+}
+static void benchmark(SDL_Window *win, SDL_Surface *surface) {
+  struct samples nav = {0}, drag = {0}, touch_down = {0}, release = {0};
+  const uint64_t hz = SDL_GetPerformanceFrequency();
+  static unsigned char previous[800 * HEIGHT * 4];
+  verify(surface->pitch == 800 * 4 && surface->h == HEIGHT &&
+             present(win, surface, 20),
+         "800x480 SDL benchmark surface");
+  memcpy(previous, surface->pixels, sizeof previous);
+  const unsigned pages[] = {1, 4, 3, 2, 0};
+  unsigned before = word(state + 92), changes = 0;
+  double drag_seconds = 0, max_gap = 0;
+  unsigned slow_gaps = 0;
+  unsigned unanswered = 0;
+  printf("Paced 60 Hz, %s, dummy SDL. Frame time runs from scheduled input "
+         "through display update, including any late start.\n",
+         refresh ? "ARM UI with VM raster and display plane"
+                 : "ARM UI with stock presenter");
+  // A two-frame press, release, then 21 frames to see the page settle.
+  // Exercise every destination, including the first cold transition.
+  for (unsigned i = 0; i < 15; ++i) {
+    unsigned dest = pages[i % 5];
+    int y = 51 + 93 * (int)dest;
+    uint64_t next = SDL_GetPerformanceCounter(), pressed = 0, released = 0;
+    for (unsigned j = 0; j < 24; ++j) {
+      uint64_t start = SDL_GetPerformanceCounter();
+      if (j == 0) {
+        pressed = start;
+        touch(true, 58, y);
+      }
+      if (j == 2) {
+        unanswered += pressed != 0;
+        pressed = 0;
+        released = start;
+        touch(false, 58, y);
+      }
+      advance(next_refresh());
+      if (!material() || !present(win, surface, 20))
+        verify(false, "Material navigation frame");
+      uint64_t end = SDL_GetPerformanceCounter();
+      bool changed = memcmp(previous, surface->pixels, sizeof previous) != 0;
+      if (changed) {
+        // A late rail highlight can arrive after release on the two-slot
+        // presenter. Require visible page pixels to change for navigation.
+        bool page_changed = false;
+        for (unsigned row = 0; row < HEIGHT && released; ++row) {
+          unsigned off = (row * 800 + 76) * 4;
+          if (memcmp(previous + off, (unsigned char *)surface->pixels + off,
+                     (800 - 76) * 4)) {
+            page_changed = true;
+            break;
+          }
+        }
+        memcpy(previous, surface->pixels, sizeof previous);
+        if (pressed) {
+          record(&touch_down, (end - pressed) * 1000.0 / hz, true);
+          pressed = 0;
+        }
+        if (released && page_changed && word(state + 80) == dest) {
+          record(&release, (end - released) * 1000.0 / hz, true);
+          released = 0;
+        }
+      }
+      record(&nav, (end - next) * 1000.0 / hz, changed);
+      pace(&next);
+    }
+    if (released || word(state + 80) != dest)
+      verify(false, "Navigation release reached destination");
+    if (dest != 1)
+      continue;
+    // Each drag lasts 1.6 guest seconds and commits one edit on release.
+    // Use a fresh band on each pass to keep the gain away from its limits.
+    int x = 128 + 54 * (int)(i / 5) * 5;
+    int py = 141;
+    touch(true, x, py);
+    advance(next_refresh());
+    if (!present(win, surface, 20))
+      verify(false, "EQ press");
+    memcpy(previous, surface->pixels, sizeof previous);
+    uint64_t begin = SDL_GetPerformanceCounter();
+    next = begin;
+    uint64_t last_visible = 0;
+    for (unsigned j = 0; j < 96; ++j) {
+      int phase = j % 16;
+      py = 141 + 8 * (4 - abs(phase - 8));
+      touch(true, x, py);
+      advance(next_refresh());
+      if (!material() || !word(state + 32) || !present(win, surface, 20))
+        verify(false, "Continuous EQ contact");
+      uint64_t end = SDL_GetPerformanceCounter();
+      bool changed = memcmp(previous, surface->pixels, sizeof previous) != 0;
+      if (changed) {
+        if (last_visible) {
+          double gap = (end - last_visible) * 1000.0 / hz;
+          if (gap > max_gap)
+            max_gap = gap;
+          slow_gaps += gap > 25.0;
+        }
+        last_visible = end;
+        memcpy(previous, surface->pixels, sizeof previous);
+      }
+      record(&drag, (end - next) * 1000.0 / hz, changed);
+      pace(&next);
+    }
+    drag_seconds += (double)(SDL_GetPerformanceCounter() - begin) / hz;
+    touch(false, x, py);
+    advance(400);
+    if (!present(win, surface, 20))
+      verify(false, "EQ release");
+    memcpy(previous, surface->pixels, sizeof previous);
+    changes += word(state + 92) != before;
+    before = word(state + 92);
+  }
+  // Open Sound, its first settings leaf, Back twice, then Display and
+  // toggle high contrast twice. Include the transition and settled frames.
+  struct samples settings = {0};
+  const struct {
+    int x, y;
+    unsigned page, detail;
+  } taps[] = {{58, 423, 4, 0},  {284, 104, 4, 0}, {284, 104, 4, 1},
+              {132, 39, 4, 0},  {132, 39, 4, 0},  {58, 330, 3, 0},
+              {470, 348, 3, 0}, {470, 348, 3, 0}};
+  uint64_t next = SDL_GetPerformanceCounter();
+  for (unsigned i = 0; i < sizeof taps / sizeof *taps; ++i) {
+    unsigned changed_before = settings.changed;
+    unsigned canvas = frame()[478 * WIDTH + 810];
+    for (unsigned j = 0; j < 24; ++j) {
+      if (j == 0 || j == 2)
+        touch(j == 0, taps[i].x, taps[i].y);
+      advance(next_refresh());
+      if (!material() || !present(win, surface, 20))
+        verify(false, "Material settings frame");
+      uint64_t end = SDL_GetPerformanceCounter();
+      bool changed = memcmp(previous, surface->pixels, sizeof previous) != 0;
+      if (changed)
+        memcpy(previous, surface->pixels, sizeof previous);
+      record(&settings, (end - next) * 1000.0 / hz, changed);
+      pace(&next);
+    }
+    if (word(state + 80) != taps[i].page ||
+        word(state + 88) != taps[i].detail ||
+        settings.changed == changed_before ||
+        (i >= 6 && frame()[478 * WIDTH + 810] == canvas))
+      verify(false, "Settings navigation or contrast feedback");
+  }
+  report("Settings and switch", &settings);
+  report("Navigation", &nav);
+  report("Down to feedback", &touch_down);
+  report("Release to page", &release);
+  report("EQ moves", &drag);
+  printf("  EQ unique frames %.2f fps (%u/%u in %.3f s), no press feedback "
+         "%u/15\n",
+         drag.changed / drag_seconds, drag.changed, drag.n, drag_seconds,
+         unanswered);
+  printf("  Longest gap between visible EQ moves %.2f ms, %u over 25 ms\n",
+         max_gap, slow_gaps);
+  verify(changes == 3 && release.n == 15 && drag.changed > 0,
+         "Three EQ edits and 15 page transitions");
+  if (refresh)
+    verify(!unanswered && drag.changed == drag.n,
+           "Every press and every EQ move reached the SDL surface");
+}

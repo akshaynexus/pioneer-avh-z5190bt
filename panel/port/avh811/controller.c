@@ -121,6 +121,7 @@ extern int32_t material_native_start(uint8_t *, size_t, uint32_t);
 extern uint8_t *material_native_pixels(uint32_t, uint32_t);
 extern int32_t material_native_display_report(uint32_t focus, uint32_t backlight, uint32_t limit);
 extern int32_t material_native_anim(uint32_t focus, uint32_t ms);
+extern int32_t material_native_dirty(uint32_t focus, uint32_t frame, uint16_t out[4]);
 
 static inline uint32_t word(uintptr_t a) { return *(volatile const uint32_t *)a; }
 static inline uint8_t byte(uintptr_t a) { return *(volatile const uint8_t *)a; }
@@ -181,6 +182,7 @@ static struct {
     uint32_t pioneer_pill_ms;
     uint32_t anim_ms;
     uint32_t last_drain_ms;
+    uint16_t dirty[2][4]; /* Per-slot accumulated dirty pixel bbox [x0, y0, x1, y1]. */
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -360,6 +362,32 @@ static void deactivate_services(void) {
         avh_light_restore_stock(&state.light);
     avh_light_reset(&state.light);
 }
+static void mark_dirty_rect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    for (unsigned s = 0; s < 2u; ++s) {
+        if (state.dirty[s][0] >= state.dirty[s][2]) {
+            state.dirty[s][0] = x0;
+            state.dirty[s][1] = y0;
+            state.dirty[s][2] = x1;
+            state.dirty[s][3] = y1;
+        } else {
+            if (x0 < state.dirty[s][0]) state.dirty[s][0] = x0;
+            if (y0 < state.dirty[s][1]) state.dirty[s][1] = y0;
+            if (x1 > state.dirty[s][2]) state.dirty[s][2] = x1;
+            if (y1 > state.dirty[s][3]) state.dirty[s][3] = y1;
+        }
+    }
+}
+static void mark_dirty_all(void) {
+    for (unsigned s = 0; s < 2u; ++s) {
+        state.dirty[s][0] = 0u;
+        state.dirty[s][1] = 0u;
+        state.dirty[s][2] = WIDTH;
+        state.dirty[s][3] = HEIGHT;
+    }
+}
+
 static void abandon(void) {
     uint32_t defer_inval = load(&state.tainted) && word(0xa018b194);
     store(&state.disabled, 1);
@@ -526,6 +554,13 @@ static int32_t application(void *arg) {
     if (avh_sound_capture(s.revision, s.sound_revision) < 0)
         avh_sound_cancel();
     state.pixels = material_native_pixels(s.focus, s.frame);
+    if (flags & MATERIAL_FRAME) {
+        uint16_t rect[4] = {0u, 0u, WIDTH, HEIGHT};
+        if (material_native_dirty(s.focus, s.frame, rect) == 0)
+            mark_dirty_rect(rect[0], rect[1], rect[2], rect[3]);
+        else
+            mark_dirty_all();
+    }
     return state.pixels == state.arena ? flags : MATERIAL_STATE;
 }
 static void enter_pioneer_mode(uint32_t now);
@@ -551,7 +586,9 @@ static int32_t run_request(const struct request *r) {
             state.pending_report_only = 0;
         }
         state.pending = 1;
+#ifndef AVH_VM_DISPLAY
         invalidate();
+#endif
     }
     return result;
 }
@@ -615,6 +652,7 @@ static void release(void) {
     state.anim_armed = 0;
     state.realtime_frames = 0;
     state.last_drain_ms = 0;
+    mark_dirty_all();
     state.pixels = 0;
 }
 
@@ -1102,10 +1140,13 @@ static void sync_services(uint32_t now) {
                 state.anim_armed = 1u;
                 state.anim_ms = now;
                 (void)issue(ANIM, now, 0, 0, 0, 0);
-            } else if (state.anim_active && now - state.anim_ms >= ANIM_POLL_MS) {
+            }
+#ifndef AVH_VM_DISPLAY
+            else if (state.anim_active && now - state.anim_ms >= ANIM_POLL_MS) {
                 state.anim_ms = now;
                 (void)issue(ANIM, now, 0, 0, 0, 0);
             }
+#endif
         }
     }
 }
@@ -1627,3 +1668,35 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
 }
 
 #include "present.h"
+
+#ifdef AVH_VM_DISPLAY
+/* Only the VM linker provides this device. The physical build never
+ * references this register or links a display-accelerated archive. */
+void avh_vm_draw(const int32_t *command) {
+    *(volatile uintptr_t *)0x111000u = (uintptr_t)command;
+}
+
+/* Desktop board only. SDL has its own display plane. The VM invokes this
+ * synchronously at idle once per refresh and reads the returned RGBA surface
+ * before resuming the CPU. Never expose a frame over a factory window. */
+uintptr_t avh_vm_refresh(void) {
+    if (!ready() || !enter())
+        return 0;
+    uintptr_t pixels = 0;
+    if (!load(&state.lost) && !load(&state.bypass) && load(&state.focus) &&
+        state.pixels && back() && owner() == load(&state.root) && load(&state.root)) {
+        if (state.anim_armed && state.anim_active && !load(&state.pressed) &&
+            !state.pending && issue(ANIM, stock_tick(), 0, 0, 0, 0) < 0) {
+            leave();
+            return 0;
+        }
+        state.pending = 0;
+        store(&state.initial_grant_shown, 1u);
+        store(&state.ever_visible, 1u);
+        store(&state.visible, 1u);
+        pixels = (uintptr_t)state.pixels;
+    }
+    leave();
+    return pixels;
+}
+#endif

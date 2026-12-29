@@ -53,7 +53,7 @@ if [[ $# == 0 ]]; then
         fail "Missing panel/examples/compact_stress.rs."
     [[ -f state/pages.json && ! -L state/pages.json ]] ||
         fail "Missing state/pages.json."
-elif [[ $# != 1 || ( $1 != vm && $1 != vm-test && $1 != vm-material && $1 != vm-native && $1 != vm-native-test ) ]]; then
+elif [[ $# != 1 || ! $1 =~ ^vm(-test|-material|-native|-native-test|-bench|-native-bench|-display-test)?$ ]]; then
     fail "Unknown native target."
 fi
 
@@ -81,6 +81,15 @@ cflags=(
     -ffunction-sections
 )
 
+ldflags=()
+profile=receiver
+case ${1:-} in
+    vm|vm-bench|vm-display-test)
+        profile=controller-vm
+        cflags+=(-DAVH_VM_DISPLAY)
+        ldflags+=(-u avh_vm_refresh)
+        ;;
+esac
 clang "${cflags[@]}" -std=c11 -fstack-usage \
     -c panel/port/avh811/controller.c -o "$scratch/controller.o"
 clang "${cflags[@]}" \
@@ -100,10 +109,10 @@ check_strict_alignment "$scratch/controller.o"
 check_strict_alignment "$scratch/task.o"
 
 sealed=Builds/receiver-latest/application/material-home.o
-raw_lib=target/armv7a-none-eabi/receiver/libavh_panel.a
+raw_lib=target/armv7a-none-eabi/$profile/libavh_panel.a
 panel_input=""
 panel_kind=""
-if [[ -f "$sealed" ]] &&
+if [[ $profile == receiver && -f "$sealed" ]] &&
     grep -aFq -- "$AVH_HOME_SOURCE" "$sealed" &&
     llvm-nm -gP --defined-only "$sealed" | awk '
         $1 == "material_native_start" { a = 1 }
@@ -135,7 +144,7 @@ else
     fail "No up-to-date Material ARM object or archive matches source $AVH_HOME_SOURCE."
 fi
 
-ld.lld -m armelf -static --no-undefined --gc-sections \
+ld.lld -m armelf -static --no-undefined --gc-sections "${ldflags[@]}" \
     -T panel/port/avh811/controller.ld \
     "$scratch/controller.o" "$scratch/task.o" "$panel_input" \
     -o "$scratch/controller.elf"
@@ -158,9 +167,18 @@ image_json="$scratch/image.json"
 if [[ $# == 1 ]]; then
     consistent
     state_addr=$(jq -er '.application.symbols.state | tostring' "$image_json")
+    mkdir -p out/native
     cp "$scratch/controller.su" out/native/controller.su
     case "$1" in
-        vm|vm-native) tools/firmware-vm.sh --candidate "$candidate" "$state_addr" ;;
+        vm|vm-bench|vm-display-test)
+            refresh=$(llvm-nm -gP --defined-only "$scratch/controller.elf" | awk '$1 == "avh_vm_refresh" {print "0x"$3}')
+            [[ $refresh =~ ^0x[0-9a-fA-F]+$ ]] || fail "Missing VM refresh callback"
+            args=(--layer "$refresh")
+            if [[ $1 == vm-display-test ]]; then args+=(--test); fi
+            if [[ $1 == vm-bench ]]; then args+=(--bench); fi
+            tools/firmware-vm.sh --candidate "$candidate" "$state_addr" "${args[@]}" ;;
+        vm-native) tools/firmware-vm.sh --candidate "$candidate" "$state_addr" ;;
+        vm-native-bench) tools/firmware-vm.sh --candidate "$candidate" "$state_addr" --bench ;;
         vm-test|vm-native-test)
             if [[ $1 == vm-test ]]; then
                 LD_LIBRARY_PATH="tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

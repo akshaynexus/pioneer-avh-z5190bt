@@ -195,11 +195,28 @@ pub extern "C" fn material_event(focus: u32, op: u32, x: u16, y: u16, ms: u32) -
         s.input(focus, ev, ms)
     })
 }
-/// Advance active Material 3 animations at ~30 FPS (0=idle, 1=animating, 2=settled).
+/// Advance active Material 3 animations at ~60 FPS (0=idle, 1=animating, 2=settled).
 #[cfg(target_os = "none")]
 #[no_mangle]
 pub extern "C" fn material_native_anim(focus: u32, ms: u32) -> i32 {
     with(|s| s.anim_tick(focus, ms))
+}
+
+/// Read the dirty pixel bounding box `[x0, y0, x1, y1]` for `frame`.
+/// # Safety
+/// `out` must point to 4 writable aligned `u16` values.
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub unsafe extern "C" fn material_native_dirty(focus: u32, frame: u32, out: *mut u16) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID;
+    }
+    with(|s| {
+        let rect = s.dirty_rect(focus, frame)?;
+        // SAFETY: caller provides 4 aligned writable u16s.
+        unsafe { ptr::copy_nonoverlapping(rect.as_ptr(), out, 4) };
+        Ok(0)
+    })
 }
 
 #[no_mangle]

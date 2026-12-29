@@ -440,6 +440,7 @@ impl Panel {
         let mut f = Frame {
             p: Canvas::reuse(existing, t),
             hits: Vec::with_capacity(64),
+            switches: Vec::new(),
             motion: self.motion,
         };
         let image = match self.page {
@@ -560,6 +561,7 @@ fn db(v: i8) -> String {
 pub struct Frame {
     pub p: Canvas,
     pub hits: Vec<(Area, Act)>,
+    switches: Vec<(i32, i32, bool)>,
     pub motion: crate::motion::Motion,
 }
 impl Frame {
@@ -587,12 +589,58 @@ impl Frame {
     pub fn add(&mut self, r: Area, act: Act) {
         self.hits.push((r, act));
     }
-    fn nav(&mut self, m: &Panel) {
+    pub fn repaint_nav(&mut self, m: &Panel) -> Area {
+        self.motion = m.motion;
+        self.draw_nav_visuals(m);
+        let rail_w = if m.factory_home { 96 } else { 88 };
+        Area(0, 0, rail_w, 480)
+    }
+    pub fn repaint_switch(&mut self, m: &Panel, x: i32, y: i32, on: bool) -> Area {
+        self.motion = m.motion;
+        let r = Area(x - 26, y - 16, 52, 32);
+        self.p.block(r, 0, self.p.t.canvas);
+        self.draw_switch(x, y, on);
+        r
+    }
+    pub fn capture_patch(&self, r: Area, dst: &mut Vec<u8>) {
+        let x0 = r.0.max(0) as usize;
+        let y0 = r.1.max(0) as usize;
+        let x1 = (r.0 + r.2).min(840) as usize;
+        let y1 = (r.1 + r.3).min(480) as usize;
+        dst.clear();
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        if dst.try_reserve_exact(row_bytes * (y1 - y0)).is_err() {
+            return;
+        }
+        let src = self.p.pixels.data();
+        for y in y0..y1 {
+            let off = (y * 840 + x0) * 4;
+            dst.extend_from_slice(&src[off..off + row_bytes]);
+        }
+    }
+    pub fn restore_patch(&mut self, r: Area, src: &[u8]) {
+        let x0 = r.0.max(0) as usize;
+        let y0 = r.1.max(0) as usize;
+        let x1 = (r.0 + r.2).min(840) as usize;
+        let y1 = (r.1 + r.3).min(480) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        if src.len() != row_bytes * (y1 - y0) {
+            return;
+        }
+        let dst = self.p.pixels.data_mut();
+        for (i, y) in (y0..y1).enumerate() {
+            let off = (y * 840 + x0) * 4;
+            dst[off..off + row_bytes].copy_from_slice(&src[i * row_bytes..(i + 1) * row_bytes]);
+        }
+    }
+    fn draw_nav_visuals(&mut self, m: &Panel) {
         let t = self.p.t;
-        // On the physical 800x480 panel (visible columns 20..819), widen the rail
-        // to x=0..96 so the visible 76 px rail (20..96) centers cleanly at x=58
-        // with balanced margins on both sides of "Subwoofer", while keeping hit
-        // rect centers at x=44.
         let (rail_w, cx, label_x, label_w) = if m.factory_home {
             (96, 58, 21, 74)
         } else {
@@ -641,6 +689,20 @@ impl Frame {
                 14,
                 if selected { t.text } else { t.hint },
             );
+        }
+    }
+    fn nav(&mut self, m: &Panel) {
+        self.draw_nav_visuals(m);
+        self.nav_hits(m);
+    }
+    fn nav_hits(&mut self, m: &Panel) {
+        for (i, page) in [Page::Home, Page::Eq, Page::Sub, Page::Light, Page::Settings]
+            .into_iter()
+            .enumerate()
+        {
+            let returning =
+                page == Page::Settings && m.page != Page::Settings && m.menu.current().is_some();
+            let r = Area(0, 5 + 93 * i as i32, 88, 92);
             self.add(
                 r,
                 if returning {
@@ -990,14 +1052,18 @@ impl Frame {
         if eq {
             self.text_action(Area(660, 14, 56, 56), "Flat", Act::Flat, false)
         }
-        let ink = if c.undo_ready() {
+        self.undo_action(c.undo_ready());
+    }
+    fn undo_action(&mut self, enabled: bool) {
+        let t = self.p.t;
+        let ink = if enabled {
             t.key
         } else {
             tint(t.key, t.canvas, 42)
         };
         self.p.icon(Icon::Undo, 743, 42, 24, ink);
         self.p.label(Area(756, 14, 56, 56), "Undo", 16, ink);
-        if c.undo_ready() {
+        if enabled {
             self.add(Area(724, 14, 88, 56), Act::Undo)
         }
     }
@@ -1092,10 +1158,58 @@ impl Frame {
             if enabled { t.key } else { t.hint },
         );
     }
+    /// A second sample on the same band keeps the entire page layout.
+    /// Only the held label, curve, undo availability and gain can change.
+    /// Use the same drawing and hit testing routines as a full render.
+    pub(crate) fn repaint_band(&mut self, m: &Panel, band: usize, travel: i32) {
+        let mut next = m.clone();
+        next.apply(Act::TuneBand(band), travel);
+        next.held_band = Some(band);
+        let t = self.p.t;
+        let label = Area(273, 13, 202, 56);
+        if next.receiver_build {
+            self.p.block(label, 0, t.canvas);
+            self.eq_hint(&next);
+        }
+        self.p.block(Area(724, 14, 88, 56), 0, t.canvas);
+        // At +12 dB the 18 px thumb extends one row above its hit area.
+        self.p.block(Area(101, 76, 702, 158), 0, t.canvas);
+        self.p.block(Area(116, 330, 696, 62), 0, t.canvas);
+        // Keep the preset buttons. Rebuild the remaining hits in their
+        // original order, including +/- at either end of the gain range.
+        self.hits
+            .retain(|(_, act)| matches!(act, Act::Preset(_) | Act::Flat));
+        self.undo_action(next.settings.mixer.undo_ready());
+        self.eq_curve(&next);
+        self.eq_band_controls(&next, false);
+        self.add(Area(364, 419, 200, 56), Act::Detail(false));
+        self.nav_hits(&next);
+    }
     fn eq(&mut self, m: &Panel) {
-        let c = &m.settings.mixer;
         let t = self.p.t;
         self.title("Equalizer");
+        self.eq_hint(m);
+        self.presets(m, true);
+        self.eq_curve(m);
+        if m.fine {
+            self.eq_band_controls(m, true);
+        } else {
+            for (i, (name, a, b)) in GROUPS.into_iter().enumerate() {
+                self.adjust(264 + 62 * i as i32, Knob::Equalize(a, b), name, m);
+            }
+        }
+        let (icon, label) = if m.fine {
+            (Icon::Quick, "Quick controls")
+        } else {
+            (Icon::Bands, "Adjust 13 bands")
+        };
+        self.p.icon(icon, 395, 447, 22, t.key);
+        self.p.label(Area(410, 419, 146, 56), label, 17, t.key);
+        self.add(Area(364, 419, 200, 56), Act::Detail(!m.fine));
+    }
+    fn eq_hint(&mut self, m: &Panel) {
+        let c = &m.settings.mixer;
+        let t = self.p.t;
         if m.receiver_build {
             if m.factory_home {
                 if let Some(i) = m.held_band {
@@ -1118,7 +1232,10 @@ impl Frame {
                 self.p.note(Area(273, 13, 202, 56), &hint, 16);
             }
         }
-        self.presets(m, true);
+    }
+    fn eq_curve(&mut self, m: &Panel) {
+        let c = &m.settings.mixer;
+        let t = self.p.t;
         let (band_start, band_step) = if m.factory_home { (101, 54) } else { (100, 56) };
         let mut pts = [(0, 0); 13];
         for (i, pt) in pts.iter_mut().enumerate() {
@@ -1160,18 +1277,23 @@ impl Frame {
                 self.p.dot(x, y, if selected { 7. } else { 5. }, t.key);
             }
         }
-        if m.fine {
-            for (x, d, i) in [(292, -1, Icon::Previous), (636, 1, Icon::Next)] {
-                let enabled = if d < 0 { m.band > 0 } else { m.band < 12 };
+    }
+    fn eq_band_controls(&mut self, m: &Panel, paint_labels: bool) {
+        let t = self.p.t;
+        for (x, d, i) in [(292, -1, Icon::Previous), (636, 1, Icon::Next)] {
+            let enabled = if d < 0 { m.band > 0 } else { m.band < 12 };
+            if paint_labels {
                 if m.factory_home && enabled {
                     self.p.dot(x, 279, 24., t.rail);
                 }
                 self.p
                     .icon(i, x, 279, 32, if enabled { t.key } else { t.edge });
-                if enabled {
-                    self.add(Area(x - 36, 249, 72, 60), Act::Adjust(Knob::Band, d))
-                }
             }
+            if enabled {
+                self.add(Area(x - 36, 249, 72, 60), Act::Adjust(Knob::Band, d))
+            }
+        }
+        if paint_labels {
             self.p.text(
                 Area(335, 246, 258, 66),
                 &format!("{} Hz", HZ[m.band]),
@@ -1180,22 +1302,20 @@ impl Frame {
                 false,
                 true,
             );
-            self.adjust(361, Knob::Equalize(m.band, m.band), "Gain", m);
-        } else {
-            for (i, (name, a, b)) in GROUPS.into_iter().enumerate() {
-                self.adjust(264 + 62 * i as i32, Knob::Equalize(a, b), name, m);
-            }
         }
-        let (icon, label) = if m.fine {
-            (Icon::Quick, "Quick controls")
-        } else {
-            (Icon::Bands, "Adjust 13 bands")
-        };
-        self.p.icon(icon, 395, 447, 22, t.key);
-        self.p.label(Area(410, 419, 146, 56), label, 17, t.key);
-        self.add(Area(364, 419, 200, 56), Act::Detail(!m.fine));
+        self.adjust(361, Knob::Equalize(m.band, m.band), "Gain", m);
     }
     pub fn switch(&mut self, x: i32, y: i32, on: bool) {
+        self.switches.push((x, y, on));
+        self.draw_switch(x, y, on);
+    }
+    pub(crate) fn switch_in(&self, area: Area) -> Option<(i32, i32, bool)> {
+        self.switches
+            .iter()
+            .copied()
+            .find(|&(x, y, _)| area.has(x, y))
+    }
+    fn draw_switch(&mut self, x: i32, y: i32, on: bool) {
         let t = self.p.t;
         let p = self.motion.switch_pos(y, on);
         let pct = (p * 100 + 2048) >> 12;
@@ -1427,7 +1547,7 @@ impl Frame {
             .label(Area(634, 392, 178, 68), "Set maximum", 17, t.on_key);
         self.add(Area(628, 392, 184, 68), Act::Max);
     }
-    fn pressed_ring(&mut self, area: Area) {
+    pub(crate) fn pressed_ring(&mut self, area: Area) {
         let t = self.p.t;
         let r = Area(
             area.0 + 2,

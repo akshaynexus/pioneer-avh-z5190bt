@@ -22,12 +22,23 @@ NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_service
 # Cross-compile the freestanding display task and the independent host tools.
 # No Linux image, driver build or system VM is needed.
 # Serialize the two Cargo builds for the desktop controller emulator.
-.PHONY: vm vm-test vm-material vm-stock vm-stock-test vm-native vm-native-test
+.PHONY: vm vm-test vm-material vm-stock vm-stock-test vm-native vm-native-test vm-bench vm-native-bench
 vm-stock vm-stock-test: stock
 	tools/firmware-vm.sh $(if $(filter vm-stock-test,$@),--test)
 vm-material vm-test: out/native/controller-vm
-vm vm-test vm-material vm-native vm-native-test: stock host
+vm-test vm-material vm-native vm-native-test vm-native-bench: stock host
 	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel
+	tools/native.sh $@
+ifeq ($(MAKECMDGOALS),vm-test)
+	+$(MAKE) --no-print-directory -f tools/build.mk vm-display-test
+endif
+
+# Separate VM display device. Only these temporary builds link its raster
+# driver. Keep the firmware presenter and its verification build independent.
+.PHONY: vm-display-test
+vm vm-bench vm-display-test: stock host
+	+cargo build --locked --lib --release -p avh-panel --features vm-display
+	+cargo build --locked --profile controller-vm --target armv7a-none-eabi --lib -p avh-panel --features vm-display
 	tools/native.sh $@
 
 out/native/controller-vm: $(NATIVE_CHECK_DEPS) tools/controller_vm.rs tools/controller-window.c panel/port/material_home.h

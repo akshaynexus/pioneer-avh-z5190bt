@@ -1,5 +1,6 @@
 // Host-only CVJ2791-G reset and peripheral model. Little-endian hosts.
 #include <SDL.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,17 +28,39 @@ static unsigned bus_status, bus_irqs;
       fprintf(stderr, __VA_ARGS__);                                            \
   } while (0)
 static uc_engine *cpu;
+static uc_context *idle_context;
 static bool trace, ui, pending, acknowledged;
 static unsigned request[4];
 #define WINDOW_REQUEST 0x2045ef48u
 static unsigned char *ram;
 static unsigned palette, tiles, down, up, state;
+static unsigned refresh, layer;
 enum { WIDTH = 840, HEIGHT = 480 };
 #define GPU 0x9c110000u
 #define FRONT 0xa031de10u
 #define DESC 0xa0641da8u
 #define DISPATCH 0x20418a14u
 static unsigned tasks, ticks, transfers, eoi, enabled[8];
+// Map peripheral windows directly. Even address-filtered UC_HOOK_MEM_*
+// callbacks add instrumentation to every translated ARM framebuffer access.
+// Host observations and device-side status writes use the backing registers
+// directly, without recursively triggering the guest's read/write side effects.
+struct device {
+  unsigned base, size;
+  unsigned char *bytes;
+};
+static struct device devices[] = {{0x612d0000, 0x10000, NULL},
+                                  {0x610c0000, 4096, NULL},
+                                  {0x60000000, 0x3000, NULL},
+                                  {0x9c000000, 0x1000000, NULL}};
+static unsigned char *peripheral(unsigned a) {
+  for (size_t i = 0; i < sizeof devices / sizeof *devices; ++i) {
+    struct device *d = &devices[i];
+    if (a - d->base <= d->size - 4)
+      return d->bytes + (a - d->base);
+  }
+  return NULL;
+}
 static unsigned reg(int id) {
   unsigned x;
   CHECK(uc_reg_read(cpu, id, &x));
@@ -45,10 +68,20 @@ static unsigned reg(int id) {
 }
 static unsigned word(unsigned a) {
   unsigned x;
-  CHECK(uc_mem_read(cpu, a, &x, 4));
+  unsigned char *p = peripheral(a);
+  if (p)
+    memcpy(&x, p, 4);
+  else
+    CHECK(uc_mem_read(cpu, a, &x, 4));
   return x;
 }
-static void put(unsigned a, unsigned x) { CHECK(uc_mem_write(cpu, a, &x, 4)); }
+static void put(unsigned a, unsigned x) {
+  unsigned char *p = peripheral(a);
+  if (p)
+    memcpy(p, &x, 4);
+  else
+    CHECK(uc_mem_write(cpu, a, &x, 4));
+}
 
 // Separate volatile SPI NOR. CS is GPIO bit 17. No write reaches the AVH.
 static struct {
@@ -115,7 +148,10 @@ static void draw(unsigned command) {
   if (x >= end || end > WIDTH || y >= bottom || bottom > HEIGHT)
     return;
   unsigned colors[256];
+  unsigned solid = word(GPU + 0xd0), opacity = word(GPU + 0x60) >> 16 & 255;
+  solid = (solid & 0xffffff) | (((solid >> 24) * opacity / 255) << 24);
   unsigned char row[WIDTH];
+  unsigned short column[WIDTH];
   if (!fill) {
     if (!stride)
       stride = w;
@@ -123,18 +159,39 @@ static void draw(unsigned command) {
         src < 0xa0000000 || src > 0xb0000000 - h * stride - w)
       return;
     CHECK(uc_mem_read(cpu, palette, colors, sizeof colors));
+    if (opacity != 255)
+      for (unsigned k = 0; k < 256; k++)
+        colors[k] = (colors[k] & 0xffffff) |
+                    (((colors[k] >> 24) * opacity / 255) << 24);
+    for (unsigned i = 0; i < end - x; i++)
+      column[i] = i * w / (end - x);
   }
-  unsigned solid = word(GPU + 0xd0), opacity = word(GPU + 0x60) >> 16 & 255;
   for (unsigned j = y; j < bottom; j++) {
+    if (fill && (solid >> 24) == 255) {
+      for (unsigned i = x; i < end; i++)
+        pixels[j * WIDTH + i] = solid;
+      continue;
+    }
     unsigned sy = (j - y) * h / (bottom - y);
-    if (!fill)
-      CHECK(uc_mem_read(cpu, src + sy * stride, row, w));
+    const unsigned char *input = row;
+    if (!fill) {
+      unsigned off = (src + sy * stride) & 0x7ffffff;
+      if (off <= 0x8000000 - w &&
+          (off + w <= dst || off >= dst + WIDTH * HEIGHT * 4))
+        input = ram + off;
+      else
+        CHECK(uc_mem_read(cpu, src + sy * stride, row, w));
+    }
     for (unsigned i = x; i < end; i++) {
-      unsigned color = fill ? solid : colors[row[(i - x) * w / (end - x)]];
-      unsigned alpha = (color >> 24) * opacity / 255;
+      unsigned color = fill ? solid : colors[input[column[i - x]]];
+      unsigned alpha = color >> 24;
       if (!alpha)
         continue;
       unsigned *out = pixels + j * WIDTH + i;
+      if (alpha == 255) {
+        *out = color;
+        continue;
+      }
       unsigned rgb = 0xff000000;
       for (int k = 0; k < 24; k += 8)
         rgb |= ((((color >> k) & 255) * alpha +
@@ -147,12 +204,7 @@ static void draw(unsigned command) {
   tiles++;
 }
 
-static void io(uc_engine *u, uc_mem_type type, uint64_t address, int size,
-               int64_t value, void *data) {
-  (void)u;
-  (void)data;
-  (void)size;
-  unsigned a = address, v = value;
+static void io(uc_mem_type type, unsigned a, unsigned v) {
   if (type == UC_MEM_WRITE) {
     if (a >= 0x60001100 && a < 0x60001200) {
       unsigned bank = ((a - 0x60001100) & 127) / 4;
@@ -241,6 +293,26 @@ static void io(uc_engine *u, uc_mem_type type, uint64_t address, int size,
             type == UC_MEM_WRITE ? 'W' : 'R', a,
             type == UC_MEM_WRITE ? v : word(a & ~3u));
 }
+static uint64_t device_read(uc_engine *u, uint64_t offset, unsigned size,
+                            void *data) {
+  (void)u;
+  struct device *d = data;
+  uint64_t value = 0;
+  if (size > sizeof value || offset > d->size - size)
+    abort();
+  io(UC_MEM_READ, d->base + offset, 0);
+  memcpy(&value, d->bytes + offset, size);
+  return value;
+}
+static void device_write(uc_engine *u, uint64_t offset, unsigned size,
+                         uint64_t value, void *data) {
+  (void)u;
+  struct device *d = data;
+  if (size > sizeof value || offset > d->size - size)
+    abort();
+  io(UC_MEM_WRITE, d->base + offset, value);
+  memcpy(d->bytes + offset, &value, size);
+}
 static bool fault(uc_engine *u, uc_mem_type type, uint64_t a, int n,
                   int64_t value, void *d) {
   (void)u;
@@ -284,12 +356,9 @@ static void event(uc_engine *u, uint64_t a, unsigned n, void *d) {
     }
     return;
   }
-  if (a == IDLE)
-    CHECK(uc_emu_stop(u));
-  else {
-    tasks++;
-    TRACE("task %u %08x\n", tasks, reg(UC_ARM_REG_R10));
-  }
+  (void)u;
+  tasks++;
+  TRACE("task %u %08x\n", tasks, reg(UC_ARM_REG_R10));
 }
 static void map(unsigned a, unsigned n, unsigned perms) {
   CHECK(uc_mem_map(cpu, a, n, perms));
@@ -303,6 +372,34 @@ static void load(FILE *f, unsigned offset, unsigned addr, unsigned size) {
   CHECK(uc_mem_write(cpu, addr, buf, size));
   free(buf);
 }
+#ifdef AVH_VM_DISPLAY
+extern int avh_vm_raster(unsigned char *, const int32_t *,
+                         const unsigned char *);
+static void raster(uc_engine *u, uint64_t offset, unsigned size, uint64_t addr,
+                   void *unused) {
+  (void)unused;
+  int32_t cmd[12];
+  unsigned char label[1024] = {0};
+  if (offset || size != 4 || addr < 0xa11b4f00 ||
+      addr > 0xa11c0f00 - sizeof cmd)
+    abort();
+  CHECK(uc_mem_read(u, addr, cmd, sizeof cmd));
+  unsigned len = cmd[11], src = cmd[10];
+  if (len > sizeof label)
+    abort();
+  if (len) {
+    if (!((src >= 0x20e00000 && src <= 0x21000000 - len) ||
+          (src >= 0xa11b0f00 && src <= 0xa1380f00 - len)))
+      abort();
+    CHECK(uc_mem_read(u, src, label, len));
+  }
+  if (avh_vm_raster(ram + 0x11c0f00, cmd, label)) {
+    fprintf(stderr, "Invalid VM raster request %d at %d,%d\n", cmd[0], cmd[1],
+            cmd[2]);
+    exit(1);
+  }
+}
+#endif
 static void init(const char *image) {
   uc_hook h;
   CHECK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &cpu));
@@ -325,6 +422,10 @@ static void init(const char *image) {
     CHECK(uc_mem_map_ptr(cpu, 0xa0000000 + i * 0x8000000, 0x8000000,
                          UC_PROT_ALL, ram));
   map(0x110000, 4096, UC_PROT_READ);
+#ifdef AVH_VM_DISPLAY
+  if (refresh)
+    CHECK(uc_mmio_map(cpu, 0x111000, 4096, NULL, NULL, raster, NULL));
+#endif
   map(0x100000, 0x8000, UC_PROT_ALL);
   map(0x5ffe0000, 0x20000, RW);
   // Linux NOR partitions and synthetic handoff descriptor. No second CPU.
@@ -337,10 +438,13 @@ static void init(const char *image) {
   put(0x40780008, 0xa00);
   put(0x40780010, 0x40aebe00);
   memset(flash.bytes, 0xff, sizeof flash.bytes);
-  map(0x612d0000, 0x10000, RW);
-  map(0x610c0000, 4096, RW);
-  map(0x60000000, 0x3000, RW);
-  map(0x9c000000, 0x1000000, RW);
+  for (size_t i = 0; i < sizeof devices / sizeof *devices; ++i) {
+    struct device *d = &devices[i];
+    d->bytes = calloc(1, d->size);
+    if (!d->bytes)
+      exit(1);
+    CHECK(uc_mmio_map(cpu, d->base, d->size, device_read, d, device_write, d));
+  }
   put(0x9c019038, 5); // idle bus lines
   put(0x9c100008, 0x505);
   put(GPU + 8, 0x8080);
@@ -354,21 +458,36 @@ static void init(const char *image) {
   CHECK(
       uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, 0x20418a68, 0x20418a68));
   CHECK(uc_hook_add(cpu, &h, UC_HOOK_MEM_INVALID, fault, NULL, 1, 0));
-  CHECK(uc_hook_add(cpu, &h, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, io, NULL,
-                    0x60000000, 0x612dffff));
-  CHECK(uc_hook_add(cpu, &h, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, io, NULL,
-                    0x9c000000, 0x9cffffff));
-  CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, IDLE, IDLE));
+  CHECK(uc_context_alloc(cpu, &idle_context));
   CHECK(
       uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, 0x2063436c, 0x2063436c));
 }
+// A nonzero Unicorn timeout creates and joins a thread for each SPI byte
+// and each timer interrupt. Keep the three-second per-run limit with a
+// single watchdog, disarmed at idle (including while SDL waits for input).
+static atomic_uint_fast64_t deadline;
+static atomic_bool finished;
+static int watchdog(void *unused) {
+  (void)unused;
+  while (!atomic_load(&finished)) {
+    uint64_t until = atomic_load(&deadline);
+    if (until && SDL_GetPerformanceCounter() >= until &&
+        atomic_load(&deadline) == until)
+      uc_emu_stop(cpu);
+    SDL_Delay(10);
+  }
+  return 0;
+}
 static void run(unsigned start) {
-  uc_err e = uc_emu_start(cpu, start, 0, 3000000, 0);
+  atomic_store(&deadline,
+               SDL_GetPerformanceCounter() + 3 * SDL_GetPerformanceFrequency());
+  uc_err e = uc_emu_start(cpu, start, IDLE, 0, 0);
   // Unicorn rejects the NSACR write on some hosts. Only the secure CPU
   // runs here, so nonsecure VFP access permissions have no consumer.
   if (e == UC_ERR_INSN_INVALID && reg(UC_ARM_REG_PC) == 0x201004d8 &&
       word(0x201004d8) == 0xee011f51)
-    e = uc_emu_start(cpu, 0x201004dc, 0, 3000000, 0);
+    e = uc_emu_start(cpu, 0x201004dc, IDLE, 0, 0);
+  atomic_store(&deadline, 0);
   if (e != UC_ERR_OK || reg(UC_ARM_REG_PC) != IDLE) {
     fprintf(stderr, "Stopped before idle at %08x (%s)\n", reg(UC_ARM_REG_PC),
             e ? uc_strerror(e) : "timeout");
@@ -396,18 +515,17 @@ static void interrupt(unsigned id) {
 }
 // Inject at an idle boundary. The guest's scheduler can switch tasks
 // inside the call. Restore the idle CPU state only after it returns.
-static void notify(unsigned entry, unsigned a, unsigned b, unsigned c,
-                   unsigned d) {
-  uc_context *ctx;
-  CHECK(uc_context_alloc(cpu, &ctx));
-  CHECK(uc_context_save(cpu, ctx));
+static unsigned notify(unsigned entry, unsigned a, unsigned b, unsigned c,
+                       unsigned d) {
+  CHECK(uc_context_save(cpu, idle_context));
   unsigned link = IDLE, args[] = {a, b, c, d};
   CHECK(uc_reg_write(cpu, UC_ARM_REG_LR, &link));
   for (int i = 0; i < 4; i++)
     CHECK(uc_reg_write(cpu, UC_ARM_REG_R0 + i, args + i));
   run(entry);
-  CHECK(uc_context_restore(cpu, ctx));
-  CHECK(uc_context_free(ctx));
+  unsigned result = reg(UC_ARM_REG_R0);
+  CHECK(uc_context_restore(cpu, idle_context));
+  return result;
 }
 static void input(unsigned producer, unsigned pressed, unsigned arg,
                   unsigned data) {
@@ -511,14 +629,32 @@ static void step(void) {
   // When the last window closes, return to Home before the next render.
   if (ticks > 1100 && !word(0xa018b2ac))
     notify(0x20425a60, 43, 110, 0, 0);
-  if (ticks % 17 == 0) {
+  if (ticks % 50 == 0 || ticks % 50 == 17 || ticks % 50 == 34) {
     const unsigned lines[] = {214, 217, 219};
     for (int i = 0; i < 3; i++)
       if (enabled[6] & (1u << (lines[i] - 192)))
         interrupt(lines[i]);
+    if (refresh && state && word(state + 40)) {
+      layer = notify(refresh, 0, 0, 0, 0);
+      if (layer && (layer != 0xa11c0f00 || layer != word(state + 64))) {
+        fprintf(stderr, "Invalid VM display plane %08x\n", layer);
+        exit(1);
+      }
+    } else {
+      layer = 0;
+    }
   }
 }
+static unsigned next_refresh(void) {
+  unsigned phase = ticks % 50;
+  return (phase < 17 ? 17 : phase < 34 ? 34 : 50) - phase;
+}
+static bool layer_active(void) {
+  return layer && word(state + 12) && word(state + 40);
+}
 static unsigned *frame(void) {
+  if (layer_active())
+    return (unsigned *)(ram + (layer & 0x7ffffff));
   unsigned slot = word(FRONT);
   if (slot > 1)
     return NULL;
@@ -546,46 +682,79 @@ static void home_key(void) {
     input(0x20423fd8, 0, 0, 14);
   }
 }
-static void display(bool test) {
+static void verify(bool ok, const char *what);
+static bool material(void);
+
+static bool present(SDL_Window *win, SDL_Surface *surface, int crop) {
+  unsigned *pixels = frame();
+  if (!pixels || SDL_LockSurface(surface))
+    return false;
+  int rc = SDL_ConvertPixels(WIDTH - crop * 2, HEIGHT,
+                             layer_active() ? SDL_PIXELFORMAT_RGBA32
+                                            : SDL_PIXELFORMAT_ARGB8888,
+                             pixels + crop, WIDTH * 4, surface->format->format,
+                             surface->pixels, surface->pitch);
+  SDL_UnlockSurface(surface);
+  return !rc && !SDL_UpdateWindowSurface(win);
+}
+
+static void pace(uint64_t *next) {
+  // The desktop board has an independent plane. Use the remainder of
+  // this interval to run the guest timers and factory redraws. Poll the
+  // latest input just before the final millisecond and its display IRQ.
+  // The stock two-slot path keeps its original input and flip ordering.
+  if (refresh)
+    advance(next_refresh() - 1);
+  uint64_t frequency = SDL_GetPerformanceFrequency();
+  *next += frequency / 60;
+  uint64_t now = SDL_GetPerformanceCounter();
+  if (*next > now) {
+    SDL_Delay((Uint32)((*next - now) * 1000 / frequency));
+    while (SDL_GetPerformanceCounter() < *next)
+      SDL_Delay(0);
+  } else if (now - *next >= frequency / 60) {
+    // Drop excess lag after a stall. Preserve one interval of lateness
+    // so the benchmark counts the missed deadline.
+    *next = now - frequency / 60;
+  }
+}
+
+#include "vm-bench.h"
+
+static void display(bool test, bool bench) {
   // Physical 7" WVGA LCD scans out visible columns 20..819 (800x480) of the
   // 840x480 controller framebuffer. Crop interactive SDL output to match the
   // real hardware bezel so the navigation rail and right margin align 1:1.
   const int crop = test ? 0 : 20;
   const int view_w = WIDTH - crop * 2;
-  if (test)
+  if (test || bench)
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
   if (SDL_Init(SDL_INIT_VIDEO))
     goto fail;
   SDL_Window *win = SDL_CreateWindow(
       "Pioneer AVH-Z5190BT | Controller 8.11 | H Home | Esc quit",
       SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, view_w, HEIGHT,
-      test ? SDL_WINDOW_HIDDEN : 0);
+      test || bench ? SDL_WINDOW_HIDDEN : 0);
   if (!win)
     goto fail;
   SDL_Surface *surface = SDL_GetWindowSurface(win);
   if (!surface)
     goto fail;
+  if (bench) {
+    benchmark(win, surface);
+    goto done;
+  }
   bool held = false;
   int x = 0, y = 0;
-  unsigned next = SDL_GetTicks();
+  uint64_t next = SDL_GetPerformanceCounter();
+  if (!present(win, surface, crop))
+    goto fail;
+  if (test) {
+    if (SDL_SaveBMP(surface, "out/stock/boot.bmp"))
+      goto fail;
+    goto done;
+  }
   for (;;) {
-    unsigned *pixels = frame();
-    if (pixels) {
-      if (SDL_LockSurface(surface))
-        goto fail;
-      int rc = SDL_ConvertPixels(view_w, HEIGHT, SDL_PIXELFORMAT_ARGB8888,
-                                 pixels + crop, WIDTH * 4,
-                                 surface->format->format, surface->pixels,
-                                 surface->pitch);
-      SDL_UnlockSurface(surface);
-      if (rc || SDL_UpdateWindowSurface(win))
-        goto fail;
-    }
-    if (test) {
-      if (SDL_SaveBMP(surface, "out/stock/boot.bmp"))
-        goto fail;
-      break;
-    }
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_QUIT ||
@@ -616,13 +785,10 @@ static void display(bool test) {
         touch(false, x, y);
       }
     }
-    advance(17);
-    next += 17;
-    int delay = (int)(next - SDL_GetTicks());
-    if (delay > 0)
-      SDL_Delay(delay);
-    else
-      next = SDL_GetTicks();
+    advance(next_refresh());
+    if (frame() && !present(win, surface, crop))
+      goto fail;
+    pace(&next);
   }
 done:
   SDL_DestroyWindow(win);
@@ -680,12 +846,14 @@ static void exercise(void) {
   tap(765, 45);
   verify(home(), "Settings closed to Home");
   if (state) {
-    // Expand Pioneer's Factory AV source grid and return via the Material UI pill.
+    // Expand Pioneer's Factory AV source grid and return via the Material UI
+    // pill.
     tap(646, 414);
     verify(home() && !material() && text_pixels(200) > 100,
            "Factory AV source grid in Pioneer mode");
     tap(759, 232);
-    verify(home() && material(), "Material UI pill returned from Factory AV grid");
+    verify(home() && material(),
+           "Material UI pill returned from Factory AV grid");
     // Second round-trip verifies physical HOME key return as well.
     tap(544, 43);
     verify(home() && !material(), "Pioneer UI handback (second)");
@@ -716,13 +884,19 @@ static void exercise(void) {
 }
 int main(int argc, char **argv) {
   const char *image = "firmware/CVJ2791-G.avh";
-  bool test = false;
+  bool test = false, bench = false;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--trace"))
       trace = true;
+    else if (!strcmp(argv[i], "--bench"))
+      bench = true;
     else if (!strcmp(argv[i], "--test"))
       test = true;
-    else if (!strcmp(argv[i], "--candidate") && i + 2 < argc) {
+    else if (!strcmp(argv[i], "--layer") && i + 1 < argc) {
+      refresh = strtoul(argv[++i], NULL, 0);
+      if (refresh < 0x20e00000 || refresh >= 0x21000000 || (refresh & 3))
+        return 2;
+    } else if (!strcmp(argv[i], "--candidate") && i + 2 < argc) {
       image = argv[++i];
       state = strtoul(argv[++i], NULL, 0);
       if (state < 0xa11b0f00 || state > 0xa11b4f00 - 96)
@@ -730,7 +904,12 @@ int main(int argc, char **argv) {
     } else
       return 2;
   }
+  if (((refresh || bench) && !state) || (test && bench))
+    return 2;
   init(image);
+  SDL_Thread *guard = SDL_CreateThread(watchdog, "vm-watchdog", NULL);
+  if (!guard)
+    return 1;
   run(RESET);
   advance(1750);
   unsigned *pixels = frame();
@@ -751,9 +930,14 @@ int main(int argc, char **argv) {
     verify(material(), "Material presenter owns Home");
   }
   fflush(stdout);
-  display(test);
+  display(test, bench);
   if (test)
     exercise();
+  atomic_store(&finished, true);
+  SDL_WaitThread(guard, NULL);
+  CHECK(uc_context_free(idle_context));
   CHECK(uc_close(cpu));
+  for (size_t i = 0; i < sizeof devices / sizeof *devices; ++i)
+    free(devices[i].bytes);
   free(ram);
 }

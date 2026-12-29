@@ -328,6 +328,9 @@ pub struct Home {
     standalone_virtualizer: bool,
     native_actions: VecDeque<(u32, i32, i32)>,
     anim_enabled: bool,
+    dirty_rect: [u16; 4],
+    ripple_patch: Vec<u8>,
+    ripple_patch_area: crate::draw::Area,
     session: u32,
     command: (u32, u32),
 }
@@ -370,6 +373,9 @@ impl Home {
             standalone_virtualizer: false,
             native_actions: VecDeque::new(),
             anim_enabled: false,
+            dirty_rect: [0, 0, 840, 480],
+            ripple_patch: Vec::new(),
+            ripple_patch_area: crate::draw::Area(0, 0, 0, 0),
             session: 0,
             command: (0, 0),
         };
@@ -473,6 +479,11 @@ impl Home {
         Ok(())
     }
     fn paint(&mut self) -> i32 {
+        // A new snapshot supersedes transient pixels and their saved backing.
+        self.panel.motion.reset();
+        self.paint_snapshot()
+    }
+    fn paint_snapshot(&mut self) -> i32 {
         if self.focus == 0 {
             return 0;
         }
@@ -483,6 +494,9 @@ impl Home {
         self.frame = Date::on_receiver(self.local, || {
             self.panel.preview_into(prev, self.touch.preview())
         });
+        self.dirty_rect = [0, 0, 840, 480];
+        self.ripple_patch.clear();
+        self.ripple_patch_area = crate::draw::Area(0, 0, 0, 0);
         self.generation = token();
         FRAME
     }
@@ -499,6 +513,9 @@ impl Home {
         }
         self.cancel();
         self.panel.motion.reset();
+        self.ripple_patch.clear();
+        self.ripple_patch_area = crate::draw::Area(0, 0, 0, 0);
+        self.dirty_rect = [0, 0, 840, 480];
         self.focus = token();
         let mut query = self.new_session();
         if self.panel.factory_home {
@@ -512,6 +529,9 @@ impl Home {
         self.generation = 0;
         self.preview_visible = false;
         self.panel.motion.reset();
+        self.ripple_patch.clear();
+        self.ripple_patch_area = crate::draw::Area(0, 0, 0, 0);
+        self.dirty_rect = [0, 0, 840, 480];
         self.frame = None;
         self.policy = 0;
         self.panel.reported_light = None;
@@ -1470,46 +1490,55 @@ impl Home {
             self.frame.as_ref().ok_or(STATE)?,
             ms,
         );
-        let next_pressed = if self.panel.factory_home {
-            self.touch.pressed_act().and_then(|act| {
-                if act.is_slider() || matches!(act, Act::Band(_)) {
-                    return None;
-                }
-                let frame = self.frame.as_ref()?;
-                let (cx, cy) = (self.touch.last_x(), self.touch.last_y());
-                frame
-                    .hits
-                    .iter()
-                    .find(|(r, a)| *a == act && r.has(cx, cy) && !(r.0 == 0 && r.2 == 88))
-                    .or_else(|| {
-                        frame
-                            .hits
-                            .iter()
-                            .find(|(r, a)| *a == act && !(r.0 == 0 && r.2 == 88))
-                    })
-                    .map(|(r, _)| *r)
-            })
-        } else {
-            None
+        let hit_area = |act: Act| {
+            if !self.panel.factory_home || act.is_slider() || matches!(act, Act::Band(_)) {
+                return None;
+            }
+            let frame = self.frame.as_ref()?;
+            let (cx, cy) = (self.touch.last_x(), self.touch.last_y());
+            frame
+                .hits
+                .iter()
+                .find(|(r, a)| *a == act && r.has(cx, cy))
+                .or_else(|| frame.hits.iter().find(|(_, a)| *a == act))
+                .map(|(r, _)| *r)
         };
-        let commit_area = if self.panel.factory_home {
-            commit.and_then(|(act, _)| {
-                if act.is_slider() || matches!(act, Act::Band(_)) {
-                    return None;
+        let next_pressed = self
+            .touch
+            .pressed_act()
+            .and_then(hit_area)
+            .and_then(|area| {
+                if area.0 == 0 && area.2 == 88 {
+                    // Keep the press highlight inside the physical crop. The
+                    // original hit box and release-to-commit semantics stay intact.
+                    self.anim_enabled
+                        .then_some(crate::draw::Area(22, area.1, 72, area.3))
+                } else {
+                    Some(area)
                 }
-                let frame = self.frame.as_ref()?;
-                let (cx, cy) = (self.touch.last_x(), self.touch.last_y());
-                frame
-                    .hits
-                    .iter()
-                    .find(|(r, a)| *a == act && r.has(cx, cy))
-                    .or_else(|| frame.hits.iter().find(|(_, a)| *a == act))
-                    .map(|(r, _)| *r)
-            })
-        } else {
-            None
-        };
+            });
+        let commit_area = commit.and_then(|(act, _)| hit_area(act));
         self.panel.pressed_area = next_pressed;
+        // The pressed state is a final overlay. Paint only its bounds on
+        // DOWN. Cancellation and UP rebuild the unmodified underlying page.
+        if matches!(event, Down(..))
+            && !self.panel.motion.is_active()
+            && !self.panel.vol_hud_active
+            && !self.preview_visible
+        {
+            if let (Some(area), Some(frame)) = (next_pressed, self.frame.as_mut()) {
+                frame.pressed_ring(area);
+                self.preview_visible = true;
+                self.dirty_rect = [
+                    area.0.max(0) as u16,
+                    area.1.max(0) as u16,
+                    (area.0 + area.2).min(840) as u16,
+                    (area.1 + area.3).min(480) as u16,
+                ];
+                self.generation = token();
+                return Ok(FRAME);
+            }
+        }
         let flags = if let Some((act, cx)) = commit {
             let cy = self.touch.last_y();
             let rail_slot = |p: Page| -> u8 {
@@ -1524,77 +1553,62 @@ impl Home {
             let old_page = self.panel.page;
             let old_slot = rail_slot(old_page);
             let old_menu_view = self.panel.menu.current();
-            let old_sub = self.panel.settings.mixer.sub();
-            let old_night = self.panel.settings.mixer.night();
-            let old_autoeq = self.panel.autoeq_is_on();
-            if self.panel.factory_home {
-                self.panel.motion.now_ms = ms;
-            }
+            let old_switch = commit_area.and_then(|r| self.frame.as_ref()?.switch_in(r));
             let f = self.apply(act, cx, cy);
-            if self.panel.factory_home && self.anim_enabled && f >= 0 && (f & FACTORY) == 0 {
-                let new_page = self.panel.page;
-                let new_slot = rail_slot(new_page);
-                let new_menu_view = self.panel.menu.current();
-                let mut anim_started = false;
+            if self.panel.factory_home
+                && self.anim_enabled
+                && f >= 0
+                && f & (FRAME | FACTORY) == FRAME
+            {
+                let new_slot = rail_slot(self.panel.page);
+                let view_changed =
+                    old_page != self.panel.page || old_menu_view != self.panel.menu.current();
                 if new_slot != old_slot {
                     self.panel.motion.start_nav(old_slot, new_slot, ms);
-                    anim_started = true;
-                } else if new_page != old_page {
-                    let back = matches!(new_page, Page::Home);
-                    self.panel
-                        .motion
-                        .start_page_slide(if back { -28 } else { 28 }, 0, ms);
-                    anim_started = true;
-                } else if new_menu_view != old_menu_view {
-                    let back = matches!(act, Act::Menu(Command::Back) | Act::Return);
-                    self.panel
-                        .motion
-                        .start_page_slide(if back { -28 } else { 28 }, 0, ms);
-                    anim_started = true;
-                }
-                if let Some(area) = commit_area {
-                    // Only spawn ripple on in-page controls (nav/page transitions already glide cleanly).
-                    if new_page == old_page && new_menu_view == old_menu_view {
-                        self.panel.motion.start_ripple(area, cx, cy, ms);
-                        anim_started = true;
+                    if let Some(frame) = self.frame.as_mut() {
+                        frame.repaint_nav(&self.panel);
                     }
-                }
-                match act {
-                    Act::Sub if self.panel.settings.mixer.sub() != old_sub => {
+                } else if view_changed {
+                    // The VM raster device can move a whole page in one
+                    // command. Avoid a full redraw per tick on the controller.
+                    if cfg!(feature = "vm-display") {
+                        let back = matches!(act, Act::Menu(Command::Back) | Act::Return);
                         self.panel
                             .motion
-                            .start_switch(42, self.panel.settings.mixer.sub(), ms);
-                        anim_started = true;
+                            .start_page_slide(if back { -28 } else { 28 }, 0, ms);
+                        self.paint_snapshot();
                     }
-                    Act::Night(_) if self.panel.settings.mixer.night() != old_night => {
-                        self.panel
-                            .motion
-                            .start_switch(cy, self.panel.settings.mixer.night(), ms);
-                        anim_started = true;
-                    }
-                    Act::AutoEqToggle | Act::Menu(Command::Tap("automatic"))
-                        if self.panel.autoeq_is_on() != old_autoeq =>
+                } else if let (Some(area), Some(frame)) = (commit_area, self.frame.as_mut()) {
+                    if let Some((x, y, on)) = frame.switch_in(area) {
+                        // Use the rendered switch position, never the finger
+                        // coordinate. A rejected toggle must stay stationary.
+                        if old_switch == Some((x, y, !on)) && !self.panel.vol_hud_active {
+                            self.panel.motion.start_switch(x, y, on, ms);
+                            frame.repaint_switch(&self.panel, x, y, on);
+                        }
+                    } else if area.0 >= 96
+                        && area.0 + area.2 <= 820
+                        && area.1 >= 0
+                        && area.1 + area.3 <= 480
+                        && area.2 > 8
+                        && area.3 > 8
+                        && area.2 * area.3 * 4 <= 24 * 1024
+                        && !self.panel.vol_hud_active
                     {
-                        self.panel
-                            .motion
-                            .start_switch(cy, self.panel.autoeq_is_on(), ms);
-                        anim_started = true;
+                        frame.capture_patch(area, &mut self.ripple_patch);
+                        if !self.ripple_patch.is_empty() {
+                            self.ripple_patch_area = area;
+                            self.panel
+                                .motion
+                                .start_ripple(area, self.touch.last_x(), cy, ms);
+                            if let Some((clip, rx, ry, rad, alpha)) = self.panel.motion.ripple() {
+                                let corner = (clip.3 / 2).min(24);
+                                frame
+                                    .p
+                                    .ripple(clip, corner, (rx, ry), rad, frame.p.t.key, alpha);
+                            }
+                        }
                     }
-                    Act::Menu(Command::Tap(id))
-                        if matches!(
-                            avh_state::catalog::item(id).map(|it| it.kind),
-                            Some(avh_state::catalog::Kind::Toggle)
-                        ) =>
-                    {
-                        self.panel
-                            .motion
-                            .start_switch(cy, self.panel.settings.value(id) != 0, ms);
-                        anim_started = true;
-                    }
-                    _ => (),
-                }
-                if anim_started {
-                    let _ = self.paint();
                 }
             }
             if f == 0 && prev_pressed.is_some() {
@@ -1603,6 +1617,26 @@ impl Home {
                 f
             }
         } else if self.touch.preview() != last || next_pressed != prev_pressed {
+            if let (Some((Act::TuneBand(prev), _)), Some((Act::TuneBand(band), travel))) =
+                (last, self.touch.preview())
+            {
+                if band == prev
+                    && band < 13
+                    && self.panel.factory_home
+                    && self.panel.page == Page::Eq
+                    && self.preview_visible
+                    && !self.panel.vol_hud_active
+                    && !self.panel.motion.is_active()
+                {
+                    self.frame
+                        .as_mut()
+                        .ok_or(STATE)?
+                        .repaint_band(&self.panel, band, travel);
+                    self.dirty_rect = [101, 13, 812, 392];
+                    self.generation = token();
+                    return Ok(FRAME);
+                }
+            }
             self.paint()
         } else {
             0
@@ -1612,19 +1646,72 @@ impl Home {
         }
         Ok(flags)
     }
-    /// Advance active Material 3 animations at ~60 FPS. Returns 0 if idle,
-    /// 1 if still animating (frame repainted), or 2 if just settled (final frame).
+    /// Advance active Material animations. Returns 0 if idle, 1 if
+    /// still animating, or 2 if just settled on the final resting frame.
     pub fn anim_tick(&mut self, focus: u32, ms: u32) -> Reply<i32> {
         self.require(focus)?;
         if !self.panel.factory_home {
             return Ok(0);
         }
         self.anim_enabled = true;
+        let was_page = self.panel.motion.page_active;
+        let was_nav = self.panel.motion.nav_active;
+        let was_sw = self.panel.motion.switch_active;
+        let was_rip = self.panel.motion.ripple_active;
+        let sw_x = i32::from(self.panel.motion.switch_x);
+        let sw_y = i32::from(self.panel.motion.switch_y);
+        let sw_on = self.panel.motion.switch_to_on;
         let state = self.panel.motion.advance(ms);
-        if state != 0 {
-            let _ = self.paint();
+        if was_page {
+            self.paint_snapshot();
+            return Ok(state);
+        }
+        if state == 0 {
+            return Ok(0);
+        }
+        let Some(frame) = self.frame.as_mut() else {
+            return Ok(0);
+        };
+        let mut x0 = 840i32;
+        let mut y0 = 480i32;
+        let mut x1 = 0i32;
+        let mut y1 = 0i32;
+        let mut include = |r: crate::draw::Area| {
+            x0 = x0.min(r.0.max(0));
+            y0 = y0.min(r.1.max(0));
+            x1 = x1.max((r.0 + r.2).min(840));
+            y1 = y1.max((r.1 + r.3).min(480));
+        };
+        if was_nav {
+            include(frame.repaint_nav(&self.panel));
+        }
+        if was_sw && sw_x >= 0 && sw_y >= 0 {
+            include(frame.repaint_switch(&self.panel, sw_x, sw_y, sw_on));
+        }
+        if was_rip && !self.ripple_patch.is_empty() {
+            let patch_area = self.ripple_patch_area;
+            frame.restore_patch(patch_area, &self.ripple_patch);
+            if let Some((clip, rx, ry, rad, alpha)) = self.panel.motion.ripple() {
+                let corner = (clip.3 / 2).min(24);
+                let key = frame.p.t.key;
+                frame.p.ripple(clip, corner, (rx, ry), rad, key, alpha);
+            } else {
+                self.ripple_patch.clear();
+            }
+            include(patch_area);
+        }
+        if x0 < x1 && y0 < y1 {
+            self.dirty_rect = [x0 as u16, y0 as u16, x1 as u16, y1 as u16];
+            self.generation = token();
         }
         Ok(state)
+    }
+    pub fn dirty_rect(&self, focus: u32, frame: u32) -> Reply<[u16; 4]> {
+        self.require(focus)?;
+        if self.generation != frame {
+            return Err(STALE);
+        }
+        Ok(self.dirty_rect)
     }
     pub fn copy_frame(
         &self,

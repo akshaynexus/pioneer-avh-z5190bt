@@ -43,3 +43,7 @@ codegen-units = 1
 lto = "thin"
 opt-level = 2
 overflow-checks = true
+
+# Keep the SDL raster device out of the receiver's archive and release tools.
+[profile.controller-vm]
+inherits = "receiver"

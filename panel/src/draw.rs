@@ -2,7 +2,7 @@
 //! manager, external font service, browser, or online resources are needed.
 use ab_glyph::{point, Font, FontRef, ScaleFont};
 use alloc::{boxed::Box, vec};
-use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::Pixmap;
 
 pub use avh_state::surface::{HEIGHT as H, WIDTH as W};
 pub type Ink = u32;
@@ -101,11 +101,18 @@ impl Area {
         (self.0..self.0 + self.2).contains(&x) && (self.1..self.1 + self.3).contains(&y)
     }
 }
-fn rgb(ink: Ink) -> Color {
-    Color::from_rgba8((ink >> 16) as u8, (ink >> 8) as u8, ink as u8, 255)
+#[cfg(feature = "vm-display")]
+mod vm;
+pub trait Surface {
+    fn data_mut(&mut self) -> &mut [u8];
 }
-pub struct Canvas {
-    pub pixels: Pixmap,
+impl Surface for Pixmap {
+    fn data_mut(&mut self) -> &mut [u8] {
+        Pixmap::data_mut(self)
+    }
+}
+pub struct Canvas<P = Pixmap> {
+    pub pixels: P,
     fonts: [&'static FontRef<'static>; 3],
     pub t: Theme,
 }
@@ -302,7 +309,7 @@ fn blend_px(dst: &mut [u8], rgba: [u8; 3], cov: u32) {
 #[inline(always)]
 fn fill_span(buf: &mut [u8], y: i32, x0: i32, x1: i32, px: [u8; 4]) {
     let x0 = x0.max(0) as usize;
-    let x1 = x1.min(W as i32) as usize;
+    let x1 = x1.clamp(0, W as i32) as usize;
     if x0 >= x1 || y < 0 || y >= H as i32 {
         return;
     }
@@ -322,6 +329,51 @@ fn fill_span(buf: &mut [u8], y: i32, x0: i32, x1: i32, px: [u8; 4]) {
     }
 }
 
+// Index and masks are generated together from the embedded fonts. Rare
+// Unicode characters and labels shrunk to fit still use the outline cache.
+struct Glyph(u32, u32, u32, [i8; 4]);
+static GLYPHS: &[Glyph] = include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
+static MASKS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyphs.bin"));
+
+fn lookup(face: usize, size: i32, ch: char) -> Option<&'static Glyph> {
+    if !(1..=255).contains(&size) || ch as u32 > 0xffff {
+        return None;
+    }
+    let key = ((face as u32) << 24) | ((size as u32) << 16) | ch as u32;
+    GLYPHS
+        .binary_search_by_key(&key, |g| g.0)
+        .ok()
+        .map(|i| &GLYPHS[i])
+}
+
+fn draw_mask(buf: &mut [u8], bx: i32, by: i32, w: usize, h: usize, alpha: &[u8], rgba: [u8; 3]) {
+    for dy in 0..h {
+        let py = by + dy as i32;
+        if (py as u32) >= H {
+            continue;
+        }
+        let row_px = py as usize * W as usize;
+        let row_a = dy * w;
+        for dx in 0..w {
+            let cov = alpha[row_a + dx];
+            if cov == 0 {
+                continue;
+            }
+            let px = bx + dx as i32;
+            if (px as u32) < W {
+                let start = (row_px + px as usize) * 4;
+                if cov == 255 {
+                    buf[start] = rgba[0];
+                    buf[start + 1] = rgba[1];
+                    buf[start + 2] = rgba[2];
+                } else {
+                    blend_px(&mut buf[start..start + 3], rgba, u32::from(cov));
+                }
+            }
+        }
+    }
+}
+
 impl Canvas {
     pub fn new(t: Theme) -> Self {
         Self::reuse(None, t)
@@ -333,6 +385,11 @@ impl Canvas {
             Some(p) if p.width() == W && p.height() == H => p,
             _ => Pixmap::new(W, H).unwrap(),
         };
+        let fonts = [font(0), font(1), font(2)];
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm::send(vm::BLOCK, Area(0, 0, 840, 480), t.canvas, [0; 4], "") {
+            return Self { pixels, fonts, t };
+        }
         let bg = ink_rgba(t.canvas);
         let word = u32::from_ne_bytes(bg);
         let data = pixels.data_mut();
@@ -345,15 +402,71 @@ impl Canvas {
                 *chunk = bg;
             }
         }
-        let fonts = [font(0), font(1), font(2)];
         Self { pixels, fonts, t }
     }
-    fn paint(c: Ink) -> Paint<'static> {
-        let mut p = Paint::default();
-        p.set_color(rgb(c));
-        p
+}
+impl<P: Surface> Canvas<P> {
+    /// Pure-integer anti-aliased thick segment (zero tiny_skia, zero allocs).
+    fn thick_segment(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius_q4: u32, c: Ink) {
+        let r_out = radius_q4 + 8;
+        let r_in = radius_q4.saturating_sub(8);
+        let pad = (r_out / 16 + 1) as i32;
+        let min_x = x0.min(x1).saturating_sub(pad).max(0);
+        let max_x = x0.max(x1).saturating_add(pad).min(W as i32 - 1);
+        let min_y = y0.min(y1).saturating_sub(pad).max(0);
+        let max_y = y0.max(y1).saturating_add(pad).min(H as i32 - 1);
+        let dx = i64::from(x1 - x0);
+        let dy = i64::from(y1 - y0);
+        let len2 = dx * dx + dy * dy;
+        let px = ink_rgba(c);
+        let rgb3 = [px[0], px[1], px[2]];
+        let buf = self.pixels.data_mut();
+        for py in min_y..=max_y {
+            let row = py as usize * W as usize;
+            let vy = i64::from(py - y0);
+            for pxx in min_x..=max_x {
+                let vx = i64::from(pxx - x0);
+                let dist_q4 = if len2 == 0 {
+                    isqrt_u32(((vx * vx + vy * vy) as u32) << 8)
+                } else {
+                    let dot = vx * dx + vy * dy;
+                    let d2_q8 = if dot <= 0 {
+                        (vx * vx + vy * vy) << 8
+                    } else if dot >= len2 {
+                        let ex = i64::from(pxx - x1);
+                        let ey = i64::from(py - y1);
+                        (ex * ex + ey * ey) << 8
+                    } else {
+                        let cross = vx * dy - vy * dx;
+                        ((cross * cross) << 8) / len2
+                    };
+                    if d2_q8 >= i64::from(r_out * r_out) {
+                        continue;
+                    }
+                    isqrt_u32(d2_q8 as u32)
+                };
+                if dist_q4 >= r_out {
+                    continue;
+                }
+                let cov = if dist_q4 <= r_in {
+                    255
+                } else {
+                    (((r_out - dist_q4) * 255 + 8) >> 4).min(255)
+                };
+                let off = (row + pxx as usize) * 4;
+                if cov == 255 {
+                    buf[off..off + 4].copy_from_slice(&px);
+                } else {
+                    blend_px(&mut buf[off..off + 3], rgb3, cov);
+                }
+            }
+        }
     }
     pub fn block(&mut self, r: Area, corner: i32, c: Ink) {
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm::send(vm::BLOCK, r, c, [corner, 0, 0, 0], "") {
+            return;
+        }
         if r.2 <= 0 || r.3 <= 0 {
             return;
         }
@@ -424,6 +537,16 @@ impl Canvas {
         if dx == 0 && dy == 0 {
             return;
         }
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm::send(
+            vm::SHIFT,
+            Area(dx, dy, rail_w as i32, right_edge as i32),
+            fill,
+            [0; 4],
+            "",
+        ) {
+            return;
+        }
         let right = right_edge.min(W as usize);
         if rail_w >= right {
             return;
@@ -487,6 +610,12 @@ impl Canvas {
         alpha: u32,
     ) {
         let (cx, cy) = center;
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if corner == (clip.3 / 2).min(24)
+            && vm::send(vm::RIPPLE, clip, c, [cx, cy, radius, alpha as i32], "")
+        {
+            return;
+        }
         if alpha == 0 || radius <= 0 || clip.2 <= 4 || clip.3 <= 4 {
             return;
         }
@@ -548,6 +677,16 @@ impl Canvas {
     /// Fast zero-alloc, zero-soft-float Material 3 translucent state layer + 2 px
     /// rounded perimeter ring blended directly over existing pixels inside `r`.
     pub fn state_layer(&mut self, r: Area, corner: i32, c: Ink, fill_alpha: u32, ring_alpha: u32) {
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm::send(
+            vm::LAYER,
+            r,
+            c,
+            [corner, fill_alpha as i32, ring_alpha as i32, 0],
+            "",
+        ) {
+            return;
+        }
         if r.2 <= 4 || r.3 <= 4 {
             return;
         }
@@ -641,6 +780,10 @@ impl Canvas {
             return;
         }
         let r16 = libm::roundf(r * 16.0) as u32;
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm::send(vm::DOT, Area(cx, cy, 0, 0), c, [r16 as i32, 0, 0, 0], "") {
+            return;
+        }
         if r16 == 0 {
             return;
         }
@@ -700,52 +843,67 @@ impl Canvas {
         }
     }
     pub fn guide_line(&mut self, points: &[(i32, i32)], width: f32, c: Ink) {
-        let mut p = PathBuilder::new();
-        p.move_to(points[0].0 as f32, points[0].1 as f32);
-        for &(x, y) in &points[1..] {
-            p.line_to(x as f32, y as f32)
-        }
-        let stroke = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        self.pixels.stroke_path(
-            &p.finish().unwrap(),
-            &Self::paint(c),
-            &stroke,
-            Transform::identity(),
-            None,
-        );
-    }
-    pub fn response(&mut self, points: &[(i32, i32)]) {
-        let mut p = PathBuilder::new();
-        p.move_to(points[0].0 as f32, points[0].1 as f32);
+        let rad_q4 = libm::roundf(width.max(1.0) * 8.0) as u32;
         for pair in points.windows(2) {
-            let mid = (pair[0].0 + pair[1].0) as f32 * 0.5;
-            p.cubic_to(
-                mid,
-                pair[0].1 as f32,
-                mid,
-                pair[1].1 as f32,
-                pair[1].0 as f32,
-                pair[1].1 as f32,
-            );
+            self.thick_segment(pair[0].0, pair[0].1, pair[1].0, pair[1].1, rad_q4, c);
         }
-        let stroke = Stroke {
-            width: 3.,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        self.pixels.stroke_path(
-            &p.finish().unwrap(),
-            &Self::paint(self.t.key),
-            &stroke,
-            Transform::identity(),
-            None,
-        );
+    }
+    /// Pure-integer smooth cubic Hermite EQ curve (exact match to horizontal-tangent
+    /// Bezier `cubic_to(mid, y0, mid, y1, x1, y1)` with zero tiny_skia/soft-float).
+    pub fn response(&mut self, points: &[(i32, i32)]) {
+        let c = self.t.key;
+        let px = ink_rgba(c);
+        let rgb3 = [px[0], px[1], px[2]];
+        let buf = self.pixels.data_mut();
+        const RAD_Q4: u32 = 24; // 1.5 px radius = 3.0 px stroke width
+        const R_OUT: u32 = RAD_Q4 + 8;
+        const R_IN: u32 = RAD_Q4 - 8;
+        for pair in points.windows(2) {
+            let (x0, y0) = pair[0];
+            let (x1, y1) = pair[1];
+            #[cfg(all(feature = "vm-display", target_os = "none"))]
+            if vm::send(vm::CURVE, Area(x0, y0, x1, y1), c, [0; 4], "") {
+                continue;
+            }
+            let span = (x1 - x0).max(1);
+            let dy = y1 - y0;
+            for x in x0..=x1 {
+                if (x as u32) >= W {
+                    continue;
+                }
+                // t in 0..=1024; smoothstep h(t) = 3t^2 - 2t^3 in Q12 (0..=4096).
+                let t = ((x - x0) as u32 * 1024) / span as u32;
+                let t2 = (t * t) >> 10; // 0..=1024
+                let h = (t2 * (3072 - 2 * t) + 128) >> 8; // 0..=4096
+                let y_q4 = (y0 << 4) + ((dy * h as i32 + 128) >> 8);
+                // Slope correction for crisp constant-thickness stroke:
+                // dh/dx = 6*t*(1-t)*dy / span; inv_cos ≈ sqrt(1 + slope^2).
+                let slope_q4 = ((6 * t * (1024 - t)) >> 16) as i32 * dy.abs() / span;
+                let scale_q4 = isqrt_u32(256 + (slope_q4 * slope_q4) as u32).max(16);
+                let y_center = y_q4 >> 4;
+                let half_span = ((R_OUT * scale_q4) >> 8) as i32 + 2;
+                let py0 = (y_center - half_span).max(0);
+                let py1 = (y_center + half_span).min(H as i32 - 1);
+                for py in py0..=py1 {
+                    let vdist_q4 = ((py << 4) - y_q4).unsigned_abs();
+                    let perp_q4 = (vdist_q4 << 4) / scale_q4;
+                    if perp_q4 >= R_OUT {
+                        continue;
+                    }
+                    let cov = if perp_q4 <= R_IN {
+                        255
+                    } else {
+                        (((R_OUT - perp_q4) * 255 + 8) >> 4).min(255)
+                    };
+                    let off = (py as usize * W as usize + x as usize) * 4;
+                    if cov == 255 {
+                        buf[off..off + 4].copy_from_slice(&px);
+                    } else {
+                        blend_px(&mut buf[off..off + 3], rgb3, cov);
+                    }
+                }
+            }
+        }
     }
     pub fn text(&mut self, r: Area, label: &str, pt: i32, c: Ink, medium: bool, center: bool) {
         self.paint_text(r, label, pt, c, medium as usize, center);
@@ -759,9 +917,50 @@ impl Canvas {
         font_index: usize,
         center: bool,
     ) {
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if r.2 > 0
+            && r.3 > 0
+            && vm::send(
+                vm::TEXT,
+                r,
+                c,
+                [pt, font_index as i32, center as i32, 0],
+                label,
+            )
+        {
+            return;
+        }
         let face = self.fonts[font_index];
         let scale = pt as f32 * face.height_unscaled() / face.units_per_em().unwrap_or(1000.);
         let mut font = face.as_scaled(scale);
+        let atlas_width = label.chars().try_fold(0.0, |sum, ch| {
+            lookup(font_index, pt, ch).map(|g| sum + f32::from_bits(g.2))
+        });
+        let rgba = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+        if let Some(width) = atlas_width.filter(|&w| w <= r.2 as f32) {
+            let mut x = if center {
+                r.cx() as f32 - width * 0.5
+            } else {
+                r.0 as f32
+            };
+            let iy = libm::roundf(r.cy() as f32 + (font.ascent() + font.descent()) * 0.5) as i32;
+            let buf = self.pixels.data_mut();
+            for ch in label.chars() {
+                let &Glyph(_, offset, advance, [bx, by, w, h]) =
+                    lookup(font_index, pt, ch).unwrap();
+                draw_mask(
+                    buf,
+                    libm::roundf(x) as i32 + i32::from(bx),
+                    iy + i32::from(by),
+                    w as usize,
+                    h as usize,
+                    &MASKS[offset as usize..],
+                    rgba,
+                );
+                x += f32::from_bits(advance);
+            }
+            return;
+        }
         let measure = |f: &ab_glyph::PxScaleFont<&FontRef<'_>>| -> f32 {
             label.chars().map(|ch| f.h_advance(f.glyph_id(ch))).sum()
         };
@@ -777,7 +976,6 @@ impl Canvas {
         };
         let y = libm::roundf(r.cy() as f32 + (font.ascent() + font.descent()) * 0.5);
         let iy = y as i32;
-        let rgba = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
         let buf = self.pixels.data_mut();
         let mut guard = GLYPH_CACHE.lock();
         let cache = guard.get_or_insert_with(GlyphCache::new);
@@ -791,39 +989,15 @@ impl Canvas {
             let ix = libm::roundf(x) as i32;
             x += adv;
             let entry = cache.get_or_rasterize(font_index, &font, gid);
-            let w = usize::from(entry.w);
-            let h = usize::from(entry.h);
-            if w == 0 || h == 0 {
-                continue;
-            }
-            let bx = ix + i32::from(entry.bx);
-            let by = iy + i32::from(entry.by);
-            let alpha = &entry.alpha;
-            for dy in 0..h {
-                let py = by + dy as i32;
-                if (py as u32) >= H {
-                    continue;
-                }
-                let row_px = py as usize * W as usize;
-                let row_a = dy * w;
-                for dx in 0..w {
-                    let cov = alpha[row_a + dx];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let px = bx + dx as i32;
-                    if (px as u32) < W {
-                        let start = (row_px + px as usize) * 4;
-                        if cov == 255 {
-                            buf[start] = rgba[0];
-                            buf[start + 1] = rgba[1];
-                            buf[start + 2] = rgba[2];
-                        } else {
-                            blend_px(&mut buf[start..start + 3], rgba, u32::from(cov));
-                        }
-                    }
-                }
-            }
+            draw_mask(
+                buf,
+                ix + i32::from(entry.bx),
+                iy + i32::from(entry.by),
+                usize::from(entry.w),
+                usize::from(entry.h),
+                &entry.alpha,
+                rgba,
+            );
         }
     }
     pub fn label(&mut self, r: Area, s: &str, size: i32, c: Ink) {
@@ -835,6 +1009,28 @@ impl Canvas {
     pub fn note(&mut self, r: Area, s: &str, pt: i32) {
         self.text(r, s, pt, self.t.hint, false, false)
     }
+}
+
+#[test]
+fn compiled_glyph_masks_match_the_outline_renderer() {
+    assert!(GLYPHS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let mut cache = GlyphCache::new();
+    for &Glyph(key, offset, advance, [x, y, w, h]) in GLYPHS {
+        let face = (key >> 24) as usize;
+        let pt = ((key >> 16) & 255) as i32;
+        let ch = char::from_u32(key & 65535).unwrap();
+        let f = font(face);
+        let scaled =
+            f.as_scaled(pt as f32 * f.height_unscaled() / f.units_per_em().unwrap_or(1000.));
+        let gid = f.glyph_id(ch);
+        let glyph = cache.get_or_rasterize(face, &scaled, gid);
+        assert_eq!(scaled.h_advance(gid).to_bits(), advance);
+        assert_eq!((glyph.bx, glyph.by), (i16::from(x), i16::from(y)));
+        assert_eq!((glyph.w, glyph.h), (w as u16, h as u16));
+        let start = offset as usize;
+        assert_eq!(&MASKS[start..start + glyph.alpha.len()], &*glyph.alpha);
+    }
+    assert!(lookup(0, 16, '🛻').is_none());
 }
 
 #[test]

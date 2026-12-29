@@ -6,10 +6,13 @@ also needs the pinned Pioneer files and Rust dependencies.
 
 | Command | What it runs |
 | --- | --- |
-| `./build.sh vm` or `./build.sh vm-native` | Boot a temporary Material candidate from ARM reset, wait for stock Home and show Material |
+| `./build.sh vm` | Boot from ARM reset and show Material using the desktop raster device |
+| `./build.sh vm-native` | Use the ARM software rasterizer and Pioneer two-slot presenter |
 | `./build.sh vm-stock` | Boot the original India 8.11 controller and stay in Pioneer |
 | `./build.sh vm-material` | Run the isolated Material harness with its own simulated services |
-| `./build.sh vm-test` | Run the isolated harness checks followed by the native boot and navigation test |
+| `./build.sh vm-test` | Run the isolated harness, then boot and navigate with both presenters |
+| `./build.sh vm-bench` | Measure the desktop display path at 60 Hz |
+| `./build.sh vm-native-bench` | Run the same interactions through the ARM rasterizer and Pioneer presenter |
 | `./build.sh vm-native-test` | Run just the native boot and navigation test |
 | `./build.sh vm-stock-test` | Boot stock, navigate Settings and expand the factory AV grid |
 
@@ -21,6 +24,43 @@ the right sidebar (between the Settings gear and Phone icon) — or press **H**
 / **Home** — to return immediately to Material in the same session. From
 another window the shortcut first requests factory Home. **Esc** quits. Exit
 before starting another build in this tree.
+
+## Measure frame and touch timing
+
+Run one benchmark at a time with the host otherwise idle. Both use the same
+stock touch producer as the interactive VM. The script taps all five rail
+destinations three times, then reports 15 press and release results and
+three 96-move EQ drags. It also opens Sound and the first detail page,
+returns through both menus and toggles High contrast twice. A press
+waits two refreshes before release. A changed
+frame must differ from the previous 800 × 480 SDL image. A page transition
+also requires changed pixels beyond the rail and the requested page ID.
+The navigation test includes settled frames. Use the continuously moving EQ
+for the visible frame rate, calculated from changed frames and wall time.
+The gap count flags intervals over 25 ms (1.5 refresh periods) between
+distinct EQ images within each drag. This catches uneven pacing even
+when the average reaches 60 fps.
+
+The 60 Hz schedule uses two 17 ms guest intervals and one 16 ms interval
+per 50 ms. A frame's deadline is 16.67 ms after its scheduled input poll.
+Frame times include a late poll, guest input and drawing, pixel conversion
+and the SDL surface update. Press and release times start at actual input
+injection. The dummy SDL driver excludes the host compositor, physical
+touch sensor, monitor scanout and backlight. Timings depend on host load.
+
+The desktop board runs the ARM scheduler, hit testing, settings, motion and
+layout. Its virtual raster device runs the same Rust drawing operations on
+the host, writing directly to the guest's RGBA canvas. SDL displays this
+plane only while Material owns Home. The guest continues to render Pioneer
+underneath. Between input polls the emulator runs stock timers up to the
+last millisecond before the next refresh. This leaves the latest touch
+sample close to the display interrupt.
+
+Only the desktop build links the virtual device. Its ARM archive uses
+the separate `controller-vm` Cargo profile. The receiver and `vm-native`
+use the regular `receiver` profile with stock flip timing. Both share
+precomputed glyphs and incremental UI redraws. Neither benchmark measures
+the physical head unit or creates an installable update.
 
 ## What the tests check
 
@@ -64,7 +104,8 @@ establish physical audio output or fitness to flash.
   a background window. Mouse input calls the calibrated touch producer
   at `0x204240f0`. The host preserves release acknowledgements when
   Task 31 preempts a producer running at idle priority.
-* SDL reads the guest front buffer. The host implements the observed
+* For Pioneer windows and the native presenter, SDL reads the guest front
+  buffer. The host implements the observed
   clear, fill and indexed tile commands with scaling and alpha blending.
   Other display operations and peripheral timings are incomplete.
   For a large register trace after fetching stock inputs, run

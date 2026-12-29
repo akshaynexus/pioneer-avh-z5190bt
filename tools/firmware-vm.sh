@@ -17,6 +17,10 @@ else
     echo "Missing unicorn development headers or library." >&2
     exit 1
 fi
-cc -std=c11 -O2 -Wall -Wextra -Werror $unicorn_cflags $(pkg-config --cflags sdl2) \
-    tools/firmware-vm.c $unicorn_libs $(pkg-config --libs sdl2) -o out/stock/firmware-vm
+display=()
+if [[ " $* " == *" --layer "* ]]; then
+    display=(-DAVH_VM_DISPLAY target/release/libavh_panel.a -lm -ldl -lpthread)
+fi
+cc -std=c11 -O3 -Wall -Wextra -Werror $unicorn_cflags $(pkg-config --cflags sdl2) \
+    tools/firmware-vm.c "${display[@]}" $unicorn_libs $(pkg-config --libs sdl2) -o out/stock/firmware-vm
 exec out/stock/firmware-vm "$@"

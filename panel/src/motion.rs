@@ -9,16 +9,15 @@ use crate::draw::Area;
 /// Snappy takeoff with a soft, prolonged settle for entering content & pills.
 const EMPH_DECEL: [u16; 33] = [
     0, 1370, 2063, 2480, 2768, 2984, 3154, 3292, 3406, 3502, 3584, 3655, 3716, 3769, 3816, 3856,
-    3892, 3924, 3951, 3976, 3997, 4015, 4032, 4045, 4057, 4067, 4075, 4082, 4087, 4091, 4094,
-    4095, 4096,
+    3892, 3924, 3951, 3976, 3997, 4015, 4032, 4045, 4057, 4067, 4075, 4082, 4087, 4091, 4094, 4095,
+    4096,
 ];
 
 /// Material Design 3 Emphasized Standard: `cubic-bezier(0.2, 0.0, 0.0, 1.0)`.
 /// Expressive acceleration and soft settle for switches and state morphs.
 const EMPH_STD: [u16; 33] = [
-    0, 40, 199, 547, 1047, 1525, 1914, 2229, 2487, 2704, 2889, 3048, 3187, 3309, 3417, 3512,
-    3596, 3670, 3736, 3795, 3846, 3892, 3931, 3966, 3996, 4021, 4042, 4059, 4073, 4083, 4090,
-    4095, 4096,
+    0, 40, 199, 547, 1047, 1525, 1914, 2229, 2487, 2704, 2889, 3048, 3187, 3309, 3417, 3512, 3596,
+    3670, 3736, 3795, 3846, 3892, 3931, 3966, 3996, 4021, 4042, 4059, 4073, 4083, 4090, 4095, 4096,
 ];
 
 pub const NAV_MS: u32 = 240;
@@ -68,6 +67,7 @@ pub struct Motion {
     pub ripple_y: i16,
     pub ripple_start: u32,
     pub ripple_active: bool,
+    pub switch_x: i16,
     pub switch_y: i16,
     pub switch_to_on: bool,
     pub switch_start: u32,
@@ -91,6 +91,7 @@ impl Default for Motion {
             ripple_y: 0,
             ripple_start: 0,
             ripple_active: false,
+            switch_x: -1,
             switch_y: -1,
             switch_to_on: false,
             switch_start: 0,
@@ -117,11 +118,10 @@ impl Motion {
         self.nav_to = to.min(4);
         self.nav_start = now_ms;
         self.nav_active = true;
-        // M3 vertical shared-axis nudge aligned with destination direction.
-        self.page_dx = 0;
-        self.page_dy = if to > from { 24 } else { -24 };
-        self.page_start = now_ms;
-        self.page_active = true;
+        // Keep page content stationary during the rail glide.
+        self.page_active = false;
+        self.ripple_active = false;
+        self.switch_active = false;
     }
 
     pub fn start_page_slide(&mut self, dx: i16, dy: i16, now_ms: u32) {
@@ -144,17 +144,19 @@ impl Motion {
         self.ripple_active = true;
     }
 
-    pub fn start_switch(&mut self, y: i32, to_on: bool, now_ms: u32) {
+    pub fn start_switch(&mut self, x: i32, y: i32, to_on: bool, now_ms: u32) {
         self.now_ms = now_ms;
+        self.switch_x = x.clamp(0, 840) as i16;
         self.switch_y = y.clamp(0, 480) as i16;
         self.switch_to_on = to_on;
         self.switch_start = now_ms;
         self.switch_active = true;
+        self.ripple_active = false;
     }
 
     /// Advance animation clock. Returns:
     /// - `0`: already idle (no repaint needed)
-    /// - `1`: still animating (repaint and schedule next 30 FPS tick)
+    /// - `1`: still animating (repaint on the next refresh)
     /// - `2`: just finished settling (repaint final resting frame, then go idle)
     pub fn advance(&mut self, now_ms: u32) -> i32 {
         if !self.is_active() {
@@ -205,10 +207,8 @@ impl Motion {
         let elapsed = self.now_ms.wrapping_sub(self.page_start);
         let p = emphasized_decel(elapsed, PAGE_MS) as i32;
         let rem = 4096 - p;
-        let dx = (i32::from(self.page_dx) * rem + if self.page_dx >= 0 { 2048 } else { -2048 })
-            >> 12;
-        let dy = (i32::from(self.page_dy) * rem + if self.page_dy >= 0 { 2048 } else { -2048 })
-            >> 12;
+        let dx = (i32::from(self.page_dx) * rem + 2048) >> 12;
+        let dy = (i32::from(self.page_dy) * rem + 2048) >> 12;
         (dx, dy)
     }
 

@@ -76,6 +76,19 @@ static inline uint32_t colors(uint32_t p) {
     return (v >> 8) | (v << 24);
 }
 
+/* A surviving Material tile establishes ownership, but stock can have
+ * changed a different part of this slot since its last flip. Never skip
+ * a tile on damage bounds alone. */
+static int present_tile_unchanged(const volatile uint32_t *out, const uint32_t *src, unsigned width) {
+    for (unsigned y = 0; y < PT_TH; ++y)
+        for (unsigned x = 0; x < width; ++x) {
+            unsigned pos = y * WIDTH + x;
+            if (out[pos] != colors(src[pos]))
+                return 0;
+        }
+    return 1;
+}
+
 static int idle(void) {
     return (word(0x9c100008u) & 0x505u) == 0x505u && (word(0x9c110008u) & 0x8080u) == 0x8080u;
 }
@@ -748,16 +761,33 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
 }
 
 /* Keep the write-only loop independent of the full copy's live hashes
- * and saved pixels, so ARM can keep the pixel loop in registers. */
+ * and saved pixels, and unroll 4 pixels/iter for burst ARM throughput. */
 __attribute__((noinline))
 static uint32_t present_write_tile(volatile uint32_t *out, const uint32_t *src,
                                    unsigned tw, uint32_t th) {
     uint32_t first = colors(src[0]), diff = 0;
     for (unsigned dy = 0; dy < PT_TH; ++dy) {
-        unsigned row = dy * WIDTH;
-        for (unsigned dx = 0; dx < tw; ++dx) {
-            uint32_t bgra = colors(src[row + dx]);
-            out[row + dx] = bgra;
+        volatile uint32_t *o = out + dy * WIDTH;
+        const uint32_t *s = src + dy * WIDTH;
+        unsigned dx = 0;
+        for (; dx + 4u <= tw; dx += 4u) {
+            uint32_t b0 = colors(s[dx]);
+            uint32_t b1 = colors(s[dx + 1u]);
+            uint32_t b2 = colors(s[dx + 2u]);
+            uint32_t b3 = colors(s[dx + 3u]);
+            o[dx] = b0;
+            o[dx + 1u] = b1;
+            o[dx + 2u] = b2;
+            o[dx + 3u] = b3;
+            diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first);
+            th = (th ^ b0) * PT_FNV_PRIME;
+            th = (th ^ b1) * PT_FNV_PRIME;
+            th = (th ^ b2) * PT_FNV_PRIME;
+            th = (th ^ b3) * PT_FNV_PRIME;
+        }
+        for (; dx < tw; ++dx) {
+            uint32_t bgra = colors(s[dx]);
+            o[dx] = bgra;
             diff |= bgra ^ first;
             th = (th ^ bgra) * PT_FNV_PRIME;
         }
@@ -840,6 +870,11 @@ static void present_restore_canvas(uint32_t *src, const volatile uint32_t *out,
 /* The only writes to display memory are to the validated inactive slot.
  * The original presenter remains the only flipper. */
 uint32_t avh_present(const void *rect) {
+#ifdef AVH_VM_DISPLAY
+    /* The factory framebuffer stays entirely stock under the SDL plane. */
+    if (ready() && load(&state.focus))
+        return stock_present(rect);
+#endif
     if (!reserved())
         return stock_present(rect);
     if (!word(0xa00096e4u))
@@ -933,25 +968,55 @@ uint32_t avh_present(const void *rect) {
     int prev_clean_gut_lo = 1;
     int prev_clean_gut_hi = 1;
     uint32_t h1 = PT_FNV_OFFSET, h2 = PT_SEED;
-    uint16_t nonu_lo = 0u, nonu_hi = 0u;
+    int partial = write_only && prior_flags == PT_SLOT_ANY_MAT &&
+                  state.dirty[slot][0] < state.dirty[slot][2] &&
+                  state.dirty[slot][1] < state.dirty[slot][3] &&
+                  (state.dirty[slot][0] > 0u || state.dirty[slot][1] > 0u ||
+                   state.dirty[slot][2] < WIDTH || state.dirty[slot][3] < HEIGHT);
+    uint16_t nonu_lo = partial ? s->nonu_lo : 0u;
+    uint16_t nonu_hi = partial ? s->nonu_hi : 0u;
+    unsigned dx0 = partial ? state.dirty[slot][0] : 0u;
+    unsigned dy0 = partial ? state.dirty[slot][1] : 0u;
+    unsigned dx1 = partial ? state.dirty[slot][2] : WIDTH;
+    unsigned dy1 = partial ? state.dirty[slot][3] : HEIGHT;
 
     /* Clear any stale SAVED flag on the other slot since state.arena is reused. */
     present_slots[1u - slot].flags &= ~PT_SLOT_SAVED;
 
-    for (unsigned ty = 0u; ty < PT_ROWS; ++ty) {
+    for (unsigned ty = 0; ty < PT_ROWS; ++ty) {
         int in_lo = (ty < PT_HALF_ROWS);
         int prior_vis = (prior_flags & (in_lo ? PT_SLOT_MAT_LO : PT_SLOT_MAT_HI)) != 0u;
         int prior_gut = (prior_flags & (in_lo ? PT_SLOT_GUTTER_LO : PT_SLOT_GUTTER_HI)) != 0u;
         for (unsigned tx = 0u; tx < PT_COLS; ++tx) {
-            unsigned t = ty * PT_COLS + tx;
             unsigned x0 = pt_col_x0(tx);
             unsigned tw = pt_col_w(tx);
+            unsigned t = ty * PT_COLS + tx;
             int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
             uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
             unsigned tile_base = ty * PT_TH * WIDTH + x0;
+            if (partial && (x0 + tw <= dx0 || x0 >= dx1 ||
+                            (ty + 1u) * PT_TH <= dy0 || ty * PT_TH >= dy1) &&
+                present_tile_unchanged(out + tile_base, src + tile_base, tw))
+                continue;
             uint32_t val;
             if (write_only) {
+                uint32_t old_nonu = partial ? ((pt_get(s->tiles, t) >> 21) & 1u) : 0u;
                 val = present_write_tile(out + tile_base, src + tile_base, tw, th);
+                pt_set(s->tiles, t, val);
+                if (!is_gutter) {
+                    uint32_t new_nonu = (val >> 21) & 1u;
+                    if (partial) {
+                        if (new_nonu && !old_nonu) {
+                            if (in_lo) ++nonu_lo; else ++nonu_hi;
+                        } else if (!new_nonu && old_nonu) {
+                            if (in_lo && nonu_lo) --nonu_lo;
+                            else if (!in_lo && nonu_hi) --nonu_hi;
+                        }
+                    } else if (new_nonu) {
+                        if (in_lo) ++nonu_lo; else ++nonu_hi;
+                    }
+                }
+                continue;
             } else {
                 uint32_t first = colors(src[tile_base]);
                 uint32_t nonu = 0u;
@@ -1108,12 +1173,17 @@ uint32_t avh_present(const void *rect) {
     }
     if (shown) {
         state.pending = 0u;
+        state.dirty[slot][0] = WIDTH;
+        state.dirty[slot][1] = HEIGHT;
+        state.dirty[slot][2] = 0u;
+        state.dirty[slot][3] = 0u;
         store(&state.repaint, 0u);
         store(&state.initial_grant_shown, 1u);
         store(&state.ever_visible, 1u);
         store(&state.visible, 1u);
         present_need_redraw = 0u;
     } else {
+        mark_dirty_all();
         store(&state.visible, 0u);
         store(&state.lost, 1u);
         if (!write_only)

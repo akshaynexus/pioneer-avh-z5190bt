@@ -51,10 +51,13 @@ rustup target add armv7a-none-eabi
 
 The first build fetches missing pinned Pioneer inputs and Rust dependencies.
 `./build.sh vm` boots the AVH-Z5190BT controller from reset with a temporary
-Material candidate. Use **Pioneer UI** to switch to factory Home. Click the
+Material candidate and a desktop display accelerator. Use **Pioneer UI** to switch to factory Home. Click the
 gear to open Settings, then close it and press **H** to return to Material.
 Click or drag to operate the touchscreen. **Esc** quits.
 
+Use `./build.sh vm-native` for the ARM rasterizer and Pioneer's two display
+buffers. Run `./build.sh vm-bench` or `./build.sh vm-native-bench` to
+[measure visible frames and touch response](docs/CONTROLLER-VM.md#measure-frame-and-touch-timing).
 Use `./build.sh vm-stock` for the unmodified India 8.11 controller.
 `./build.sh vm-material` still runs the isolated Material harness.
 On macOS, `tools/run-panel.sh` and `tools/run-panel.sh --self-test`

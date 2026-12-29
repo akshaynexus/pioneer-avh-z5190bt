@@ -354,6 +354,63 @@ fn native_opened() -> Home {
     m
 }
 
+#[test]
+fn native_drag_delta_matches_full_frame_and_targets() {
+    let mut m = native_opened();
+    let f = m.focus;
+    m.panel.receiver_build = true;
+    m.input(f, Input::Eq, 0).unwrap();
+    for band in 0..13 {
+        let x = 128 + 54 * band;
+        m.input(f, Input::Down(x, 141), 10).unwrap();
+        for (i, y) in [117, 93, 157, 189, 149, 141, 109].into_iter().enumerate() {
+            m.input(f, Input::Move(x, y), 30 + i as u32 * 30).unwrap();
+            let expected = m.panel.preview(m.touch.preview());
+            let frame = m.frame.as_ref().unwrap();
+            let diff = frame
+                .p
+                .pixels
+                .data()
+                .iter()
+                .zip(expected.p.pixels.data())
+                .position(|(a, b)| a != b)
+                .map(|n| (n / 4 % 840, n / 4 / 840));
+            assert_eq!(diff, None, "Band {band}, y={y}");
+            assert_eq!(frame.hits, expected.hits);
+            if i == 1 {
+                assert_eq!(m.dirty_rect(f, m.generation), Ok([101, 13, 812, 392]));
+            }
+        }
+        m.input(f, Input::Cancel, 300).unwrap();
+    }
+}
+
+#[test]
+fn native_rail_highlight_cancels_and_animation_settles_exactly() {
+    let mut m = native_opened();
+    let f = m.focus;
+    let before = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_eq!(m.anim_tick(f, 1), Ok(0));
+    assert_eq!(m.input(f, Input::Down(58, 144), 10), Ok(FRAME));
+    assert_eq!(m.dirty_rect(f, m.generation), Ok([22, 98, 94, 190]));
+    assert!(m.frame.as_ref().unwrap().p.pixels.data() != before);
+    assert_eq!(m.input(f, Input::Cancel, 20), Ok(FRAME));
+    assert!(m.frame.as_ref().unwrap().p.pixels.data() == before);
+    hit(&mut m, Act::Show(Page::Light), 30);
+    assert_eq!(m.anim_tick(f, 60), Ok(1));
+    assert_eq!(m.dirty_rect(f, m.generation), Ok([0, 0, 96, 480]));
+    assert_eq!(m.anim_tick(f, 300), Ok(2));
+    assert!(m.frame.as_ref().unwrap().p.pixels.data() == m.panel.render().p.pixels.data());
+    let (x, y) = m.frame.as_ref().unwrap().center(Act::Contrast).unwrap();
+    m.input(f, Input::Down(x as u16, (y - 16) as u16), 310)
+        .unwrap();
+    m.input(f, Input::Up(x as u16, (y - 16) as u16), 340)
+        .unwrap();
+    assert_eq!(m.anim_tick(f, 370), Ok(1));
+    assert_eq!(m.anim_tick(f, 550), Ok(2));
+    assert!(m.frame.as_ref().unwrap().p.pixels.data() == m.panel.render().p.pixels.data());
+}
+
 fn assert_compact_frame_clean(frame: &Frame, label: &str) {
     // 1. Every hitbox must be reasonably sized, non-overlapping, and inside the
     //    visible 800x480 viewport (columns 20..819) except the left rail whose
