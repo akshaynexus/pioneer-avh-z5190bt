@@ -231,13 +231,9 @@ impl Config {
             }
             Mode::Apple => {
                 let cfg = self.carplay.as_ref().unwrap();
-                for _ in 0..40 {
-                    ap.healthy()?;
-                    if avh_receiver::wifi::link_local(ap.interface()).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
+                status.error = wireless::ERR_AP;
+                ap.wait_link_local()?;
+                status.error = wireless::ERR_PHONE;
                 let endpoint = cfg.endpoint(connection.local, connection.remote)?;
                 carplay::run(
                     &mut ap,

@@ -1,6 +1,15 @@
 # Wireless CarPlay and Android Auto
 
-The [Material 06 app](RECEIVER.md) receives phone status through `MATERIAL_PHONE` and can request user admission changes. The existing Linux service and tests below are separate. A working link still requires the board’s phone service and radio stack. The app has no AirPlay casting screen.
+The Material 07 controller build keeps the stock Linux 820 image and wired projection. The [AIC8800D80 overlay](../drivers/aic8800/README.md) is a separate Linux build. Its default profile enables wireless Android Auto. Wireless CarPlay requires the accessory’s own provisioned identity, authentication hardware and media handoff.
+
+## Run the wireless emulator
+
+Run `./build.sh vm-wireless-test` from the repository root with the lab dependencies installed. It boots a read-only Linux 3.14.19 guest with virtual Bluetooth and Wi-Fi radios, then runs the host adapter tests. It does not export an update or access the car. Read [the generated report](../analysis/virtual-tests.json) and [the guest log](../out/vm/boot.log) after a successful run.
+
+* **Android Auto** starts the packaged `avh-receiver android` on a paired virtual Bluetooth socket. The simulated phone joins its 5 GHz network. Pioneer’s USB library exchanges AAP version frames through the virtual USB controller. The test checks that the status only changes to connected after two-way traffic and that disconnect releases the port.
+* **CarPlay** starts a fresh network after Android disconnects. The test waits for a usable IPv6 address, checks that the Pioneer helper owns both the listener and accepted connection, then verifies that the selected virtual controller receives the connection request. The simulated iAP2 peer exchanges setup messages only.
+
+Neither test authenticates a real phone, streams media or checks touch input through projection. The virtual radios do not exercise the USB adapter’s RF hardware. The [separate driver test](../drivers/aic8800/vexpress.sh) loads both modules in a guest using simulated USB identifiers.
 
 ## What is physically known
 
@@ -12,9 +21,9 @@ The Z9190BT reference image uses a different Android-based platform with an i.MX
 
 ## Code and interfaces
 
-1. **Internal radio** — `receiver/src/onboard.rs` requires one matching two-function SDIO card. BCM4335 and BCM4339 share the ID `02d0:4335`. The driver must identify the chip. An already configured device needs a matching driver, PHY and `wlan0`. When a validated board calibration digest is supplied, the program also checks the platform, stock blob and board NVRAM before asking the operating system to load its own driver. It rejects the sample. The reference modules are stored outside the kernel module search path. There is no external Wi-Fi fallback.
+1. **Internal radio** — `receiver/src/onboard.rs` requires one matching two-function SDIO card. BCM4335 and BCM4339 share the ID `02d0:4335`. The driver must identify the chip. An already configured device needs a matching driver, PHY and `wlan0`. When a validated board calibration digest is supplied, the program also checks the platform, stock blob and board NVRAM before asking the operating system to load its own driver. It rejects the sample. The reference modules are stored outside the kernel module search path. The AIC profile selects a dedicated USB interface instead of the internal radio.
 2. **Access point** — `wifi.rs` uses nl80211, the installed supplicant in AP mode, WPA2-PSK/CCMP, per-session credentials and a private DHCP subnet. It checks that the selected 5 GHz channel is permitted by the PHY. Channel 36 at 5180 MHz was exercised in the virtual lab. No RF region override is used.
-3. **Bluetooth** — `receiver/platform/avh-spp.h` exposes the interface for the authorized Pioneer Bluetooth application. Its existing event handlers must register the required profiles, supply the actual local and remote addresses, and pass only paired, encrypted and user-authorized sessions. The library can relay a serial stream or exchange data through callbacks. The `pioneer` service checks the local process identity. The application has **not been integrated** with those callbacks. The optional `bluez` implementation requires a separate host with BlueZ and the Profile API.
+3. **Bluetooth** — The [native SPP adapter](../linux-dap/avh_bt_spp.c) registers the configured profiles with the Pioneer stack and checks link authorization. The guest uses an independent linked relay and virtual RFCOMM sockets. The host tests exercise callback handling separately. Actual Pioneer pairing and callback timing require a receiver.
 4. **Android Auto** — `android.rs` handles the wireless setup messages and local TCP session. `aoa.rs` provides the virtual Android Open Accessory endpoint for the stock USB-oriented library. `vhci-hcd` is a software controller, with a private local transport. It is not a physical dongle. The 8.11 port selector recognizes USB 1 and 2. The guest verified version exchange through Pioneer `libaapsink`. It did not authenticate a real phone or stream its display, sound or input.
 5. **CarPlay** — `carplay.rs` uses the real accessory coprocessor interface for an authorized session. The `invitation` handoff requires complete service metadata. The tested stock advertisement lacked the public key field. The `pioneer_bonjour` handoff uses the Pioneer controller APIs and the selected peer address. In the virtual test an unrelated controller was ignored and the selected peer received a connection request. These checks run separately from genuine MFi authentication. The Apple media library in the Pioneer image is named `libAirPlay`. The project adds no user-facing AirPlay casting mode.
 

@@ -1147,7 +1147,8 @@ impl Frame {
             self.p.block(Area(marker - 7, y - 20, 14, 40), 5, t.canvas);
             self.p.block(Area(marker - 3, y - 18, 6, 36), 3, t.key);
             let height = b.3.min(68);
-            self.cmd(Area(a, y - height / 2, z - a, height), Command::Slide(id));
+            // Area excludes its right edge. The drawn maximum at z must accept a tap.
+            self.cmd(Area(a, y - height / 2, z - a + 1, height), Command::Slide(id));
             for (x, d, i) in [(a - 34, -1, Icon::Minus), (z + 34, 1, Icon::Plus)] {
                 let live = r.valid(v + d * r.step) && v + d * r.step <= max;
                 let radius = ((height - 10) / 2).min(25);

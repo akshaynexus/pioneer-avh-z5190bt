@@ -853,6 +853,18 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 wifi_artifacts.len()
             );
         }
+        let profile = |bit: u8| {
+            if spp_profiles & bit != 0 {
+                "configured"
+            } else {
+                "disabled"
+            }
+        };
+        println!(
+            "Wireless Android Auto {}. Wireless CarPlay {}. No phone sessions tested by filesystem verification.",
+            profile(2),
+            profile(1)
+        );
         let actual = fs::read(&candidate)?;
         let span = 0x354b400 - 0x225f400;
         check(

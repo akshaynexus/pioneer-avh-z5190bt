@@ -25,6 +25,13 @@ NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_service
 .PHONY: vm vm-test vm-material vm-stock vm-stock-test vm-native vm-native-test vm-bench vm-native-bench
 vm-stock vm-stock-test: stock
 	tools/firmware-vm.sh $(if $(filter vm-stock-test,$@),--test)
+
+# Isolated Linux guest with virtual radios. This target never builds a USB update.
+.PHONY: vm-wireless-test
+vm-wireless-test: host stock tools kernel out/radios-armv7
+	+target/release/pioneer vm
+	+$(MAKE) -C linux-dap wireless-test
+
 vm-material vm-test: out/native/controller-vm
 vm-test vm-material vm-native vm-native-test vm-native-bench: stock host
 	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel

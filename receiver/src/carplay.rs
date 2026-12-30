@@ -189,6 +189,23 @@ fn owned_socket(
     Ok(false)
 }
 
+/// The listener and its accepted connection must belong to the same
+/// provisioned helper. A wired session can use this port at the same time.
+pub fn server_socket_state(
+    server: &PioneerServer,
+    port: u16,
+    address: Ipv6Addr,
+    established: bool,
+) -> Result<bool> {
+    owned_socket(
+        &fs::read_to_string("/proc/net/tcp6")?,
+        port,
+        address,
+        established,
+        |id| server.owns(id),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -422,9 +439,8 @@ pub fn run<B: Read + Write + AsRawFd>(
             ap.healthy()?;
             let live = if let Some(server) = controller.as_mut() {
                 server.healthy()?;
-                let table = fs::read_to_string("/proc/net/tcp6")?;
                 if let Some(response) = pending_network.take() {
-                    listening = owned_socket(&table, port, addr, false, |id| server.owns(id))?;
+                    listening = server_socket_state(server, port, addr, false)?;
                     if listening {
                         link.send(CONTROL_SESSION_ID, response, ticks());
                         bt.write_all(&link.take_output())?;
@@ -433,7 +449,7 @@ pub fn run<B: Read + Write + AsRawFd>(
                     }
                     false
                 } else {
-                    listening && owned_socket(&table, port, addr, true, |id| server.owns(id))?
+                    listening && server_socket_state(server, port, addr, true)?
                 }
             } else {
                 phase == Phase::Invited && socket_state(port, addr, true)?

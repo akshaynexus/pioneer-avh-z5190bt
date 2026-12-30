@@ -9,7 +9,8 @@ mod paneltest;
 mod radios;
 mod serial;
 use avh_receiver::bluetooth;
-use avh_receiver::{android, aoa, wifi::AccessPoint};
+use avh_receiver::{aoa, carplay, wifi::AccessPoint};
+use avh_state::wireless::{self, Report};
 use handoff::{Client, Join, AP_IP, FREQ, SSID};
 use livi_setup_codecs::nl80211;
 use std::{
@@ -305,7 +306,8 @@ fn client(which: Client) -> Result<()> {
         println!("AVH-LAB Android virtual client received AAP version request over Wi-Fi");
         return Ok(());
     }
-    rtsp_options(tcp)?;
+    rtsp_options(&mut tcp)?;
+    drop(tcp);
     wait_for(
         || avh_receiver::wifi::link_local(&nic).is_ok(),
         "station IPv6 link-local",
@@ -318,13 +320,20 @@ fn client(which: Client) -> Result<()> {
         return Err("No IPv6 station interface".into());
     }
     let address = SocketAddrV6::new(addr, port, 0, scope);
-    let tcp = TcpStream::connect_timeout(&address.into(), Duration::from_secs(5))?;
+    let mut tcp = TcpStream::connect_timeout(&address.into(), Duration::from_secs(5))?;
     tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
-    rtsp_options(tcp)?;
+    rtsp_options(&mut tcp)?;
+    // Hold the IPv6 control connection open until the receiver identifies
+    // the accepted socket in its own process. OPTIONS alone is not projection.
+    wait_for(
+        || Path::new("/tmp/avh-apple-owned").is_file(),
+        "receiver recognition of the IPv6 control socket",
+    )?;
+    drop(tcp);
     println!("AVH-LAB stock AirPlay responded over Wi-Fi IPv4 and IPv6 link-local");
     controller::receive(ip.parse()?)
 }
-fn rtsp_options(mut tcp: TcpStream) -> Result<()> {
+fn rtsp_options(tcp: &mut TcpStream) -> Result<()> {
     tcp.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")?;
     let mut data = Vec::new();
     let mut b = [0; 1];
@@ -345,8 +354,7 @@ fn rtsp_options(mut tcp: TcpStream) -> Result<()> {
     }
     Ok(())
 }
-fn start_apple() -> Result<avh_receiver::bonjour::PioneerServer> {
-    let addr = avh_receiver::wifi::link_local("wlan0")?;
+fn start_apple(addr: std::net::Ipv6Addr) -> Result<avh_receiver::bonjour::PioneerServer> {
     save("/tmp/avh-ipv6", &addr.to_string())?;
     fs::create_dir_all("/tmp/avh-home/Library/Preferences")?;
     env::set_var("GST_REGISTRY", "/tmp/gst_registry");
@@ -354,7 +362,7 @@ fn start_apple() -> Result<avh_receiver::bonjour::PioneerServer> {
     let mut server = avh_receiver::bonjour::PioneerServer::launch([0, 0xaa, 1, 1, 0, 1])?;
     for _ in 0..160 {
         server.healthy()?;
-        if avh_receiver::carplay::socket_state(Client::Apple.port(), addr, false)? {
+        if carplay::server_socket_state(&server, Client::Apple.port(), addr, false)? {
             println!("AVH-LAB stock AirPlay server listening on IPv6");
             return Ok(server);
         }
@@ -362,17 +370,11 @@ fn start_apple() -> Result<avh_receiver::bonjour::PioneerServer> {
     }
     Err("AirPlay listener did not start".into())
 }
-fn exercise(which: Client, ap: &mut AccessPoint, controllers: &radios::Controllers) -> Result<()> {
-    let (socket, station) = controllers.channel(if which == Client::Android {
-        bluetooth::ANDROID
-    } else {
-        bluetooth::IAP2
-    })?;
-    let (mut bt, _relay) = serial::connect(socket)?;
-    let mut proc = Service(
+fn station(which: Client, stream: fs::File) -> Result<Service> {
+    let proc = Service(
         Command::new(fixture("wireless"))
             .arg(which.name())
-            .stdin(Stdio::from(station))
+            .stdin(Stdio::from(stream))
             .spawn()?,
     );
     let index = which.phy();
@@ -384,58 +386,117 @@ fn exercise(which: Client, ap: &mut AccessPoint, controllers: &radios::Controlle
         return Err("Station and AP must have distinct network stacks".into());
     }
     nl80211::assign_simulated_client(index, proc.0.id())?;
-    if which == Client::Android {
-        let stream = android::accept(ap, &mut bt)?;
-        println!("AVH-LAB Android setup crossed the linked ARM SPP relay");
-        println!("AVH-LAB WPP encrypted network stream connected");
-        save("/tmp/avh-virtual-usb", "")?;
-        println!(
-            "AVH-LAB local virtual bus {} available to Pioneer",
-            aoa::bus_number()?
-        );
-        let port = aoa::Port::attach(1)?;
-        let bridge = thread::spawn(move || port.project(stream).map_err(|e| e.to_string()));
-        // No udev daemon in the guest. Let the virtual host finish enumeration
-        // before libusb caches its initial device list.
-        wait_for(
-            || {
-                fs::read_dir("/sys/bus/usb/devices").is_ok_and(|mut devices| {
-                    devices.any(|entry| {
-                        let Ok(entry) = entry else { return false };
-                        let attr = |k: &str| {
-                            fs::read_to_string(entry.path().join(k))
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string()
-                        };
-                        attr("idVendor") == "18d1"
-                            && attr("idProduct") == "2d00"
-                            && attr("bConfigurationValue") == "1"
-                    })
+    Ok(proc)
+}
+
+fn exercise_android(controllers: &radios::Controllers) -> Result<()> {
+    const BOARD: &str = "/tmp/avh-hwsim.json";
+    const STATUS: &str = "/tmp/avh-android.status";
+    // Give the packaged receiver the virtual encrypted RFCOMM socket
+    // directly and put the serial relay on the simulated phone's end.
+    save(
+        BOARD,
+        r#"{"ssid":"AVH-Lab","channel":36,"transport":"existing_interface","interface":"wlan0","android_virtual_port":1}"#,
+    )?;
+    let (socket, peer) = controllers.channel(bluetooth::ANDROID)?;
+    let (serial, _relay) = serial::connect(peer)?;
+    let mut phone = station(Client::Android, serial)?;
+    save("/tmp/avh-virtual-usb", "")?;
+    let bus = aoa::Port::available_bus(1)?;
+    let mut receiver = Service(
+        Command::new("./avh-receiver")
+            .args(["android", BOARD])
+            .env("AVH_WIRELESS_STATUS", STATUS)
+            .stdin(Stdio::from(socket))
+            .spawn()?,
+    );
+    let report = || Report::decode(&fs::read(STATUS).ok()?);
+    let expected = |state| {
+        Some(Report {
+            state,
+            configured: 2,
+            platform: 2,
+            error: 0,
+        })
+    };
+    // No udev daemon in the guest. Let the virtual host finish enumeration
+    // before libusb caches its initial device list.
+    wait_for(
+        || {
+            fs::read_dir("/sys/bus/usb/devices").is_ok_and(|mut devices| {
+                devices.any(|entry| {
+                    let Ok(entry) = entry else { return false };
+                    let attr = |k: &str| {
+                        fs::read_to_string(entry.path().join(k))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    };
+                    attr("idVendor") == "18d1"
+                        && attr("idProduct") == "2d00"
+                        && attr("bConfigurationValue") == "1"
                 })
-            },
-            "virtual Android accessory enumeration",
-        )?;
-        let mut stock = Service(Command::new(fixture("usb-check")).spawn()?);
-        let status = stock.0.wait()?;
-        save("/tmp/transport-confirmed", "")?;
-        let counts = bridge.join().map_err(|_| "Bridge thread failed")??;
-        if !status.success() {
-            return Err(format!("Pioneer bulk I/O fixture exited {status}").into());
-        }
-        println!("AVH-LAB stock PipeTransport selected bus, initialized AOA and located endpoints");
-        if !proc.0.wait()?.success() || counts.from_phone != 12 || counts.to_phone != 10 {
-            return Err("Bad version exchange".into());
-        }
-        println!("AVH-LAB Pioneer libaapsink through VHCI and WLAN passed AAP version exchange");
-        return Ok(());
+            })
+        },
+        "virtual Android accessory enumeration",
+    )?;
+    if report() != expected(wireless::JOIN) {
+        return Err("Wrong Android status before the first AAP payload".into());
     }
+    println!("AVH-LAB Android setup crossed the linked ARM SPP relay");
+    println!("AVH-LAB local virtual bus {bus} available to Pioneer");
+    let mut stock = Service(Command::new(fixture("usb-check")).spawn()?);
+    let status = stock.0.wait()?;
+    if !status.success() {
+        return Err(format!("Pioneer bulk I/O fixture exited {status}").into());
+    }
+    println!("AVH-LAB stock PipeTransport selected bus, initialized AOA and located endpoints");
+    wait_for(
+        || report() == expected(wireless::LINK),
+        "bidirectional AAP handoff",
+    )?;
+    save("/tmp/transport-confirmed", "")?;
+    if !phone.0.wait()?.success() || !receiver.0.wait()?.success() {
+        return Err("Android receiver or virtual station failed".into());
+    }
+    if report().is_none_or(|r| r.state != wireless::SERVICE) {
+        return Err("Stale Android status after the receiver exited".into());
+    }
+    // VHCI completes detach asynchronously after the receiver closes its socket.
+    wait_for(
+        || aoa::Port::available_bus(1).is_ok_and(|id| id == bus),
+        "virtual Android port release",
+    )?;
+    println!("AVH-LAB Pioneer libaapsink through VHCI and WLAN passed AAP version exchange");
+    println!("AVH-LAB packaged Android receiver confirmed handoff and released the virtual port");
+    Ok(())
+}
+
+fn exercise_apple(ap: &mut AccessPoint, controllers: &radios::Controllers) -> Result<()> {
+    let addr = ap.wait_link_local()?;
+    let mut server = start_apple(addr)?;
+    let (socket, peer) = controllers.channel(bluetooth::IAP2)?;
+    let (mut bt, _relay) = serial::connect(socket)?;
+    let mut proc = station(Client::Apple, peer)?;
     iap_fixture::settings(&mut bt, Some(ap.network.apple_configuration()))?;
+    wait_for(
+        || carplay::server_socket_state(&server, Client::Apple.port(), addr, true).unwrap_or(false),
+        "Pioneer server ownership of the IPv6 control connection",
+    )?;
+    server.healthy()?;
+    ap.healthy()?;
+    save("/tmp/avh-apple-owned", "")?;
+    println!("AVH-LAB Pioneer helper owned the listener and accepted IPv6 connection");
     if !proc.0.wait()?.success() {
         return Err("Station failed".into());
     }
+    wait_for(
+        || carplay::server_socket_state(&server, Client::Apple.port(), addr, true).is_ok_and(|live| !live),
+        "CarPlay control socket release",
+    )?;
+    server.healthy()?;
     println!("AVH-LAB iAP2 setup crossed the linked ARM SPP relay");
-    Ok(())
+    check_apple_service()
 }
 fn test_panel() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -509,6 +570,8 @@ fn virtual_test() -> Result<()> {
     if capable != 3 {
         return Err("Unexpected virtual band map".into());
     }
+    let controllers = radios::Controllers::start()?;
+    exercise_android(&controllers)?;
     let mut ap = AccessPoint::start(SSID, handoff::CHANNEL)?;
     println!(
         "AVH-LAB receiver AP on {} MHz WPA2-PSK CCMP completed",
@@ -516,18 +579,18 @@ fn virtual_test() -> Result<()> {
     );
     let _discovery = discovery::advertise()?;
     println!("Guest mDNS responder opened its local socket");
-    let controllers = radios::Controllers::start()?;
-    exercise(Client::Android, &mut ap, &controllers)?;
     run("/sbin/ifconfig", &["lo", "127.0.0.1", "up"])?;
-    let _airplay = start_apple()?;
-    exercise(Client::Apple, &mut ap, &controllers)?;
+    exercise_apple(&mut ap, &controllers)?;
+    println!("AVH-LAB setup-message and virtual network tests only. No phone sessions.");
+    Ok(())
+}
+fn check_apple_service() -> Result<()> {
     let service = avh_receiver::bonjour::PublicService::resolve("CarPlay")?;
     if service.port != Client::Apple.port() {
         return Err("Local and wireless AirPlay port mismatch".into());
     }
     println!("AVH-LAB local DNS-SD port={} device_id_bytes={} public_key_bytes={} source_version_bytes={} complete={}",
         service.port,service.device_id.len(),service.public_key.len(),service.source_version.len(),service.complete());
-    println!("AVH-LAB setup-message and virtual network tests only. No phone sessions.");
     Ok(())
 }
 fn main() -> Result<()> {

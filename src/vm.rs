@@ -24,11 +24,13 @@ const MARKERS:&[(&str,&str)]=&[
     ("android_association","wlan1 station 5180 MHz WPA2-PSK CCMP completed"),
     ("android_oem","stock PipeTransport selected bus, initialized AOA and located endpoints"),
     ("android_version","Pioneer libaapsink through VHCI and WLAN passed AAP version exchange"),
+    ("android_receiver","packaged Android receiver confirmed handoff and released the virtual port"),
     ("iap2","iAP2 link frames carried guest Wi-Fi messages only, no MFi identity"),
     ("apple_serial","iAP2 setup crossed the linked ARM SPP relay"),
     ("apple_association","wlan2 station 5180 MHz WPA2-PSK CCMP completed"),
     ("discovery","stock AirPlay Bonjour lookup across encrypted Wi-Fi passed"),
     ("apple_options","stock AirPlay responded over Wi-Fi IPv4 and IPv6 link-local"),
+    ("apple_owned","Pioneer helper owned the listener and accepted IPv6 connection"),
     ("apple_controller","Pioneer connected to the chosen virtual CarPlay controller over Wi-Fi"),
     ("scope","setup-message and virtual network tests only. No phone sessions."),
     ("finish","PASS"),
@@ -71,6 +73,8 @@ fn evidence(log: &str) -> Result<Value> {
         json!({"milestones":milestones,"virtual_bus":bus,"local_service_summary":service,
         "complete_public_carplay_metadata":known,"simulated_peers":true,"physical_devices_attached":false,
         "end_to_end_phone_sessions_verified":{"wireless_android_auto":false,"wireless_carplay":false},
+        "android_receiver_mode":"android over virtual RFCOMM","android_aap_version_exchange":true,
+        "apple_control_socket_verified":true,"apple_mfi_session_verified":false,
         "native_bluetooth_app_integrated":false,"hardware_radio_verified":false,"hardware_audio_or_display_verified":false,
         "aim":"ARM guest with synthetic clients and selected real 8.11 library calls. No physical Pioneer, iPhone or Android phone.",
         "flashable":false}),
@@ -276,6 +280,8 @@ mod tests {
         assert_eq!(r["virtual_bus"], 2);
         for bad in [
             log.replace("Android setup", "skipped"),
+            log.replace("packaged Android receiver", "skipped"),
+            log.replace("Pioneer helper owned", "skipped"),
             log.replace("bus 2", "bus 3"),
             log.replace("AVH-LAB PASS", "AVH-LAB FAIL short\nAVH-LAB PASS"),
         ] {

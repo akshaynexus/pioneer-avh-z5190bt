@@ -254,6 +254,19 @@ impl AccessPoint {
         process_running(&mut self.wpa, "wpa_supplicant")?;
         process_running(&mut self.dhcp, "udhcpd")
     }
+    /// IPv4 DHCP can be ready before the kernel completes IPv6 address
+    /// validation, especially when CarPlay follows an Android disconnect.
+    pub fn wait_link_local(&mut self) -> Result<Ipv6Addr> {
+        for _ in 0..40 {
+            self.healthy()?;
+            if let Ok(addr) = link_local(self.interface()) {
+                return Ok(addr);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.healthy()?;
+        link_local(self.interface())
+    }
     /// First active session has exclusive use of this freshly provisioned AP.
     pub fn accepts(peer: Ipv4Addr) -> bool {
         let v = peer.octets();

@@ -437,6 +437,17 @@ mod tests {
         }
     }
     #[test]
+    fn stage_slider_endpoints_accept_the_guest_touch_sequence() {
+        let mut ui = Panel::default();
+        for (x, y) in [(44, 423), (244, 123), (538, 110), (334, 112), (672, 180), (786, 39)] {
+            let action = ui.render().pick(x, y).unwrap_or_else(|| panic!("Missed tap at {x},{y}"));
+            ui.apply_position(action, x, y);
+        }
+        assert_eq!(ui.settings.value("balance"), -15);
+        assert_eq!(ui.settings.value("fader"), 15);
+        assert_eq!(ui.settings.favorites, ["stage"]);
+    }
+    #[test]
     fn native_settings_pages() {
         use avh_state::catalog::{groups, Kind};
         use menu::{Command as Cmd, View};

@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Private initramfs, no disk, network or USB passthrough. Stock BusyBox runs
-# the watcher against fixture IDs. Module insertion and /sys/module are real.
+# the current watcher against fixture IDs. Module insertion and /sys/module are real.
 set -euo pipefail
-vm=$(cd "$(dirname "$0")/../../out/vm" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+vm=$(cd "$here/../../out/vm" && pwd)
 stock=$1 overlay=$2
 work=$(mktemp -d /tmp/avh-aic-vm-XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{bin,dev,proc,sys,tmp,fixture/usb/1-1,fixture/nodes/001}
 cd "$work/root"
 cp -r "$overlay"/* .
+install -m755 "$here/avh-wifi-setup.sh" usr/sbin/
 cp "$stock/bin/busybox" bin/
-for cmd in sh mkdir rmdir insmod sleep printf rm grep cat; do ln -s busybox "bin/$cmd"; done
+for cmd in sh mkdir rmdir insmod sleep printf rm grep cat mv pidof; do ln -s busybox "bin/$cmd"; done
 ln -s tmp run
 ln -s /dev/null fixture/nodes/001/002
 cp -L "$stock"/lib/{ld-linux-armhf.so.3,libc.so.6} lib/
@@ -44,9 +46,11 @@ avh-wifi-setup.sh
 sleep 1
 [ -d /run/avh-wifi.lock ]
 [ ! -e /tmp/calls ]
+grep -q '"state":"NoWifiDetected"' /run/avh-wireless.status
 echo 88M80 > product
 sleep 4
 [ "$(cat /tmp/calls)" = /fixture/nodes/001/002 ]
+grep -q '"state":"RadioDetected"' /run/avh-wireless.status
 [ ! -d /sys/module/aic_load_fw ]
 echo a69c > idVendor
 echo 8d80 > idProduct
@@ -56,6 +60,9 @@ sleep 3
 echo 8d81 > idProduct
 sleep 3
 [ -d /sys/module/aic8800_fdrv ]
+rm idVendor
+sleep 3
+grep -q '"state":"NoWifiDetected"' /run/avh-wireless.status
 : > /tmp/avh-bypass
 sleep 3
 cat /run/avh-wifi.log
