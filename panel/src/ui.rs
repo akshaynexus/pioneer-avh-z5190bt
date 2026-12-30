@@ -1,4 +1,6 @@
+mod daylight;
 mod player;
+pub use daylight::DayTone;
 pub(crate) use player::map_seek_x;
 use crate::{
     draw::{tint, Area, Canvas, Theme},
@@ -81,6 +83,7 @@ pub enum Knob {
     Delay,
     Width,
     Light,
+    DayTone(DayTone),
     Band,
 }
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -108,7 +111,10 @@ pub enum Act {
     Center,
     Night(bool),
     LightStep(u8),
+    DayColors(bool),
+    ResetDayColors,
     MasterVol(i8),
+    PhoneVolume(i8, u32),
     MasterMute(u8),
     OpenPioneerSource,
     OpenCamera,
@@ -153,6 +159,7 @@ pub struct Panel {
     /// Temporary, never serialized. The owner's measured values are
     /// independent of the requested backlight and palette.
     pub sunlight: bool,
+    pub day_colors_open: bool,
     pub reported_light: Option<u8>,
     pub thermal_limit: Option<u8>,
     pub refresh_millihz: Option<u32>,
@@ -190,7 +197,7 @@ pub struct Panel {
     pub vol_hud_active: bool,
     /// Waiting for fresh call telemetry after a deliberate tap.
     pub call_pending: bool,
-    /// Live 400-byte hardware telemetry snapshot from Pioneer 8.11 controller.
+    /// Live 404-byte hardware telemetry snapshot from Pioneer 8.11 controller.
     pub telemetry: Option<crate::bridge::NativeTelemetry>,
     /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
     pub smartphone_mode: u8,
@@ -349,6 +356,7 @@ impl Panel {
         }
         if matches!(act, Show(_) | Source(_) | OpenSourceSetting(_) | Return) {
             self.media_browser = false;
+            self.day_colors_open = false;
         }
         let c = &mut self.settings.mixer;
         match act {
@@ -450,6 +458,7 @@ impl Panel {
                 Knob::Trim => c.set_trim(i32::from(c.trim()) + inc),
                 Knob::Delay => c.set_delay(i32::from(c.delay()) + inc),
                 Knob::Width => c.set_width(i32::from(c.width()) + 5 * inc),
+                Knob::DayTone(tone) => tone.adjust(&mut self.settings.day_colors, inc),
                 Knob::Light => self
                     .settings
                     .set_step(i32::from(self.settings.step()) + inc),
@@ -460,11 +469,14 @@ impl Panel {
             Reset => c.reset_bass(),
             Center => c.set_width(100),
             Night(v) => self.settings.manual_light(v),
+            DayColors(open) => self.day_colors_open = open && self.page == Page::Light,
+            ResetDayColors => self.settings.day_colors = Default::default(),
             LightStep(step) => {
                 self.settings.set_step(i32::from(step));
             }
             MasterVol(_)
             | MasterMute(_)
+            | PhoneVolume(_, _)
             | OpenPioneerSource
             | OpenCamera
             | DisplayOff
@@ -521,6 +533,9 @@ impl Panel {
                     Knob::Delay => c.set_delay(value(140)),
                     Knob::Width => c.set_width(value(30) * 5),
                     Knob::Light => self.settings.set_step(1 + value(47)),
+                    Knob::DayTone(tone) => {
+                        tone.slide(&mut self.settings.day_colors, value(tone.steps()))
+                    }
                     Knob::Band => (),
                 }
             }
@@ -554,6 +569,7 @@ impl Panel {
             self.page == Page::Home && self.settings.value("home_background") == 1,
         );
         let t = self.current_cover().map_or(t, |cover| cover.theme(t));
+        let t = daylight::palette(t, &self.settings);
         let mut f = Frame {
             p: Canvas::reuse(existing, t),
             native: self.factory_home,
@@ -1612,6 +1628,9 @@ impl Frame {
         self.add(Area(680, 401, 132, 62), Act::Reset);
     }
     fn light(&mut self, m: &Panel) {
+        if m.day_colors_open {
+            return self.day_colors(m);
+        }
         let t = self.p.t;
         let c = &m.settings.mixer;
         self.title("Display");
@@ -1737,8 +1756,14 @@ impl Frame {
             false,
             false,
         );
-        self.switch(782, 364, m.sunlight || m.settings.contrast);
-        self.add(Area(116, 336, 696, 56), Act::Contrast);
+        self.switch(568, 364, m.sunlight || m.settings.contrast);
+        self.add(Area(116, 336, 496, 56), Act::Contrast);
+        self.text_action(
+            Area(634, 336, 178, 56),
+            "Day colors",
+            Act::DayColors(true),
+            true,
+        );
         self.p.icon(Icon::Day, 132, 426, 25, t.hint);
         self.p.text(
             Area(164, 394, 248, 64),

@@ -1,3 +1,5 @@
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
 This local subset is based on LIVI by Lasse Heitgres and contributors.
 Copyright (C) 2025 Lasse Heitgres
 GNU General Public License v3.0 or later. See LICENSE in this directory.
@@ -18,6 +20,11 @@ Local changes for this AVH laboratory project, 2026-12-28
   supply its own certificate, signing device and identity.
 * Adapted SDP records from livi-runtime/src/bt.rs in sdp/*.xml.
 * Added local Cargo manifests and a lockfile.
+
+Interoperability update against f-io/LIVI, commit
+7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d (copyright 2025-2026).
+The Android Auto setup codec emits one frequency varint per channel and
+validates signed setup results. See docs/LIVI-PORTS.md for the feature audit.
 
 LIVI is provided without warranty. This is an independent project.
 No Pioneer, Apple or Google approval is implied.

@@ -20,7 +20,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     linux-dap/{Makefile,avh_arm_crt.S,avh_arm_glibc219.ld,avh_dap_alsa.c,avh_audio_status.h}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
-    tools/{probe.rs,build.mk,packages.txt,test-source.sh}
+    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
     third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
     third_party/libm/LICENSE.txt third_party/musl/COPYRIGHT
@@ -56,11 +56,11 @@ check_list(){
 
 # Test absent, partial and complete native galleries with synthetic IDs so
 # an exporter hard-coding the current product catalog cannot pass.
-jq -n '[{sections: [range(64) | {id: "page_\(.)"}]}]' > state/pages.json
+jq -n '[{sections: [range(65) | {id: "page_\(.)"}]}]' > state/pages.json
 check_list
 mkdir -p docs/native/details/nested docs/native/other
 unapproved=(docs/native/{capture,HOME,home-with-clock,page_0,other/home}.png
-    docs/native/details/{page_64,Page_0,capture,nested/page_0,home,eq}.png
+    docs/native/details/{page_65,Page_0,capture,nested/page_0,home,eq}.png
     docs/native/home.PNG docs/native/details/page_0.PNG docs/native/home.rgba)
 private+=("${unapproved[@]}")
 touch "${unapproved[@]}" docs/native/home.png docs/native/details/page_0.png
@@ -69,7 +69,7 @@ public+=(docs/native/home.png docs/native/details/page_0.png)
 check_list
 rm docs/native/details/page_1.png
 gallery=(docs/native/{equalizer,subwoofer,display,settings,spatial,atmos}.png
-    docs/native/details/{page_{1..63},home-with-clock}.png)
+    docs/native/details/{page_{1..64},home-with-clock}.png)
 touch "${gallery[@]}"
 public+=("${gallery[@]}")
 check_list

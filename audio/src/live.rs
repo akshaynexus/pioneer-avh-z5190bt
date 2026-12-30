@@ -142,7 +142,22 @@ fn pump(
     }
 }
 
+#[cfg(feature = "airplay")]
+#[path = "airplay.rs"]
+pub mod airplay;
+
 pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
+    run_with(path, rate, mode, |dsp, mode, rx| {
+        pump(io::stdin().lock(), io::stdout().lock(), dsp, mode, rx)
+    })
+}
+
+fn run_with(
+    path: &str,
+    rate: u32,
+    mode: &str,
+    process: impl FnOnce(Live, Routing, &Receiver<Box<Mixer>>) -> Result<()>,
+) -> Result<()> {
     let mode = Routing::parse(mode)?;
     let settings = Settings::load(path)?;
     let mut tuning = (
@@ -187,7 +202,7 @@ pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
                 last = Some(version);
             }
         });
-        let result = pump(io::stdin().lock(), io::stdout().lock(), dsp, mode, &rx);
+        let result = process(dsp, mode, &rx);
         let _ = stop.send(());
         worker.join().map_err(|_| "Preset worker stopped")?;
         result
@@ -239,6 +254,47 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn saved_crossover_and_taps_reach_the_live_split_outputs() {
+        let mut s = Settings::default();
+        s.mixer.set_sub(1);
+        s.set("pcm_shape", 1);
+        s.set("pcm_slope", 1);
+        s.set("pcm_left", 15);
+        s.set("pcm_right", 30);
+        s.save_sound();
+        s.reset_sound();
+        assert_eq!(s.delay_ms(0), 0.);
+        assert!(s.load_sound());
+        let s = Settings::parse(&s.encode().unwrap()).unwrap();
+        assert_eq!([s.delay_ms(0), s.delay_ms(1)], [1.5, 3.]);
+        let (_tx, rx) = mpsc::channel();
+        let mut samples = [0u8; 3000 * 4];
+        for frame in samples.as_chunks_mut::<4>().0.iter_mut().take(10) {
+            frame.copy_from_slice(&[0, 64, 0, 64]);
+        }
+        let mut split = Vec::new();
+        for (routing, channels) in [(Routing::Split, 3), (Routing::Cabin, 5)] {
+            let mut output = Vec::new();
+            let dsp = Live::new(s.mixer.tuning(), 48000, s.scene(), dolby_config(&s)).unwrap();
+            pump(&samples[..], &mut output, dsp, routing, &rx).unwrap();
+            let frames: Vec<_> = output.chunks_exact(channels * 2).collect();
+            for (ch, tap) in [(0, 72), (1, 144)] {
+                let first = frames.iter().position(|f| f[ch * 2..ch * 2 + 2] != [0, 0]);
+                assert_eq!(first, Some(tap));
+            }
+            assert!(frames[..72].iter().any(|f| f[4..6] != [0, 0]));
+            if channels == 3 {
+                split = output;
+            } else {
+                for (a, b) in split.as_chunks::<6>().0.iter().zip(frames) {
+                    assert_eq!(a, &b[..6]);
+                    assert_eq!(&b[..4], &b[6..]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn transition_is_continuous_and_finishes() {
         let mut dsp = Live::new(Tuning::FLAT, 48000, Scene::FLAT, DolbyConfig::OFF).unwrap();

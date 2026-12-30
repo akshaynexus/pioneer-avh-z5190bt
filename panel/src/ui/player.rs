@@ -370,7 +370,23 @@ impl Frame {
             Icon::Source(src.min(5))
         };
         self.p.icon(source_icon, 196, back.cy(), 28, t.key);
-        self.p.left(Area(218, 7, 244, 64), heading, 22, t.text);
+        let phone = m.telemetry.as_ref()
+            .filter(|_| m.factory_home && src == 2)
+            .and_then(|t| t.phone_level());
+        if let Some((ticket, level)) = phone {
+            let percent = (u16::from(level) * 100 + 63) / 127;
+            self.p.label(Area(274, 7, 132, 64), &format!("Phone {percent}%"), 18, t.text);
+            for (x, label, step, enabled) in [(218, "−", -1, level > 0), (406, "+", 1, level < 127)] {
+                let r = Area(x, 7, 56, 64);
+                self.p.dot(r.cx(), r.cy(), 24., t.rail);
+                self.p.label(r, label, 26, if enabled { t.key } else { t.hint });
+                if enabled {
+                    self.add(r, Act::PhoneVolume(step, ticket));
+                }
+            }
+        } else {
+            self.p.left(Area(218, 7, 244, 64), heading, 22, t.text);
+        }
 
         if m.factory_home {
             let r = Area(474, 7, 146, 64);

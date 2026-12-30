@@ -20,7 +20,7 @@ compile() {
     "${CC:-clang}" --target=armv7a-linux-gnueabihf -march=armv7-a -mfpu=vfpv3-d16 \
         -mfloat-abi=hard -mno-unaligned-access -std=c11 -O2 -fPIC -nostdlib -fuse-ld=lld \
         -Wl,-T,"$src/avh_arm_glibc219.ld" -Wl,--hash-style=both -Wl,-z,max-page-size=0x1000 \
-        -L. "$@" "$stock/lib/libdl.so.2" "$stock/lib/libpthread.so.0" "$stock/lib/libc.so.6"
+        -L. "$@" "$stock/lib/libdl.so.2" "$stock/lib/libpthread.so.0" "$stock/lib/libc.so.6" -Wl,--as-needed "$stock/lib/ld-linux-armhf.so.3"
 }
 exercise() {
     library=$1
@@ -32,6 +32,13 @@ exercise() {
         LD_PRELOAD="$library" "$@"
     fi
 }
+compile -shared -DAVH_VOLUME_MOCK "$src/test_phone_volume.c" "$src/mock_isc.c" "$src/mock_bt_stack.c" -o libmock_volume.so
+compile -shared -DAVH_SPP_PROFILES=0 -DAVH_VOLUME_NAME="\"vol-$$\"" -DAVH_SPP_BYPASS='"./vol-bypass"' \
+    "$src/avh_bt_spp.c" -o libavh_volume_bt.so
+compile -shared -DAVH_VOLUME_NAME="\"vol-$$\"" "$src/avh_isc_bridge.c" -o libavh_volume_isc.so
+compile "$src/test_phone_volume.c" -lmock_volume -o test_volume
+exercise ./libavh_volume_bt.so:./libavh_volume_isc.so ./test_volume
+
 compile -shared "$src/mock_bt_stack.c" -o libmock_bt_stack.so
 compile -shared -DAVH_BT_TEST -DAVH_SPP_PROFILES=3 -DAVH_SPP_SOCKET='"./spp"' -DAVH_SPP_BYPASS='"./bypass"' \
     "$src/avh_bt_spp.c" -o libavh_bt_spp.so

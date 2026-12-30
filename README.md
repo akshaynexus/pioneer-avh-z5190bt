@@ -1,6 +1,6 @@
 # Pioneer AVH-Z5190BT · Material 07
 
-Material 07 gives the receiver a dark Home screen with six source tiles, shortcuts for sound and display, and **64 settings pages**. The native build links it into the ARM controller in a local copy of Pioneer India 8.11. You can [explore all 72 screens](docs/native/README.md) without a receiver.
+Material 07 gives the receiver a dark Home screen with six source tiles, shortcuts for sound and display, and **65 settings pages**. The native build links it into the ARM controller in a local copy of Pioneer India 8.11. You can [explore all 73 screens](docs/native/README.md) without a receiver.
 
 > [!WARNING]
 > **Engineering build. Keep it off USB.** Do not rename or install the candidate. Cold boot, abnormal restarts, reverse camera and call priority, and recovery on a real receiver remain unverified. [Read the recovery limits](docs/RECOVERY.md).
@@ -15,7 +15,7 @@ Material 07 gives the receiver a dark Home screen with six source tiles, shortcu
 
 Pioneer’s Home image comes from its [India product page](https://pioneer-india.in/consumer/display-audio-solutions/car-stereos/avh-z5190bt/). The System and information images come from [page 2 of its update guide](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf#page=2).
 
-All 72 Material images are emulated with demo inputs. Seven images come from the assembled controller in the Unicorn ARM emulator. A separate compact ARM test program under QEMU captured all 64 detail pages and Home with a sample clock, neutral sound settings and no phone. These are full 840 × 480 frames. The compact view shows the middle 800 columns.
+All 73 Material images are emulated with demo inputs. Seven images come from the assembled controller in the Unicorn ARM emulator. A separate compact ARM test program under QEMU captured all 65 detail pages and Home with a sample clock, neutral sound settings and no phone. These are full 840 × 480 frames. The compact view shows the middle 800 columns.
 
 ## What the controls do
 
@@ -36,6 +36,16 @@ All 72 Material images are emulated with demo inputs. Seven images come from the
 **Display.** Sunlight temporarily increases contrast and requests Pioneer’s maximum daytime backlight. [Compare Dark and Sunlight](docs/LIGHT.md#dark-and-sunlight-under-the-same-simulated-limit) with the same simulated 60% limit on a 100% request. The reference caps are all 100%. Pioneer controls the actual limit. Physical brightness and refresh rate are unmeasured.
 
 **This boot only.** Material keeps up to 12 Favorites, tile order, clock offsets and local preferences in memory. [The settings guide](docs/SETTINGS.md) explains which controls can send changes to Pioneer.
+
+**Day colors.** Open **Display → Day colors** to adjust midtones, contrast and warmth against a gray ramp. Reset colors restores neutral settings. This affects Material in Day mode only.
+
+**Music.** Bass Enhancer rolls off deep rumble below 40 Hz in the processed stereo path. It leaves Pioneer Bass Boost, Loudness and your EQ alone. If an older preset raised them, check those values separately.
+
+## LIVI interoperability
+
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
+See [the comparison and ARM tests](docs/LIVI-PORTS.md) for wireless setup, display calibration, audio processing and the optional buffered stereo decoder. A standalone AirPlay 2 receiver and live Atmos playback remain unavailable.
 
 ## Run the firmware emulator on macOS
 

@@ -4,6 +4,7 @@
 //! hardware sink, gain video focus, or change an existing source's routing.
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr::{addr_of_mut, null};
+mod video_h264;
 type Handle = *mut c_void;
 const SIZE: u32 = 840 * 480 * 2;
 const ENDPOINT: &[u8] = b"/var/run/avh-material/panel.sock\0";
@@ -66,7 +67,7 @@ unsafe fn valid(source: Handle) -> bool {
 /// The owner holds a valid GObject reference and serializes all video calls.
 #[no_mangle]
 pub unsafe extern "C" fn avh_video_configure(src: Handle, stride: u32) -> c_int {
-    if !valid(src) {
+    if !valid(src) || !video_h264::stream(src).is_null() {
         return -1;
     }
     let text=match stride{
@@ -97,26 +98,22 @@ pub unsafe extern "C" fn avh_video_configure(src: Handle, stride: u32) -> c_int 
 /// # Safety
 /// Both arguments are live GStreamer objects from the display owner. The
 /// owner provides a stopped bin with its already assigned video sink.
-/// The returned source is borrowed and lives as long as that bin.
-#[no_mangle]
-pub unsafe extern "C" fn avh_video_connect(bin: Handle, sink: Handle, stride: u32) -> Handle {
-    let none = core::ptr::null_mut();
+unsafe fn stopped_destination(bin: Handle, sink: Handle) -> bool {
     if bin.is_null()
         || sink.is_null()
-        || !matches!(stride, 840 | 1680)
         || g_type_check_instance_is_a(bin, gst_bin_get_type()) == 0
         || g_type_check_instance_is_a(sink, gst_element_get_type()) == 0
     {
-        return none;
+        return false;
     }
     let parent = gst_object_get_parent(sink);
     if parent.is_null() {
-        return none;
+        return false;
     }
     let same = parent == bin;
     gst_object_unref(parent);
     if !same {
-        return none;
+        return false;
     }
     for element in [bin, sink] {
         let mut state = 0;
@@ -126,8 +123,19 @@ pub unsafe extern "C" fn avh_video_connect(bin: Handle, sink: Handle, stride: u3
             || state != 1
             || pending != 0
         {
-            return none;
+            return false;
         }
+    }
+    true
+}
+/// # Safety
+/// Both arguments must be live objects owned by the caller. The source
+/// belongs to the bin and expires with it.
+#[no_mangle]
+pub unsafe extern "C" fn avh_video_connect(bin: Handle, sink: Handle, stride: u32) -> Handle {
+    let none = core::ptr::null_mut();
+    if !matches!(stride, 840 | 1680) || !stopped_destination(bin, sink) {
+        return none;
     }
     let source = gst_element_factory_make(c"appsrc".as_ptr(), c"avh-material".as_ptr());
     if source.is_null() {
@@ -208,7 +216,7 @@ pub unsafe extern "C" fn avh_video_send(
         return -1;
     }
     if !matches!(event, 5 | 7) {
-        if !valid(src) || pts == u64::MAX {
+        if !valid(src) || !video_h264::stream(src).is_null() || pts == u64::MAX {
             return -1;
         }
         if gst_app_src_get_current_level_bytes(src) >= SIZE as u64 {
@@ -224,4 +232,176 @@ pub unsafe extern "C" fn avh_video_send(
     let result = transfer(fd, src, &[1, b'y', 0, 0, event as u8, xl, xh, yl, yh], pts);
     close(fd);
     result
+}
+
+// H.264 projection uses a separate, short-lived owner bin. It must never
+// reconfigure the raw Material source or take over Pioneer's ScreenStream.
+extern "C" {
+    fn access(path: *const c_char, mode: c_int) -> c_int;
+    fn __xstat64(version: c_int, path: *const c_char, stat: *mut u64) -> c_int;
+    fn gst_element_factory_find(name: *const c_char) -> Handle;
+    fn gst_element_factory_can_sink_any_caps(factory: Handle, caps: Handle) -> c_int;
+    fn gst_element_factory_can_src_any_caps(factory: Handle, caps: Handle) -> c_int;
+    fn gst_element_get_factory(element: Handle) -> Handle;
+}
+unsafe fn has_vpu() -> bool {
+    // 8.11 ARM glibc stat64 has st_mode at byte 16, and takes 104 bytes.
+    // Do not open the device here. OpenMAX owns its instance and mappings.
+    let mut st = [0u64; 13];
+    access(c"/sys/module/vpu".as_ptr(), 0) == 0
+        && access(c"/sys/module/vpu/parameters/vm".as_ptr(), 0) != 0
+        && __xstat64(3, c"/dev/vpu".as_ptr(), st.as_mut_ptr()) == 0
+        && st[2] & 0xf000 == 0x2000
+        && access(c"/dev/vpu".as_ptr(), 6) == 0
+        && access(c"/usr/lib/libomxvpu.so".as_ptr(), 4) == 0
+        && access(c"/.omxregister".as_ptr(), 4) == 0
+}
+
+/// # Safety
+/// Call after gst_init. Flags describe registered formats and prerequisites
+/// only. The owner observes playback and error messages on its own bus.
+#[no_mangle]
+pub unsafe extern "C" fn avh_h264_probe(width: u32, fps: u32) -> u32 {
+    let input = video_h264::caps(width, fps);
+    if input.is_null() {
+        return 0;
+    }
+    let output = gst_caps_from_string(c"video/x-raw-yuv,format=(fourcc)UYVY".as_ptr());
+    let mut flags = 0;
+    for (name, sink, source, flag) in [
+        (c"h264parse", input, input, 1),
+        (c"omx_h264dec", input, output, 2),
+        (c"omx_videosink", output, core::ptr::null_mut(), 4),
+    ] {
+        let factory = gst_element_factory_find(name.as_ptr());
+        if !factory.is_null() {
+            if !output.is_null()
+                && gst_element_factory_can_sink_any_caps(factory, sink) != 0
+                && (source.is_null() || gst_element_factory_can_src_any_caps(factory, source) != 0)
+            {
+                flags |= flag;
+            }
+            gst_object_unref(factory);
+        }
+    }
+    gst_caps_unref(input);
+    if !output.is_null() {
+        gst_caps_unref(output);
+    }
+    if has_vpu() {
+        flags |= 8;
+    }
+    flags
+}
+
+/// # Safety
+/// The caller owns both live objects, a dedicated stopped bin, and video
+/// focus. Destroy this bin on loss of focus or a pipeline error.
+#[no_mangle]
+pub unsafe extern "C" fn avh_h264_connect(
+    bin: Handle,
+    sink: Handle,
+    width: u32,
+    fps: u32,
+) -> Handle {
+    if !stopped_destination(bin, sink) || avh_h264_probe(width, fps) != 15 {
+        return core::ptr::null_mut();
+    }
+    let factory = gst_element_factory_find(c"omx_videosink".as_ptr());
+    if factory.is_null() {
+        return core::ptr::null_mut();
+    }
+    let same = gst_element_get_factory(sink) == factory;
+    gst_object_unref(factory);
+    if !same {
+        return core::ptr::null_mut();
+    }
+    video_h264::attach(bin, sink, width, fps)
+}
+
+// The owner supplies whole Annex B access units. Reject incomplete framing,
+// non-AVC headers and deltas at startup. h264parse handles the bitstream.
+fn access_unit(mut data: &[u8], first: bool) -> bool {
+    let mut sps = false;
+    let mut pps = false;
+    let mut picture = 0;
+    while !data.is_empty() {
+        let Some(body) = data
+            .strip_prefix(&[0, 0, 0, 1])
+            .or_else(|| data.strip_prefix(&[0, 0, 1]))
+        else {
+            return false;
+        };
+        let end = body
+            .windows(3)
+            .position(|w| w == [0, 0, 1])
+            .unwrap_or(body.len());
+        let Some((nal, rest)) = body.split_at_checked(end) else {
+            return false;
+        };
+        let [header, _, ..] = nal else {
+            return false;
+        };
+        if header & 0x80 != 0 {
+            return false;
+        }
+        match header & 31 {
+            7 if picture == 0 => sps = true,
+            8 if picture == 0 && (sps || !first) => pps = true,
+            t @ (1 | 5) if picture == 0 || picture == t => picture = t,
+            6 | 9 | 12 => (),
+            _ => return false,
+        }
+        data = rest;
+    }
+    picture != 0 && (!first || (picture == 5 && sps && pps))
+}
+
+/// # Safety
+/// Borrow the source returned by avh_h264_connect while the owner retains
+/// focus and serializes input. data points to len bytes for this call only.
+#[no_mangle]
+pub unsafe extern "C" fn avh_h264_push(src: Handle, data: *const u8, len: u32, pts: u64) -> c_int {
+    if !valid(src) || data.is_null() || len == 0 || len > video_h264::LIMIT || pts == u64::MAX {
+        return -1;
+    }
+    let Some(state) = video_h264::stream(src).as_mut() else {
+        return -1;
+    };
+    let first = state.last_pts == u64::MAX;
+    if !first && state.last_pts >= pts {
+        return -1;
+    }
+    let mut current = 0;
+    let mut pending = 0;
+    // An appsrc has its own state. Don't wait for the sink to preroll.
+    if gst_element_get_state(src, &mut current, &mut pending, 0) == 0
+        || current != 4
+        || pending != 0
+    {
+        return -3;
+    }
+    if gst_app_src_get_current_level_bytes(src) != 0 {
+        return -2;
+    }
+    if !access_unit(core::slice::from_raw_parts(data, len as usize), first) {
+        return -1;
+    }
+    let buf = gst_buffer_try_new_and_alloc(len);
+    if buf.is_null() {
+        return -4;
+    }
+    if (*buf).len != len || (*buf).data.is_null() {
+        gst_mini_object_unref(buf);
+        return -4;
+    }
+    core::ptr::copy_nonoverlapping(data, (*buf).data, len as usize);
+    (*buf).pts = pts;
+    (*buf).duration = state.duration;
+    // GStreamer 0.10 takes the reference, even if it rejects the buffer.
+    if gst_app_src_push_buffer(src, buf) != 0 {
+        return -4;
+    }
+    state.last_pts = pts;
+    1
 }

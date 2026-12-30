@@ -84,9 +84,10 @@ impl Client {
                 {
                     return Err("WPP version mismatch".into());
                 }
-                let freqs = bytes_field(&version, 4)?;
-                let mut off = 0;
-                if proto::read_varint(freqs, &mut off) != Some(FREQ.into()) || off != freqs.len() {
+                // The VM uses channel 36. Keep recorded 8.11 lab handoffs
+                // readable while validating both complete envelopes below.
+                let legacy = version == [8, 6, 16, 0, 34, 2, 188, 40];
+                if !legacy && proto::varint_field(&version, 4) != Some(FREQ.into()) {
                     return Err("Unexpected WPP band".into());
                 }
                 let (msg, start) = reader.next_frame().ok_or("Missing WPP endpoint")?;
@@ -105,7 +106,15 @@ impl Client {
                 }
                 let key = std::str::from_utf8(bytes_field(&reply, 2)?)?;
                 let bssid = std::str::from_utf8(bytes_field(&reply, 3)?)?;
-                if bssid.len() != 17 || self.encode(key, bssid)? != data {
+                let mut expected = self.encode(key, bssid)?;
+                if legacy {
+                    let new_len = wpp::wifi_version_request(CHANNEL.into()).len();
+                    expected.splice(
+                        ..new_len,
+                        wpp::frame(wpp::MSG_WIFI_VERSION_REQUEST, &version),
+                    );
+                }
+                if bssid.len() != 17 || expected != data {
                     return Err("Invalid WPP envelope".into());
                 }
                 (
@@ -154,6 +163,18 @@ fn bytes_field(buf: &[u8], field: u64) -> Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn android_frequency_framing() {
+        let mut wire = Client::Android
+            .encode(&"ab".repeat(16), "02:00:00:00:00:01")
+            .unwrap();
+        assert_eq!(&wire[..11], &[0, 7, 0, 4, 8, 6, 16, 0, 32, 188, 40]);
+        wire[1] = 8;
+        wire.splice(8..9, [34, 2]);
+        assert!(Client::Android.decode(&wire).is_ok());
+        wire[10] = 189;
+        assert!(Client::Android.decode(&wire).is_err());
+    }
     #[test]
     fn roundtrip() {
         let temporary = "cafe".repeat(8);

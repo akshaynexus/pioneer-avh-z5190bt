@@ -14,7 +14,7 @@ pub const MSG_PONG: u16 = 9;
 const SECURITY_WPA2_PERSONAL: u64 = 8;
 const ACCESS_POINT_STATIC: u64 = 0;
 
-use crate::proto::{pb_string, pb_varint, read_varint, varint};
+use crate::proto::{pb_string, pb_varint, read_varint};
 
 pub fn frame(msg_id: u16, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 4);
@@ -35,13 +35,10 @@ pub fn channel_to_freq_mhz(channel: u16) -> u64 {
 
 /// Announces our WPP version and the frequency the access point runs on.
 pub fn wifi_version_request(channel: u16) -> Vec<u8> {
-    let freq_body = varint(channel_to_freq_mhz(channel));
     let mut body = pb_varint(1, 6);
     body.extend(pb_varint(2, 0));
-    // Field 4, packed: the list of supported channel frequencies.
-    body.push(0x22);
-    body.extend(varint(freq_body.len() as u64));
-    body.extend(freq_body);
+    // Proto2 repeated int32 uses a separate varint tag per channel.
+    body.extend(pb_varint(4, channel_to_freq_mhz(channel)));
     frame(MSG_WIFI_VERSION_REQUEST, &body)
 }
 
@@ -152,13 +149,14 @@ impl FrameReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::varint;
 
     #[test]
     fn version_request_matches_reference() {
         // Channel 36 → 5180 MHz, the shape the phone expects.
         let f = wifi_version_request(36);
-        assert_eq!(&f[..4], &[0x00, 0x08, 0x00, 0x04]);
-        assert_eq!(&f[4..], &[0x08, 0x06, 0x10, 0x00, 0x22, 0x02, 0xBC, 0x28]);
+        assert_eq!(&f[..4], &[0x00, 0x07, 0x00, 0x04]);
+        assert_eq!(&f[4..], &[0x08, 0x06, 0x10, 0x00, 0x20, 0xBC, 0x28]);
     }
 
     #[test]

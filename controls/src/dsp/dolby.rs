@@ -5,8 +5,8 @@
 //!   20-band frequency grid and Q4 (`1/16 dB`) Intelligent Equalizer (IEQ) spectral targets for
 //!   `ieq_balanced` (Open), `ieq_detailed` (Focused), and `ieq_warm` (Rich).
 //! - Deterministic hardware DSP composer (`compose_hardware_dsp`) mapping Dolby Atmos profiles,
-//!   IEQ, Dialogue Enhancer, Bass Enhancer, Volume Leveler, and Virtualizer onto the Pioneer
-//!   AVH-Z5190BT 13-band even-dB GEQ and tone registers.
+//!   IEQ, Dialogue Enhancer, Volume Leveler, and Virtualizer onto the Pioneer AVH-Z5190BT
+//!   13-band even-dB GEQ and tone registers. Bass Enhancer runs once in the PCM path.
 //! - Real-time stereo `DapProcessor` (zero heap allocations, `f64` biquad coefficients and state)
 //!   implementing IEQ differential shaping, Mid-channel Dialogue Enhancer, Bass Enhancer +
 //!   Virtual Bass harmonic synthesis (H2 = -2 dB, H3 = -9 dB), frequency-selective Surround
@@ -54,11 +54,11 @@ pub const VIRTUAL_BASS_H2_Q4: i16 = -32; // -2.0 dB
 pub const VIRTUAL_BASS_H3_Q4: i16 = -144; // -9.0 dB
 pub const VIRTUAL_BASS_H4_Q4: i16 = -192; // -12.0 dB
 
-/// Virtual Bass source and mix bandpass boundaries (Hz) from `dax-default.xml`.
-pub const VIRTUAL_BASS_SRC_LOW_HZ: f64 = 35.0;
-pub const VIRTUAL_BASS_SRC_HIGH_HZ: f64 = 160.0;
-pub const VIRTUAL_BASS_MIX_LOW_HZ: f64 = 94.0;
-pub const VIRTUAL_BASS_MIX_HIGH_HZ: f64 = 469.0;
+/// Match the receiver's Linux PCM bass tuning in linux-dap/avh_dap_dsp.c.
+pub const VIRTUAL_BASS_SRC_LOW_HZ: f64 = 40.0;
+pub const VIRTUAL_BASS_SRC_HIGH_HZ: f64 = 120.0;
+pub const VIRTUAL_BASS_MIX_LOW_HZ: f64 = 85.0;
+pub const VIRTUAL_BASS_MIX_HIGH_HZ: f64 = 360.0;
 
 /// Dialogue Enhancer center frequency and Q factor.
 pub const DIALOGUE_CENTER_HZ: f64 = 2200.0;
@@ -415,9 +415,9 @@ pub struct HardwareDspTarget {
     pub bands: [i8; 13],
     /// Whether Dolby Atmos is actively driving the 13-band GEQ.
     pub apply_bands: bool,
-    /// Pioneer Bass Boost register (`0..=6`).
+    /// Reserved for API compatibility. Zero means no preset gain. Preserve manual Bass Boost.
     pub bass_boost: u8,
-    /// Pioneer Loudness register (`0..=3`).
+    /// Reserved for API compatibility. Zero means no preset gain. Preserve manual Loudness.
     pub loudness: u8,
     /// Pioneer Automatic Level Control (ALC) register (`0..=2`).
     pub leveler: u8,
@@ -454,8 +454,9 @@ fn sample_20band_log(curve: &[f64; 20], hz: f64) -> f64 {
 
 /// Map Evolution X Dolby Atmos settings onto Pioneer AVH-Z5190BT hardware DSP registers.
 ///
-/// On `DolbyProfile::Custom`, `base_bands` is preserved and bounded IEQ, Dialogue, and Bass
-/// Enhancer offsets are added before rounding each band to an even `-12..=+12` dB detent.
+/// On `DolbyProfile::Custom`, bounded IEQ, dialogue and virtualizer offsets are added to
+/// `base_bands` before rounding to even dB steps. The PCM bass toggle never changes the
+/// hardware EQ, Bass Boost or Loudness.
 pub fn compose_hardware_dsp(cfg: DolbyConfig, base_bands: [i8; 13]) -> HardwareDspTarget {
     let clamped_base = core::array::from_fn(|i| clamp_even_db(base_bands[i] as f64));
     if !cfg.is_active() {
@@ -497,18 +498,6 @@ pub fn compose_hardware_dsp(cfg: DolbyConfig, base_bands: [i8; 13]) -> HardwareD
             0.0
         };
 
-        // Bass Enhancer low-shelf contour below 250 Hz.
-        let bass_off = if cfg.bass_enhancer {
-            match freq {
-                50 | 80 => 2.5,
-                125 => 2.0,
-                200 => 1.0,
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
-
         // Surround Virtualizer upper-mid/air soundstage contour (1.25k-12.5k Hz).
         let virt_scale = if matches!(cfg.ieq, DolbyIeq::Warm) {
             0.35
@@ -533,36 +522,13 @@ pub fn compose_hardware_dsp(cfg: DolbyConfig, base_bands: [i8; 13]) -> HardwareD
         };
 
         let total = if matches!(cfg.profile, DolbyProfile::Custom) {
-            let combined_offset = (ieq_off + dialog_off + bass_off + virt_off).clamp(-6.0, 6.0);
+            let combined_offset = (ieq_off + dialog_off + virt_off).clamp(-6.0, 6.0);
             start + combined_offset
         } else {
-            start + ieq_off + dialog_off + bass_off + virt_off
+            start + ieq_off + dialog_off + virt_off
         };
         bands[i] = clamp_even_db(total);
     }
-
-    let bass_boost: u8 = if !cfg.bass_enhancer {
-        0
-    } else {
-        match cfg.profile {
-            DolbyProfile::Off => 0,
-            DolbyProfile::Movie => 3,
-            DolbyProfile::Dynamic
-            | DolbyProfile::Music
-            | DolbyProfile::Voice
-            | DolbyProfile::Custom => 2,
-        }
-    };
-
-    let loudness: u8 = if !cfg.bass_enhancer {
-        0
-    } else {
-        match cfg.profile {
-            DolbyProfile::Off | DolbyProfile::Voice => 0,
-            DolbyProfile::Dynamic | DolbyProfile::Music | DolbyProfile::Custom => 1,
-            DolbyProfile::Movie => 2,
-        }
-    };
 
     let leveler = if !cfg.volume_leveler {
         0
@@ -591,8 +557,8 @@ pub fn compose_hardware_dsp(cfg: DolbyConfig, base_bands: [i8; 13]) -> HardwareD
     HardwareDspTarget {
         bands,
         apply_bands: true,
-        bass_boost,
-        loudness,
+        bass_boost: 0,
+        loudness: 0,
         leveler,
         retriever,
     }
@@ -665,9 +631,13 @@ impl Biquad {
     }
 
     fn butterworth(rate: f64, fc: f64, high: bool) -> Self {
+        Self::pass(rate, fc, high, FRAC_1_SQRT_2)
+    }
+
+    fn pass(rate: f64, fc: f64, high: bool, half_damping: f64) -> Self {
         let w = 2.0 * PI * Self::clamp_fc(rate, fc) / rate;
         let c = cos(w);
-        let alpha = sin(w) * FRAC_1_SQRT_2;
+        let alpha = sin(w) * half_damping;
         let sign = if high { -1.0 } else { 1.0 };
         let b = (1.0 - sign * c) * 0.5;
         Self::from_raw([b, sign * 2.0 * b, b], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
@@ -767,8 +737,9 @@ pub struct DapProcessor {
     side_duck: f64,
     // (c) Bass Enhancer + Virtual Bass Harmonic Synthesizer
     bass_active: bool,
+    hp_active: bool,
     bass_shelf: [Biquad; 2],
-    vb_src_hp: Biquad,
+    bass_hp: [[Biquad; 2]; 2],
     vb_src_lp: Biquad,
     vb_mix_hp: Biquad,
     vb_mix_lp: Biquad,
@@ -807,6 +778,14 @@ pub struct DapProcessor {
 
 impl DapProcessor {
     pub fn new(rate: u32, config: DolbyConfig) -> Option<Self> {
+        Self::with_music_hp(rate, config, None)
+    }
+
+    pub(super) fn with_music_hp(
+        rate: u32,
+        config: DolbyConfig,
+        music_hp: Option<(u8, bool, bool)>,
+    ) -> Option<Self> {
         if !(MIN_RATE..=MAX_RATE).contains(&rate) || !config.valid() {
             return None;
         }
@@ -836,14 +815,22 @@ impl DapProcessor {
             1.0
         };
 
-        // (c) Bass Enhancer (180 Hz low-shelf) + Virtual Bass (35-160 Hz -> H2/H3 -> 94-469 Hz).
+        // (c) Fourth-order Butterworth high-pass on both channels before the
+        // shelf and harmonic generator. Use the most damped pole pair first.
         let bass_active = active && config.bass_enhancer;
+        let (hz, butter, fourth) = music_hp.unwrap_or((VIRTUAL_BASS_SRC_LOW_HZ as u8, true, true));
+        let damping = match (butter, fourth) {
+            (true, true) => [cos(PI / 8.), cos(3. * PI / 8.)],
+            (false, true) => [FRAC_1_SQRT_2; 2],
+            (true, false) => [FRAC_1_SQRT_2, 0.],
+            (false, false) => [1., 0.],
+        };
         let shelf_db = match config.profile {
-            DolbyProfile::Movie | DolbyProfile::Dynamic => 3.5,
-            _ => 3.0,
+            DolbyProfile::Movie | DolbyProfile::Dynamic => 4.5,
+            _ => 4.0,
         };
         let shelf = if bass_active {
-            Biquad::low_shelf(fs, 180.0, shelf_db)
+            Biquad::low_shelf(fs, 100.0, shelf_db)
         } else {
             Biquad::UNITY
         };
@@ -869,14 +856,17 @@ impl DapProcessor {
             dialogue_eq,
             side_duck,
             bass_active,
+            hp_active: bass_active || music_hp.is_some(),
             bass_shelf: [shelf; 2],
-            vb_src_hp: Biquad::butterworth(fs, VIRTUAL_BASS_SRC_LOW_HZ, true),
+            bass_hp: damping.map(|d| {
+                [if d == 0. { Biquad::UNITY } else { Biquad::pass(fs, hz.into(), true, d) }; 2]
+            }),
             vb_src_lp: Biquad::butterworth(fs, VIRTUAL_BASS_SRC_HIGH_HZ, false),
             vb_mix_hp: Biquad::butterworth(fs, VIRTUAL_BASS_MIX_LOW_HZ, true),
             vb_mix_lp: Biquad::butterworth(fs, VIRTUAL_BASS_MIX_HIGH_HZ, false),
             vb_h2_gain: pow(10.0, (VIRTUAL_BASS_H2_Q4 as f64 / 16.0) / 20.0),
             vb_h3_gain: pow(10.0, (VIRTUAL_BASS_H3_Q4 as f64 / 16.0) / 20.0),
-            vb_blend: 0.22,
+            vb_blend: 0.18,
             virt_active,
             virt_mid_lp: Biquad::lr2(fs, VIRTUALIZER_SPLIT_HZ, false),
             virt_mid_hp: Biquad::lr2(fs, VIRTUALIZER_SPLIT_HZ, true),
@@ -918,7 +908,7 @@ impl DapProcessor {
         let mut l = if left.is_finite() { left as f64 } else { 0.0 };
         let mut r = if right.is_finite() { right as f64 } else { 0.0 };
 
-        if !self.active {
+        if !self.active && !self.hp_active {
             return [l as f32, r as f32];
         }
 
@@ -941,13 +931,22 @@ impl DapProcessor {
         }
 
         // (c) Bass Enhancer + Virtual Bass Harmonic Synthesizer.
+        if self.hp_active {
+            for [left, right] in &mut self.bass_hp {
+                l = left.tick(l);
+                r = right.tick(r);
+            }
+            if !self.active {
+                return [l as f32, r as f32];
+            }
+        }
         if self.bass_active {
             let mono = (l + r) * 0.5;
             l = self.bass_shelf[0].tick(l);
             r = self.bass_shelf[1].tick(r);
 
-            // 35-160 Hz source bandpass -> bounded soft harmonic generator (H2 = -2 dB, H3 = -9 dB).
-            let sub_in = self.vb_src_lp.tick(self.vb_src_hp.tick(mono));
+            // The stereo path has already removed rumble from the mono feed.
+            let sub_in = self.vb_src_lp.tick(mono);
             let u = tanh(sub_in * 2.0);
             let h2 = u * u;
             let h3 = u * u * u - 0.75 * u;
@@ -1120,11 +1119,7 @@ mod tests {
                 hw.bass_boost, 0,
                 "profile {p:?} with bass_enhancer=false must produce bass_boost=0"
             );
-            assert!(
-                hw.loudness <= u8::from(p == DolbyProfile::Movie),
-                "profile {p:?} with bass_enhancer=false must not force loudness up (got {})",
-                hw.loudness
-            );
+            assert_eq!(hw.loudness, 0, "profile {p:?} must leave Loudness alone");
         }
         for idx in 0..=3 {
             assert_eq!(DolbyIeq::from_index(idx).as_index(), idx as u8);
@@ -1178,14 +1173,13 @@ mod tests {
                 "{profile:?} + Warm should have gentler HF than Detailed"
             );
 
-            // When Bass Enhancer is explicitly enabled, Pioneer bass_boost activates cleanly.
+            // The PCM-only enhancer never adds another EQ contour or tone gain.
             let cfg_bass = DolbyConfig {
                 bass_enhancer: true,
                 ..cfg_warm
             };
             let hw_bass = compose_hardware_dsp(cfg_bass, [0; 13]);
-            let expected_boost = if profile == DolbyProfile::Movie { 3 } else { 2 };
-            assert_eq!(hw_bass.bass_boost, expected_boost, "{profile:?} + Bass Enhancer");
+            assert_eq!(hw_bass, hw_warm, "{profile:?} + Bass Enhancer");
         }
     }
 
@@ -1221,8 +1215,11 @@ mod tests {
                                         assert!((-12..=12).contains(&b), "band {b} out of range");
                                         assert_eq!(b % 2, 0, "band {b} is not even");
                                     }
-                                    assert!(target.bass_boost <= 6);
-                                    assert!(target.loudness <= 3);
+                                    assert_eq!((target.bass_boost, target.loudness), (0, 0));
+                                    if bass_enhancer {
+                                        let no_bass = DolbyConfig { bass_enhancer: false, ..cfg };
+                                        assert_eq!(target, compose_hardware_dsp(no_bass, base));
+                                    }
                                     assert!(target.leveler <= 2);
                                     assert!(target.retriever <= 2);
                                 }
@@ -1233,11 +1230,16 @@ mod tests {
             }
         }
 
-        // Custom preserves base_bands when IEQ/Dialogue/Bass are off, and adds bounded offsets when on.
+        // Custom preserves user gains when no hardware contour is active.
         let user_base = [4, 2, 0, -2, -4, 0, 2, 4, 2, 0, -2, 2, 4];
         let custom_flat = compose_hardware_dsp(DolbyConfig::for_profile(DolbyProfile::Custom), user_base);
         assert!(custom_flat.apply_bands);
         assert_eq!(custom_flat.bands, user_base);
+        let bass_only = DolbyConfig {
+            bass_enhancer: true,
+            ..DolbyConfig::for_profile(DolbyProfile::Custom)
+        };
+        assert_eq!(compose_hardware_dsp(bass_only, user_base), custom_flat);
 
         let custom_dialog = compose_hardware_dsp(
             DolbyConfig {
@@ -1311,7 +1313,8 @@ mod tests {
             );
             assert!(side_gain < 0.90 && side_gain > 0.78, "rate {rate}: side duck {side_gain}");
 
-            // (c) Bass Enhancer + Virtual Bass: boosts 100 Hz AND synthesizes 120 Hz H2 from 60 Hz!
+            // Match the receiver's Custom profile response. Its 100 Hz shelf
+            // tapers to +1.55 dB there, with the stronger lift at 65 Hz.
             let bass_cfg = DolbyConfig {
                 enabled: true,
                 profile: DolbyProfile::Custom,
@@ -1319,7 +1322,13 @@ mod tests {
                 ..DolbyConfig::OFF
             };
             let bass_gain = sine_gain(rate, 100.0, 0.06, false, bass_cfg);
-            assert!(bass_gain > 1.25, "rate {rate}: bass gain {bass_gain}");
+            assert!((1.18..1.21).contains(&bass_gain), "rate {rate}: 100 Hz gain {bass_gain}");
+            for side in [false, true] {
+                let rumble = sine_gain(rate, 20.0, 0.06, side, bass_cfg);
+                let kick = sine_gain(rate, 65.0, 0.06, side, bass_cfg);
+                assert!((0.09..0.11).contains(&rumble), "rate {rate}: 20 Hz gain {rumble}");
+                assert!((1.4..1.5).contains(&kick), "rate {rate}: 65 Hz gain {kick}");
+            }
             let h2_amp = harmonic_amplitude(rate, 60.0, 120.0, 0.08, bass_cfg);
             let h2_off = harmonic_amplitude(rate, 60.0, 120.0, 0.08, DolbyConfig::OFF);
             assert!(

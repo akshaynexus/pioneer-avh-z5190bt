@@ -43,7 +43,7 @@ const HEAP_BRK: u32 = 0xa064_81c8;
 const STOCK_MORECORE: u32 = 0x05eb74;
 const STOCK_FREE: u32 = 0x55521c;
 const STOCK_MALLOC: u32 = 0x555230;
-const TELEMETRY_BYTES: usize = 400;
+const TELEMETRY_BYTES: usize = 404;
 const MSG: u32 = OUT + 0x100;
 const PIXELS: usize = 840 * 480 * 4;
 const FRAMES: [u32; 2] = [0xa9a2_52e0, 0xa9ba_eee0];
@@ -277,7 +277,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 183, "stock ABI changed");
+    assert_eq!(expected.len(), 185, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -286,6 +286,8 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("bt_album", 0x203e_1438),
         ("listen_pos", 0x2038_439c),
         ("ta_mode", 0x2038_43b4),
+        ("hp_front", 0x2038_3f80),
+        ("hp_rear", 0x2038_3d28),
         ("ta_fl", 0x2038_4384),
         ("ta_fr", 0x2038_436c),
         ("ta_rl", 0x2038_4354),

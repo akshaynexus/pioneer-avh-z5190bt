@@ -128,10 +128,11 @@ enum avh_native_action {
     AVH_ACT_FOLDER_STEP = 37,     /* arg0=+1(Next)/-1(Prev), arg1=expected front USB 16 or Disc 6 */
     AVH_ACT_DISC_OPEN = 38,       /* guarded stock_select_source(6, 0) if disc_avail */
     AVH_ACT_MEDIA_LIST = 39,      /* arg1=expected front USB 16 or Disc 6 */
-    AVH_ACT_DAP_SYNC = 40         /* arg0=packed DAP flags, arg1=width(50..150) -> ISC SYSTEM 0xd4 when Linux>=821 */
+    AVH_ACT_PHONE_VOLUME = 48,    /* arg0=-1 or +1, arg1=expected stream ticket. */
+    AVH_ACT_DAP_SYNC = 40         /* arg0=flags(0..14), HP(15..18), curve(19..20). arg1=width,L,R bytes. */
 };
 
-/* Exact 400-byte live hardware telemetry snapshot (matches NativeTelemetry in
+/* Exact 404-byte live hardware telemetry snapshot (matches NativeTelemetry in
  * panel/src/home/native_bridge.rs). All strings are NUL-terminated ASCII/UTF-8. */
 struct avh_telemetry {
     uint8_t fw_main[16];      /* Main FW version (0x20399f7c + 0x12) */
@@ -201,11 +202,12 @@ struct avh_telemetry {
     uint32_t bt_call_token;
     uint8_t bt_pin_ready; /* 0 blocked, 1 editable, 2 pairing */
     uint8_t ta_steps[5];  /* Front L/R, rear L/R, subwoofer */
-    uint8_t ta_mask;      /* Valid channels in bits 0..4, writable in bit 7 */
+    uint8_t ta_mask;      /* TA channels 0..4, full-range pair 5, DAP2 build 6, TA writable 7 */
     uint8_t cam_guides, cam_mode, cam_allowed;
     uint8_t cam_polarity, cam_signal;
+    uint32_t phone_volume; /* Confirmed Bluetooth stream ticket, zero if unknown. */
 };
-_Static_assert(sizeof(struct avh_telemetry) == 400, "400-byte native telemetry struct");
+_Static_assert(sizeof(struct avh_telemetry) == 404, "404-byte native telemetry struct");
 
 /* Push live Master Volume (0..40 or 0xff), mute state (0..3), and whether
  * Pioneer's Volume/Mute OSD is active (1 -> display Material Volume HUD).
@@ -213,7 +215,7 @@ _Static_assert(sizeof(struct avh_telemetry) == 400, "400-byte native telemetry s
 extern int32_t material_native_volume(uint32_t focus, uint8_t vol, uint8_t mute_mode,
                                       uint8_t show_hud);
 
-/* Push live hardware telemetry snapshot (400 bytes) into Rust.
+/* Push live hardware telemetry snapshot (404 bytes) into Rust.
  * Returns MATERIAL_FRAME (1) if a visible diagnostics/device/BT page changed. */
 extern int32_t material_native_telemetry(uint32_t focus, const struct avh_telemetry *t,
                                          size_t bytes);

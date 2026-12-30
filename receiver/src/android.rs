@@ -15,6 +15,42 @@ use std::{
 };
 pub const PORT: u16 = 5277;
 
+// WirelessSetupStatus is a signed proto2 enum. The field number differs
+// between the version, start and association replies. Some phones omit it.
+fn phone_status(kind: u16, body: &[u8]) -> Result<()> {
+    let field = match kind {
+        wpp::MSG_WIFI_VERSION_RESPONSE => 4,
+        wpp::MSG_WIFI_START_RESPONSE => 3,
+        wpp::MSG_WIFI_CONNECTION_STATUS => 1,
+        _ => return Ok(()),
+    };
+    let Some(value) = proto::optional_varint(body, field)? else {
+        return require(
+            kind != wpp::MSG_WIFI_CONNECTION_STATUS || body.is_empty(),
+            "Missing Android Auto connection status",
+        )
+        .map_err(Into::into);
+    };
+    let code = i32::try_from(value as i64).map_err(|_| "Invalid Android Auto status")?;
+    let reason = match code {
+        0 => return Ok(()),
+        -11 => "The phone cannot find the car Wi-Fi network",
+        -10 => "Turn on Wi-Fi on the phone",
+        -9 => "Check the Android Auto prompt on the phone",
+        -8 => "No shared Wi-Fi channel",
+        -7 => "Phone rejected the projection address",
+        -6 => "Phone Wi-Fi is still starting",
+        -5 => "Wi-Fi is disabled",
+        -4 => "Another projection session is active",
+        -3 => "Phone rejected the Wi-Fi credentials",
+        -2 => "Phone cannot use the selected Wi-Fi channel",
+        -1 => "Incompatible Android Auto setup version",
+        1 => "Phone received an unexpected setup message",
+        _ => "Phone rejected wireless setup",
+    };
+    Err(format!("Android Auto ({code}) · {reason}").into())
+}
+
 #[derive(Default)]
 struct Bootstrap {
     offered: bool,
@@ -29,6 +65,7 @@ impl Bootstrap {
         wpp::wifi_start_request(IP, PORT)
     }
     fn receive(&mut self, net: &Network, kind: u16, body: &[u8]) -> Result<Vec<u8>> {
+        phone_status(kind, body)?;
         match kind {
             wpp::MSG_WIFI_VERSION_RESPONSE => Ok(self.offer()),
             wpp::MSG_WIFI_INFO_REQUEST => {
@@ -37,16 +74,7 @@ impl Bootstrap {
                 self.replied = true;
                 Ok(out)
             }
-            wpp::MSG_WIFI_CONNECTION_STATUS => {
-                if !body.is_empty() {
-                    require(
-                        proto::varint_field(body, 1) == Some(0),
-                        "Phone rejected Wi-Fi setup",
-                    )?;
-                }
-                Ok(vec![])
-            }
-            wpp::MSG_WIFI_START_RESPONSE => Ok(vec![]),
+            wpp::MSG_WIFI_CONNECTION_STATUS | wpp::MSG_WIFI_START_RESPONSE => Ok(vec![]),
             wpp::MSG_PING => Ok(wpp::pong(body)),
             _ => Err(format!("Unexpected WPP message {kind}").into()),
         }
@@ -115,6 +143,27 @@ pub fn project<B: Read + Write + AsRawFd>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phone_reports_failures_at_all_three_steps() {
+        for (kind, field, code, hint) in [
+            (5, 4, -8i32, "channel"),
+            (7, 3, -10, "Turn on Wi-Fi"),
+            (6, 1, -3, "credentials"),
+        ] {
+            let failure = proto::pb_varint(field, code as u64);
+            assert!(phone_status(kind, &failure)
+                .unwrap_err()
+                .to_string()
+                .contains(hint));
+            assert!(phone_status(kind, &proto::pb_varint(field, 0)).is_ok());
+            assert!(phone_status(kind, &failure[..failure.len() - 1]).is_err());
+        }
+        assert!(phone_status(5, &proto::pb_varint(1, 6)).is_ok());
+        assert!(phone_status(7, &proto::pb_string(1, "192.168.50.1")).is_ok());
+        assert!(phone_status(6, &[8, 0, 8, 2]).is_err());
+        assert!(phone_status(6, &[8, 0, 0x12, 9]).is_err());
+        assert!(phone_status(6, &[8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2]).is_err());
+    }
     #[test]
     fn wpp_negotiates_then_serves_wifi_and_pings() {
         let net = Network {

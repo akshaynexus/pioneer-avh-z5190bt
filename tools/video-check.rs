@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-//! Only in the VExpress initramfs. Read the video sink's advertised input
+//! ARM lab only. Read the video sink's advertised input
 //! formats without creating that hardware element. Receive live frames via
 //! the 8.11 appsrc and appsink plugins and compare to a reference on stdin.
 include!("../receiver/platform/start.rs");
@@ -10,6 +10,135 @@ use core::{
 };
 type Handle = *mut c_void;
 const FRAME: usize = 840 * 480 * 2;
+#[path = "../receiver/platform/video_h264.rs"]
+mod video_h264;
+extern "C" {
+    fn avh_h264_probe(width: u32, fps: u32) -> u32;
+    fn avh_h264_connect(bin: Handle, sink: Handle, width: u32, fps: u32) -> Handle;
+    fn avh_h264_push(src: Handle, buf: *const u8, len: u32, pts: u64) -> c_int;
+    fn gst_bin_get_by_name(bin: Handle, name: *const c_char) -> Handle;
+    fn gst_bin_remove(bin: Handle, elem: Handle) -> c_int;
+    fn gst_element_link(src: Handle, sink: Handle) -> c_int;
+    fn gst_app_src_end_of_stream(src: Handle) -> c_int;
+    fn gst_element_get_static_pad(elem: Handle, name: *const c_char) -> Handle;
+    fn gst_pad_get_negotiated_caps(pad: Handle) -> Handle;
+}
+
+// One generated 800x480 black frame at 30 Hz. libx264 with one thread,
+// zerolatency and repeat-headers, stripped of the encoder SEI.
+const IDR: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xb2, 0x01, 0x90, 0x7b, 0x60, 0x22, 0x00,
+    0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x79, 0x1e, 0x30, 0x64, 0x90, 0x00, 0x00, 0x00,
+    0x01, 0x68, 0xeb, 0xc3, 0xcb, 0x22, 0xc0, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbf, 0xfe,
+    0xf7, 0xad, 0xdf, 0x81, 0x4d, 0xc3, 0x2b, 0x35, 0x6b, 0xba, 0x57, 0x38, 0xb4, 0xcb, 0xab, 0x94,
+    0x34, 0x3d, 0x51, 0xf6, 0x94, 0xa6, 0x78, 0xb6, 0x48, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+    0x00, 0x03, 0x00, 0x08, 0x60, 0x0b, 0xbc, 0xeb, 0x51, 0x99, 0x0d, 0xcd, 0x19, 0x00, 0x00, 0x03,
+    0x00, 0x01, 0x46, 0x00, 0x2f, 0x60, 0x2e, 0xc0, 0x40, 0x00, 0x97, 0x01, 0x47, 0x04, 0x0c, 0x0c,
+    0xb0, 0x3a, 0xc0, 0xda, 0x04, 0x90, 0x17, 0x20, 0x62, 0x80, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x5b, 0xc1,
+];
+
+unsafe fn h264_check() -> c_int {
+    for (w, hz) in [(800, 30), (840, 60)] {
+        let flags = avh_h264_probe(w, hz);
+        if flags != 7 {
+            return 40 + flags as c_int;
+        }
+    }
+    if avh_h264_probe(0, 30) != 0 || avh_h264_probe(800, 120) != 0 {
+        return 56;
+    }
+    let pipe = gst_pipeline_new(c"avh-h264-test".as_ptr());
+    let sink = gst_element_factory_make(c"appsink".as_ptr(), null());
+    if pipe.is_null()
+        || sink.is_null()
+        || gst_bin_add(pipe, sink) == 0
+        || !avh_h264_connect(pipe, sink, 800, 30).is_null()
+    {
+        return 57;
+    }
+    // Exercise rollback against a busy destination without touching a real sink.
+    let busy = gst_element_factory_make(c"appsrc".as_ptr(), null());
+    if busy.is_null()
+        || gst_bin_add(pipe, busy) == 0
+        || gst_element_link(busy, sink) == 0
+        || !video_h264::attach(pipe, sink, 800, 30).is_null()
+        || gst_bin_remove(pipe, busy) == 0
+    {
+        return 58;
+    }
+    let src = video_h264::attach(pipe, sink, 800, 30);
+    let decoder = gst_bin_get_by_name(pipe, video_h264::DECODER.as_ptr());
+    let filter = gst_bin_get_by_name(pipe, video_h264::FILTER.as_ptr());
+    if src.is_null()
+        || decoder.is_null()
+        || filter.is_null()
+        || !video_h264::attach(pipe, sink, 800, 30).is_null()
+        || video_h264::stream(src).is_null()
+        || (*video_h264::stream(src)).duration != 33_333_333
+        || (*video_h264::stream(src)).last_pts != u64::MAX
+        || avh_video_configure(src, 840) != -1
+        || avh_video_send(src, 6, 0, 0, 0) != -1
+        || avh_h264_push(src, IDR.as_ptr(), IDR.len() as u32, 0) != -3
+    {
+        return 59;
+    }
+    // No hardware on VExpress. Remove the decoder while still in NULL. Only
+    // the stock parser runs. Its output must remain compressed H.264.
+    if gst_bin_remove(pipe, decoder) == 0 || gst_element_link(filter, sink) == 0 {
+        return 60;
+    }
+    gst_object_unref(decoder);
+    gst_object_unref(filter);
+    g_object_set(sink, c"sync".as_ptr(), 0i32, null::<c_char>());
+    if gst_element_set_state(pipe, 4) == 0 {
+        return 61;
+    }
+    for bad in [
+        &[0, 0, 1, 0x41, 1][..],
+        &[0, 0, 1],
+        &[0, 0, 1, 0xe5, 1],
+        &IDR[..39],
+    ] {
+        if avh_h264_push(src, bad.as_ptr(), bad.len() as u32, 1000) != -1 {
+            return 62;
+        }
+    }
+    if avh_h264_push(src, IDR.as_ptr(), IDR.len() as u32, 1000) != 1
+        || avh_h264_push(src, IDR.as_ptr(), IDR.len() as u32, 1000) != -1
+        || gst_app_src_end_of_stream(src) != 0
+    {
+        return 63;
+    }
+    let buffer = gst_app_sink_pull_buffer(sink);
+    // The parser may normalize start codes. The final IDR NAL itself must
+    // arrive complete, including its entire encoded picture payload.
+    if buffer.is_null()
+        || (*buffer).pts != 1000
+        || (*buffer).data.is_null()
+        || (*buffer).len > video_h264::LIMIT
+        || !core::slice::from_raw_parts((*buffer).data, (*buffer).len as usize)
+            .ends_with(&IDR[42..])
+    {
+        return 64;
+    }
+    let pad = gst_element_get_static_pad(sink, c"sink".as_ptr());
+    let negotiated = gst_pad_get_negotiated_caps(pad);
+    let expected = video_h264::caps(800, 30);
+    if negotiated.is_null() || expected.is_null() || gst_caps_is_subset(negotiated, expected) == 0 {
+        return 65;
+    }
+    gst_caps_unref(negotiated);
+    gst_caps_unref(expected);
+    gst_object_unref(pad);
+    gst_mini_object_unref(buffer);
+    if gst_element_set_state(pipe, 1) == 0 {
+        return 66;
+    }
+    gst_object_unref(pipe);
+    0
+}
 #[repr(C)]
 struct Buffer {
     mini: [u32; 4],
@@ -142,11 +271,20 @@ pub extern "C" fn entry() -> c_int {
     // stdin holds reference pixels or the explicitly selected guest port.
     unsafe {
         let interactive = access(c"/tmp/avh-video-interactive".as_ptr(), 0) == 0;
-        if !interactive && access(c"/tmp/avh-video-test.ref".as_ptr(), 0) != 0 {
+        if !cfg!(avh_h264_only)
+            && !interactive
+            && access(c"/tmp/avh-video-test.ref".as_ptr(), 0) != 0
+        {
             return 2;
         }
         if gst_init_check(null_mut(), null_mut(), null_mut()) == 0 {
             return 3;
+        }
+        if !interactive || cfg!(avh_h264_only) {
+            let rc = h264_check();
+            if rc != 0 || cfg!(avh_h264_only) {
+                return rc;
+            }
         }
         let pipe = gst_pipeline_new(c"avh".as_ptr());
         let sink = gst_element_factory_make(c"appsink".as_ptr(), null());
@@ -161,7 +299,7 @@ pub extern "C" fn entry() -> c_int {
             return 9;
         }
         let src = avh_video_connect(pipe, sink, 1680);
-        if src.is_null() {
+        if src.is_null() || avh_h264_push(src, IDR.as_ptr(), IDR.len() as u32, 0) != -1 {
             return 26;
         }
         let template = gst_element_factory_get_static_pad_templates(factory);

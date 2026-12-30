@@ -17,10 +17,11 @@ use wave::Wave;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "avh-audio tune INPUT.wav SETTINGS.json A|B stereo|2.1|4.1|sub OUTPUT.wav
 avh-audio stream SETTINGS.json RATE stereo|2.1|4.1|sub < stereo-s16le.pcm > output.pcm
+avh-audio airplay SETTINGS.json alac16|alac24|aac-lc RATE stereo|2.1|4.1|sub < framed-audio > output.pcm
 avh-audio joc INPUT.ec3 2.0|5.1|5.1.2|5.1.4|7.1.4 OUTPUT.wav
 avh-audio cabin INPUT.ec3 SETTINGS.json A|B OUTPUT.wav
 avh-audio monitor INPUT.ec3 SETTINGS.json > stereo-s16le-48k.pcm
-Use --features joc for the last three. Output must be a new file.";
+Use --features airplay for framed audio and --features joc for the last three. Output must be a new file.";
 use avh_state::spatial::HEADROOM;
 pub(crate) fn dolby_config(s: &avh_state::Settings) -> DolbyConfig {
     let enabled = s.value("dolby_enable") != 0;
@@ -128,6 +129,10 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match *args.as_slice() {
+        #[cfg(feature = "airplay")]
+        ["airplay", settings, format, rate, mode] => {
+            live::airplay::run(settings, format, rate.parse()?, mode)
+        }
         ["stream", settings, rate, mode] => live::run(settings, rate.parse()?, mode),
         ["tune", input, settings, slot, mode, output] => {
             tune(input, preset_with_dolby(settings, slot)?, mode, output)

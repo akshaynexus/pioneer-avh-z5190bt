@@ -9,7 +9,8 @@
  *     funcmng's fork/execv children NEVER inherit this library.
  *   - Resolves real ISC_read via dlsym(RTLD_NEXT, "ISC_read") with fallback
  *     dlopen("libisc.so", RTLD_LAZY | RTLD_NOLOAD) -> RTLD_LAZY | RTLD_LOCAL.
- *   - On ch == 1 and real_rc >= 24, checks for private 24-byte DAP1 frame:
+ *   - On ch == 1 and real_rc >= 24, checks for private 24-byte DAP1 or DAP2:
+ *     DAP1 (original, also clears any previous delay/high-pass) uses
  *       [0..7]   header = { 0x5a, 0xa5, 0x00, 0x00, 0xd4, 0x00, 0x18, 0x00 }
  *       [8..11]  magic  = { 'D', 'A', 'P', '1' }
  *       [12]     enabled        (0..1)
@@ -23,6 +24,8 @@
  *       [20]     space          (0..2)
  *       [21]     seq            (0..255)
  *       [22..23] CRC16-CCITT LE (init 0xFFFF, poly 0x1021) over bytes [8..21]
+ *     DAP2 replaces [11..20] with '2', 21 flag bits in 3 little-endian bytes,
+ *     stereo width, left/right delay in tenths of a ms, zero, 'X', '2'.
  *   - If ALL checks and bounds pass: writes /run/avh-dap.bin (or $AVH_DAP_CFG_PATH)
  *     via avh_dap_cfg_write() and loops to call real ISC_read() again so funcmng
  *     never sees the private 0xd4 frame.
@@ -30,6 +33,7 @@
  *     immediately and verbatim with exact errno and buffer bytes untouched.
  */
 #include "avh_dap_cfg.h"
+#include "avh_volume_socket.h"
 
 typedef int (*fn_ISC_read_t)(int ch, void *buf, int len);
 
@@ -92,13 +96,13 @@ static uint16_t crc16_ccitt(const uint8_t *data, size_t len) {
     return crc;
 }
 
-static bool parse_dap1_frame(const uint8_t *p, avh_dap_cfg_t *out_cfg) {
+static bool parse_dap_frame(const uint8_t *p, avh_dap_cfg_t *out_cfg) {
     static const uint8_t HDR[8] = { 0x5au, 0xa5u, 0x00u, 0x00u, 0xd4u, 0x00u, 0x18u, 0x00u };
     if (memcmp(p, HDR, sizeof(HDR)) != 0) {
         return false;
     }
     if (p[8] != (uint8_t)'D' || p[9] != (uint8_t)'A' ||
-        p[10] != (uint8_t)'P' || p[11] != (uint8_t)'1') {
+        p[10] != (uint8_t)'P' || (p[11] != '1' && p[11] != '2')) {
         return false;
     }
 
@@ -106,6 +110,30 @@ static bool parse_dap1_frame(const uint8_t *p, avh_dap_cfg_t *out_cfg) {
     uint16_t rx_crc   = (uint16_t)p[22] | (uint16_t)((uint16_t)p[23] << 8);
     if (calc_crc != rx_crc) {
         return false;
+    }
+
+    *out_cfg = (avh_dap_cfg_t){0};
+    if (p[11] == '2') {
+        /* DAP2 keeps the 24-byte ISC envelope, sequence and CRC. Payload
+         * 12..14 is the little-endian Material packed settings word. */
+        if ((p[14] & 0xe0) || p[18] || p[19] != 'X' || p[20] != '2') return false;
+        uint32_t bits = p[12] | (uint32_t)p[13] << 8 | (uint32_t)p[14] << 16;
+        out_cfg->enabled = bits & 1;
+        out_cfg->profile = (bits >> 1) & 7;
+        out_cfg->ieq = (bits >> 4) & 7;
+        out_cfg->dialogue = (bits >> 7) & 3;
+        out_cfg->bass_enhancer = (bits >> 9) & 1;
+        out_cfg->volume_leveler = (bits >> 10) & 1;
+        out_cfg->virtualizer = (bits >> 11) & 3;
+        out_cfg->space = (bits >> 13) & 3;
+        out_cfg->music_hp = (bits >> 15) & 15;
+        out_cfg->music_filter = (bits >> 19) & 3;
+        out_cfg->stereo_width = p[15];
+        out_cfg->delay_l = p[16];
+        out_cfg->delay_r = p[17];
+        return out_cfg->profile <= 5 && out_cfg->ieq <= 5 &&
+               out_cfg->virtualizer <= 2 && out_cfg->space <= 2 &&
+               p[15] >= 50 && p[15] <= 150 && avh_dap_music_valid(out_cfg);
     }
 
     uint8_t enabled        = p[12];
@@ -156,8 +184,18 @@ AVH_EXPORT int ISC_read(int ch, void *buf, int len) {
             return real_rc;
         }
 
+        /* Private frames never reach the factory dispatcher, even on CRC errors. */
+        static const uint8_t vol_head[] = {0x5a,0xa5,0,0,0xd4,0,24,0,'V','O','L','1'};
+        if (real_rc == 24 && !memcmp(buf, vol_head, sizeof vol_head)) {
+            int saved = errno;
+            const uint8_t *p = (const uint8_t *)buf + 8;
+            if (vol_request(p)) volume_forward(p);
+            errno = saved;
+            continue;
+        }
+
         avh_dap_cfg_t cfg;
-        if (!parse_dap1_frame((const uint8_t *)buf, &cfg)) {
+        if (!parse_dap_frame((const uint8_t *)buf, &cfg)) {
             return real_rc;
         }
 

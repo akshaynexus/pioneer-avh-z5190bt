@@ -128,7 +128,7 @@ fn web() -> Result<()> {
         )
         .replace(
             "%%AUDIO_KEYS%%",
-            &serde_json::to_string(&avh_controls::dsp::cabin::FIELDS)?,
+            &serde_json::to_string(avh_controls::dsp::cabin::FIELDS.as_slice())?,
         )
         .replace(
             "%%SETTINGS_DATA%%",

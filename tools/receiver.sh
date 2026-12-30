@@ -59,7 +59,7 @@ ld.lld -m armelf -static -e _start --no-undefined --gc-sections \
 target/release/examples/receiver_capture "$scratch/consumer" "$kit/screens" |
     tee "$kit/verification/receiver.txt"
 captures=$(find "$kit/screens" -name '*.png' -type f -printf . | wc -c)
-[[ $captures == 93 ]] || fail "Incomplete receiver gallery ($captures)."
+[[ $captures == 94 ]] || fail "Incomplete receiver gallery ($captures)."
 if ! diff -qr -x README.md docs/receiver "$kit/screens"; then
     out=$(mktemp -d "$PWD/out/receiver-captures.XXXXXXXX")
     mv "$kit/screens" "$out/"
@@ -84,7 +84,7 @@ jq -n --arg source "$AVH_HOME_SOURCE" --arg object "$(digest "$obj")" \
     object_sections_bytes:{text:$code,data:$data,bss:$bss},
     verification:{rust_tests:$passed,execution:"ARM user-mode instruction emulation, separate C caller",
         peak_test_heap_bytes:$peak,stack_high_water_bytes:$stack,
-        screen_captures:$captures,detail_pages:64,choice_lists:76,readable_settings:$settings,
+        screen_captures:$captures,detail_pages:65,choice_lists:79,readable_settings:$settings,
         matches_gallery:true,profile_round_trip:true,stale_gesture_rejected:true},
     audio:{input:"stereo or already decoded 5.1 / 5.1.4 PCM",apple_music_atmos:false},
     hardware_validated:false,flashable:false,updater_acceptance:null,physical_recovery:null,

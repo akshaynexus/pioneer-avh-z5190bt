@@ -252,6 +252,7 @@ fi
     "$scratch/pairing-check"
     clang -std=c11 -Wall -Wextra -Werror -Wno-unused-function -O2 tools/alignment-check.c -o "$scratch/alignment-check"
     "$scratch/alignment-check"
+    tools/phone-volume-check.sh
     rustc --edition=2021 -O -D warnings -L tools/lib tools/alignment-stock.rs -o "$scratch/alignment-stock"
     LD_LIBRARY_PATH=tools/lib "$scratch/alignment-stock"
 ) | tee "$scratch/logs/controls-check.log"
@@ -327,14 +328,14 @@ target/release/examples/compact_stress "$scratch/compact-stress" --gallery "$det
     printf 'home-with-clock.png\n'
 } | sort -u > "$scratch/expected-details.txt"
 expected_detail_count=$(wc -l < "$scratch/expected-details.txt")
-[[ $expected_detail_count == 65 ]] ||
-    fail "Expected 65 gallery PNGs (64 catalog pages + home-with-clock), got $expected_detail_count."
+[[ $expected_detail_count == 66 ]] ||
+    fail "Expected 66 gallery PNGs (65 catalog pages + home-with-clock), got $expected_detail_count."
 if find "$details_dir" -mindepth 1 \( -type l -o ! -type f -o -size 0 \) | grep -q .; then
     fail "Invalid entry (symlink, non-file, or empty file) in $details_dir."
 fi
 (cd "$details_dir" && find . -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort) > "$scratch/actual-details.txt"
 diff -u "$scratch/expected-details.txt" "$scratch/actual-details.txt" ||
-    fail "Gallery PNG set in $details_dir disagrees with expected 65 files."
+    fail "Gallery PNG set in $details_dir disagrees with expected 66 files."
 
 cp "$candidate" "$pkg/CVJ2791-G.avh.candidate"
 cp "$image_json" "$pkg/image.json"

@@ -157,6 +157,39 @@ static inline float biquad_tick(avh_biquad_t *q, float x) {
     return y;
 }
 
+/* One shared high-pass stage for the selected music crossover or, by
+ * default, Bass Enhancer's 40 Hz Butterworth rumble cut. Use trapezoidal
+ * integrators to retain precision at low frequencies and high sample rates. */
+static void bass_hp_init(avh_dap_bank_t *b, float rate, unsigned hz, unsigned filter) {
+    const float angle = AVH_PI_F * (float)hz / rate;
+    const float g = sinf(angle) / cosf(angle);
+    /* LR4 = two Butterworth pairs, BW4 = 2cos(pi/8), 2cos(3pi/8).
+     * LR2 is critically damped. BW2 uses Q = 1/sqrt(2). */
+    static const float damping[4][2] = {
+        {1.414213562f, 1.414213562f}, {1.847759065f, 0.765366865f},
+        {2.0f, 0.0f}, {1.414213562f, 0.0f}
+    };
+    b->hp_sections = filter < 2 ? 2 : 1;
+    for (unsigned i = 0; i < b->hp_sections; ++i) {
+        avh_bass_hp_t *s = &b->bass_hp[i];
+        s->g = g;
+        s->feedback = g + damping[filter][i];
+        s->scale = 1.0f / (1.0f + g * s->feedback);
+    }
+}
+
+static inline float bass_hp_tick(avh_dap_bank_t *b, unsigned ch, float x) {
+    for (unsigned i = 0; i < b->hp_sections; ++i) {
+        avh_bass_hp_t *s = &b->bass_hp[i];
+        float high = (x - s->feedback * s->band[ch] - s->low[ch]) * s->scale;
+        float band = s->band[ch] + s->g * high;
+        s->band[ch] += 2.0f * s->g * high;
+        s->low[ch] += 2.0f * s->g * band;
+        x = high;
+    }
+    return x;
+}
+
 static float profile_ieq_amount(uint8_t profile) {
     switch (profile) {
     case AVH_DAP_PROFILE_DYNAMIC: return 0.75f;
@@ -278,6 +311,12 @@ static void bank_configure(avh_dap_bank_t *b, uint32_t rate, const avh_dap_cfg_t
     }
 
     bool dolby_on = (cfg->enabled != 0u) && (cfg->profile != AVH_DAP_PROFILE_OFF);
+    b->linear_only = !dolby_on && !cfg->virtualizer && !cfg->space && cfg->stereo_width == 100;
+    b->delay[0] = (uint16_t)((rate * cfg->delay_l + 5000u) / 10000u);
+    b->delay[1] = (uint16_t)((rate * cfg->delay_r + 5000u) / 10000u);
+    if (cfg->music_hp) {
+        bass_hp_init(b, fs, avh_dap_hp_hz(cfg->music_hp), cfg->music_filter);
+    }
 
     /* (a) IEQ Differential Spectral Shaping (8-band octave bank, inactive bands pruned). */
     if (dolby_on && cfg->ieq != AVH_DAP_IEQ_OFF) {
@@ -304,8 +343,8 @@ static void bank_configure(avh_dap_bank_t *b, uint32_t rate, const avh_dap_cfg_t
         b->dialogue_active = 1u;
     }
 
-    /* (c) Dynamic Bass Enhancer (OFF by default): 100 Hz low-shelf punch around 65 Hz
-     * + warm 2nd/3rd-order sub-harmonic enrichment below 120 Hz. */
+    /* (c) Dynamic Bass Enhancer (OFF by default). Protect the main stereo
+     * path as well as the harmonic generator from sub-bass shelf gain. */
     if (dolby_on && cfg->bass_enhancer != 0u) {
         float shelf_db = (cfg->profile == AVH_DAP_PROFILE_MOVIE ||
                           cfg->profile == AVH_DAP_PROFILE_DYNAMIC)
@@ -313,7 +352,7 @@ static void bank_configure(avh_dap_bank_t *b, uint32_t rate, const avh_dap_cfg_t
                              : 4.0f;
         biquad_low_shelf(&b->bass_shelf_l, fs, 100.0f, shelf_db);
         b->bass_shelf_r = b->bass_shelf_l;
-        biquad_butterworth(&b->vb_src_hp, fs, 35.0f, true);
+        if (!cfg->music_hp) bass_hp_init(b, fs, 40u, 1u);
         biquad_butterworth(&b->vb_src_lp, fs, 120.0f, false);
         biquad_butterworth(&b->vb_mix_hp, fs, 85.0f, true);
         biquad_butterworth(&b->vb_mix_lp, fs, 360.0f, false);
@@ -456,13 +495,22 @@ static inline void bank_tick(avh_dap_bank_t *b,
         r = mid - side;
     }
 
-    /* (c) Dynamic Bass Enhancer + Sub-Harmonic Enrichment (<120 Hz) */
+    /* (c) Dynamic Bass Enhancer. Only the harmonic generator is mono. */
+    if (b->hp_sections) {
+        l = bass_hp_tick(b, 0, l);
+        r = bass_hp_tick(b, 1, r);
+    }
+    if (b->linear_only) {
+        *out_l = l;
+        *out_r = r;
+        return;
+    }
     if (b->bass_active) {
         float mono = (l + r) * 0.5f;
         l = biquad_tick(&b->bass_shelf_l, l);
         r = biquad_tick(&b->bass_shelf_r, r);
 
-        float sub_in = biquad_tick(&b->vb_src_lp, biquad_tick(&b->vb_src_hp, mono));
+        float sub_in = biquad_tick(&b->vb_src_lp, mono);
         float u = fast_tanhf(sub_in * 2.0f);
         float u2 = u * u;
         float h2 = u2;
@@ -634,6 +682,7 @@ void avh_dap_dsp_set_config(avh_dap_dsp_t *dsp, const avh_dap_cfg_t *cfg) {
 
     /* Snapshot live bank (with live biquad z-state!) into `prev` for clickless 25 ms crossfade. */
     dsp->prev = dsp->cur;
+    if (!dsp->prev.delay[0] && !dsp->prev.delay[1]) dsp->aligned_valid = 0;
     dsp->cfg = next;
     bank_configure(&dsp->cur, dsp->rate, &dsp->cfg);
 
@@ -649,6 +698,40 @@ void avh_dap_dsp_set_config(avh_dap_dsp_t *dsp, const avh_dap_cfg_t *cfg) {
     }
 
     dsp->xfade_rem = dsp->xfade_len;
+}
+
+/* At 192 kHz an 8 ms tap is 1536 frames back. A failed 512-frame write
+ * cannot overwrite any history a retry needs. Restore the cursor and valid
+ * count only, avoiding another large checkpoint in the audio callback. */
+_Static_assert((AVH_DAP_MAX_RATE * 80u + 5000u) / 10000u + AVH_DAP_CHUNK_FRAMES
+               <= AVH_DAP_HAAS_BUF_LEN, "stereo delay rollback history");
+
+static inline void align_pair(avh_dap_dsp_t *dsp, unsigned pos, float *l, float *r, float mix) {
+    const bool fade = mix < 1.0f;
+    if (!dsp->cur.delay[0] && !dsp->cur.delay[1] &&
+        (!fade || (!dsp->prev.delay[0] && !dsp->prev.delay[1]))) return;
+    dsp->aligned[0][pos] = *l;
+    dsp->aligned[1][pos] = *r;
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        unsigned tap = dsp->cur.delay[ch];
+        const float *ring = dsp->aligned[ch];
+        float sample = tap <= dsp->aligned_valid ? ring[(pos - tap) & AVH_DAP_HAAS_BUF_MASK] : 0.0f;
+        if (fade && dsp->prev.delay[ch] != tap) {
+            unsigned old = dsp->prev.delay[ch];
+            float prior = old <= dsp->aligned_valid ? ring[(pos - old) & AVH_DAP_HAAS_BUF_MASK] : 0.0f;
+            /* On first enable, hold dry until the tap contains real audio. */
+            float t = mix;
+            if (!old && !dsp->prev.delay[0] && !dsp->prev.delay[1]) {
+                unsigned elapsed = dsp->xfade_len - dsp->xfade_rem;
+                t = elapsed <= tap ? 0.0f :
+                    (float)(elapsed - tap) / (float)(dsp->xfade_len - tap);
+            }
+            sample = prior + t * (sample - prior);
+        }
+        if (ch) *r = sample;
+        else *l = sample;
+    }
+    if (dsp->aligned_valid < AVH_DAP_HAAS_BUF_LEN) ++dsp->aligned_valid;
 }
 
 void avh_dap_dsp_process_f32(avh_dap_dsp_t *dsp, float *left, float *right, size_t frames) {
@@ -676,6 +759,7 @@ void avh_dap_dsp_process_f32(avh_dap_dsp_t *dsp, float *left, float *right, size
             if (AVH_UNLIKELY(!(ir >= -1e6f && ir <= 1e6f))) ir = 0.0f;
             float ol, or_;
             bank_tick(cur, sring, mring, pos, true, il, ir, &ol, &or_);
+            align_pair(dsp, pos, &ol, &or_, 1.0f);
             left[i] = ol;
             right[i] = or_;
             pos = (pos + 1u) & AVH_DAP_HAAS_BUF_MASK;
@@ -704,10 +788,12 @@ void avh_dap_dsp_process_f32(avh_dap_dsp_t *dsp, float *left, float *right, size
             float om = 1.0f - t;
             left[i]  = ol_prev * om + ol_cur * t;
             right[i] = or_prev * om + or_cur * t;
+            align_pair(dsp, pos, &left[i], &right[i], t);
             dsp->xfade_rem--;
         } else {
             float ol, or_;
             bank_tick(&dsp->cur, sring, mring, pos, true, il, ir, &ol, &or_);
+            align_pair(dsp, pos, &ol, &or_, 1.0f);
             left[i] = ol;
             right[i] = or_;
         }
@@ -756,11 +842,23 @@ static inline void process_pcm(avh_dap_dsp_t *dsp, const void *in, void *out,
             float t = 1.0f - (float)dsp->xfade_rem * inv_len;
             ol = old_l * (1.0f - t) + ol * t;
             or_ = old_r * (1.0f - t) + or_ * t;
+            align_pair(dsp, pos, &ol, &or_, t);
             dsp->xfade_rem--;
         } else {
             bank_tick(&dsp->cur, sring, mring, pos, true, il, ir, &ol, &or_);
+            align_pair(dsp, pos, &ol, &or_, 1.0f);
         }
-        if (s24) {
+        /* An integer delay alone must preserve every bit, including negative
+         * full scale. The nonlinear chain retains its original quantizer. */
+        if (dsp->cur.linear_only && !dsp->cur.hp_sections && !dsp->xfade_rem) {
+            if (s24) {
+                ((int32_t *)out)[j] = (int32_t)clampf(ol * 8388608.f, -8388608.f, 8388607.f);
+                ((int32_t *)out)[j + 1u] = (int32_t)clampf(or_ * 8388608.f, -8388608.f, 8388607.f);
+            } else {
+                ((int16_t *)out)[j] = (int16_t)clampf(ol * 32768.f, -32768.f, 32767.f);
+                ((int16_t *)out)[j + 1u] = (int16_t)clampf(or_ * 32768.f, -32768.f, 32767.f);
+            }
+        } else if (s24) {
             ((int32_t *)out)[j] = float_to_s24_le(ol);
             ((int32_t *)out)[j + 1u] = float_to_s24_le(or_);
         } else {
@@ -785,6 +883,7 @@ void avh_dap_dsp_save_ckpt(const avh_dap_dsp_t *dsp, avh_dap_dsp_ckpt_t *ckpt, s
     ckpt->cur       = dsp->cur;
     ckpt->xfade_rem = dsp->xfade_rem;
     ckpt->haas_pos  = dsp->haas_pos;
+    ckpt->aligned_valid = dsp->aligned_valid;
     if (AVH_UNLIKELY(dsp->xfade_rem > 0u)) {
         ckpt->prev     = dsp->prev;
         ckpt->has_prev = 1u;
@@ -816,6 +915,7 @@ void avh_dap_dsp_restore_ckpt(avh_dap_dsp_t *dsp, const avh_dap_dsp_ckpt_t *ckpt
     dsp->cur       = ckpt->cur;
     dsp->xfade_rem = ckpt->xfade_rem;
     dsp->haas_pos  = ckpt->haas_pos;
+    dsp->aligned_valid = ckpt->aligned_valid;
     if (AVH_UNLIKELY(ckpt->has_prev != 0u)) {
         dsp->prev = ckpt->prev;
     }
