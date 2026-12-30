@@ -43,8 +43,31 @@ The workspace and standalone codec lockfiles pin the Cargo dependency graph. The
 ## Other projects reviewed
 
 * [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs) and [WirelessAndroidAutoDongle](https://github.com/nisargjhaveri/WirelessAndroidAutoDongle) illustrate Android transport and session lifecycles. Their hardware and images are not part of this build. The project targets the head unit's internal radio.
-* [pioneer-firmware](https://github.com/LennartF22/pioneer-firmware) covers other Pioneer platforms. Its package layouts cannot be assumed to apply to the Z5190BT.
 * [CamillaDSP](https://github.com/HEnquist/camilladsp), [biquad-rs](https://github.com/korken89/biquad-rs) and [Ambisonic](https://github.com/mbillingr/ambisonic) are useful references for signal routing, crossover design and spatial rendering. The project's cabin mixer is local Rust code.
+
+### Pioneer firmware projects checked against India 8.11
+
+#### Gerda image inspection
+
+I ran the [ebjerk01 scanner](https://github.com/ebjerk01/pioneer-firmware-re/blob/f5881d8742e3a70adb75516c80b3b0f94469d28f/tools/unpack_avh.py) (MIT) in report-only mode on the pinned `CVJ2791-G.avh`. It located the ARM zImage at `0x01f02c00`, device tree at `0x0225ea00` and gzip SquashFS at `0x0225f400` (19,840,054 bytes used). Three limits matter for this receiver.
+
+* **Compression.** The scanner misidentified a partial XZ signature at `0x021fc004`. [Our inspector](../src/inspect.rs) successfully decompressed the LZO stream at `0x01f04614`, checked every block and verified the decoded kernel digest.
+* **Packaging.** The [version tool](https://github.com/ebjerk01/pioneer-firmware-re/blob/f5881d8742e3a70adb75516c80b3b0f94469d28f/tools/set_version.py) edits two strings. On the Z5190BT this would change a settings version and miss numeric version fields and block sums. Keep the [8.11 packager](../src/package.rs), which reproduced the original file byte-for-byte and verified all 37 sums.
+* **UI speed.** None of the three [SPH-DA230DAB timer locations](https://github.com/ebjerk01/pioneer-firmware-re/blob/f5881d8742e3a70adb75516c80b3b0f94469d28f/tools/patch_ui_speed.py) contained the expected instruction on 8.11. Those waits concern source and video transitions. They do not control the Material frame rate.
+
+#### Wireless comparison
+
+[LennartF22's AVH18 builder](https://github.com/LennartF22/pioneer-firmware/blob/87d2d0a5ab1090672a4f0bf52577554ae753269f/builder.py) (GPL-3.0) describes the internal SD layout of the AVH-Z9190BT reference unit. Its `PJ180PLT.PRG` path matches the India 1.01 archive used by [our comparison](../src/donor.rs). That unit uses Android on i.MX6. The Z5190BT uses Gerda with µITRON and Linux. The SD image and recovery instructions are incompatible. Neither project supplies a verified Z5190BT Wi-Fi driver, board calibration or wireless phone session. See [native wireless evidence](NATIVE-WIRELESS.md).
+
+#### Bluetooth metadata
+
+[EliteScouter's AVIC notes](https://github.com/EliteScouter/Pioneer-AVIC-X850BT-Fixes/blob/7e65fc13bff72a2b7c033077ed9e24ae94214474/docs/TECHNICAL.md) separate track metadata from media browsing. Their EU130 fix uses an older metadata path and sacrifices browsing. Their `Communication.exe` changes do not transfer to Gerda. The MIT tooling license excludes [vendor assets](https://github.com/EliteScouter/Pioneer-AVIC-X850BT-Fixes/blob/7e65fc13bff72a2b7c033077ed9e24ae94214474/NOTICE.md).
+
+On 8.11 the stock Bluetooth library contains names for track changes, `GetElementAttributes` and `SetBrowsedPlayer`. These strings cannot establish which exchanges a phone completes. [The Material bridge](../panel/port/avh811/sources.h) reads title and artist independently and has no separate Bluetooth album field.
+
+[The ARM test](../tools/sources-check.rs) uses real 8.11 getters with synthetic records. While playback stays active, it marks both records pending, then delivers a new title followed by a new artist. It checks that old text disappears and playback controls remain available.
+
+For a live failure, compare the same track on stock and Material. If both are blank, investigate metadata delivery. If only Material is blank, check record status, encoding and polling first.
 
 ## Projection and immersive audio
 

@@ -1466,6 +1466,33 @@ void live_projection(uint8_t *out4) {
         assert_eq!((n.title(), n.artist()), ("Live 🎵", "Café Artist"));
         assert_eq!((n.position_ms, n.duration_ms), (57000, 240000));
 
+        // Track metadata can arrive after the audio changes. Exercise the
+        // stock getters without reselecting BT or opening the media browser.
+        let poll_bt = || {
+            assert_eq!(cpu.call(fn_playback, &[20, 2, NOW_BUF]), 1);
+            let next = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+            assert_eq!(
+                (next.session, next.source, next.state, next.caps),
+                (20, 2, 2, 27)
+            );
+            next
+        };
+        // Only invalidate the status bytes. The previous text is still in RAM.
+        cpu.write(text + 4, &[1]);
+        cpu.write(text + 72, &[1]);
+        let pending = poll_bt();
+        assert_eq!((pending.title(), pending.artist()), ("", ""));
+        cpu.write(text + 4, &utf16_record("Second track", false));
+        let partial = poll_bt();
+        assert_eq!((partial.title(), partial.artist()), ("Second track", ""));
+        cpu.write(text + 72, &utf16_record("New artist", false));
+        let complete = poll_bt();
+        assert_eq!(
+            (complete.title(), complete.artist()),
+            ("Second track", "New artist")
+        );
+        assert_ne!(complete.item, n.item);
+
         cpu.write(disp, &[16]);
         cpu.write(disp + 3, &[3]);
         cpu.write(disp + 0x1f6fc, &[4]);
