@@ -9,7 +9,8 @@ struct vm_media {
     uint32_t seq, art_revision, art_len;
     struct material_now now;
     uint8_t blocks[MATERIAL_COVER_BYTES];
+    uint8_t wireless[4]; /* state, configured, platform, error */
 };
-_Static_assert(sizeof(struct vm_media) == 12 + 256 + MATERIAL_COVER_BYTES &&
+_Static_assert(sizeof(struct vm_media) == 16 + 256 + MATERIAL_COVER_BYTES &&
                sizeof(struct vm_media) <= VM_MEDIA_SIZE, "VM media layout");
 #endif

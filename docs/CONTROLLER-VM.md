@@ -45,6 +45,21 @@ by 2 dB. A vertical drag previews a change relative to the starting gain.
 Release to apply it once. Moving into another lane cancels the gesture.
 **Undo** restores the previous curve. **Back** brings back the sidebar.
 
+## Wireless status
+
+The desktop raster VM reads the local receiver's private status file every
+500 ms. Run `AVH_WIRELESS_STATUS=/path/to/avh-wireless.status ./build.sh vm`
+to select another file. Open **Sources → Apple CarPlay** or **Android Auto**.
+The two cards show USB and wireless independently. **Phone setup** and
+**Diagnostics** also show the radio state. A missing report means the
+adapter state is unknown. A network or phone link alone cannot confirm
+that projection started.
+
+The VM maps four status bytes into its read-only mailbox. This interface is
+absent on the physical controller. The Linux panel can read the file directly,
+but the controller needs a validated Linux-to-display channel to do so.
+See [receiver diagnostics](../receiver/RADIO.md#supervision).
+
 ## Mac Now Playing
 
 From the repository root on macOS, run

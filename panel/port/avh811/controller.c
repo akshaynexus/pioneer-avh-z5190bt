@@ -1070,7 +1070,14 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.autoeq_measured = stock_autoeq_measured();
     t.autoeq_status = stock_autoeq_status();
     t.parking_brake = stock_parking_brake();
-    t.wifi_state = AVH_WIFI_STOCK_NONE;
+#ifdef AVH_VM_DISPLAY
+    t.wifi_state = VM_MEDIA->wireless[0];
+    t.wifi_configured = VM_MEDIA->wireless[1];
+    t.wifi_platform = VM_MEDIA->wireless[2];
+    t.wifi_error = VM_MEDIA->wireless[3];
+#endif
+    /* The production display has no validated reverse ISC feed yet.
+     * A zeroed report means unknown, even if a wired session is active. */
     uint32_t brk = word(0xa06481c8);
     if (brk >= RESERVED_END && brk <= LIMIT)
         t.stock_heap_free = LIMIT + 1u - brk;

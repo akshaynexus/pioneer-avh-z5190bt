@@ -347,7 +347,7 @@ fn board_can_read_every_editable_catalog_value_with_one_revision() {
     assert_eq!(m.setting(m.revision, "monitor_db"), Ok(-1));
 }
 
-fn native_opened() -> Home {
+pub(super) fn native_opened() -> Home {
     let mut m = Home::start(&[], 0, None).unwrap();
     m.panel.factory_home = true;
     m.acquire().unwrap();
@@ -615,7 +615,7 @@ fn native_wide_pill_and_switch_have_ripples_without_trails() {
     }
 }
 
-fn assert_compact_frame_clean(frame: &Frame, label: &str) {
+pub(super) fn assert_compact_frame_clean(frame: &Frame, label: &str) {
     // 1. Every hitbox must be reasonably sized, non-overlapping, and inside the
     //    visible 800x480 viewport (columns 20..819) except the left rail whose
     //    visible band is 20..96 with a shared visual and touch center at x=58.
@@ -1362,7 +1362,7 @@ fn native_menu_distinguishes_usb_sessions_from_unmeasured_status() {
         assert_eq!(read(&m.panel, "carplay"), carplay);
         assert_eq!(read(&m.panel, "android"), android);
         for id in ["wifi", "wifi_status"] {
-            assert_eq!(read(&m.panel, id), "Unavailable");
+            assert_eq!(read(&m.panel, id), "No Wi-Fi report");
         }
         for id in ["frame_rate", "resolution"] {
             assert_eq!(read(&m.panel, id), "Not measured");

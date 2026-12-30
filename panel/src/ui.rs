@@ -156,6 +156,7 @@ pub struct Panel {
     pub settings: Settings,
     pub page: Page,
     pub connection: Option<Status>,
+    pub wireless: avh_state::wireless::Report,
     pub fine: bool,
     pub expanded_eq: bool,
     pub band: usize,
@@ -465,6 +466,9 @@ impl Panel {
             Allow(mode, admit) => return Some((mode, admit)),
         }
         None
+    }
+    pub fn wireless_report(&self) -> avh_state::wireless::Report {
+        self.telemetry.as_ref().map_or(self.wireless, |t| t.wireless())
     }
     pub fn current_cover(&self) -> Option<&crate::artwork::Cover> {
         let now = self.now.as_ref()?;
@@ -1746,6 +1750,18 @@ impl Frame {
             }
         }
     }
+    fn wireless_card(&mut self, report: avh_state::wireless::Report, mode: Mode) {
+        use avh_state::wireless::*;
+        let t = self.p.t;
+        let fault = report.error != 0 || matches!(report.state, ABSENT | DRIVER | CALIBRATION | SERVICE);
+        let icon = if fault || report.state == UNKNOWN { Icon::Offline } else { Icon::Wireless };
+        self.p.block(Area(112, 234, 700, 132), 26, t.rail);
+        self.p.dot(170, 300, 36., t.shade);
+        self.p.icon(icon, 170, 300, 36, t.on_shade);
+        self.p.left(Area(228, 244, 560, 26), "Wireless", 16, t.key);
+        self.p.left(Area(228, 271, 560, 38), report.for_mode(mode), 22, t.text);
+        self.p.note(Area(228, 312, 566, 36), report.detail(mode), 17);
+    }
     fn phone(&mut self, m: &Panel, mode: Mode) {
         let t = self.p.t;
         if m.factory_home {
@@ -1774,68 +1790,32 @@ impl Frame {
                 .filter(|s| s.active == Some(mode) && s.step == Step::Transport);
             let usb_ready = usb_active.is_some_and(|s| s.allowed(mode));
             let (status, caption) = match m.connection {
-                Some(s) if s.active == Some(mode) && s.step == Step::Transport && s.allowed(mode) => {
-                    (
-                        if mode == Mode::Apple {
-                            "USB CarPlay connected"
-                        } else {
-                            "USB Android Auto connected"
-                        },
-                        "USB session ready on Pioneer. Tap Open USB session to project.",
-                    )
-                }
-                Some(s) if s.active == Some(mode) && s.step == Step::Transport => (
-                    if mode == Mode::Apple {
-                        "USB CarPlay blocked"
-                    } else {
-                        "USB Android Auto blocked"
-                    },
-                    "USB phone detected, but projection is currently disallowed by Pioneer.",
-                ),
-                Some(s) if s.active.is_some() && s.active != Some(mode) => (
-                    if mode == Mode::Apple {
-                        "USB Android Auto active"
-                    } else {
-                        "USB CarPlay active"
-                    },
-                    "Disconnect the active USB phone session before switching.",
-                ),
-                _ => (
-                    if mode == Mode::Apple {
-                        "Ready for Apple CarPlay"
-                    } else {
-                        "Ready for Android Auto"
-                    },
-                    "Connect by USB, or pair Bluetooth with a 5 GHz USB Wi-Fi adapter (Linux 821+).",
-                ),
+                _ if usb_ready => ("USB connected", "Open the session to start projection."),
+                _ if usb_active.is_some() => ("USB blocked", "Check the phone and projection settings."),
+                Some(s) if s.active.is_some() && s.active != Some(mode) =>
+                    ("USB in use", "Disconnect the other phone to switch."),
+                None => ("No USB report", "Waiting for the receiver to report a USB session."),
+                _ => ("USB disconnected", "Connect your phone with a data cable."),
             };
             let src_id = if mode == Mode::Apple { 0 } else { 1 };
-            self.p.block(Area(112, 84, 700, 272), 32, t.rail);
-            self.p.dot(464, 152, 42., t.shade);
-            self.p.icon(
-                Icon::Source(src_id),
-                464,
-                152,
-                44,
-                if usb_ready { t.key } else { t.hint },
-            );
-            self.p
-                .text(Area(130, 206, 668, 44), status, 24, t.text, false, true);
-            self.p
-                .text(Area(130, 255, 668, 48), caption, 18, t.hint, false, true);
+            self.p.block(Area(112, 90, 700, 132), 26, t.rail);
+            self.p.dot(170, 156, 36., t.shade);
+            self.p.icon(Icon::Source(src_id), 170, 156, 36, t.on_shade);
+            self.p.left(Area(228, 104, 564, 36), status, 22, t.text);
+            self.p.note(Area(228, 140, 564, 32), caption, 17);
             if let Some(tel) = &m.telemetry {
-                let phone_name = tel.proj_phone_name_str();
-                let focus = tel.proj_focus_summary();
-                if !phone_name.is_empty() || tel.proj_audio_focus != 0 || tel.bt_hfp_state != 0 {
-                    let detail = if !phone_name.is_empty() {
-                        format!("{phone_name}  ·  Focus: {focus}")
-                    } else {
+                let name = tel.proj_phone_name_str();
+                if !name.is_empty() || tel.proj_audio_focus != 0 || tel.bt_hfp_state != 0 {
+                    let focus = tel.proj_focus_summary();
+                    let detail = if name.is_empty() {
                         format!("Focus: {focus}")
+                    } else {
+                        format!("{name}  ·  Focus: {focus}")
                     };
-                    self.p
-                        .text(Area(130, 308, 668, 40), &detail, 17, t.key, true, true);
+                    self.p.left(Area(228, 172, 564, 32), &detail, 16, t.key);
                 }
             }
+            self.wireless_card(m.wireless_report(), mode);
             if usb_ready {
                 let open_id = if mode == Mode::Apple {
                     "carplay"
@@ -1854,10 +1834,11 @@ impl Frame {
             return;
         }
         let (status, caption) = match m.connection {
-            None => (
-                "Wireless receiver offline",
-                "The receiver service is unavailable.",
+            None if m.wireless_report() != avh_state::wireless::Report::default() => (
+                "Receiver status",
+                "Viewing the wireless service without connection controls.",
             ),
+            None => ("Waiting for receiver", "No wireless service report or control link."),
             Some(s) if !s.configured(mode) => (
                 "Wireless service unavailable",
                 "This source needs a configured receiver.",
@@ -1880,21 +1861,11 @@ impl Frame {
             Some(_) => ("Ready for a phone", "Pair in Bluetooth settings."),
         };
         let service = m.connection.filter(|s| s.configured(mode));
-        self.p.icon(
-            if service.is_some() {
-                Icon::Wireless
-            } else {
-                Icon::Offline
-            },
-            464,
-            167,
-            56,
-            t.hint,
-        );
         self.p
-            .text(Area(130, 211, 668, 44), status, 24, t.text, false, true);
+            .text(Area(130, 108, 668, 44), status, 24, t.text, false, true);
         self.p
-            .text(Area(130, 260, 668, 48), caption, 18, t.hint, false, true);
+            .text(Area(130, 156, 668, 48), caption, 18, t.hint, false, true);
+        self.wireless_card(m.wireless_report(), mode);
         if let Some(s) = service {
             self.rule(376);
             self.p

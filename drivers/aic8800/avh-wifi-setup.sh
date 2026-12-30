@@ -9,8 +9,21 @@ receiver=/usr/sbin/avh-receiver
 config=/etc/avh-wireless.json
 runtime=/var/run/avh-rcv
 wireless_log=/run/avh-wireless.log
+status=/run/avh-wireless.status
 modules=/lib/modules/3.14.19/extra
 [ ! -e "$bypass" ] || exit 0
+
+# Until the receiver owns the report, expose the three distinct startup
+# outcomes: no adapter, USB detected, or driver/service startup failure.
+startup_status() {
+    [ "$startup" != "$1" ] || return
+    if [ -n "$receiver_pid" ] && kill -0 "$receiver_pid" 2>/dev/null; then
+        return
+    fi
+    pidof avh-receiver >/dev/null 2>&1 && return
+    printf '{"state":"%s","bus":"usb"}\n' "$1" > "$lock/status" &&
+        mv -f "$lock/status" "$status" && startup=$1
+}
 
 load_module() {
     [ ! -e "$bypass" ] || return 1
@@ -28,6 +41,7 @@ start_receiver() {
         kill -0 "$receiver_pid" 2>/dev/null && return
         wait "$receiver_pid" 2>/dev/null || :
         receiver_pid=
+        startup_status ServiceUnavailable
         echo "Wireless receiver exited. Retrying after a delay."
     fi
     # Bound retries when a helper fails, without requiring a power cycle.
@@ -38,14 +52,15 @@ start_receiver() {
     retry=5
     [ -x "$receiver" ] && [ -r "$config" ] || {
         echo "Wireless receiver or configuration missing"
+        startup_status ServiceUnavailable
         return
     }
     # insmod uses filenames with hyphens, sysfs uses underscores.
     if [ -f "$modules/usbip-core.ko" ]; then
-        load_module usbip-core usbip_core || return
+        load_module usbip-core usbip_core || { startup_status ServiceUnavailable; return; }
     fi
     if [ -f "$modules/vhci-hcd.ko" ]; then
-        load_module vhci-hcd vhci_hcd || return
+        load_module vhci-hcd vhci_hcd || { startup_status ServiceUnavailable; return; }
     fi
     # The watcher owns the launch across unplug/replug. Leave existing
     # sessions and their sockets alone if a watcher is started again.
@@ -61,6 +76,7 @@ start_receiver() {
     AVH_UDHCPD=/usr/sbin/udhcpd \
         "$receiver" pioneer "$config" >> "$wireless_log" 2>&1 &
     receiver_pid=$!
+    startup=
 }
 
 scan() {
@@ -82,6 +98,8 @@ scan() {
         key="$dev:$num:$pid"
         [ ! -e "$bypass" ] || return
         if [ "$key" != "$last" ]; then
+            startup_status RadioDetected
+            pending=0
             if [ "$vid" = 1111 ]; then
                 node=$(printf '/dev/bus/usb/%03d/%03d' "$bus" "$num") || continue
                 [ -c "$node" ] || continue
@@ -90,12 +108,13 @@ scan() {
                     echo "Sent f3 then f2. Waiting for a69c:8d80 or 8d81."
                 else
                     echo "Mode switch failed ($?). Replug to retry."
+                    startup_status DriverUnavailable
                 fi
             else
                 echo "$key detected $vid:$pid"
-                load_module aic_load_fw || { last=$key; return; }
+                load_module aic_load_fw || { startup_status DriverUnavailable; last=$key; return; }
                 if [ "$pid" = 8d81 ]; then
-                    load_module aic8800_fdrv || { last=$key; return; }
+                    load_module aic8800_fdrv || { startup_status DriverUnavailable; last=$key; return; }
                 else
                     echo "Waiting for firmware to enumerate a69c:8d81."
                 fi
@@ -115,26 +134,32 @@ scan() {
                 # USB detection alone must not redirect wired CarPlay.
                 # A provisioned wireless session binds its own server.
                 start_receiver
-                break
+                return
             done
         fi
+        # A USB device alone cannot host the phone's Wi-Fi network. Allow
+        # ten seconds for firmware re-enumeration and delayed netdev creation.
+        pending=$((pending + 1))
+        if [ "$pending" -eq 6 ]; then startup_status DriverUnavailable; fi
         return
     done
     if [ -n "$last" ]; then
         echo "$last disconnected"
     fi
     last=
+    startup_status NoWifiDetected
 }
 
 (
     umask 077
     mkdir "$lock" || exit 0
-    trap 'rmdir "$lock"' EXIT
+    trap 'rm -f "$lock/status"; rmdir "$lock"' EXIT
     trap 'exit 0' TERM INT
     [ ! -L "$log" ] || exit 0
     exec >> "$log" 2>&1
     echo "Watching for AIC 88M80 USB"
     last=
+    startup=
     receiver_pid=
     retry=0
     while [ ! -e "$bypass" ]; do

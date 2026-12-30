@@ -68,6 +68,22 @@ disconnect identify the last session. A connected transport alone cannot
 confirm media playback, so `ProjectionActive` is reserved for a media-engine
 confirmation. AP credentials stay out of status and diagnostic exports.
 
+Before the service starts, the AIC watcher reports missing hardware, USB
+detection, a delayed or failed driver, or service startup failure. Once
+the service runs, its snapshots include the local `owner_pid` and four
+values used by the [display report](../state/src/wireless.rs).
+
+* `state` tracks detection, pairing, network setup, transport and disconnect.
+* `configured` is a mask with bit 0 for Apple and bit 1 for Android.
+* `platform` scopes the session or failure to Apple (1) or Android (2).
+  Zero is a radio-wide report.
+* `error` identifies the failed step. Only this code goes to the VM.
+  The private error message and device identifiers stay on Linux.
+
+The AIC sample enables Android Auto. Wireless CarPlay also requires a
+provisioned accessory profile, its authentication hardware and a working
+projection handoff. The VM status interface does not provide these.
+
 `AVH_WPA_SUPPLICANT`, `AVH_WPA_CLI` and `AVH_UDHCPD` accept absolute paths to
 trusted, platform-compatible helpers. For systems where funcmng kills services
 by name, use dedicated executable names supported by the installed binaries.

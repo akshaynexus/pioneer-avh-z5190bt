@@ -246,6 +246,12 @@ fn read_stream(mut input: impl BufRead, latest: Latest) {
 }
 
 #[no_mangle]
+pub extern "C" fn avh_vm_wireless_report() -> u32 {
+    let r = avh_state::wireless::Report::read();
+    u32::from_le_bytes([r.state, r.configured, r.platform, r.error])
+}
+
+#[no_mangle]
 pub extern "C" fn avh_vm_media_start() -> bool {
     let mut reader = READER.lock().unwrap();
     if reader.is_some() {

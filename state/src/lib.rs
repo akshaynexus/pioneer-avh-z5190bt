@@ -27,6 +27,7 @@ pub mod surface;
 #[cfg(not(target_os = "none"))]
 pub mod transfer;
 pub mod uyvy;
+pub mod wireless;
 
 #[cfg(not(target_os = "none"))]
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

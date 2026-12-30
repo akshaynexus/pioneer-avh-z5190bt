@@ -151,6 +151,12 @@ pub fn serve(config: Config, gateway: Gateway) -> Result<()> {
             join.join().map_err(|_| "Receiver session stopped")?;
         }
         let Ok((mode, session)) = connection(stream) else {
+            if let Some(mut status) = idle.clone() {
+                if status.state == avh_receiver::radio::WirelessState::BtAuthRequired {
+                    status.error = avh_state::wireless::ERR_BT;
+                    status.publish(status.state, Some("Bluetooth handoff refused".into()));
+                }
+            }
             continue;
         };
         let config = config.clone();

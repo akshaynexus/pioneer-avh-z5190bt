@@ -1,4 +1,5 @@
 """Exercise the packaged ARM helper and watcher with fake USB devices."""
+import json
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,7 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
     bypass = base / "tmp/avh-bypass"
     log = base / "run/avh-wifi.log"
     wireless = base / "run/avh-wireless.log"
+    status = base / "run/avh-wireless.status"
     lock = base / "run/avh-wifi.lock"
 
     def launch():
@@ -91,13 +93,20 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
     launch()
     assert not log.exists() and not lock.exists()
     bypass.unlink()
+    (dev / "idVendor").unlink()
     try:
         launch()
         launch()
         wait_for(lambda: (base / "scans").exists())
+        assert json.loads(status.read_text())["state"] == "NoWifiDetected"
+        assert status.stat().st_mode & 0o777 == 0o600
+        (dev / "idVendor").write_text("a69c\n")
+        wait_for(lambda: json.loads(status.read_text())["state"] == "RadioDetected")
+        wait_for(lambda: json.loads(status.read_text())["state"] == "DriverUnavailable")
         assert not wireless.exists() and not (base / "sys/module/usbip_core").exists()
         (net / "wlan0").mkdir()
         wait_for(lambda: wireless.exists() and len(wireless.read_text().splitlines()) == 2)
+        assert json.loads(status.read_text())["state"] == "ServiceUnavailable"
         assert (base / "var/run/avh-rcv").stat().st_mode & 0o777 == 0o700
         (dev / "devnum").write_text("3\n")
         wait_for(lambda: log.read_text().count("WLAN interface wlan0 present") == 2)

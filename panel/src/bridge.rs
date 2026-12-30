@@ -11,11 +11,10 @@ pub const AVH_MUTE_CLEAR: u8 = 1;
 pub const AVH_MUTE_MUTED: u8 = 2;
 pub const AVH_MUTE_ATT: u8 = 3;
 
-pub const AVH_WIFI_STOCK_NONE: u8 = 0;
-pub const AVH_WIFI_SDIO_DETECTED: u8 = 1;
-pub const AVH_WIFI_USB_DETECTED: u8 = 2;
-pub const AVH_WIFI_AP_READY: u8 = 3;
-pub const AVH_WIFI_CONNECTED: u8 = 4;
+pub use avh_state::wireless::{
+    AP as AVH_WIFI_AP_READY, LINK as AVH_WIFI_CONNECTED, SDIO as AVH_WIFI_SDIO_DETECTED,
+    UNKNOWN as AVH_WIFI_STOCK_NONE, USB as AVH_WIFI_USB_DETECTED,
+};
 
 pub const AVH_PROJ_CP_AUDIO: u8 = 1 << 0;
 pub const AVH_PROJ_AA_MEDIA: u8 = 1 << 1;
@@ -127,12 +126,14 @@ pub struct NativeTelemetry {
     pub sla_db: i8,
     pub autoeq_en: u8,
     pub wifi_state: u8,
-    pub _pad0: u8,
+    pub wifi_configured: u8,
     pub stock_heap_free: u32,
     pub mat_heap_peak: u32,
     pub spk_levels: [i8; 4],
     pub pic_vals: [i8; 5],
-    pub _pad1: [u8; 3],
+    pub wifi_platform: u8,
+    pub wifi_error: u8,
+    pub _pad1: u8,
     pub bt_names: [[u8; 24]; 5],
     /* v2 fields (offset 268..384) */
     pub bt_local_mac: [u8; 18],
@@ -195,12 +196,14 @@ impl Default for NativeTelemetry {
             sla_db: 0,
             autoeq_en: 0,
             wifi_state: 0,
-            _pad0: 0,
+            wifi_configured: 0,
             stock_heap_free: 0,
             mat_heap_peak: 0,
             spk_levels: [i8::MAX; 4],
             pic_vals: [i8::MAX; 5],
-            _pad1: [0; 3],
+            wifi_platform: 0,
+            wifi_error: 0,
+            _pad1: 0,
             bt_names: [[0; 24]; 5],
             bt_local_mac: [0; 18],
             bt_autoconn: 0xff,
@@ -260,14 +263,16 @@ impl NativeTelemetry {
     pub fn media_folder_str(&self) -> &str {
         cstr_clean(&self.media_folder)
     }
-    pub fn wifi_label(&self) -> &'static str {
-        match self.wifi_state {
-            AVH_WIFI_SDIO_DETECTED => "SDIO Wi-Fi detected",
-            AVH_WIFI_USB_DETECTED => "USB Wi-Fi detected",
-            AVH_WIFI_AP_READY => "5 GHz AP ready",
-            AVH_WIFI_CONNECTED => "Wireless connected",
-            _ => "No Wi-Fi (stock 8.11)",
+    pub fn wireless(&self) -> avh_state::wireless::Report {
+        avh_state::wireless::Report {
+            state: self.wifi_state,
+            configured: self.wifi_configured,
+            platform: self.wifi_platform,
+            error: self.wifi_error,
         }
+    }
+    pub fn wifi_label(&self) -> &'static str {
+        self.wireless().label()
     }
     pub fn smartphone_mode_label(&self) -> &'static str {
         match self.smartphone_mode {

@@ -503,3 +503,33 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn phone_reports_update_without_enabling_a_wired_session() {
+    use crate::home::{
+        tests::{assert_compact_frame_clean, native_opened},
+        Act, Command, Mode, FRAME,
+    };
+    use avh_state::wireless::*;
+    let mut m = native_opened();
+    let f = m.focus;
+    for (i, mode) in [Mode::Apple, Mode::Android].into_iter().enumerate() {
+        m.apply(Act::Show(Page::Phone(mode)), 0, 0);
+        let mut tel = crate::bridge::NativeTelemetry {
+            wifi_configured: 3,
+            wifi_platform: mode.mask(),
+            ..Default::default()
+        };
+        for state in [ABSENT, USB, DRIVER, CALIBRATION, PAIR, AP, JOIN, LINK, ENDED, UNKNOWN] {
+            tel.wifi_state = state;
+            tel.wifi_error = if state == ENDED { ERR_PHONE } else { 0 };
+            assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME));
+            let frame = m.frame.as_ref().unwrap();
+            assert_compact_frame_clean(frame, "phone radio status");
+            let action = Act::Menu(Command::Tap(["carplay", "android"][i]));
+            assert!(frame.center(action).is_none());
+            assert_eq!(m.panel.wireless_report().state, state);
+            assert_eq!(push_telemetry(&mut m, f, tel), Ok(0));
+        }
+    }
+}

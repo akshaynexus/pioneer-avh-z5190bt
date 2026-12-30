@@ -11,6 +11,7 @@ use avh_receiver::{
     Result,
 };
 use avh_state::connection::{Gateway, Mode, Step};
+use avh_state::wireless;
 mod pioneer;
 use serde::Deserialize;
 use std::{env, fs, io, os::fd::AsFd};
@@ -134,13 +135,23 @@ impl Config {
             board_nvram: self.board_nvram_sha256.as_deref(),
         }
     }
+    fn report(&self, platform: Option<Mode>) -> WirelessStatus {
+        let mut status = WirelessStatus::new(&self.ssid, self.channel);
+        status.configured = (u8::from(self.carplay.is_some()) * Mode::Apple.mask())
+            | (u8::from(self.android_virtual_port.is_some()) * Mode::Android.mask());
+        status.platform = platform.map_or(0, Mode::mask);
+        status
+    }
     // Called only while no session owns the radio. Keep a disconnect reason
     // visible until hardware changes or a new authorized session arrives.
     fn refresh_idle(&self, previous: &mut Option<WirelessStatus>) {
-        let mut status = WirelessStatus::new(&self.ssid, self.channel);
+        let mut status = self.report(None);
         match self.selection().select(&mut status, false) {
             Ok(_) => status.state = BtAuthRequired,
-            Err(error) => status.last_error = Some(error.to_string()),
+            Err(error) => {
+                status.error = wireless::ERR_RADIO;
+                status.last_error = Some(error.to_string());
+            }
         }
         if previous.as_ref() != Some(&status) {
             let error = status.last_error.take();
@@ -150,7 +161,7 @@ impl Config {
     }
     fn handle(&self, mode: Mode, connection: Session, gateway: &Gateway) -> Result<()> {
         gateway.begin(mode)?;
-        let mut status = WirelessStatus::new(&self.ssid, self.channel);
+        let mut status = self.report(Some(mode));
         let result = self.session(mode, connection, gateway, &mut status);
         let final_state = match status.state {
             HardwareUnknown | NoWifiDetected | DriverUnavailable | CalibrationRequired => {
@@ -178,15 +189,18 @@ impl Config {
         {
             return Err("Platform integration disabled".into());
         }
+        status.error = wireless::ERR_RADIO;
         let radio = self.selection().select(status, true)?;
         status.publish(RadioDetected, None);
         if mode == Mode::Android {
+            status.error = wireless::ERR_BRIDGE;
             avh_receiver::onboard::local_bridge()?;
             println!(
                 "Android transport on local virtual bus {}",
                 aoa::bus_number()?
             );
         }
+        status.error = wireless::ERR_AP;
         let mut ap = AccessPoint::start_on(radio, &self.ssid, self.channel)?;
         status.publish(ApReady, None);
         gateway.set(Step::AccessPoint);
@@ -195,12 +209,15 @@ impl Config {
             ap.network.frequency()
         );
         status.publish(Connecting, None);
+        status.error = wireless::ERR_PHONE;
         match mode {
             Mode::Android => {
                 let phone = android::accept(&mut ap, &mut connection.stream)?;
+                status.error = wireless::ERR_BRIDGE;
                 let usb = aoa::Port::attach(self.android_virtual_port.unwrap())?;
                 gateway.set(Step::Transport);
                 status.publish(TransportConnected, None);
+                status.error = wireless::ERR_LINK;
                 let stats = usb.project_monitored(phone, || ap.healthy())?;
                 println!(
                     "Android transport closed after {} bytes received and {} sent",
@@ -225,6 +242,7 @@ impl Config {
                     || {
                         gateway.set(Step::Transport);
                         status.publish(TransportConnected, None);
+                        status.error = wireless::ERR_LINK;
                     },
                 )?;
             }
@@ -256,7 +274,9 @@ fn main() -> Result<()> {
         "android"|"carplay"=>{
             let mode=if args[1]=="android"{Mode::Android}else{Mode::Apple};
             let session=Session::from_authorized_socket(io::stdin().as_fd().try_clone_to_owned()?).inspect_err(|error|{
-                WirelessStatus::new(&config.ssid,config.channel).publish(BtAuthRequired,Some(error.to_string()));
+                let mut status = config.report(Some(mode));
+                status.error = wireless::ERR_BT;
+                status.publish(HardwareUnknown,Some(error.to_string()));
             })?;
             let _socket=gateway.listen_if_configured()?;
             config.handle(mode,session,&gateway)

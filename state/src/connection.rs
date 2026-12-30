@@ -25,7 +25,7 @@ pub enum Mode {
     Apple,
 }
 impl Mode {
-    fn mask(self) -> u8 {
+    pub fn mask(self) -> u8 {
         match self {
             Self::Apple => 1,
             Self::Android => 2,

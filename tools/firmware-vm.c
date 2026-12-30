@@ -378,6 +378,7 @@ static struct vm_media *media;
 static bool mirror;
 extern bool avh_vm_media_start(void);
 extern void avh_vm_media_poll(struct vm_media *);
+extern uint32_t avh_vm_wireless_report(void);
 extern void avh_vm_media_stop(void);
 extern int avh_vm_raster(unsigned char *, const int32_t *,
                          const unsigned char *);
@@ -814,6 +815,12 @@ static void display(bool test, bool bench) {
 #ifdef AVH_VM_DISPLAY
     if (mirror)
       avh_vm_media_poll(media);
+    static uint32_t next_status;
+    if ((int32_t)(ticks - next_status) >= 0) {
+      uint32_t report = avh_vm_wireless_report();
+      memcpy(media->wireless, &report, sizeof report);
+      next_status = ticks + 500;
+    }
 #endif
     advance(next_refresh());
     if (frame() && !present(win, surface, crop))
@@ -944,6 +951,24 @@ static void exercise(void) {
       media->art_revision++;
       advance(500);
       verify(material() && frame() && frame()[0] != themed, "EQ clears the previous album theme");
+      tap(58, 48);
+      for (unsigned side = 0; side < 2; ++side) {
+        const unsigned page = side ? MATERIAL_PAGE_ANDROID_AUTO : MATERIAL_PAGE_CARPLAY;
+        tap(side ? 462 : 226, 168);
+        verify(material() && word(state + 80) == page, "Material phone setup");
+        unsigned before = text_pixels(264);
+        media->wireless[0] = 11; /* Disconnected */
+        media->wireless[1] = 3;  /* both profiles */
+        media->wireless[2] = side + 1;
+        media->wireless[3] = 5;  /* phone handshake */
+        advance(1400);
+        verify(material() && word(state + 80) == page && text_pixels(264) != before,
+               "Live wireless error on phone screen");
+        memset(media->wireless, 0, sizeof media->wireless);
+        advance(1400);
+        verify(material() && text_pixels(264) == before, "Stale wireless status cleared");
+        tap(58, 48);
+      }
     }
 #endif
   } else {

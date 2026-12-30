@@ -27,6 +27,8 @@ fn control_path() -> Option<PathBuf> {
 }
 fn refresh(m: &mut Panel, policy: Option<(Mode, bool)>) -> Result<bool> {
     let before = m.connection;
+    let last_wireless = m.wireless;
+    m.wireless = avh_state::wireless::Report::read();
     let state = control_path().map(|p| connection::request(&p, policy));
     m.connection = match state {
         Some(Ok(status)) => Some(status),
@@ -36,7 +38,7 @@ fn refresh(m: &mut Panel, policy: Option<(Mode, bool)>) -> Result<bool> {
         }
         _ => None,
     };
-    Ok(m.connection != before)
+    Ok(m.connection != before || m.wireless != last_wireless)
 }
 fn open(path: &str) -> Result<Panel> {
     let mut m = Panel::new(if Path::new(path).try_exists()? {

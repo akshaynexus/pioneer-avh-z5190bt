@@ -21,26 +21,16 @@ pub enum RadioTransport {
     ExistingInterface,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-pub enum WirelessState {
-    HardwareUnknown,
-    NoWifiDetected,
-    RadioDetected,
-    DriverUnavailable,
-    CalibrationRequired,
-    ApReady,
-    BtAuthRequired,
-    Connecting,
-    TransportConnected,
-    /// Reserved for positive confirmation from the projection engine.
-    ProjectionActive,
-    Disconnected,
-}
+pub use avh_state::wireless::WirelessState;
 use WirelessState::*;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct WirelessStatus {
     pub state: WirelessState,
+    pub owner_pid: u32,
+    pub configured: u8,
+    pub platform: u8,
+    pub error: u8,
     pub interface: Option<String>,
     pub bus: &'static str,
     pub mac: Option<String>,
@@ -52,6 +42,10 @@ impl WirelessStatus {
     pub fn new(ssid: &str, channel: u8) -> Self {
         Self {
             state: HardwareUnknown,
+            owner_pid: std::process::id(),
+            configured: 0,
+            platform: 0,
+            error: 0,
             interface: None,
             bus: "none",
             mac: None,
@@ -80,6 +74,9 @@ impl WirelessStatus {
     }
     pub fn publish(&mut self, state: WirelessState, error: Option<String>) {
         self.state = state;
+        if error.is_none() {
+            self.error = 0;
+        }
         self.last_error = error;
         let path = std::env::var_os("AVH_WIRELESS_STATUS")
             .map(PathBuf::from)
@@ -511,6 +508,8 @@ mod tests {
         status.write(&output).unwrap();
         let row: serde_json::Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
         assert_eq!(row["state"], "Disconnected");
+        let report = avh_state::wireless::Report::decode(&fs::read(&output).unwrap()).unwrap();
+        assert_eq!(report.state, avh_state::wireless::ENDED);
         assert_eq!(row["last_error"], "udhcpd stopped");
         assert_eq!(row["bus"], "none");
         assert_eq!(row["channel"], 36);

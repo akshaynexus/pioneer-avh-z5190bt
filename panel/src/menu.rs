@@ -1058,14 +1058,9 @@ impl Panel {
                 Some(t) if !t.bt_local_mac_str().is_empty() => t.bt_local_mac_str().into(),
                 _ => "Waiting for BT".into(),
             },
-            "net_id" if self.factory_home => match &self.telemetry {
-                Some(t) => t.wifi_label().into(),
-                None => "No Wi-Fi (stock 8.11)".into(),
-            },
-            "wifi" | "wifi_status" if self.factory_home => match &self.telemetry {
-                Some(t) => t.wifi_label().into(),
-                None => "Unavailable".into(),
-            },
+            "net_id" if self.factory_home => self.wireless_report().label().into(),
+            "wifi" | "wifi_status" if self.factory_home || self.wireless.state != 0 =>
+                self.wireless_report().label().into(),
             "paired" if self.factory_home => match &self.telemetry {
                 Some(t) if t.bt_connected != 0 && !t.bt_device_str().is_empty() => {
                     format!("{} ({}/5)", t.bt_device_str(), t.bt_paired_count)
@@ -1157,10 +1152,7 @@ impl Panel {
                 }
                 None => "Waiting for BT".into(),
             },
-            "diag_wifi" => match &self.telemetry {
-                Some(t) => t.wifi_label().into(),
-                None => "No Wi-Fi (stock 8.11)".into(),
-            },
+            "diag_wifi" => self.wireless_report().label().into(),
             "diag_proj" => match &self.telemetry {
                 Some(t) => {
                     let sm = match t.smartphone_mode {
@@ -1853,7 +1845,7 @@ impl Frame {
             None => (
                 "Waiting for USB telemetry".into(),
                 "Idle".into(),
-                "No Wi-Fi (stock 8.11)".into(),
+                m.wireless_report().label().into(),
                 "Idle".into(),
             ),
         };

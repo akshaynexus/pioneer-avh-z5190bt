@@ -30,11 +30,14 @@ enum avh_mute_mode {
 
 /* Wi-Fi / modem hardware probe state surfaced on Device Info & Diagnostics. */
 enum avh_wifi_probe_state {
-    AVH_WIFI_STOCK_NONE = 0,     /* Stock 8.11 controller: no active Wi-Fi driver */
+    AVH_WIFI_UNKNOWN = 0,        /* No report from the wireless service */
     AVH_WIFI_SDIO_DETECTED = 1,  /* Onboard SDIO radio enumerated */
     AVH_WIFI_USB_DETECTED = 2,   /* External USB Wi-Fi adapter enumerated */
     AVH_WIFI_AP_READY = 3,       /* 5 GHz AP active */
-    AVH_WIFI_CONNECTED = 4       /* Wireless projection transport connected */
+    AVH_WIFI_CONNECTED = 4,      /* Transport open, projection unconfirmed */
+    AVH_WIFI_ABSENT = 5, AVH_WIFI_DRIVER = 6, AVH_WIFI_CALIBRATION = 7,
+    AVH_WIFI_PAIR = 8, AVH_WIFI_JOIN = 9, AVH_WIFI_ACTIVE = 10,
+    AVH_WIFI_ENDED = 11, AVH_WIFI_DETECTED = 12, AVH_WIFI_SERVICE = 13
 };
 
 /* Projection audio/video/call focus bitmask (avh_telemetry.proj_audio_focus). */
@@ -152,12 +155,12 @@ struct avh_telemetry {
     int8_t  sla_db;           /* -4..+4 from stock_sla_level */
     uint8_t autoeq_en;        /* 1=Off, 2=On from stock_autoeq_enabled (0x203843cc) */
     uint8_t wifi_state;       /* enum avh_wifi_probe_state */
-    uint8_t _pad0;
+    uint8_t wifi_configured;  /* bit 0 CarPlay, bit 1 Android Auto */
     uint32_t stock_heap_free; /* bytes remaining above brk */
     uint32_t mat_heap_peak;   /* material_heap_peak() */
     int8_t  spk_levels[4];    /* FL, FR, RL, RR (-24..+10 dB) */
     int8_t  pic_vals[5];      /* Brightness, Contrast, Color, Hue, Temp */
-    uint8_t _pad1[3];
+    uint8_t wifi_platform, wifi_error, _pad1; /* state/src/wireless.rs */
     uint8_t bt_names[5][24];  /* Up to 5 paired BT device names */
     /* v2 fields (offset 268..384) */
     uint8_t bt_local_mac[18]; /* Local BT MAC "AA:BB:CC:DD:EE:FF\0" from 0x2039a004+0x1c5ad */
