@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // ARM VDI compatibility endpoint for a VExpress VM. No MMIO or executable firmware.
 #include <linux/fs.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -10,11 +13,13 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <linux/wait.h>
 
 #define ALLOCATE 0x5600
 #define RELEASE  0x5601
 #define WAIT_IRQ 0x5602
 #define CLOCK    0x5603
+#define HW_RESET 0x5604
 #define POOL     0x5605
 #define COMMON   0x5606
 #define OPEN_CTX 0x5609
@@ -24,6 +29,9 @@
 #define REGS     0
 #define MAX_BUFFER SZ_8M
 #define MAX_TOTAL  SZ_32M
+#define INT_CLEAR  (0x0c / sizeof(u32))
+#define INT_STATUS (0x10 / sizeof(u32))
+#define CLK_MASK   0x180U
 
 struct buffer {
 	u32 size, offset, cookie, user;
@@ -56,6 +64,56 @@ static atomic_t bytes;
 static struct firmware staged;
 static bool clock_enabled;
 module_param(clock_enabled, bool, 0444);
+static unsigned int clock_word;
+module_param(clock_word, uint, 0444);
+static u32 *registers;
+static int vm_irq;
+static DECLARE_WAIT_QUEUE_HEAD(irq_wait);
+static atomic_t irq_pending = ATOMIC_INIT(0);
+static struct fasync_struct *subscribers;
+
+/*
+ * 8.11 vpu_irq_handler, .text+0x704. Acknowledge the staged core when
+ * status is set, then notify subscribers and latch one event for WAIT_IRQ.
+ * The reason at +0x174 belongs to the codec and libvpu, never to us.
+ */
+static irqreturn_t vpu_interrupt(int irq, void *cookie)
+{
+	if (READ_ONCE(firmware_bytes) && READ_ONCE(registers[INT_STATUS]))
+		WRITE_ONCE(registers[INT_CLEAR], 1);
+	kill_fasync(&subscribers, SIGIO, POLL_IN);
+	atomic_set_release(&irq_pending, 1);
+	wake_up_interruptible(&irq_wait);
+	return IRQ_HANDLED;
+}
+
+/* VExpress-only stimulus. Use Linux IRQ dispatch without claiming a GIC
+ * line or manufacturing a codec result. The lock pins the register shadow
+ * until generic_handle_irq_safe() returns from the synchronous handler.
+ */
+static ssize_t vm_irq_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t len)
+{
+	int rc;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	guard(mutex)(&lock);
+	if (!users)
+		return -ENODEV;
+	rc = generic_handle_irq_safe(vm_irq);
+	return rc ? rc : (ssize_t)len;
+}
+static DEVICE_ATTR_WO(vm_irq);
+static struct attribute *vpu_attrs[] = {
+	&dev_attr_vm_irq.attr, NULL,
+};
+ATTRIBUTE_GROUPS(vpu);
+
+static int vpu_fasync(int fd, struct file *f, int on)
+{
+	return fasync_helper(fd, f, on, &subscribers);
+}
 
 static void reclaim(struct kref *ref)
 {
@@ -166,6 +224,17 @@ static long vpu_ioctl(struct file *f, unsigned int cmd, unsigned long data)
 	void __user *arg = (void __user *)data;
 	u32 value;
 
+	/* 8.11 .text+0x1910 takes milliseconds by value, unlike CLOCK. Never
+	 * hold the allocation mutex over a sleep. One IRQ releases one waiter.
+	 */
+	if (cmd == WAIT_IRQ) {
+		long left = wait_event_interruptible_timeout(irq_wait,
+			atomic_xchg(&irq_pending, 0), msecs_to_jiffies((u32)data));
+
+		if (left < 0)
+			return left;
+		return left ? 0 : -ETIME;
+	}
 	guard(mutex)(&lock);
 	switch (cmd) {
 	case ALLOCATE:
@@ -180,9 +249,13 @@ static long vpu_ioctl(struct file *f, unsigned int cmd, unsigned long data)
 	case CLOCK:
 		if (get_user(value, (u32 __user *)arg))
 			return -EFAULT;
-		clock_enabled = !!value;
+		/* Shadow the stock read/modify/write at clock bank +0x1010. */
+		WRITE_ONCE(clock_word, value ? clock_word | CLK_MASK : clock_word & ~CLK_MASK);
+		WRITE_ONCE(clock_enabled, !!value);
 		return 0;
-	case WAIT_IRQ:
+	case HW_RESET:
+		/* The stock jump table routes 0x5604 directly to return 0. */
+		return 0;
 	case EFUSE:
 		return -EOPNOTSUPP;
 	default:
@@ -259,6 +332,7 @@ static int vpu_open(struct inode *inode, struct file *f)
 		r = reserve(NULL, REGS, SZ_16K);
 		if (IS_ERR(r))
 			return PTR_ERR(r);
+		registers = r->mem;
 	}
 	users++;
 	return 0;
@@ -269,6 +343,7 @@ static int vpu_release(struct inode *inode, struct file *f)
 	struct region *r, *next;
 	unsigned int i;
 
+	vpu_fasync(-1, f, 0);
 	guard(mutex)(&lock);
 	users--;
 	for (i = 0; i < ARRAY_SIZE(contexts); i++)
@@ -281,7 +356,10 @@ static int vpu_release(struct inode *inode, struct file *f)
 		next_token = SZ_1M;
 		memzero_explicit(&staged, sizeof(staged));
 		WRITE_ONCE(firmware_bytes, 0);
-		clock_enabled = false;
+		WRITE_ONCE(clock_enabled, false);
+		WRITE_ONCE(clock_word, 0);
+		registers = NULL;
+		atomic_set(&irq_pending, 0);
 	}
 	return 0;
 }
@@ -289,25 +367,45 @@ static int vpu_release(struct inode *inode, struct file *f)
 static const struct file_operations vpu_ops = {
 	.owner = THIS_MODULE, .open = vpu_open, .release = vpu_release,
 	.mmap = vpu_mmap, .unlocked_ioctl = vpu_ioctl, .write = vpu_write,
+	.fasync = vpu_fasync,
 };
 static struct miscdevice vpu_dev = {
 	.minor = MISC_DYNAMIC_MINOR, .name = "vpu", .fops = &vpu_ops, .mode = 0600,
+	.groups = vpu_groups,
 };
 
 static int __init vpu_init(void)
 {
+	int rc;
+
 	static_assert(sizeof(struct firmware) == 0x40c);
 	if (!vm || !of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 		return -ENODEV;
-	return misc_register(&vpu_dev);
+	vm_irq = irq_alloc_desc_from(1, NUMA_NO_NODE);
+	if (vm_irq < 0)
+		return vm_irq;
+	irq_set_chip_and_handler(vm_irq, &dummy_irq_chip, handle_simple_irq);
+	irq_clear_status_flags(vm_irq, IRQ_NOREQUEST);
+	rc = request_irq(vm_irq, vpu_interrupt, IRQF_NO_THREAD, "avh-vpu-vm", &vpu_dev);
+	if (rc)
+		goto release_desc;
+	rc = misc_register(&vpu_dev);
+	if (!rc)
+		return 0;
+	free_irq(vm_irq, &vpu_dev);
+release_desc:
+	irq_free_desc(vm_irq);
+	return rc;
 }
 
 static void __exit vpu_exit(void)
 {
 	misc_deregister(&vpu_dev);
+	free_irq(vm_irq, &vpu_dev);
+	irq_free_desc(vm_irq);
 }
 
 module_init(vpu_init);
 module_exit(vpu_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Gerda VDI buffer and PM record ABI for VExpress");
+MODULE_DESCRIPTION("Gerda VDI buffer, PM and interrupt ABI for VExpress");
