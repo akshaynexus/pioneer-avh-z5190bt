@@ -1,0 +1,54 @@
+#!/bin/sh
+# VExpress guest only. Never use a host device or real USB controller.
+set -eu
+export PATH=/bin
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+trap 'echo AVH-LTS-FAIL; busybox poweroff -f' EXIT
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox uname -a
+busybox grep -q 'avh_lts_vm=1' /proc/cmdline
+busybox grep -q 'arm,vexpress,v2p-ca9' /proc/device-tree/compatible
+[ "$(busybox uname -r)" = "6.18.71-avh-lab" ]
+cd /lib
+load() {
+    for mod in "$@"; do
+        busybox insmod "./$mod.ko"
+    done
+}
+# Verify no automatic peer or accidental success on an unsupported target.
+if busybox insmod ./iscdrv.ko 2>/tmp/refusal; then exit 1; fi
+busybox grep -q "No such device" /tmp/refusal
+busybox insmod ./iscdrv.ko vm=1
+/bin/isc-test
+load snd-pcm
+busybox insmod ./gerda_pcm.ko vm=1
+/bin/pcm-test
+busybox insmod ./vpu.ko vm=1
+/bin/vpu-test
+busybox insmod ./i2c-mn.ko vm=1
+/bin/i2c-test
+load ehci-hcd libdes des_generic ansi_cprng deflate xfrm_algo xfrm_ipcomp ah6 esp6
+load tunnel6 xfrm6_tunnel ipcomp6 mip6 ip6_tunnel ip6_gre
+load crc16 ecc ecdh_generic bluetooth hci_uart hci_vhci rfcomm bnep
+load mmc_core cfg80211 libarc4 mac80211 mac80211_hwsim
+load brcmutil brcmfmac brcmfmac-cyw brcmfmac-bca brcmfmac-wcc
+load usbip-core vhci-hcd aic_load_fw aic8800_fdrv
+[ -d /sys/class/ieee80211/phy0 ]
+[ -d /sys/class/ieee80211/phy1 ]
+[ -d /sys/module/aic8800_fdrv ]
+[ -d /sys/module/vhci_hcd ]
+echo AVH-LTS-RADIOS-PASS
+load configfs libcomposite u_ether u_audio usb_f_fs usb_f_ncm usb_f_uac2 dummy_hcd
+if busybox insmod ./panasonic_udc.ko 2>/tmp/refusal; then exit 1; fi
+busybox grep -q "No such device" /tmp/refusal
+busybox insmod ./panasonic_udc.ko vm=1
+echo AVH-UDC-PASS
+load usb_f_iap2
+/bin/avh-usb-lab
+load usb_f_ss_lb aoa-acs g_avh_lab
+/bin/aoa-test
+echo AVH-LTS-MODULES-PASS
+trap - EXIT
+busybox poweroff -f

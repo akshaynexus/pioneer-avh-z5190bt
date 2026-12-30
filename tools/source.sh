@@ -10,12 +10,13 @@ fail(){ echo "$*" >&2; exit 1; }
 
 # find does not follow links, but the shell traverses the fixed parents of
 # globs and explicit vendor paths before find sees them.
-for dir in tools drivers third_party third_party/livi third_party/livi/iap2-mfi; do
+for dir in tools drivers drivers/aic8800 third_party third_party/livi third_party/livi/iap2-mfi; do
     [[ -d $dir && ! -L $dir ]] || fail "Missing or linked source directory: $dir"
 done
-trees=(docs src controls state radio-check panel prototype audio receiver wireless viewer fixtures linux-dap
+trees=(docs drivers/lts src controls state radio-check panel prototype audio receiver wireless viewer fixtures linux-dap
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
-files=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
+files=(drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh}
+    .gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
     tools/alignment-check.c tools/pairing-check.c tools/phone-volume-check.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
 for path in "${trees[@]}"; do
     [[ -d $path && ! -L $path ]] || fail "Missing or linked source directory: $path"
@@ -69,6 +70,8 @@ select_files(){
                         [[ ${native_details[${BASH_REMATCH[1]}]:-} ]] || continue ;;
                     *) continue ;;
                 esac ;;
+            drivers/lts/guest-init|drivers/lts/avh.config|drivers/lts/*.patch|drivers/lts/*/Kbuild|\
+            drivers/lts/*/Kconfig|drivers/lts/*/Makefile|drivers/aic8800/firmware.list|\
             .gitignore|linux-dap/Makefile|fixtures/avh-settings.json|fixtures/android-board.example.json|\
             fixtures/*-sysfs/*/.keep|fixtures/sample-sysfs/*/device|fixtures/sample-sysfs/*/vendor|\
             fixtures/openjoc/timestamps.ec3|state/pages.json|state/coverage.json|\

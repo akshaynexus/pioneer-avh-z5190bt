@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Apply only to an extracted, disposable upstream 6.18.71 source tree.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tree=$(cd "${1:?supply the extracted 6.18.71 kernel source path}" && pwd)
+[[ ! -e $tree/.git && -f $tree/arch/arm/Makefile && -f $tree/drivers/Makefile ]]
+for field in 'VERSION = 6' 'PATCHLEVEL = 18' 'SUBLEVEL = 71'; do
+    grep -Fxq "$field" "$tree/Makefile"
+done
+target=$tree/drivers/avh-gerda
+mkdir -p "$target"
+for name in Kbuild Kconfig gerda-{uart,timer,nor,sioext,l2,gpio}.c; do
+    cmp -s "$here/$name" "$target/$name" || install -m 644 "$here/$name" "$target/$name"
+done
+entry='obj-$(CONFIG_ARM) += avh-gerda/'
+grep -Fxq "$entry" "$tree/drivers/Makefile" || printf '\n%s\n' "$entry" >> "$tree/drivers/Makefile"
+entry='source "drivers/avh-gerda/Kconfig"'
+grep -Fxq "$entry" "$tree/drivers/Kconfig" || printf '\n%s\n' "$entry" >> "$tree/drivers/Kconfig"

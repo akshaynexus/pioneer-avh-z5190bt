@@ -18,7 +18,7 @@ file=${url##*/}
                 --connect-timeout 30 --speed-limit 1024 --speed-time 90 \
                 --max-time 1800 --retry 2 "$url" -o "$part"
         fi
-        hash=$(awk -v f="$file" '$2 == f {print $1;exit}' ../SHA256SUMS ../VIRTUAL-SHA256SUMS)
+        hash=$(awk -v f="$file" '$2 == f {print $1;exit}' ../SHA256SUMS ../VIRTUAL-SHA256SUMS ../lts/SHA256SUMS)
         test -n "$hash"
         printf '%s  %s\n' "$hash" "$part" | sha256sum -c -
         mv -- "$part" "$file"

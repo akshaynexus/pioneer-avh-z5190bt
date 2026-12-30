@@ -1,0 +1,8 @@
+obj-m := usb_f_iap2.o
+obj-m += g_carplay.o g_iap2.o
+ccflags-y += -I$(srctree)/drivers/usb/gadget/function
+
+ifneq ($(wildcard $(src)/udc_vectors.h),)
+obj-m += panasonic_udc.o
+panasonic_udc-y := panasonic_core.o panasonic_lab.o
+endif

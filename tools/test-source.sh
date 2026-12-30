@@ -21,12 +21,15 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
     tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c}
+    drivers/lts/{build.sh,guest-init,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
+    drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
     third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
     third_party/libm/LICENSE.txt third_party/musl/COPYRIGHT
     third_party/livi/{src/lib.rs,sdp/AA.xml,NOTICE,LICENSE,Cargo.toml,Cargo.lock}
     third_party/livi/iap2-mfi/{src/lib.rs,Cargo.toml})
-private=(settings.json board.json avh-profile-1.json wallpaper.rgb headunit.html
+private=(drivers/lts/{kernel.ko,lab.cpio.gz,board/debug.log} drivers/sources/LIVI/README.md
+    settings.json board.json avh-profile-1.json wallpaper.rgb headunit.html
     linux-dap/{build/arm/scratch.c,libavh_dap.so,avh-dap-ctl,test_dap}
     docs/{.env,.env.local,qa.key,qa.pem,qa.log,qa.avh,qa.candidate,qa.zip} panel/qa.rgba
     docs/nested/{.ENV.PROD,app.Env,app.env.toml,.envrc,.netrc,.git-credentials,credentials.TXT}

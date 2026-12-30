@@ -41,6 +41,10 @@ All 73 Material images are emulated with demo inputs. Seven images come from the
 
 **Music.** Bass Enhancer rolls off deep rumble below 40 Hz in the processed stereo path. It leaves Pioneer Bass Boost, Loudness and your EQ alone. If an older preset raised them, check those values separately.
 
+## Linux 6.18 ARM lab
+
+Use [the Linux 6.18 build and driver guide](drivers/lts/README.md) to boot a VExpress guest, compare driver behavior with 8.11 and inspect the remaining Gerda board work. The normal firmware build still uses the original Linux payload.
+
 ## LIVI interoperability
 
 Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
