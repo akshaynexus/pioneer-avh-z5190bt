@@ -285,6 +285,7 @@ impl ArmRunner {
                     Page::Settings if self.shadow.menu.current().is_some() => {
                         Act::Menu(MenuCmd::Back)
                     }
+                    Page::Eq if self.shadow.expanded_eq => Act::ExpandEq(false),
                     Page::Eq if self.shadow.fine => Act::Detail(false),
                     Page::Eq | Page::Light | Page::Sub | Page::Phone(_)
                         if self.shadow.menu.current().is_some() =>
@@ -827,6 +828,13 @@ fn run_stress(elf: &Path) {
     r.shadow.apply(Act::TuneBand(4), 48);
     r.cached_frame = None;
     r.undo_band_edit(before);
+    r.tap_act(Act::ExpandEq(true));
+    let (x, y) = r.shadow_frame().center(Act::Band(12)).unwrap();
+    r.drag_xy(x as u32, y as u32, &[(x as u32, y as u32 - 36)], true);
+    r.shadow.apply(Act::TuneBand(12), 16);
+    r.cached_frame = None;
+    r.undo_band_edit(before);
+    r.key(6);
     r.key(6);
     r.tap_act(Act::Preset(1));
     r.tap_act(Act::Adjust(Knob::Equalize(0, 3), 1));

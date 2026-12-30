@@ -231,6 +231,7 @@ struct Decoder {
     reset: bool,
     start: Option<(Act, i32, i32)>,
     sweep: bool,
+    expanded_eq: bool,
     lateral: bool,
     native: bool,
     cancelled: bool,
@@ -311,7 +312,9 @@ impl Decoder {
     fn control(&self, act: Act, old_y: i32, x: i32, y: i32) -> (Act, i32) {
         if let Act::Band(i) = act {
             if self.sweep {
-                return (Act::TuneBand(i), old_y - y);
+                // Express travel in the compact editor's eight-pixel steps.
+                let dy = old_y - y;
+                return (Act::TuneBand(i), if self.expanded_eq { dy * 8 / 18 } else { dy });
             }
         }
         (act, x)
@@ -339,6 +342,7 @@ impl Decoder {
             reset: false,
             start: None,
             sweep: false,
+            expanded_eq: false,
             lateral: false,
             native: false,
             cancelled: false,
@@ -377,10 +381,10 @@ impl Decoder {
                 if let (Some(x), Some(y)) = (self.correct_x(), self.correct_y()) {
                     let target = frame.pick(x, y);
                     if let Some((a, ox, oy)) = self.start {
-                        if matches!(a, Act::Band(_)) && oy < 201 {
+                        if matches!(a, Act::Band(_)) && (oy < 201 || self.expanded_eq) {
                             // Lock one frequency for the whole gesture. Tiny
                             // movements select a band without changing gain.
-                            self.sweep |= (oy - y).abs() >= 8;
+                            self.sweep |= (oy - y).abs() >= if self.expanded_eq { 10 } else { 8 };
                             if (ox - x).abs() > self.tolerance.min(28) {
                                 self.cancelled = true;
                             }
@@ -422,6 +426,7 @@ impl Decoder {
                         }
                     } else if self.touched {
                         self.sweep = false;
+                        self.expanded_eq = frame.expanded_eq;
                         self.lateral = false;
                         if let Some(a) = target {
                             self.start = Some((a, x, y))

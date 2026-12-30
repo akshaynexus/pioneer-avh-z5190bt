@@ -47,6 +47,8 @@ discards late or stale images and clears the cover on a track or session
 change. The original 256-byte metadata record stays compatible.
 
 The player selects a primary and a supporting hue by chroma and population.
+The primary hue colors buttons, selected states and tracks together. The
+supporting hue tints backgrounds, dividers and neutral text.
 The [palette generator](../panel/tools/player-colors.cjs) precomputes 24
 light and dark Tonal Spot pairs with Google's
 [Material Color Utilities](https://github.com/material-foundation/material-color-utilities).

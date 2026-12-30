@@ -28,6 +28,15 @@ the right sidebar (between the Settings gear and Phone icon) — or press **H**
 another window the shortcut first requests factory Home. **Esc** quits. Exit
 before starting another build in this tree.
 
+## Full-screen graphic equalizer
+
+Select **EQ → Expand** from either the quick or the detailed editor. The
+13 lanes fill the visible display. Tap a lane to select it, or step between
+frequencies with the bottom arrows. **−** and **+** move the selected gain
+by 2 dB. A vertical drag previews a change relative to the starting gain.
+Release to apply it once. Moving into another lane cancels the gesture.
+**Undo** restores the previous curve. **Back** brings back the sidebar.
+
 ## Mac Now Playing
 
 From the repository root on macOS, run

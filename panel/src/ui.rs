@@ -93,6 +93,7 @@ pub enum Act {
     Level(i16),
     Arrange,
     Detail(bool),
+    ExpandEq(bool),
     Band(usize),
     /// A vertical sweep, relative to the gain at contact. The numeric
     /// argument to apply is a displacement in pixels, not an x coordinate.
@@ -156,6 +157,7 @@ pub struct Panel {
     pub page: Page,
     pub connection: Option<Status>,
     pub fine: bool,
+    pub expanded_eq: bool,
     pub band: usize,
     /// Transient native EQ band held on DOWN before release/commit (never serialized).
     pub held_band: Option<usize>,
@@ -326,6 +328,7 @@ impl Panel {
                 self.first = None;
             }
             Show(page) => {
+                self.expanded_eq = false;
                 self.pressed_area = None;
                 self.source_settings = false;
                 self.disc_view = false;
@@ -359,7 +362,11 @@ impl Panel {
                 self.arranging = !self.arranging;
                 self.first = None
             }
-            Detail(v) => self.fine = v,
+            Detail(v) => {
+                self.expanded_eq = false;
+                self.fine = v;
+            }
+            ExpandEq(v) => self.expanded_eq = v && self.page == Page::Eq,
             Band(i) => {
                 self.band = i.min(12);
                 self.fine = true;
@@ -479,6 +486,7 @@ impl Panel {
         let mut f = Frame {
             p: Canvas::reuse(existing, t),
             native: self.factory_home,
+            expanded_eq: self.page == Page::Eq && self.expanded_eq,
             hits: Vec::with_capacity(64),
             switches: Vec::new(),
             motion: self.motion,
@@ -521,7 +529,9 @@ impl Panel {
             let (rail_w, right_edge) = if self.factory_home { (96, 820) } else { (88, 840) };
             f.p.shift_content(dx, dy, t.canvas, rail_w, right_edge);
         }
-        f.nav(self);
+        if !f.expanded_eq {
+            f.nav(self);
+        }
         f.draw_ripple(self.factory_home);
         if let Some(area) = self.pressed_area {
             f.pressed_ring(area);
@@ -593,6 +603,7 @@ fn db(v: i8) -> String {
 
 pub struct Frame {
     native: bool,
+    pub(crate) expanded_eq: bool,
     pub p: Canvas,
     pub hits: Vec<(Area, Act)>,
     switches: Vec<(i32, i32, bool)>,
@@ -1244,6 +1255,9 @@ impl Frame {
         self.nav_hits(&next);
     }
     fn eq(&mut self, m: &Panel) {
+        if self.expanded_eq {
+            return self.graphic_eq(m);
+        }
         let t = self.p.t;
         self.title("Equalizer");
         self.eq_hint(m);
@@ -1269,21 +1283,82 @@ impl Frame {
     fn eq_hint(&mut self, m: &Panel) {
         let c = &m.settings.mixer;
         let t = self.p.t;
-        if m.receiver_build {
-            if m.factory_home {
-                if let Some(i) = m.held_band {
-                    let hint = format!("{} Hz    {}", HZ[i], db(c.gain(i)));
-                    self.p.left(EQ_HINT, &hint, 17, t.key);
-                }
+        if let Some(i) = m.held_band {
+            let hint = format!("{} Hz    {}", HZ[i], db(c.gain(i)));
+            self.p.left(EQ_HINT, &hint, 17, t.key);
+        } else {
+            self.p.block(Area(292, 16, 148, 52), 26, t.shade);
+            self.p.icon(Icon::Bands, 323, 42, 24, t.on_shade);
+            self.p.label(Area(337, 10, 94, 64), "Expand", 18, t.on_shade);
+            self.add(Area(284, 10, 164, 64), Act::ExpandEq(true));
+        }
+    }
+    fn graphic_eq(&mut self, m: &Panel) {
+        let t = self.p.t;
+        let c = &m.settings.mixer;
+        let selected = m.held_band.unwrap_or(m.band);
+        let gain = c.gain(selected);
+        self.p.block(Area(36, 16, 122, 52), 26, t.rail);
+        self.p.icon(Icon::Back, 62, 42, 26, t.key);
+        self.p.label(Area(76, 10, 72, 64), "Back", 18, t.text);
+        self.add(Area(28, 10, 138, 64), Act::ExpandEq(false));
+        self.p.text(Area(178, 8, 280, 68), "Graphic EQ", 30, t.text, true, false);
+        self.presets(m, true);
+
+        // 13 continuous, finger-width lanes. The response and faders share
+        // a zero line and each two-decibel step is exactly 18 pixels.
+        let mut pts = [(0, 0); 13];
+        for (i, pt) in pts.iter_mut().enumerate() {
+            let r = Area(56 + 58 * i as i32, 84, 58, 290);
+            let active = i == selected;
+            if active {
+                self.p.block(r, 22, tint(t.key, t.canvas, 15));
+            }
+            self.p.text(Area(r.0, 332, 58, 40), BANDS[i], 16,
+                        if active { t.key } else { t.hint }, active, true);
+            *pt = (r.cx(), 208 - 9 * i32::from(c.gain(i)));
+            self.add(r, Act::Band(i));
+        }
+        for (y, label) in [(100, "+12"), (154, "+6"), (208, "0"), (262, "-6"), (316, "-12")] {
+            self.p.label(Area(22, y - 15, 34, 30), label, 15, t.hint);
+            self.p.block(Area(67, y, 732, 1), 0, if y == 208 { t.hint } else { t.edge });
+        }
+        for &(x, y) in &pts {
+            self.p.block(Area(x - 3, 97, 6, 222), 3, t.track);
+            self.p.block(Area(x - 3, y.min(208), 6, (y - 208).abs()), 3, t.key);
+        }
+        self.p.response(&pts);
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if i == selected {
+                self.p.dot(x, y, 16., t.key);
+                self.p.dot(x, y, 7., t.on_key);
             } else {
-                let hint = if m.fine {
-                    format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)))
-                } else {
-                    "Drag a band to tune".into()
-                };
-                self.p.note(EQ_HINT, &hint, 16);
+                self.p.dot(x, y, 10., t.canvas);
+                self.p.dot(x, y, 7., t.key);
             }
         }
+        let k = Knob::Equalize(selected, selected);
+        for (x, icon, knob, step, enabled) in [
+            (98, Icon::Previous, Knob::Band, -1, selected > 0),
+            (240, Icon::Minus, k, -1, gain > -12),
+            (600, Icon::Plus, k, 1, gain < 12),
+            (742, Icon::Next, Knob::Band, 1, selected < 12),
+        ] {
+            let (fill, ink) = if !enabled {
+                (t.rail, t.hint)
+            } else if knob == k {
+                (t.key, t.on_key)
+            } else {
+                (t.shade, t.on_shade)
+            };
+            self.p.block(Area(x - 62, 392, 124, 68), 30, fill);
+            self.p.icon(icon, x, 426, 32, ink);
+            if enabled {
+                self.add(Area(x - 68, 384, 136, 84), Act::Adjust(knob, step));
+            }
+        }
+        self.p.label(Area(310, 383, 220, 38), &format!("{} Hz", HZ[selected]), 20, t.hint);
+        self.p.text(Area(310, 419, 220, 44), &db(gain), 28, t.key, true, true);
     }
     fn eq_curve(&mut self, m: &Panel) {
         let c = &m.settings.mixer;

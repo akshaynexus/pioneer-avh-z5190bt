@@ -155,9 +155,10 @@ impl Cover {
         let Some((primary, surface)) = self.hues.filter(|_| !t.contrast) else {
             return t;
         };
-        let [canvas, rail, edge, text, hint, _, _, shade, on_shade, track] =
-            TONES[surface][t.night as usize];
-        let [_, _, _, _, _, key, on_key, _, _, _] = TONES[primary][t.night as usize];
+        // Keep filled controls and their selected states in one tonal family.
+        // Only the quieter surfaces and neutral labels use the second seed.
+        let [canvas, rail, edge, text, hint, ..] = TONES[surface][t.night as usize];
+        let [_, _, _, _, _, key, on_key, shade, on_shade, track] = TONES[primary][t.night as usize];
         Theme {
             canvas,
             rail,

@@ -1888,6 +1888,50 @@ fn native_brightness_slider_lateral_drift_tolerance_and_cancellation() {
 }
 
 #[test]
+fn expanded_eq_uses_all_lanes_and_only_commits_one_edit_on_release() {
+    use crate::ui::Knob;
+    let mut m = native_opened();
+    let f = m.focus;
+    hit(&mut m, Act::Show(Page::Eq), 10);
+    hit(&mut m, Act::ExpandEq(true), 50);
+    let frame = m.frame.as_ref().unwrap();
+    assert_compact_frame_clean(frame, "full eq");
+    assert!(frame.center(Act::Show(Page::Home)).is_none());
+    for i in 0..13 {
+        let (x, _) = frame.center(Act::Band(i)).unwrap();
+        for y in [90, 208, 368] {
+            assert_eq!(frame.pick(x, y), Some(Act::Band(i)));
+        }
+    }
+    let baseline = m.sound_revision;
+    // Tap near a label. A small vertical wobble must never adjust the sound.
+    m.input(f, Input::Down(781, 350), 100).unwrap();
+    m.input(f, Input::Up(779, 343), 125).unwrap();
+    assert_eq!((m.panel.band, m.sound_revision), (12, baseline));
+    m.input(f, Input::Down(85, 290), 200).unwrap();
+    m.input(f, Input::Move(85, 254), 225).unwrap();
+    m.input(f, Input::Move(85, 236), 250).unwrap();
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "full eq preview");
+    assert_eq!((m.panel.settings.mixer.gain(0), m.sound_revision), (0, baseline));
+    assert_eq!(m.input(f, Input::Up(85, 236), 280), Ok(FRAME | PROFILE | SOUND));
+    assert_eq!(m.panel.settings.mixer.gain(0), 6);
+    hit(&mut m, Act::Undo, 320);
+    assert_eq!(m.panel.settings.mixer.gain(0), 0);
+    hit(&mut m, Act::Adjust(Knob::Equalize(0, 0), 1), 400);
+    assert_eq!(m.panel.settings.mixer.gain(0), 2);
+    hit(&mut m, Act::Adjust(Knob::Band, 1), 440);
+    assert_eq!(m.panel.band, 1);
+    m.input(f, Input::Down(143, 230), 510).unwrap();
+    m.input(f, Input::Move(210, 190), 530).unwrap();
+    m.input(f, Input::Up(210, 190), 550).unwrap();
+    assert_eq!(m.panel.settings.mixer.gain(1), 0);
+    m.input(f, Input::Back, 600).unwrap();
+    assert!(!m.panel.expanded_eq && m.panel.fine);
+    hit(&mut m, Act::ExpandEq(true), 650);
+    hit(&mut m, Act::ExpandEq(false), 700);
+    assert!(m.frame.as_ref().unwrap().center(Act::Show(Page::Home)).is_some());
+}
+#[test]
 fn native_eq_band_down_gives_immediate_feedback_without_mutating_state_or_rerendering_duplicates() {
     let mut m = native_opened();
     let f = m.focus;

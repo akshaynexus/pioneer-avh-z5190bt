@@ -839,6 +839,7 @@ impl Home {
     fn back(&self) -> Act {
         match self.panel.page {
             Page::Settings if self.panel.menu.current().is_some() => Act::Menu(Command::Back),
+            Page::Eq if self.panel.expanded_eq => Act::ExpandEq(false),
             Page::Eq if self.panel.fine => Act::Detail(false),
             Page::Eq | Page::Light | Page::Sub | Page::Phone(_)
                 if self.panel.menu.current().is_some() =>
@@ -1566,7 +1567,9 @@ impl Home {
                     Some(area)
                 }
             });
-        let commit_area = commit.and_then(|(act, _)| hit_area(act));
+        let commit_area = commit
+            .filter(|(act, _)| !matches!(act, Act::ExpandEq(_)))
+            .and_then(|(act, _)| hit_area(act));
         self.panel.pressed_area = next_pressed;
         // The pressed state is a final overlay. Paint only its bounds on
         // DOWN. Cancellation and UP rebuild the unmodified underlying page.
@@ -1670,6 +1673,7 @@ impl Home {
                     && band < 13
                     && self.panel.factory_home
                     && self.panel.page == Page::Eq
+                    && !self.panel.expanded_eq
                     && self.preview_visible
                     && !self.panel.vol_hud_active
                     && !self.panel.motion.is_active()
