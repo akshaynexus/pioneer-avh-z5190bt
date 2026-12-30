@@ -27,6 +27,35 @@ the right sidebar (between the Settings gear and Phone icon) — or press **H**
 another window the shortcut first requests factory Home. **Esc** quits. Exit
 before starting another build in this tree.
 
+## Mac Now Playing
+
+From the repository root on macOS, run
+
+```sh
+brew install media-control
+./tools/run-panel.sh --now-playing
+```
+
+The launcher sets `AVH_VM_NOW_PLAYING=1` for `./build.sh vm`. Start a song
+in a player that publishes to Control Center, then tap **Bluetooth** on
+the Material Home screen. Change songs on the Mac. Open **Equalizer** or
+**Settings** to see the active album palette there too. Audio, volume and
+transport stay on macOS. The VM displays the transport buttons for layout
+preview and sends no commands back. **Esc** ends the session.
+
+The SDL host reads [media-control](https://github.com/ungive/media-control)
+full updates over a local pipe, including track and artist text, playback
+state, duration, timing and optional artwork. It decodes PNG, JPEG or WebP
+in memory and supplies a compact cover and a 256-byte playback report via
+a guest read-only device. It opens no network port and saves no artwork.
+If an app withholds artwork, the player uses its record illustration.
+If the screen is empty, check that the track appears in Control Center and
+that `media-control get | jq '{title, artist, playing}'` returns its metadata.
+
+Ordinary VM launches, tests, benchmarks, native builds and receiver firmware
+do not start the Mac reader. The accelerated VM test sends synthetic tracks
+to exercise the same guest playback, artwork, color and clearing paths.
+
 ## Measure frame and touch timing
 
 Run one benchmark at a time with the host otherwise idle. Both use the same

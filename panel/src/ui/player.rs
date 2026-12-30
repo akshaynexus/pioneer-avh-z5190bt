@@ -12,8 +12,16 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Transform};
 pub(crate) const SEEK_LEFT: i32 = 436;
 pub(crate) const SEEK_WIDTH: i32 = 368;
 const PROGRESS_Y: i32 = 224;
-const TRANSPORT_Y: i32 = 334;
-const MODE_BOTTOM: i32 = 458;
+
+// Keep the cover and all three transport buttons on a shared baseline.
+// USB reserves a row below the artwork for folder navigation.
+pub(crate) fn sleeve(native: bool, src: u8) -> Area {
+    match (native, src) {
+        (false, _) => Area(136, 104, 248, 248),
+        (true, 4) => Area(128, 104, 264, 264),
+        _ => Area(116, 108, 288, 288),
+    }
+}
 
 /// Map a touch X coordinate on the Media Deck seek bar (`SEEK_LEFT..=SEEK_LEFT+SEEK_WIDTH`)
 /// into `Now::position`'s fixed `144..=784` (640 px) span.
@@ -344,7 +352,7 @@ impl Frame {
             }
         };
         // Only actions have a container. The source name is the page heading.
-        let back = Area(104, 7, 64, 64);
+        let back = Area(108, 7, 64, 64);
         self.p.dot(back.cx(), back.cy(), 24., t.rail);
         self.p.icon(Icon::Back, back.cx(), back.cy(), 28, t.text);
         self.add(back, Act::Show(Page::Home));
@@ -353,8 +361,8 @@ impl Frame {
         } else {
             Icon::Source(src.min(5))
         };
-        self.p.icon(source_icon, 191, back.cy(), 28, t.key);
-        self.p.left(Area(214, 7, 248, 64), heading, 19, t.hint);
+        self.p.icon(source_icon, 196, back.cy(), 28, t.key);
+        self.p.left(Area(218, 7, 244, 64), heading, 22, t.text);
 
         if m.factory_home {
             let r = Area(474, 7, 146, 64);
@@ -376,8 +384,8 @@ impl Frame {
         self.p.block(Area(opt_r.0, 15, opt_r.2, 48), 24, t.rail);
         if src == 2 && !disc_active {
             self.p
-                .icon(Icon::Symbol('\u{e32c}'), 681, opt_r.cy(), 22, t.hint);
-            self.p.left(Area(702, 7, 100, 64), options, 18, t.text);
+                .icon(Icon::Symbol('\u{e32c}'), 679, opt_r.cy(), 22, t.hint);
+            self.p.left(Area(699, 7, 100, 64), options, 18, t.text);
         } else {
             self.p.label(opt_r, options, 18, t.text);
         }
@@ -403,7 +411,7 @@ impl Frame {
                         }
                         _ if pending => ("Opening source", "Waiting for the source to respond."),
                         (2, _) if m.factory_home => {
-                            ("Bluetooth unavailable", "Open Devices to connect a phone.")
+                            ("No phone connected", "Choose a phone in Devices.")
                         }
                         (2, _) => (
                             "Waiting for Bluetooth",
@@ -423,9 +431,14 @@ impl Frame {
                             "Check the cable and the AUX input setting.",
                         ),
                     };
-                    self.record(src, None, false);
-                    self.p.left(Area(380, 135, 424, 52), title, 34, t.text);
-                    self.p.note(Area(380, 191, 424, 40), note, 19);
+                    if matches!(src, 2 | 4) {
+                        self.record_in(src, None, sleeve(self.native, src));
+                    } else {
+                        self.record(src, None, false);
+                    }
+                    self.p
+                        .left(Area(SEEK_LEFT, 144, SEEK_WIDTH, 44), title, 30, t.text);
+                    self.p.note(Area(SEEK_LEFT, 192, SEEK_WIDTH, 40), note, 18);
                     if self.native {
                         self.retry_source(slot);
                     }
@@ -480,7 +493,7 @@ impl Frame {
         self.add(browse, Act::MediaList);
     }
 
-    fn draw_progress(&mut self, n: &Now) {
+    fn draw_progress(&mut self, n: &Now, ambient: bool) {
         let t = self.p.t;
         if n.duration_ms == 0 {
             // Unknown duration can also mean a file without timing metadata.
@@ -502,8 +515,13 @@ impl Frame {
         let gap = if seekable { 9 } else { 3 };
         let rest = marker + gap;
         if rest < end {
+            let track = if ambient {
+                tint(t.text, t.track, 32)
+            } else {
+                t.track
+            };
             self.p
-                .block(Area(rest, PROGRESS_Y - 3, end - rest, 6), 3, t.track);
+                .block(Area(rest, PROGRESS_Y - 3, end - rest, 6), 3, track);
         }
         let width = elapsed - gap;
         if n.state == media::PLAYING && width >= 16 && !t.contrast {
@@ -550,10 +568,12 @@ impl Frame {
     }
 
     fn draw_primary_transport(&mut self, n: &Now) {
+        let cover = sleeve(self.native, n.source as u8);
+        let center = cover.1 + cover.3 - 38;
         let t = self.p.t;
         for (x, control) in [(476, Previous), (764, Next)] {
             if n.command(control, 0).is_some() {
-                let r = Area(x - 44, TRANSPORT_Y - 44, 88, 88);
+                let r = Area(x - 44, center - 44, 88, 88);
                 self.p.dot(x, r.cy(), 38., tint(t.shade, t.rail, 55));
                 self.draw_skip_icon(x, r.cy(), control == Next, t.text);
                 self.add(r, Act::Media(control));
@@ -565,7 +585,7 @@ impl Frame {
         if n.command(toggle, 0).is_none() {
             return;
         }
-        let primary = Area(556, TRANSPORT_Y - 44, 128, 88);
+        let primary = Area(556, center - 38, 128, 76);
         if playing {
             let phase = ((n.position_ms / 250) as usize) & 7;
             let pad = [3, 4, 5, 6, 7, 6, 5, 4][phase];
@@ -576,33 +596,35 @@ impl Frame {
                     primary.2 + 2 * pad,
                     primary.3 + 2 * pad,
                 ),
-                30 + pad,
+                26 + pad,
                 tint(t.key, t.canvas, 16),
             );
         }
-        self.p.block(primary, if playing { 30 } else { 48 }, t.key);
+        self.p.block(primary, if playing { 26 } else { 38 }, t.key);
         if playing {
             self.draw_pause_icon(primary.cx(), primary.cy(), t.on_key);
         } else {
             self.draw_play_icon(primary.cx(), primary.cy(), 38, t.on_key);
         }
-        self.add(Area(548, TRANSPORT_Y - 52, 144, 104), Act::Media(toggle));
+        self.add(Area(548, center - 44, 144, 88), Act::Media(toggle));
     }
 
     fn draw_modes(&mut self, n: &Now, repeat: &str) {
         let t = self.p.t;
-        for (x, control, mode) in [(522, Shuffle, media::SHUFFLE), (718, Repeat, media::REPEAT)] {
+        let pair = n.caps & (media::SHUFFLE | media::REPEAT) == media::SHUFFLE | media::REPEAT;
+        for (offset, control, mode) in [(-70, Shuffle, media::SHUFFLE), (70, Repeat, media::REPEAT)]
+        {
+            let x = if pair { 620 + offset } else { 620 };
             if n.command(control, 0).is_none() {
                 continue;
             }
             let active = n.modes & mode != 0;
-            // Keep the full touch area even though the visible chips are smaller.
-            let hit = Area(x - 86, 392, 172, 76);
-            let chip = Area(x - 72, MODE_BOTTOM - 44, 144, 44);
+            let hit = Area(x - 69, 406, 138, 62);
+            let chip = Area(x - 64, 418, 128, 40);
             let (bg, fg, corner) = if active {
-                (t.shade, t.on_shade, 14)
+                (t.shade, t.on_shade, 12)
             } else {
-                (t.rail, t.hint, 22)
+                (t.rail, t.hint, 20)
             };
             self.p.block(chip, corner, bg);
             let label = match control {
@@ -611,8 +633,9 @@ impl Frame {
                 _ => "Repeat",
             };
             // Center the 20 px icon, 9 px gap and variable-length label together.
-            let width = crate::draw::atlas_width(1, 16, label).unwrap_or(102.0);
-            let text_w = (libm::ceilf(width) as i32).min(102);
+            let pt = if label.len() > 8 { 13 } else { 16 };
+            let width = crate::draw::atlas_width(1, pt, label).unwrap_or(90.0);
+            let text_w = (libm::ceilf(width) as i32).min(90);
             let icon_x = x - (text_w + 9) / 2;
             if control == Shuffle {
                 self.draw_shuffle_icon(icon_x, chip.cy(), fg);
@@ -620,7 +643,7 @@ impl Frame {
                 self.draw_repeat_icon(icon_x, chip.cy(), fg);
             }
             self.p
-                .left(Area(icon_x + 19, chip.1, text_w, chip.3), label, 16, fg);
+                .left(Area(icon_x + 19, chip.1, text_w, chip.3), label, pt, fg);
             self.add(hit, Act::Media(control));
         }
     }
@@ -633,15 +656,9 @@ impl Frame {
             _ => "Ready",
         };
         // Anchor the type to the sleeve, even before an image arrives.
-        let sleeve = if !m.factory_home {
-            Area(136, 104, 248, 248)
-        } else if src == 4 {
-            Area(128, 104, 264, 264)
-        } else {
-            Area(116, 128, 288, 288)
-        };
+        let sleeve = sleeve(m.factory_home, src);
         if let Some(cover) = m.current_cover() {
-            cover.draw(&mut self.p, sleeve);
+            cover.draw(&mut self.p, sleeve, m.motion.cover_radius);
         } else {
             self.record_in(
                 src,
@@ -678,7 +695,7 @@ impl Frame {
             false,
             false,
         );
-        self.draw_progress(n);
+        self.draw_progress(n, m.current_cover().is_some() && !t.contrast);
     }
 
     fn track(&mut self, m: &Panel, src: u8, n: &Now) {

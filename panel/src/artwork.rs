@@ -7,6 +7,10 @@ use crate::{
 };
 use alloc::sync::Arc;
 
+mod ambient;
+#[cfg(not(target_os = "none"))]
+pub mod encode;
+
 pub const SIDE: usize = 224;
 pub const BYTES: usize = SIDE * SIDE / 2;
 
@@ -19,6 +23,7 @@ pub struct Cover {
     blocks: bool,
     pixels: Arc<[u8]>,
     hues: Option<(usize, usize)>,
+    field: ambient::Field,
 }
 
 pub fn rgb565(bytes: [u8; 2]) -> [u8; 3] {
@@ -107,8 +112,10 @@ impl Cover {
             blocks,
             pixels: Arc::from(bytes),
             hues: None,
+            field: [0; ambient::BYTES],
         };
         cover.hues = seeds(&cover);
+        cover.field = ambient::sample(&cover);
         Some(cover)
     }
     fn row(&self, y: usize, out: &mut [[u8; 3]; 288]) {
@@ -141,6 +148,9 @@ impl Cover {
     pub fn matches(&self, n: &Now) -> bool {
         n.state != 0 && (n.session, n.source, n.item) == (self.session, self.source, self.item)
     }
+    pub(crate) fn has_palette(&self) -> bool {
+        self.hues.is_some()
+    }
     pub fn theme(&self, t: Theme) -> Theme {
         let Some((primary, surface)) = self.hues.filter(|_| !t.contrast) else {
             return t;
@@ -162,8 +172,34 @@ impl Cover {
             ..t
         }
     }
+    pub(crate) fn background(&self, canvas: &mut Canvas, radius: u8) {
+        let t = canvas.t;
+        if t.contrast {
+            return;
+        }
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm_draw(&self.field, Area(0, 0, 840, 480), t.canvas, t.night, radius) {
+            return;
+        }
+        ambient::paint(
+            canvas.pixels.data_mut(),
+            &self.field,
+            t.canvas,
+            t.night,
+            radius,
+        );
+    }
+
+    pub(crate) fn draw(&self, canvas: &mut Canvas, rect: Area, radius: u8) {
+        #[cfg(all(feature = "vm-display", target_os = "none"))]
+        if vm_draw(&self.pixels, rect, 0, false, radius) {
+            return;
+        }
+        self.render(canvas.pixels.data_mut(), rect, radius);
+    }
+
     // Linear filtering with fixed-point coordinates. No per-frame image allocations.
-    pub(crate) fn draw(&self, canvas: &mut Canvas, rect: Area) {
+    fn render(&self, data: &mut [u8], rect: Area, blur: u8) {
         let Area(left, top, width, height) = rect;
         debug_assert!(width == height && width <= 288);
         let last = (self.side - 1) as i32;
@@ -180,7 +216,7 @@ impl Cover {
             let (a, b, q) = sample(x);
             cols[x as usize] = (a as u16, b as u16, q as u16);
         }
-        let data = canvas.pixels.data_mut();
+        let mut insets = [0u8; 288];
         // Only two decoded rows are live, even while scaling a full cover.
         let mut rows = [[[0u8; 3]; 288]; 2];
         let mut cached = [usize::MAX; 2];
@@ -197,6 +233,7 @@ impl Cover {
             } else {
                 inset = 0;
             }
+            insets[y as usize] = inset as u8;
             let (a, b, fy) = sample(y);
             for line in [a, b] {
                 if cached[line % 2] != line {
@@ -220,5 +257,81 @@ impl Cover {
                 dst[x * 4 + 3] = 255;
             }
         }
+        if blur != 0 {
+            ambient::soften(data, rect, usize::from(blur), &insets);
+        }
     }
+}
+
+// Like the other VM raster commands, the guest owns the layout and the SDL
+// host runs the same pixel kernel. Only compact artwork crosses the boundary.
+#[cfg(all(feature = "vm-display", target_os = "none"))]
+fn vm_draw(bytes: &[u8], r: Area, canvas: u32, night: bool, radius: u8) -> bool {
+    extern "C" {
+        fn avh_vm_draw(command: *const i32);
+    }
+    let cmd = [
+        8,
+        r.0,
+        r.1,
+        r.2,
+        r.3,
+        canvas as i32,
+        i32::from(night),
+        i32::from(radius),
+        0,
+        0,
+        bytes.as_ptr() as i32,
+        bytes.len() as i32,
+    ];
+    // SAFETY: The emulator copies the command and payload synchronously.
+    unsafe { avh_vm_draw(cmd.as_ptr()) };
+    true
+}
+
+/// # Safety
+/// Called synchronously by the VM with exclusive access to a full RGBA
+/// surface and independent, readable command and 224x224 block buffers.
+#[cfg(all(feature = "vm-display", not(target_os = "none")))]
+#[no_mangle]
+pub unsafe extern "C" fn avh_vm_art(
+    pixels: *mut u8,
+    cmd: *const [i32; 12],
+    data: *const [u8; BYTES],
+) -> i32 {
+    let [op, x, y, w, h, canvas, night, radius, _, _, _, len] = unsafe { *cmd };
+    if op != 8 || !(0..=7).contains(&radius) {
+        return -1;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(pixels, 840 * 480 * 4) };
+    let bytes = unsafe { &*data };
+    if len == ambient::BYTES as i32 && (x, y, w, h) == (0, 0, 840, 480) {
+        ambient::paint(
+            buf,
+            bytes[..ambient::BYTES].try_into().unwrap(),
+            canvas as u32,
+            night != 0,
+            radius as u8,
+        );
+    } else if len == BYTES as i32
+        && w == h
+        && (96..=288).contains(&w)
+        && (0..=840 - w).contains(&x)
+        && (0..=480 - h).contains(&y)
+    {
+        let image = Cover {
+            session: 0,
+            source: 0,
+            item: 0,
+            side: SIDE,
+            blocks: true,
+            pixels: Arc::from(&bytes[..]),
+            hues: None,
+            field: [0; ambient::BYTES],
+        };
+        image.render(buf, Area(x, y, w, h), radius as u8);
+    } else {
+        return -1;
+    }
+    0
 }

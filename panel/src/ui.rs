@@ -431,8 +431,7 @@ impl Panel {
     pub fn current_cover(&self) -> Option<&crate::artwork::Cover> {
         let now = self.now.as_ref()?;
         self.cover.as_ref().filter(|cover| {
-            self.page == Page::Player
-                && !self.disc_view
+            !self.disc_view
                 && now.source == u32::from(self.settings.mixer.active_source())
                 && cover.matches(now)
         })
@@ -458,7 +457,9 @@ impl Panel {
             Page::Phone(_) | Page::Player => self.settings.value("av_background") == 3,
             _ => false,
         };
-        if image && !t.contrast {
+        if let Some(cover) = self.current_cover().filter(|_| self.page == Page::Player) {
+            cover.background(&mut f.p, self.motion.cover_radius);
+        } else if image && !t.contrast {
             if let Some(rgb) = &self.wallpaper {
                 for (dest, src) in
                     f.p.pixels
@@ -894,6 +895,7 @@ impl Frame {
         self.p.icon(icon, 737, 42, 24, t.key);
         self.p.label(Area(751, 14, 61, 56), label, 17, t.key);
         self.add(Area(704, 10, 108, 64), Act::Arrange);
+        let album = !t.contrast && m.current_cover().is_some_and(|art| art.has_palette());
         for i in 0..6 {
             let id = c.source_at(i) as u8;
             let r = if m.factory_home {
@@ -929,13 +931,15 @@ impl Frame {
             };
             let accent = [0x007349, 0x2451ba, 0x006579, 0xa33d09, 0x6841ae, 0x445569][id as usize];
             let (ink, well) = match (t.contrast, t.night) {
+                _ if album && selected => (t.on_key, t.key),
+                _ if album => (t.canvas, tint(t.key, t.text, 74)),
                 (true, _) => (t.on_key, t.key),
                 (false, true) => (tint(accent, 0x0c0e16, 32), tint(accent, 0xffffff, 33)),
                 _ => (0xffffff, accent),
             };
             let surface = if selected {
                 t.shade
-            } else if t.contrast || m.arranging {
+            } else if t.contrast || m.arranging || album {
                 t.rail
             } else {
                 tint(accent, t.rail, if t.night { 12 } else { 6 })

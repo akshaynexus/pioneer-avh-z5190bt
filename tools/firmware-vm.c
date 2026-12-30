@@ -373,8 +373,15 @@ static void load(FILE *f, unsigned offset, unsigned addr, unsigned size) {
   free(buf);
 }
 #ifdef AVH_VM_DISPLAY
+#include "../panel/port/avh811/vm_media.h"
+static struct vm_media *media;
+static bool mirror;
+extern bool avh_vm_media_start(void);
+extern void avh_vm_media_poll(struct vm_media *);
+extern void avh_vm_media_stop(void);
 extern int avh_vm_raster(unsigned char *, const int32_t *,
                          const unsigned char *);
+extern int avh_vm_art(unsigned char *, const int32_t *, const unsigned char *);
 static void raster(uc_engine *u, uint64_t offset, unsigned size, uint64_t addr,
                    void *unused) {
   (void)unused;
@@ -385,6 +392,15 @@ static void raster(uc_engine *u, uint64_t offset, unsigned size, uint64_t addr,
     abort();
   CHECK(uc_mem_read(u, addr, cmd, sizeof cmd));
   unsigned len = cmd[11], src = cmd[10];
+  if (cmd[0] == 8) {
+    static unsigned char art[224 * 224 / 2];
+    if (len > sizeof art || src < 0xa11b0f00 || src > 0xa1380f00 - len)
+      abort();
+    CHECK(uc_mem_read(u, src, art, len));
+    if (avh_vm_art(ram + 0x11c0f00, cmd, art))
+      abort();
+    return;
+  }
   if (len > sizeof label)
     abort();
   if (len) {
@@ -423,8 +439,14 @@ static void init(const char *image) {
                          UC_PROT_ALL, ram));
   map(0x110000, 4096, UC_PROT_READ);
 #ifdef AVH_VM_DISPLAY
-  if (refresh)
+  if (refresh) {
     CHECK(uc_mmio_map(cpu, 0x111000, 4096, NULL, NULL, raster, NULL));
+    media = aligned_alloc(4096, VM_MEDIA_SIZE);
+    if (!media)
+      abort();
+    memset(media, 0, VM_MEDIA_SIZE);
+    CHECK(uc_mem_map_ptr(cpu, VM_MEDIA_BASE, VM_MEDIA_SIZE, UC_PROT_READ, media));
+  }
 #endif
   map(0x100000, 0x8000, UC_PROT_ALL);
   map(0x5ffe0000, 0x20000, RW);
@@ -737,6 +759,10 @@ static void display(bool test, bool bench) {
       test || bench ? SDL_WINDOW_HIDDEN : 0);
   if (!win)
     goto fail;
+#ifdef AVH_VM_DISPLAY
+  if (mirror)
+    SDL_SetWindowTitle(win, "Pioneer | Mac Now Playing (read-only) | Bluetooth audio | H Home | Esc quit");
+#endif
   SDL_Surface *surface = SDL_GetWindowSurface(win);
   if (!surface)
     goto fail;
@@ -785,6 +811,10 @@ static void display(bool test, bool bench) {
         touch(false, x, y);
       }
     }
+#ifdef AVH_VM_DISPLAY
+    if (mirror)
+      avh_vm_media_poll(media);
+#endif
     advance(next_refresh());
     if (frame() && !present(win, surface, crop))
       goto fail;
@@ -877,6 +907,45 @@ static void exercise(void) {
     tap(44, 44);
     verify(material() && word(state + 80) == 0 && word(0xa0d91150) == ticks,
            "Material Sources after 30 seconds idle");
+#ifdef AVH_VM_DISPLAY
+    if (media) {
+      // Synthetic snapshots only. The test never reads the host media session.
+      media->now = (struct material_now){
+        .source = MATERIAL_BLUETOOTH, .item = 1, .state = MATERIAL_PLAYING,
+        .caps = 31, .duration_ms = 180000, .position_ms = 45000,
+        .title = "First track", .artist = "Artist"};
+      media->seq = media->art_revision = 1;
+      media->art_len = MATERIAL_COVER_BYTES;
+      for (size_t i = 0; i < sizeof media->blocks; i += 8)
+        media->blocks[i+1] = 0xf8;
+      tap(694, 168);
+      verify(material() && word(state + 80) == MATERIAL_PAGE_PLAYER &&
+             frame() && (frame()[240 * WIDTH + 260] & 0xffffff) == 0xff,
+             "VM Bluetooth player displays current artwork");
+      unsigned old = frame()[94 * WIDTH + 792];
+      media->now.item++;
+      media->now.state = MATERIAL_PAUSED;
+      media->seq++;
+      media->art_revision++;
+      for (size_t i = 0; i < sizeof media->blocks; i += 8) {
+        media->blocks[i] = 0x1f;
+        media->blocks[i+1] = 0;
+      }
+      advance(650);
+      verify(material() && frame() &&
+             (frame()[240 * WIDTH + 260] & 0xffffff) == 0xff0000 &&
+             frame()[94 * WIDTH + 792] != old,
+             "New track replaces the cover and ambient colors");
+      tap(60, 144);
+      verify(material() && word(state + 80) == MATERIAL_PAGE_EQ, "EQ during Mac playback");
+      unsigned themed = frame()[0];
+      media->seq++;
+      media->art_len = 0;
+      media->art_revision++;
+      advance(500);
+      verify(material() && frame() && frame()[0] != themed, "EQ clears the previous album theme");
+    }
+#endif
   } else {
     tap(646, 414);
     verify(home() && text_pixels(200) > 100, "Factory AV source grid");
@@ -930,6 +999,19 @@ int main(int argc, char **argv) {
     verify(material(), "Material presenter owns Home");
   }
   fflush(stdout);
+#ifdef AVH_VM_DISPLAY
+  const char *setting = getenv("AVH_VM_NOW_PLAYING");
+  if (media && !test && !bench && setting && !strcmp(setting, "1")) {
+    if (!avh_vm_media_start()) {
+      fprintf(stderr, "Mac Now Playing requires media-control on PATH. Run brew install media-control.\n");
+      return 1;
+    }
+    atexit(avh_vm_media_stop);
+    mirror = true;
+    media->seq = 1;
+    media->now.source = MATERIAL_BLUETOOTH;
+  }
+#endif
   display(test, bench);
   if (test)
     exercise();
@@ -937,6 +1019,9 @@ int main(int argc, char **argv) {
   SDL_WaitThread(guard, NULL);
   CHECK(uc_context_free(idle_context));
   CHECK(uc_close(cpu));
+#ifdef AVH_VM_DISPLAY
+  free(media);
+#endif
   for (size_t i = 0; i < sizeof devices / sizeof *devices; ++i)
     free(devices[i].bytes);
   free(ram);

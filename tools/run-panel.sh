@@ -8,7 +8,12 @@ if [[ -f ../tools/build.mk && -f ../Cargo.toml ]];then
     if [[ $(uname -s) == Darwin ]]; then
         if [[ $# == 0 ]]; then exec ./build.sh vm; fi
         if [[ $# == 1 && $1 == --self-test ]]; then exec ./build.sh vm-test; fi
-        echo "The macOS controller VM has no audio playback. Run ./build.sh vm." >&2
+        if [[ $# == 1 && $1 == --now-playing ]]; then
+            command -v media-control >/dev/null || { echo 'Install with brew install media-control' >&2; exit 1; }
+            export AVH_VM_NOW_PLAYING=1
+            exec ./build.sh vm
+        fi
+        echo "Usage on macOS: tools/run-panel.sh [--self-test|--now-playing]" >&2
         exit 2
     fi
     viewer=target/release/avh-viewer

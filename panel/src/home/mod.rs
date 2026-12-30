@@ -603,19 +603,20 @@ impl Home {
         }
         let was_available = self.panel.now.is_some_and(|old| old.state != 0);
         let stable = self.panel.now.is_some_and(|old| old.same_controls(&report));
-        if self
-            .panel
-            .cover
-            .as_ref()
-            .is_some_and(|c| !c.matches(&report))
-        {
+        let retire_cover = self.panel.cover.as_ref().is_some_and(|c| !c.matches(&report));
+        if retire_cover {
             self.panel.cover = None;
         }
         self.panel.now = Some(report);
         if self.panel.page == Page::Player {
             if !stable {
                 self.cancel();
+            } else if self.panel.motion.cover_radius != 0 {
+                return Ok(self.paint_snapshot());
             }
+            return Ok(self.paint());
+        }
+        if retire_cover {
             return Ok(self.paint());
         }
         if self.panel.factory_home
@@ -642,11 +643,25 @@ impl Home {
             return Err(INVALID);
         }
         // Drop the old thumbnail before copying a replacement in the compact arena.
-        self.panel.cover = None;
+        let had_art = self.panel.cover.take().is_some();
         if !pixels.is_empty() {
             self.panel.cover = crate::artwork::Cover::from_blocks(n, pixels);
         }
-        Ok(if self.panel.page == Page::Player {
+        let player = self.panel.page == Page::Player;
+        let has_art = self.panel.current_cover().is_some();
+        if self.anim_enabled
+            && player
+            && has_art
+            && !self.panel.sunlight
+            && !self.panel.settings.contrast
+            && !self.panel.vol_hud_active
+            && !self.preview_visible
+        {
+            self.panel.motion.reset();
+            self.panel.motion.focus_cover();
+            return Ok(self.paint_snapshot());
+        }
+        Ok(if player || had_art || has_art {
             self.paint()
         } else {
             0
@@ -1700,7 +1715,15 @@ impl Home {
         let sw_y = i32::from(self.panel.motion.switch_y);
         let sw_on = self.panel.motion.switch_to_on;
         let old_offset = self.panel.motion.content_offset();
+        let old_radius = self.panel.motion.cover_radius;
         let state = self.panel.motion.advance(ms);
+        if old_radius != 0 {
+            if self.panel.motion.cover_radius != old_radius {
+                // The ambient backdrop gains color as the artwork resolves.
+                self.paint_snapshot();
+            }
+            return Ok(state);
+        }
         if (was_page || was_rip) && self.motion_patch.area().is_none() {
             // Rich images may exceed the patch budget. Keep the same motion
             // and composition order with a fresh render in the existing surface.

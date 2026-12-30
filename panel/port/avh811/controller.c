@@ -11,6 +11,10 @@
 #error "panel/port/avh811/sound.h must define AVH_SOUND_SEED_API == 1"
 #endif
 #include "sources.h"
+#ifdef AVH_VM_DISPLAY
+#include "vm_media.h"
+#define VM_MEDIA ((const struct vm_media *)VM_MEDIA_BASE)
+#endif
 
 _Static_assert(sizeof(uintptr_t) == 4 && sizeof(struct material_info) == 60, "ARM32 only");
 enum {
@@ -183,6 +187,9 @@ static struct {
     uint32_t anim_ms;
     uint32_t last_drain_ms;
     uint16_t dirty[2][4]; /* Per-slot accumulated dirty pixel bbox [x0, y0, x1, y1]. */
+#ifdef AVH_VM_DISPLAY
+    uint32_t vm_seq, vm_session, vm_item, vm_art;
+#endif
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -481,6 +488,17 @@ static int32_t application(void *arg) {
         if (!r->payload)
             return MATERIAL_INVALID;
         flags = material_playback(load(&state.focus), r->payload, sizeof(struct material_now));
+#ifdef AVH_VM_DISPLAY
+        if (flags >= 0 && r->value) {
+            const struct material_now *fb = r->payload;
+            int32_t art = material_cover(load(&state.focus), fb->session, fb->item,
+                                         VM_MEDIA->blocks, VM_MEDIA->art_len);
+            if (art < 0) return art;
+            flags |= art;
+            if (state.anim_armed && (art & MATERIAL_FRAME))
+                state.anim_active = 1;
+        }
+#endif
         if (flags == MATERIAL_STALE)
             return 0;
     } else if (r->op == PROJECTION) {
@@ -844,6 +862,24 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
         return;
     uint32_t sess = state.session;
     uint32_t src = state.source;
+#ifdef AVH_VM_DISPLAY
+    if (sess && src == MATERIAL_BLUETOOTH && word(VM_MEDIA_BASE)) {
+        if (state.vm_session == sess && state.vm_seq == VM_MEDIA->seq)
+            return;
+        struct material_now fb = VM_MEDIA->now;
+        fb.session = sess;
+        uint32_t art = VM_MEDIA->art_len ? VM_MEDIA->art_revision : 0;
+        int changed = art != state.vm_art ||
+                      (art && (state.vm_session != sess || state.vm_item != fb.item));
+        if (issue(PLAYBACK, now, fb.state && changed, &fb, 0, 0) < 0)
+            return;
+        state.vm_seq = VM_MEDIA->seq;
+        state.vm_session = sess;
+        state.vm_item = fb.item;
+        state.vm_art = art;
+        return;
+    }
+#endif
     if (sess != 0u && src >= MATERIAL_BLUETOOTH && src <= MATERIAL_AUX) {
         struct material_now fb;
         if (avh_source_playback(sess, src, &fb)) {
@@ -1365,6 +1401,13 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     int log_sys_action = action.op != AVH_ACT_DAP_SYNC;
     uint32_t rc = action.op == AVH_ACT_EXPORT_LOGS ? 0xffu : 0u;
     if (grant_live(root) && load(&state.focus) == focus && owner() == root) {
+        /* Mirroring previews the Mac's controls without routing commands to
+         * either the Mac or the emulated Pioneer Bluetooth stack. */
+#ifdef AVH_VM_DISPLAY
+        if ((selecting || transport) && source == MATERIAL_BLUETOOTH && word(VM_MEDIA_BASE))
+            rc = AVH_SOURCE_STAY_IN_MATERIAL;
+        else
+#endif
         if (selecting)
             rc = avh_source_select(source);
         else if (transport)

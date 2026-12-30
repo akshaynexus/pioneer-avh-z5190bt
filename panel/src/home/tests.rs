@@ -2705,44 +2705,47 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         assert_compact_frame_clean(f, "player-bt-playing-a");
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Previous)),
-            Some((476, 334))
+            Some((476, 358))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Pause)),
-            Some((620, 334))
+            Some((620, 358))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Next)),
-            Some((764, 334))
+            Some((764, 358))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Shuffle)),
-            Some((522, 430))
+            Some((550, 437))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Repeat)),
-            Some((718, 430))
+            Some((690, 437))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Seek)),
             Some((620, 224))
         );
         // Align the title with the cover and preserve the full tap area around each chip.
-        let bg = f.p.pixels.pixel(420, 400).unwrap();
+        let active = f.p.t.shade;
         let title_top = (90..164u32)
-            .find(|&y| (436..804).any(|x| f.p.pixels.pixel(x, y) != Some(bg)))
+            .find(|&y| (436..804).any(|x| f.p.pixels.pixel(x, y).unwrap().green() > 150))
             .unwrap();
-        assert!(title_top.abs_diff(128) <= 2, "title starts at {title_top}");
+        assert!(title_top.abs_diff(108) <= 2, "title starts at {title_top}");
         for (x, control) in [
-            (522, crate::media::Transport::Shuffle),
-            (718, crate::media::Transport::Repeat),
+            (550, crate::media::Transport::Shuffle),
+            (690, crate::media::Transport::Repeat),
         ] {
-            assert_eq!(f.pick(x - 78, 404), Some(Act::Media(control)));
-            let pixel = |y| f.p.pixels.pixel(x as u32, y).unwrap();
-            assert_eq!(pixel(413), bg);
-            assert_ne!(pixel(414), bg);
-            assert_ne!(pixel(457), bg);
-            assert_eq!(pixel(458), bg);
+            assert_eq!(f.pick(x - 66, 410), Some(Act::Media(control)));
+            let pixel = |y| {
+                let p = f.p.pixels.pixel(x as u32, y).unwrap();
+                u32::from_be_bytes([0, p.red(), p.green(), p.blue()])
+            };
+            assert_ne!(pixel(417), active);
+            assert_eq!(pixel(418), active);
+            assert_eq!(pixel(457), active);
+            assert_ne!(pixel(458), active);
         }
         assert!(f.center(Act::MasterVol(-1)).is_none());
         assert!(f.center(Act::MasterMute).is_none());
@@ -2777,7 +2780,7 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         assert_compact_frame_clean(f, "player-bt-paused-b");
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Play)),
-            Some((620, 334))
+            Some((620, 358))
         );
         (f.p.pixels.pixel(260, 270).unwrap(), f.p.t.key)
     };
@@ -2814,6 +2817,10 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     {
         let f = m.frame.as_ref().unwrap();
         assert_compact_frame_clean(f, "player-usb-full-modes");
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Next)),
+            Some((764, 330))
+        );
         assert!(f
             .center(Act::Media(crate::media::Transport::Shuffle))
             .is_some());
@@ -2982,9 +2989,9 @@ fn tactile_touch_down_feedback_and_4hz_now_playing_motion() {
     });
     assert!(art_differs, "expected 250 ms tick to animate album art visualizer/vinyl highlight");
 
-    // Verify Pause FAB breathing halo ring (x=492..692, y=260..364) also visibly changed.
-    let fab_differs = (260..364usize).any(|y| {
-        (492..692usize).any(|x| {
+    // Verify Pause FAB breathing halo ring (x=540..700, y=310..404) also visibly changed.
+    let fab_differs = (310..404usize).any(|y| {
+        (540..700usize).any(|x| {
             let idx = (y * 840 + x) * 4;
             frame_t0[idx..idx + 4] != frame_t1[idx..idx + 4]
         })
@@ -3005,4 +3012,69 @@ fn tactile_touch_down_feedback_and_4hz_now_playing_motion() {
     let hud_px = m.frame.as_ref().unwrap().p.pixels.data();
     assert_eq!(&hud_px[66 * 840 * 4..], &home_live[66 * 840 * 4..]);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-polished-vol-hud");
+}
+
+#[test]
+fn cover_focus_settles_and_theme_follows_the_current_item_off_player() {
+    use crate::media::{Now, PLAYBACK, PLAYING};
+    let mut m = native_opened();
+    let f = m.focus;
+    let original = m.frame.as_ref().unwrap().p.t.key;
+    hit(&mut m, Act::Source(2), 10);
+    m.anim_tick(f, 100).unwrap();
+    let now = Now {
+        session: m.status().session,
+        source: 2,
+        item: 1,
+        state: PLAYING,
+        caps: PLAYBACK,
+        modes: 0,
+        position_ms: 0,
+        duration_ms: 60_000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    assert_eq!(m.playback(f, now), Ok(FRAME));
+    // Checkerboard blocks make it possible to distinguish the softened edge.
+    let checker =
+        [0x00, 0xf8, 0x00, 0x00, 0x44, 0x11, 0x44, 0x11].repeat(crate::artwork::BYTES / 8);
+    assert_eq!(m.cover(f, now.session, 1, &checker), Ok(FRAME));
+    let pixel = |m: &Home, x, y| m.frame.as_ref().unwrap().p.pixels.pixel(x, y).unwrap();
+    let soft = pixel(&m, 203, 201);
+    let ambient = pixel(&m, 383, 98);
+    assert_eq!(m.anim_tick(f, 200), Ok(1));
+    m.playback(
+        f,
+        Now {
+            position_ms: 250,
+            ..now
+        },
+    )
+    .unwrap();
+    assert_eq!(m.anim_tick(f, 254), Ok(1));
+    assert_eq!(m.anim_tick(f, 545), Ok(2));
+    assert_eq!(m.anim_tick(f, 560), Ok(0));
+    assert_ne!(pixel(&m, 203, 201), soft);
+    assert_ne!(pixel(&m, 383, 98), ambient);
+    check_motion_pixels(&m);
+    let primary = m.frame.as_ref().unwrap().p.t.key;
+    assert_ne!(primary, original);
+
+    for page in [Page::Home, Page::Eq, Page::Settings] {
+        m.panel.page = page;
+        m.paint();
+        assert_eq!(m.frame.as_ref().unwrap().p.t.key, primary);
+    }
+    // Cover replacement must repaint the visible settings page, even without
+    // a player frame, and releasing the source restores the user's theme.
+    assert_eq!(m.playback(f, Now { item: 2, ..now }), Ok(FRAME));
+    assert_eq!(m.frame.as_ref().unwrap().p.t.key, original);
+    let blue = [0x1f, 0].repeat(crate::artwork::BYTES / 2);
+    assert_eq!(m.cover(f, now.session, 2, &blue), Ok(FRAME));
+    assert_ne!(m.frame.as_ref().unwrap().p.t.key, primary);
+    assert_eq!(m.cover(f, now.session, 2, &[]), Ok(FRAME));
+    assert_eq!(m.frame.as_ref().unwrap().p.t.key, original);
 }

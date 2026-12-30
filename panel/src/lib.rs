@@ -15,3 +15,5 @@ pub mod motion;
 pub mod screen;
 mod tones;
 pub mod ui;
+#[cfg(all(feature = "vm-display", not(target_os = "none")))]
+mod vm_media;

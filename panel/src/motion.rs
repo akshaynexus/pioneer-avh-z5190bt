@@ -24,6 +24,7 @@ pub const NAV_MS: u32 = 240;
 pub const PAGE_MS: u32 = 220;
 pub const RIPPLE_MS: u32 = 200;
 pub const SWITCH_MS: u32 = 180;
+pub const FOCUS_MS: u32 = 320;
 
 /// Sample a 33-point Q12 LUT for `elapsed` in `0..=duration`, returning `0..=4096`.
 #[inline]
@@ -72,6 +73,8 @@ pub struct Motion {
     pub switch_to_on: bool,
     pub switch_start: u32,
     pub switch_active: bool,
+    pub cover_radius: u8,
+    cover_start: Option<u32>,
 }
 
 impl Default for Motion {
@@ -96,6 +99,8 @@ impl Default for Motion {
             switch_to_on: false,
             switch_start: 0,
             switch_active: false,
+            cover_radius: 0,
+            cover_start: None,
         }
     }
 }
@@ -106,7 +111,17 @@ impl Motion {
     }
 
     pub fn is_active(&self) -> bool {
-        self.nav_active || self.page_active || self.ripple_active || self.switch_active
+        self.nav_active
+            || self.page_active
+            || self.ripple_active
+            || self.switch_active
+            || self.cover_radius != 0
+    }
+
+    // Cover callbacks don't carry the board clock. Start on the next refresh.
+    pub fn focus_cover(&mut self) {
+        self.cover_start = None;
+        self.cover_radius = 7;
     }
 
     pub fn start_nav(&mut self, from: u8, to: u8, now_ms: u32) {
@@ -163,6 +178,11 @@ impl Motion {
             return 0;
         }
         self.now_ms = now_ms;
+        if self.cover_radius != 0 {
+            let elapsed = now_ms.wrapping_sub(*self.cover_start.get_or_insert(now_ms));
+            let t = 4096 - emphasized_std(elapsed, FOCUS_MS);
+            self.cover_radius = ((7 * t + 2048) >> 12) as u8;
+        }
         if self.nav_active && now_ms.wrapping_sub(self.nav_start) >= NAV_MS {
             self.nav_active = false;
         }

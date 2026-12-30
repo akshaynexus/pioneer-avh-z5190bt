@@ -1380,6 +1380,25 @@ fn run_stress(elf: &Path) {
         assert_eq!(r.send(16, focus, start.wrapping_add(275), 0, 0, 0).rc, 0);
         assert_eq!(settled, r.check_frame());
     }
+    // Exercise cover focus with the gesture cache and fonts already resident.
+    if r.shadow.settings.contrast {
+        r.tap_act(Act::Contrast);
+    }
+    r.key(5);
+    r.tap_act(Act::Source(2));
+    let song = cover::track(r.last.info.session, 2, "Cover transition", "Artist");
+    r.playback(&song);
+    let checker = [0x00, 0xf8, 0, 0, 0x44, 0x11, 0x44, 0x11].repeat(avh_panel::artwork::BYTES / 8);
+    r.cover(&song, &checker);
+    let blurred = r.check_frame();
+    let start = r.ms;
+    assert_eq!(r.send(16, focus, start, 0, 0, 0).rc, 1);
+    assert_eq!(r.send(16, focus, start.wrapping_add(68), 0, 0, 0).rc, 1);
+    assert_ne!(blurred, r.check_frame());
+    assert_eq!(r.send(16, focus, start.wrapping_add(330), 0, 0, 0).rc, 2);
+    r.renders += 2;
+    r.tap_act(Act::Show(Page::Eq));
+    r.check_frame();
     let (peak, stack, renders, frame_checks) = r.finish();
     // The factory receiver disables atmos_mode (no decoder), keeps speaker_mode
     // read-only for speaker safety, opens Pioneer TA window 63 for time_align,

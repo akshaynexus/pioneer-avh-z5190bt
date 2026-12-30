@@ -55,6 +55,12 @@ Material candidate and a desktop display accelerator. Use **Pioneer UI** to swit
 gear to open Settings, then close it and press **H** to return to Material.
 Click or drag to operate the touchscreen. **Esc** quits.
 
+To mirror Mac Now Playing, install [media-control](https://github.com/ungive/media-control)
+with `brew install media-control`, then run `./tools/run-panel.sh --now-playing`.
+Start a song on the Mac and select **Bluetooth** in Material. This optional
+[read-only preview](docs/CONTROLLER-VM.md#mac-now-playing) follows metadata,
+progress, cover art and colors. Playback stays on your Mac.
+
 Use `./build.sh vm-native` for the ARM rasterizer and Pioneer's two display
 buffers. Run `./build.sh vm-bench` or `./build.sh vm-native-bench` to
 [measure visible frames and touch response](docs/CONTROLLER-VM.md#measure-frame-and-touch-timing).
