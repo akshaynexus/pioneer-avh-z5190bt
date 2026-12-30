@@ -386,6 +386,55 @@ fn native_drag_delta_matches_full_frame_and_targets() {
 }
 
 #[test]
+fn native_rail_centers_each_destination_in_the_visible_touch_row() {
+    let mut m = native_opened();
+    let pages = [Page::Home, Page::Eq, Page::Sub, Page::Light, Page::Settings];
+    for (slot, page) in pages.into_iter().enumerate() {
+        m.panel.page = page;
+        let frame = m.panel.render();
+        let cy = 48 + 96 * slot as i32;
+        let action = Act::Show(page);
+        assert_eq!(frame.center(action), Some((58, cy)));
+        assert_eq!(frame.pick(20, cy - 48), Some(action));
+        assert_eq!(frame.pick(95, cy + 47), Some(action));
+
+        // The compact LCD starts at column 20. Check the rendered highlight,
+        // icon and label independently against the center of [20, 96).
+        let pixel = |x, y: i32| frame.p.pixels.pixel(x, y as u32).unwrap();
+        let background = pixel(20, cy);
+        assert_eq!(pixel(25, cy), background);
+        assert_ne!(pixel(26, cy), background);
+        assert_ne!(pixel(89, cy), background);
+        assert_eq!(pixel(90, cy), background);
+
+        // In the default dark theme, only the foreground is this bright.
+        for rows in [cy - 26..cy, cy + 5..cy + 28] {
+            let mut columns =
+                (20..96).filter(|&x| rows.clone().any(|y| pixel(x, y).green() > 120));
+            let left = columns.next().unwrap();
+            let right = columns.next_back().unwrap();
+            assert!((left + right).abs_diff(115) <= 1, "{page:?} {left}..={right}");
+            assert!(left >= 32 && right < 84, "{page:?} {left}..={right}");
+        }
+    }
+}
+
+#[test]
+fn native_rail_long_jump_keeps_intermediate_rows_still() {
+    let mut m = native_opened();
+    let home = m.panel.render();
+    m.panel.page = Page::Settings;
+    m.panel.motion.start_nav(0, 4, 100);
+    m.panel.motion.advance(160);
+    let moving = m.panel.render();
+    for y in 96..384 {
+        for x in 20..96 {
+            assert_eq!(moving.p.pixels.pixel(x, y), home.p.pixels.pixel(x, y));
+        }
+    }
+}
+
+#[test]
 fn native_rail_highlight_cancels_and_animation_settles_exactly() {
     let mut m = native_opened();
     let f = m.focus;

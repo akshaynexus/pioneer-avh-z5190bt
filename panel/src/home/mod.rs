@@ -1590,17 +1590,8 @@ impl Home {
         }
         let flags = if let Some((act, cx)) = commit {
             let cy = self.touch.last_y();
-            let rail_slot = |p: Page| -> u8 {
-                match p {
-                    Page::Home | Page::Phone(_) | Page::Player => 0,
-                    Page::Eq => 1,
-                    Page::Sub => 2,
-                    Page::Light => 3,
-                    Page::Settings => 4,
-                }
-            };
             let old_page = self.panel.page;
-            let old_slot = rail_slot(old_page);
+            let old_slot = old_page.rail_slot();
             let old_menu_view = self.panel.menu.current();
             let old_switch = commit_area.and_then(|r| self.frame.as_ref()?.switch_in(r));
             let f = self.apply(act, cx, cy);
@@ -1609,7 +1600,7 @@ impl Home {
                 && f >= 0
                 && f & (FRAME | FACTORY) == FRAME
             {
-                let new_slot = rail_slot(self.panel.page);
+                let new_slot = self.panel.page.rail_slot();
                 let view_changed =
                     old_page != self.panel.page || old_menu_view != self.panel.menu.current();
                 if view_changed {

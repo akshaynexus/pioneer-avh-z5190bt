@@ -202,27 +202,22 @@ impl Motion {
         }
     }
 
-    /// Returns `(pill_cy, pill_width)` for the Navigation Rail active indicator.
-    pub fn nav_pill(&self, current_slot: u8) -> (i32, i32) {
-        let slot_cy = |slot: u8| 96 * i32::from(slot.min(4)) + 48;
+    /// Cross-fade the two active destinations in place so the indicator
+    /// never sweeps through intervening icons or labels on long jumps.
+    pub fn nav_emphasis(&self, slot: u8, current: u8) -> u32 {
         if !self.nav_active {
-            return (slot_cy(current_slot), 62);
+            return if slot == current { 100 } else { 0 };
+        }
+        if slot != self.nav_from && slot != self.nav_to {
+            return 0;
         }
         let elapsed = self.now_ms.wrapping_sub(self.nav_start);
-        let p = emphasized_std(elapsed, NAV_MS) as i32;
-        let y0 = slot_cy(self.nav_from);
-        let y1 = slot_cy(self.nav_to);
-        let cy = y0 + (((y1 - y0) * p + 2048) >> 12);
-        // Compress in transit, stretch slightly on arrival, then settle.
-        // Keep the shape within the 76 px visible part of the rail.
-        let w = if p < 1536 {
-            62 - 18 * p / 1536
-        } else if p < 3480 {
-            44 + 24 * (p - 1536) / 1944
+        let progress = (emphasized_std(elapsed, NAV_MS) * 100 + 2048) >> 12;
+        if slot == self.nav_to {
+            progress
         } else {
-            68 - 6 * (p - 3480) / 616
-        };
-        (cy, w)
+            100 - progress
+        }
     }
 
     /// Returns `(dx, dy)` content slide offset in pixels (0, 0 at rest).

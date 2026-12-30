@@ -42,6 +42,34 @@ pub enum Page {
     Player,
     Settings,
 }
+
+// The symbols have different internal margins. Match their visible heights
+// at the pre-rasterized sizes, leaving all labels on the same baseline.
+const RAIL: [(Page, Icon, i32, &str); 5] = [
+    (Page::Home, Icon::Home, 32, "Sources"),
+    (Page::Eq, Icon::Eq, 32, "EQ"),
+    (Page::Sub, Icon::Sub, 28, "Sub"),
+    (Page::Light, Icon::Display, 28, "Display"),
+    (Page::Settings, Icon::Symbol('\u{e8b8}'), 28, "Settings"),
+];
+
+impl Page {
+    pub(crate) fn rail_slot(self) -> u8 {
+        // Player and projection pages belong to Sources.
+        RAIL.iter().position(|item| item.0 == self).unwrap_or(0) as u8
+    }
+}
+
+impl Panel {
+    fn rail_action(&self, page: Page) -> Act {
+        if page == Page::Settings && self.page != Page::Settings && self.menu.current().is_some() {
+            Act::Return
+        } else {
+            Act::Show(page)
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Knob {
     Equalize(usize, usize),
@@ -633,48 +661,29 @@ impl Frame {
         let rail = self.rail_item(0);
         let cx = rail.cx();
         self.p.block(Area(rail.0, 0, rail.2, 480), 0, t.rail);
-        let current_slot = match m.page {
-            Page::Home | Page::Phone(_) | Page::Player => 0u8,
-            Page::Eq => 1,
-            Page::Sub => 2,
-            Page::Light => 3,
-            Page::Settings => 4,
-        };
-        let (pill_cy, pill_w) = m.motion.nav_pill(current_slot);
-        self.p
-            .block(Area(cx - pill_w / 2, pill_cy - 28, pill_w, 36), 18, t.shade);
-        for (i, (page, icon, name)) in [
-            (Page::Home, Icon::Home, "Sources"),
-            (Page::Eq, Icon::Eq, "Equalizer"),
-            (Page::Sub, Icon::Sub, "Subwoofer"),
-            (Page::Light, Icon::Display, "Display"),
-            (Page::Settings, Icon::Symbol('\u{e8b8}'), "Settings"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let returning =
-                page == Page::Settings && m.page != Page::Settings && m.menu.current().is_some();
-            let (icon, name) = if returning {
+        let current = m.page.rail_slot();
+        for (i, (page, icon, size, name)) in RAIL.into_iter().enumerate() {
+            let (icon, name) = if m.rail_action(page) == Act::Return {
                 (Icon::Back, "Back")
             } else {
                 (icon, name)
             };
-            let selected = i as u8 == current_slot;
             let r = self.rail_item(i);
-            self.p.icon(
-                icon,
-                cx,
-                r.cy() - 10,
-                26,
-                if selected { t.on_shade } else { t.hint },
-            );
-            self.p.label(
-                Area(r.0 + 6, r.cy() + 9, r.2 - 12, 22),
-                name,
-                if self.native { 13 } else { 14 },
-                if selected { t.text } else { t.hint },
-            );
+            let emphasis = m.motion.nav_emphasis(i as u8, current);
+            let ink = if emphasis == 0 {
+                t.hint
+            } else {
+                let inset = ((100 - emphasis) * 4 / 100) as i32;
+                let (w, h) = (64 - 2 * inset, 72 - 2 * inset);
+                self.p.block(
+                    Area(cx - w / 2, r.cy() - h / 2, w, h),
+                    22,
+                    tint(t.shade, t.rail, emphasis),
+                );
+                tint(t.on_shade, t.hint, emphasis)
+            };
+            self.p.icon(icon, cx, r.cy() - 12, size, ink);
+            self.p.label(Area(cx - 30, r.cy() + 5, 60, 22), name, 14, ink);
         }
     }
     fn nav(&mut self, m: &Panel) {
@@ -682,21 +691,8 @@ impl Frame {
         self.nav_hits(m);
     }
     fn nav_hits(&mut self, m: &Panel) {
-        for (i, page) in [Page::Home, Page::Eq, Page::Sub, Page::Light, Page::Settings]
-            .into_iter()
-            .enumerate()
-        {
-            let returning =
-                page == Page::Settings && m.page != Page::Settings && m.menu.current().is_some();
-            let r = self.rail_item(i);
-            self.add(
-                r,
-                if returning {
-                    Act::Return
-                } else {
-                    Act::Show(page)
-                },
-            );
+        for (i, (page, ..)) in RAIL.into_iter().enumerate() {
+            self.add(self.rail_item(i), m.rail_action(page));
         }
     }
     /// Joined Material list items have rounded outer ends and small inner corners.
