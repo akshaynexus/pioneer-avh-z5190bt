@@ -20,7 +20,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     linux-dap/{Makefile,avh_arm_crt.S,avh_arm_glibc219.ld,avh_dap_alsa.c,avh_audio_status.h}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
-    tools/{probe.rs,build.mk,packages.txt,test-source.sh}
+    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
     third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
     third_party/libm/LICENSE.txt third_party/musl/COPYRIGHT
