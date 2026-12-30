@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config AVH_GERDA_DMA_ALIGN
+	bool "Use Gerda-C 128-byte outer-cache DMA alignment"
+	depends on ARM && CPU_V7 && MMU
+	select ARM_L1_CACHE_SHIFT_7
+	select OUTER_CACHE
+	select OUTER_CACHE_SYNC
+	help
+	  Use a 128-byte DMA minimum alignment to keep DMA buffers off
+	  neighbouring Gerda-C cache lines. This changes kernel layout and
+	  requires a full module rebuild. It does not enable the controller.

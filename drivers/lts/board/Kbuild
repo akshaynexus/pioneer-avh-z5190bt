@@ -1,0 +1,4 @@
+# Built into the disposable ARMv7 kernel. Clock and console setup precede modules.
+obj-y += gerda-timer.o gerda-uart.o gerda-nor.o gerda-sioext.o
+obj-$(CONFIG_AVH_GERDA_DMA_ALIGN) += gerda-l2.o
+obj-$(CONFIG_GPIOLIB) += gerda-gpio.o

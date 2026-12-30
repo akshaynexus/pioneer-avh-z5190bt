@@ -3,10 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source tools/host-env.sh
-if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench]" >&2;exit 2;fi
+if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|linux-lts|linux-lts-test|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench]" >&2;exit 2;fi
 goal=${1:-receiver}
 case "$goal" in
-    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench) ;;
+    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|linux-lts|linux-lts-test|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench) ;;
     *) echo "Unknown build goal: $goal" >&2;exit 2;;
 esac
 if [[ "$goal" == receiver-image && -z ${AVH_BOARD:-} ]];then
@@ -24,6 +24,10 @@ if [[ "$JOBS" == 1 ]];then export CARGO_BUILD_JOBS=1;fi
 mkdir -p out
 exec 9>out/.build.lock
 flock -n 9 || { echo 'This tree already has an active build.' >&2;exit 1; }
+case "$goal" in
+    linux-lts) exec drivers/lts/build.sh ;;
+    linux-lts-test) exec drivers/lts/run.sh ;;
+esac
 if [[ -d offline ]];then
     echo 'Checking the local dependency bundle with network fallback disabled.'
     (cd offline && sha256sum --quiet --check SHA256SUMS)

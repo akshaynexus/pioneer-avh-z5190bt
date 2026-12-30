@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Execute the ARM 8.11 bus rate, xfer and IRQ routines on bounded RAM.
+include!("../../../tools/arm_cpu.rs");
+include!("cases.rs");
+#[path = "../stock_image.rs"]
+mod stock_image;
+
+const BASE: u32 = 0xc0008000;
+const ADAPTER: u32 = OUT + 0x80;
+const STATE: u32 = OUT + 0x200;
+const MSG: u32 = OUT + 0x300;
+const BUF: u32 = OUT + 0x400;
+const MMIO: u32 = OUT + 0x600;
+const IRQ: u32 = 0x270dac;
+const RATE: u32 = 0x270954;
+const XFER: u32 = 0x271648;
+
+#[derive(Default)]
+struct Bus {
+    regs: [u32; 20],
+    busy: bool,
+    next: u8,
+    log: Vec<u32>,
+}
+impl Bus {
+    fn read(&mut self, off: u32) -> u32 {
+        let value = match off {
+            0x38 => 5, // both FIFOs ready for clock programming
+            0x2c => {
+                if self.busy {
+                    0x103
+                } else {
+                    1
+                }
+            }
+            0x04 => {
+                let n = self.next;
+                self.next += 1;
+                0xa0 + n as u32
+            }
+            _ => self.regs[(off / 4) as usize],
+        };
+        self.log.push((off << 16) | value);
+        value
+    }
+    fn write(&mut self, off: u32, val: u32) {
+        self.log.push(0x80000000 | (off << 16) | val);
+        self.regs[(off / 4) as usize] = val;
+        if off == 4 && val & 256 != 0 {
+            self.busy = true;
+            self.regs[8] = match val & 255 {
+                0xaa | 0xab => 0x402, // inject address NACK
+                v if v & 1 == 1 => 0x810,
+                _ => 0x600,
+            };
+        }
+    }
+
+    // During the synchronous wait, deliver the IRQ routine on its own stack.
+    // Restore the interrupted context, leaving the real handler's stores intact.
+    fn complete(&mut self, cpu: &Cpu) {
+        let saved: Vec<_> = (R0..R0 + 13)
+            .chain([SP, LR, 3])
+            .map(|r| (r, cpu.reg(r)))
+            .collect();
+        for _ in 0..64 {
+            cpu.set(R0, 144);
+            cpu.set(R0 + 1, ADAPTER);
+            cpu.set(SP, OUT + 3072);
+            self.run(cpu, IRQ);
+            assert_eq!(cpu.reg(R0), 1);
+            if cpu.get(STATE + 12) == 1 {
+                break;
+            }
+        }
+        assert_eq!(cpu.get(STATE + 12), 1);
+        for (r, v) in saved {
+            cpu.set(r, v);
+        }
+    }
+
+    fn run(&mut self, cpu: &Cpu, entry: u32) {
+        cpu.set(LR, STOP);
+        let mut pc = entry;
+        for _ in 0..12000 {
+            match pc {
+                // Read/write wrappers take an offset and serialize each access.
+                0x2707d4 | 0x27082c => {
+                    assert_eq!(cpu.reg(R0), STATE);
+                    let off = cpu.reg(R0 + 1) & 0x7c;
+                    if pc == 0x2707d4 {
+                        cpu.set(R0, self.read(off));
+                    } else {
+                        self.write(off, cpu.reg(R0 + 2));
+                    }
+                    pc = cpu.reg(LR) - BASE;
+                    continue;
+                }
+                0x2709ac => cpu.set(R0, cpu.reg(R0) / cpu.reg(R0 + 1)),
+                0x271448 => self.complete(cpu),
+                // Delay, local IRQ mask, locking, timer and wake-up helpers.
+                0x270a78 | 0x271558 | 0x271564 | 0x271598 | 0x2715c4 | 0x2713b8 | 0x2713c0
+                | 0x2713ec | 0x2713fc | 0x27160c | 0x2714d8 | 0x270ef4 | 0x270f04 | 0x270f18 => {
+                    cpu.set(R0, 0)
+                }
+                _ => {
+                    let ret = unsafe { uc_emu_start(cpu.0, (BASE + pc).into(), STOP.into(), 0, 1) };
+                    assert_eq!(ret, 0, "8.11 I2C at {pc:x}");
+                    // The START and continuation paths also use direct stores.
+                    match pc {
+                        0x2715a0 | 0x2713f0 => self.write(4, cpu.get(MMIO + 4)),
+                        0x2715b8 => self.write(0, cpu.get(MMIO)),
+                        _ => {}
+                    }
+                    if cpu.reg(PC) == STOP {
+                        return;
+                    }
+                    pc = cpu.reg(PC) - BASE;
+                    assert!((0x2707cc..0x271960).contains(&pc), "external helper {pc:x}");
+                    continue;
+                }
+            }
+            pc += 4;
+        }
+        panic!("execution bound at {pc:x}");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let image = stock_image::uncompress(&std::fs::read(&args[1]).unwrap());
+    let cpu = Cpu::new(false);
+    cpu.load(BASE, &image);
+    assert_eq!(cpu.get(BASE + 0x5b7c48), BASE + 0x5ccbf0);
+    assert_eq!(cpu.get(BASE + 0x5ccbf4), 3);
+    assert_eq!(cpu.get(BASE + 0x5ccc54), BASE + 0x5ccce0);
+    assert_eq!(cpu.get(BASE + 0x5ccce0), 0x9c059100);
+    assert_eq!(cpu.get(BASE + 0x5ccce4), 144);
+    assert_eq!(cpu.get(BASE + 0x5ccce8), 10);
+    assert_eq!(cpu.get(BASE + 0x5de358), BASE + XFER);
+    let mut out = Vec::new();
+    for msgs in std::iter::once(Vec::new()).chain(cases()) {
+        cpu.write(OUT, &[0; 4096]);
+        for (ptr, v) in [
+            (ADAPTER + 12, STATE),
+            (ADAPTER + 32, 250),
+            (STATE + 4, MMIO),
+            (STATE + 8, 144),
+        ] {
+            cpu.write(ptr, &v.to_le_bytes());
+        }
+        let mut bus = Bus::default();
+        cpu.set(SP, OUT + 4080);
+        if msgs.is_empty() {
+            cpu.set(R0, STATE);
+            cpu.set(R0 + 1, 10);
+            bus.run(&cpu, RATE);
+        } else {
+            for (i, m) in msgs.iter().enumerate() {
+                let p = MSG + 12 * i as u32;
+                let buf = BUF + 64 * i as u32;
+                cpu.write(p, &m.addr.to_le_bytes());
+                cpu.write(p + 2, &m.flags.to_le_bytes());
+                cpu.write(p + 4, &(m.data.len() as u16).to_le_bytes());
+                cpu.write(p + 8, &buf.to_le_bytes());
+                cpu.write(buf, &m.data);
+            }
+            cpu.set(R0, ADAPTER);
+            cpu.set(R0 + 1, MSG);
+            cpu.set(R0 + 2, msgs.len() as u32);
+            bus.run(&cpu, XFER);
+        }
+        let rc = cpu.reg(R0) as i32;
+        assert_eq!(
+            rc,
+            if msgs.first().is_some_and(|m| m.addr == 0x55) {
+                -121
+            } else {
+                msgs.len() as i32
+            }
+        );
+        out.extend_from_slice(&rc.to_le_bytes());
+        out.extend_from_slice(&(bus.log.len() as u32).to_le_bytes());
+        for val in bus.log {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        for (i, m) in msgs.iter().enumerate() {
+            for n in 0..m.data.len() {
+                out.push(cpu.get(BUF + 64 * i as u32 + n as u32) as u8);
+            }
+        }
+    }
+    std::fs::write(&args[2], out).unwrap();
+}

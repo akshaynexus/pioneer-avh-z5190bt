@@ -1,0 +1,2 @@
+# Context lines in unified patches contain an obligatory prefix space.
+*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
