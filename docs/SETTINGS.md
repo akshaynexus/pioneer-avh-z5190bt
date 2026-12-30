@@ -48,6 +48,8 @@ Tap **Bluetooth**, **FM radio**, **USB** or **AUX** on **Sources** to request Pi
 
 **Spatial audio → Listening presets** applies stereo EQ and tone settings across sources. Choose **Off** to bypass the preset. **Phone audio** lists the supported formats for Apple CarPlay, Android Auto and Bluetooth. A phone’s Atmos badge cannot confirm Atmos decoding on the receiver.
 
+On builds with the optional Linux stereo processor (Linux 821 or later), **Intelligent EQ** sends the selected preset to that processor. The menu order is **Off**, **Detailed**, **Balanced**, **Warm**. Their [processor IDs](../linux-dap/avh_dap_cfg.h) are 0, 5, 1 and 2 respectively. Stock Linux 820 skips this command.
+
 ### Other settings by category
 
 | Under Settings | Session only | Unavailable in Material 07 |

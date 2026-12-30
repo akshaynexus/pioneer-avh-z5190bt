@@ -102,10 +102,9 @@ Notes on regional/sibling sources:
 `panel/port/avh811/sources.h` supplies two bounded, read-only feedback
 helpers for Material Home's `MATERIAL_QUERY` and unavailable-source paths:
 
-* `avh_source_playback(session, source, &now)`:
-  * Always sets `caps = 0`, `modes = 0`, `position_ms = 0`, `duration_ms = 0`,
-    and `presets = {0}`, and validates every field against `Now::valid()`
-    in `panel/src/media.rs`.
+* `avh_source_playback(session, source, &track)`:
+  * Clears the snapshot before filling source-specific capabilities, modes,
+    times and presets. Rust checks `Now::valid()` in `panel/src/media.rs`.
   * Fails closed to `MATERIAL_UNAVAILABLE` whenever a source is ineligible,
     not the active front source, disconnected, or reports uninitialized,
     stale, or out-of-domain status/frequency/band/media metadata.
@@ -117,10 +116,12 @@ helpers for Material Home's `MATERIAL_QUERY` and unavailable-source paths:
   * **Bluetooth Audio (`MATERIAL_BLUETOOTH`):** Requires
     `stock_bt_connected() == 1` and `stock_bt_play_state()` in `1..=3`
     (`3 -> PLAYING`, `2 -> PAUSED`, `1 -> READY`; `0` or `> 3` fails closed).
-    Decodes only valid `rec[0] == 2` records with charset `9..=10` (strict
-    UTF-8 without overlongs, surrogates, `> U+10FFFF`, or C0/C1 controls) or
-    `1..=7` (strict printable ASCII), rejecting UTF-16 (`8`) and unknown
-    charsets (`0`, `> 10`).
+    The controller reads three 68-byte records at offsets 4 (title), 72
+    (artist) and 140 (album) in the Bluetooth text bank. The stock display
+    copies the album at `0x20481184`. Each ready record (`rec[0] == 2`)
+    is decoded separately as ASCII (1–7), UTF-16 (8) or UTF-8 (9–10).
+    Pending or unknown records stay blank. A late album refreshes the
+    text without changing the track token, cover or playback controls.
   * **USB (`MATERIAL_USB`):** Requires active media category `1..=3` and
     play state `1..=21` (`3 -> PAUSED`, `4/5/6/7/13/14/17 -> PLAYING`, other
     valid nonzero `-> READY`; `0` or `> 21` fails closed).
@@ -138,12 +139,11 @@ helpers for Material Home's `MATERIAL_QUERY` and unavailable-source paths:
     `allowed = 0` whenever call/speech/priority/IDL guards (or
     `aap_allowed == 0`) block launch.
 
-### Intentionally Unbound Paths
+### Transport and policy
 
-* **`MATERIAL_TRANSPORT`:** Intentionally unbound (`caps = 0` in all
-  `material_now` snapshots). Selecting an eligible source hands off directly
-  to Pioneer's native full-screen source UI, which owns all transport,
-  tuning, preset, and driving-prohibition controls.
+* **`MATERIAL_TRANSPORT`** routes supported commands through
+  `avh_source_transport`. Material uses the active source's capabilities
+  to expose controls and Pioneer handles the underlying requests.
 * **`MATERIAL_POLICY`:** Intentionally unbound. The AVH-Z5190BT India 8.11
   stock image uses wired USB CarPlay/Android Auto rather than a wireless
   projection admission daemon; policy toggles do not modify stock pairing or
@@ -151,14 +151,13 @@ helpers for Material Home's `MATERIAL_QUERY` and unavailable-source paths:
 
 ## Coordinator Integration Directions
 
-The 28-symbol link interface and the 4-function `avh_source_*` C API are
-unchanged. To hook up `panel/port/avh811/sources.h` in
-`panel/port/avh811/controller.ld` and `panel/port/avh811/controller.c`:
+The source test checks 55 imports. The following excerpts cover the
+selection and playback paths. See `panel/port/avh811/controller.ld` for
+the complete symbol list.
 
 ### 1. Add Verified Stock Symbols to `panel/port/avh811/controller.ld`
 
-`stock_window = 0x204243c8;` is already present. Add the remaining 27 stock
-ARM VMA definitions alongside it:
+`stock_window = 0x204243c8;` and the following entries refer to India 8.11.
 
 ```ld
 stock_front_source      = 0x20385648;
@@ -186,6 +185,7 @@ stock_bt_connected      = 0x2036b670;
 stock_bt_play_state     = 0x203e15e0;
 stock_bt_title          = 0x203e1458;
 stock_bt_artist         = 0x203e1448;
+stock_bt_album          = 0x203e1438;
 stock_usb_media_type    = 0x20389128;
 stock_usb_play_state    = 0x20388fa0;
 ```
@@ -205,12 +205,12 @@ stock_usb_play_state    = 0x20388fa0;
    * Capture `int do_select = state.want_select; uint32_t target = state.select_source;`
      and `int do_query = state.want_query; uint32_t sess = state.session; uint32_t src = state.source;`,
      clearing the pending flags.
-   * If `do_query` (or `do_select` for an unavailable source): read the
-     snapshot on task 31's stock stack via `avh_source_playback(sess, src, &now)`
-     and `avh_source_projection(&cfg, &allow, &act, &step)`, then pass them
-     into Rust via `avh_call` (`material_playback(state.focus, &now, sizeof now)`
-     and `material_projection(cfg, allow, act, step)`), invalidating if
-     `MATERIAL_FRAME` is returned.
+   * `sync_source_feedback` reads the snapshot on task 31's stock stack via
+     `avh_source_playback(sess, src, &track)`. Pass `&track.now` to
+     `material_playback` with 352 bytes for Bluetooth and 256 bytes for
+     other sources. The extended report includes 96 bytes of album text.
+     A legacy 256-byte report clears any previous album. Projection
+     feedback still uses `material_projection(cfg, allow, act, step)`.
    * Call `leave()` **before** invoking `avh_source_select(target)` so no
      controller spinlock is held across stock window-manager or source-switch
      calls.
@@ -242,7 +242,7 @@ rustc --edition=2021 -O -D warnings \
 Verification tiers reported by `tools/sources-check.rs`:
 1. **`[BUILD]`:** Freestanding ARMv7-A C11 compile (`-ffreestanding
    -fno-builtin -fno-ident -ffile-prefix-map=... -Werror -Wall -Wextra
-   -Wpedantic -O2`), exact 28-symbol import set, 0 libc/compiler-rt imports,
+   -Wpedantic -O2`), exact 55-symbol import set, 0 libc/compiler-rt imports,
    and clean-object scan verifying no private host paths or extracted stock
    strings leak into compiled output.
 2. **`[STUBBED]`:** Unicorn ARM32 mock suite covering 6-source dispatch,
@@ -251,7 +251,7 @@ Verification tiers reported by `tools/sources-check.rs`:
    uninitialized state rejection, invalid Radio/BT/USB metadata rejection,
    and `Now::valid()` invariants.
 3. **`[EMULATED-8.11]`:** Unicorn ARM32 execution of `sources.h` linked
-   directly against all 28 India 8.11 ARM VMAs in `firmware/CVJ2791-G.avh`
+   directly against the India 8.11 ARM VMAs in `firmware/CVJ2791-G.avh`
    with synthetic RAM and 11 OS/IPC/UI-queue service boundaries intercepted
    in volatile guest memory: exercises real read-only getters plus all four
    real stock switch dispatchers (`stock_select_source`, `stock_win_open`,

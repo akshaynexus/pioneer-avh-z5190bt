@@ -124,6 +124,12 @@ struct material_now {
     uint32_t band, khz, presets[6];
     uint8_t title[96], artist[96];
 };
+/* Optional Bluetooth extension. Pass &record.now with sizeof(record) for
+ * one atomic track snapshot. A plain material_now clears any prior album. */
+struct material_now_with_album {
+    struct material_now now;
+    uint8_t album[96];
+};
 int32_t material_playback(uint32_t focus, const struct material_now *now, size_t bytes);
 /* Optional 224x224 cover for this session and track, copied synchronously.
  * Row-major 4x4 blocks: two little-endian RGB565 colors A and B, then

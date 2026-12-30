@@ -10,7 +10,9 @@ use std::{
 };
 
 pub const ROOTFS: &str = "analysis/resources/rootfs.squashfs";
-const SQ: usize = 0x225f400;
+const SQ: usize = crate::package::ROOT;
+const LZOP: usize = 0x1f04614;
+const LZOP_HEADER: &[u8] = b"\x89LZO\0\r\n\x1a\n";
 const BIAS: usize = 0x20100000 - 0x1a00;
 pub fn word(data: &[u8], i: usize) -> usize {
     u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize
@@ -36,9 +38,32 @@ extern "C" {
         mem: *mut u8,
     ) -> i32;
 }
+/// Check the inner headers against the known India component slots. A short
+/// compression signature anywhere in the kernel can match ordinary data.
+pub(crate) fn boot_sizes(data: &[u8]) -> Result<(usize, usize)> {
+    use crate::{board::FDT, package::ZIMAGE};
+    check(data.len() >= SQ, "Truncated Linux boot components")?;
+    let z = &data[ZIMAGE..FDT];
+    let size = word(z, 0x2c).checked_sub(word(z, 0x28));
+    check(
+        word(z, 0x24) == 0x016f2818 && size == Some(z.len()),
+        "ARM zImage header disagrees with component table",
+    )?;
+    check(
+        data[LZOP..FDT].starts_with(LZOP_HEADER),
+        "Expected the stock LZO kernel payload",
+    )?;
+    let fdt_len = be(data, FDT + 4);
+    check(
+        be(data, FDT) == 0xd00dfeed && (40..=SQ - FDT).contains(&fdt_len),
+        "Device tree header disagrees with component table",
+    )?;
+    Ok((z.len(), fdt_len))
+}
+
 pub(crate) fn kernel(data: &[u8]) -> Result<Vec<u8>> {
-    let mut p = 0x1f04614;
-    check(&data[p..p + 9] == b"\x89LZO\0\r\n\x1a\n", "LZO header")?;
+    boot_sizes(data)?;
+    let mut p = LZOP;
     p += 38;
     let mut k = Vec::with_capacity(6225768);
     while be(data, p) > 0 {
@@ -239,9 +264,13 @@ fn controls(d: &[u8]) -> Result<serde_json::Value> {
     )
 }
 pub fn analyze(d: &[u8]) -> Result<()> {
+    let (zimage_size, dtb_size) = boot_sizes(d)?;
     fs::create_dir_all("analysis/resources")?;
     let n = word(d, SQ + 40);
-    check(n == 19840054 && &d[SQ..SQ + 4] == b"hsqs", "Rootfs changed")?;
+    check(
+        n == 19840054 && &d[SQ..SQ + 4] == b"hsqs" && half(d, SQ + 20) == 1,
+        "Expected the stock gzip SquashFS",
+    )?;
     fs::write(ROOTFS, &d[SQ..SQ + n])?;
     crate::board::analyze(d)?;
     let names = String::from_utf8(squash(&["-lln", ROOTFS])?)?;
@@ -321,12 +350,17 @@ pub fn analyze(d: &[u8]) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     let report = json!({"sha256":sha(d),"controls":controls(d)?,"driver_audit":audit,"linux":{
+        "components":{
+            "zimage":{"offset":crate::package::ZIMAGE,"bytes":zimage_size,"payload_offset":LZOP,"compression":"lzo"},
+            "device_tree":{"offset":crate::board::FDT,"bytes":dtb_size},
+            "squashfs":{"offset":SQ,"bytes_used":n,"compression":"gzip"}
+        },
         "kernel_sha256":sha(&k),"kernel_bytes":k.len(),"bt_patch":String::from_utf8_lossy(patch),
         "candidate_wifi_driver_search":markers,"candidate_wifi_driver_names":matches(paths.as_bytes(),&markers),
         "candidate_wifi_kernel_markers":matches(&k,&markers),"mmc_and_generic_wifi":matches(&k,&["gerdac_mmc_sdio_irq","cfg80211","mac80211"]),
         "wifi_files":files.iter().filter(|p|["4339","89335","wpa_","hostapd"].iter().any(|s|p.contains(s))).collect::<Vec<_>>(),
         "interfaces":String::from_utf8(read("etc/network/interfaces")?)?,
-        "device_tree_wifi_hits":matches(&d[0x225ea00..SQ],&["wlan","wifi","wi-fi","bcm43","bcmdhd"]),
+        "device_tree_wifi_hits":matches(&d[crate::board::FDT..crate::board::FDT+dtb_size],&["wlan","wifi","wi-fi","bcm43","bcmdhd"]),
         "case_insensitive_substring_scan_only":scan,"carplay_default_max_fps":word(&air,0x7540)}});
     fs::write(
         "analysis/controls.json",

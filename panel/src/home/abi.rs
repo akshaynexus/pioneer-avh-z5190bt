@@ -249,16 +249,35 @@ pub extern "C" fn material_projection(configured: u8, allowed: u8, active: u8, s
         Ok(s.phone(v))
     })
 }
+#[repr(C)]
+struct NowWithAlbum {
+    now: crate::media::Now,
+    album: [u8; 96],
+}
+const _: () = assert!(size_of::<NowWithAlbum>() == 352);
+
 /// # Safety
-/// now must point to one aligned, initialized feedback record that cannot
-/// be changed by the service until this synchronous call has returned.
+/// The caller supplies one aligned, initialized material_now or
+/// material_now_with_album of the advertised size for this synchronous call.
 #[no_mangle]
 pub unsafe extern "C" fn material_playback(
     focus: u32,
     now: *const crate::media::Now,
     len: usize,
 ) -> i32 {
-    if now.is_null() || !now.is_aligned() || len != size_of::<crate::media::Now>() {
+    if now.is_null() || !now.is_aligned() {
+        return INVALID;
+    }
+    if len == size_of::<NowWithAlbum>() {
+        // SAFETY: now is the first field and both layouts have u32 alignment.
+        let record = unsafe { &*now.cast::<NowWithAlbum>() };
+        if record.now.source != 2 {
+            return INVALID;
+        }
+        let album = crate::bridge::cstr_clean(&record.album);
+        return with(|s| s.playback_with_album(focus, record.now, album));
+    }
+    if len != size_of::<crate::media::Now>() {
         return INVALID;
     }
     // SAFETY: the caller owns the immutable record and Rust retains no pointer.

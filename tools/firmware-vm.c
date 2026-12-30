@@ -929,7 +929,7 @@ static void exercise(void) {
 #ifdef AVH_VM_DISPLAY
     if (media) {
       // Synthetic snapshots only. The test never reads the host media session.
-      media->now = (struct material_now){
+      media->track.now = (struct material_now){
         .source = MATERIAL_BLUETOOTH, .item = 1, .state = MATERIAL_PLAYING,
         .caps = 31, .duration_ms = 180000, .position_ms = 45000,
         .title = "First track", .artist = "Artist"};
@@ -941,9 +941,23 @@ static void exercise(void) {
       verify(material() && word(state + 80) == MATERIAL_PAGE_PLAYER &&
              frame() && (frame()[240 * WIDTH + 260] & 0xffffff) == 0xff,
              "VM Bluetooth player displays current artwork");
+      advance(650);
+      unsigned blank_album = phone_region(436, 176, 804, 202);
+      unsigned title = phone_region(436, 100, 804, 172);
+      memcpy(media->track.album, "Late album", sizeof "Late album");
+      media->seq++;
+      advance(350);
+      verify(phone_region(436, 176, 804, 202) != blank_album &&
+             phone_region(436, 100, 804, 172) == title,
+             "Late album updates without replacing the track");
+      memset(media->track.album, 0, sizeof media->track.album);
+      media->seq++;
+      advance(350);
+      verify(phone_region(436, 176, 804, 202) == blank_album,
+             "Clearing the Bluetooth album removes old text");
       unsigned old = frame()[94 * WIDTH + 792];
-      media->now.item++;
-      media->now.state = MATERIAL_PAUSED;
+      media->track.now.item++;
+      media->track.now.state = MATERIAL_PAUSED;
       media->seq++;
       media->art_revision++;
       for (size_t i = 0; i < sizeof media->blocks; i += 8) {
@@ -1062,7 +1076,7 @@ int main(int argc, char **argv) {
     atexit(avh_vm_media_stop);
     mirror = true;
     media->seq = 1;
-    media->now.source = MATERIAL_BLUETOOTH;
+    media->track.now.source = MATERIAL_BLUETOOTH;
   }
 #endif
   display(test, bench);

@@ -21,6 +21,7 @@ extern "C" {
 #endif
 
 _Static_assert(sizeof(uintptr_t) == 4 && sizeof(struct material_now) == 256, "ARM32 ABI mismatch");
+_Static_assert(sizeof(struct material_now_with_album) == 352, "Bluetooth playback ABI mismatch");
 
 enum avh_source_result {
     AVH_SOURCE_UNAVAILABLE = 0,
@@ -105,6 +106,7 @@ extern uint32_t stock_bt_connected(void);
 extern uint32_t stock_bt_play_state(void);
 extern const uint8_t *stock_bt_title(void);
 extern const uint8_t *stock_bt_artist(void);
+extern const uint8_t *stock_bt_album(void);
 extern uint32_t stock_usb_media_type(void);
 extern uint32_t stock_usb_play_state(uint32_t media_type);
 
@@ -770,10 +772,11 @@ static inline void avh_times(struct material_now *out, int32_t elapsed, int32_t 
 }
 
 static inline int avh_source_playback(uint32_t session, uint32_t source,
-                                      struct material_now *out) {
-    if (!out || session == 0u || source < MATERIAL_BLUETOOTH || source > MATERIAL_AUX)
+                                      struct material_now_with_album *report) {
+    if (!report || session == 0u || source < MATERIAL_BLUETOOTH || source > MATERIAL_AUX)
         return 0;
-    avh_zero_bytes((uint8_t *)out, sizeof *out);
+    avh_zero_bytes((uint8_t *)report, sizeof *report);
+    struct material_now *out = &report->now;
     out->session = session;
     out->source = source;
     out->state = MATERIAL_UNAVAILABLE;
@@ -839,6 +842,9 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
             out->state = MATERIAL_READY;
         avh_copy_bt_record(out->title, stock_bt_title());
         avh_copy_bt_record(out->artist, stock_bt_artist());
+        /* Stock BT screen copies the album record at 0x20481184. It can
+         * arrive later than title and artist, independently of browsing. */
+        avh_copy_bt_record(report->album, stock_bt_album());
         avh_times(out, stock_bt_elapsed(), stock_bt_total());
         out->caps = MATERIAL_CAN_PLAY | MATERIAL_CAN_SKIP | MATERIAL_CAN_REPEAT | MATERIAL_CAN_SHUFFLE;
         /* Stock toggle handlers 0x2058a0e4 and 0x2058a170. */

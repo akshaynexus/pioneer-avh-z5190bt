@@ -39,7 +39,7 @@ const CALLS: [(usize, usize, &str); 4] = [
     (0x231080, 0x22c784, "avh_present"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 156] = [
+const SERVICES: [(&str, usize); 157] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -110,6 +110,7 @@ const SERVICES: [(&str, usize); 156] = [
     ("stock_bt_play_state", 0x2e2fe0),
     ("stock_bt_title", 0x2e2e58),
     ("stock_bt_artist", 0x2e2e48),
+    ("stock_bt_album", 0x2e2e38),
     ("stock_usb_media_type", 0x28ab28),
     ("stock_usb_play_state", 0x28a9a0),
     ("stock_master_vol", 0x285ed4),
@@ -1162,7 +1163,7 @@ mod tests {
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
         assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 156);
+        assert_eq!(SERVICES.len(), 157);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -1233,6 +1234,7 @@ mod tests {
             ("stock_bt_play_state", 0x203e_15e0),
             ("stock_bt_title", 0x203e_1458),
             ("stock_bt_artist", 0x203e_1448),
+            ("stock_bt_album", 0x203e_1438),
             ("stock_usb_media_type", 0x2038_9128),
             ("stock_usb_play_state", 0x2038_8fa0),
             ("stock_master_vol", 0x2038_44d4),

@@ -1,13 +1,13 @@
 //! CPU-only ARMv7-A verification harness for panel/port/avh811/sources.h.
 //!
 //! Clearly separates three verification tiers in output:
-//! 1. [BUILD] Freestanding ARM32 C11 compile, exact 54-symbol link interface,
+//! 1. [BUILD] Freestanding ARM32 C11 compile, exact 55-symbol link interface,
 //!    and clean-object hygiene (no host paths or extracted stock strings).
 //! 2. [STUBBED] Unicorn ARM32 execution against deterministic mock stubs for
 //!    guards, priority UI, ambiguous/stale/uninitialized states, zero
 //!    unsolicited overlay closes, invalid metadata, and playback/projection.
 //! 3. [EMULATED-8.11] When given `--firmware <path-to-CVJ2791-G.avh>`, links
-//!    sources.h directly against the 54 India 8.11 ARM VMAs and executes real
+//!    sources.h directly against the 55 India 8.11 ARM VMAs and executes real
 //!    read-only getters and real stock switch dispatchers with OS/IPC service
 //!    boundaries intercepted in guest memory (never modifying the image).
 //! 4. [UNVERIFIED] Explicitly marks live receiver and vehicle behavior untested.
@@ -55,6 +55,7 @@ const STOCK_VMAS: &[(&str, u32)] = &[
     ("stock_bt_play_state", 0x203e_15e0),
     ("stock_bt_title", 0x203e_1458),
     ("stock_bt_artist", 0x203e_1448),
+    ("stock_bt_album", 0x203e_1438),
     ("stock_usb_media_type", 0x2038_9128),
     ("stock_usb_play_state", 0x2038_8fa0),
     ("stock_bt_elapsed", 0x203e_15c8),
@@ -314,7 +315,7 @@ int wrap_eligible(uint32_t s) { return avh_source_eligible(s); }
 int wrap_select(uint32_t s) { return avh_source_select(s); }
 int wrap_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
 int wrap_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
-int wrap_playback(uint32_t sess, uint32_t s, struct material_now *n) {
+int wrap_playback(uint32_t sess, uint32_t s, struct material_now_with_album *n) {
     return avh_source_playback(sess, s, n);
 }
 void wrap_projection(uint8_t *c, uint8_t *al, uint8_t *ac, uint8_t *st) {
@@ -364,7 +365,7 @@ void wrap_projection(uint8_t *c, uint8_t *al, uint8_t *ac, uint8_t *st) {
         .filter_map(|l| l.split_ascii_whitespace().last().map(str::to_string))
         .collect();
     let expected: BTreeSet<_> = STOCK_VMAS.iter().map(|&(name, _)| name.to_owned()).collect();
-    assert_eq!(expected.len(), 54, "expected 54 distinct source imports");
+    assert_eq!(expected.len(), 55, "expected 55 distinct source imports");
     assert_eq!(got, expected, "unexpected freestanding imports");
 
     // Clean-output hygiene: ensure no private host paths or extracted stock strings leak into .o.
@@ -517,6 +518,7 @@ uint32_t stock_bt_connected(void) { return env.bt_connected; }
 uint32_t stock_bt_play_state(void) { return env.bt_play_state; }
 const uint8_t *stock_bt_title(void) { return (const uint8_t *)env.bt_title; }
 const uint8_t *stock_bt_artist(void) { return (const uint8_t *)env.bt_artist; }
+const uint8_t *stock_bt_album(void) { return 0; }
 uint32_t stock_usb_media_type(void) { return env.usb_media_type; }
 uint32_t stock_usb_play_state(uint32_t media_type) {
     return media_type == env.usb_media_type ? env.usb_play_state : 0u;
@@ -549,7 +551,7 @@ int entry_eligible(uint32_t s) { return avh_source_eligible(s); }
 int entry_select(uint32_t s) { return avh_source_select(s); }
 int entry_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
 int entry_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
-int entry_playback(uint32_t sess, uint32_t s, struct material_now *n) {
+int entry_playback(uint32_t sess, uint32_t s, struct material_now_with_album *n) {
     return avh_source_playback(sess, s, n);
 }
 void entry_projection(uint8_t *out4) {
@@ -1187,7 +1189,7 @@ fn check_firmware_abi(work: &Path, include_dir: &Path, fw_path: &Path) {
         assert_ne!(word, 0xffff_ffff, "{name} points to erased flash");
     }
 
-    // Link sources.h wrapper AND service-boundary trap stubs directly against the 54 India 8.11 VMAs.
+    // Link sources.h and the service-boundary stubs to the India 8.11 VMAs.
     let live_c = work.join("live_check.c");
     let live_o = work.join("live_check.o");
     let live_ld = work.join("live_check.ld");
@@ -1276,7 +1278,7 @@ int live_eligible(uint32_t s) { return avh_source_eligible(s); }
 int live_select(uint32_t s) { return avh_source_select(s); }
 int live_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
 int live_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
-int live_playback(uint32_t sess, uint32_t s, struct material_now *n) {
+int live_playback(uint32_t sess, uint32_t s, struct material_now_with_album *n) {
     return avh_source_playback(sess, s, n);
 }
 void live_projection(uint8_t *out4) {
@@ -1461,7 +1463,11 @@ void live_projection(uint8_t *out4) {
         cpu.write(disp + 0x1f709, &[7, 1]);
         cpu.write(text + 4, &utf16_record("Live 🎵", true));
         cpu.write(text + 72, &utf16_record("Café Artist", false));
+        cpu.write(text + 140, &utf16_record("Album One", false));
+        cpu.write(text + 208, &utf16_record("07", false));
+        let album = || c_text(&cpu.read_bytes(NOW_BUF + 256, 96)).to_owned();
         let n = playback(2);
+        assert_eq!(album(), "Album One");
         assert_eq!((n.state, n.caps, n.modes), (2, 27, 24));
         assert_eq!((n.title(), n.artist()), ("Live 🎵", "Café Artist"));
         assert_eq!((n.position_ms, n.duration_ms), (57000, 240000));
@@ -1480,7 +1486,9 @@ void live_projection(uint8_t *out4) {
         // Only invalidate the status bytes. The previous text is still in RAM.
         cpu.write(text + 4, &[1]);
         cpu.write(text + 72, &[1]);
+        cpu.write(text + 140, &[1]);
         let pending = poll_bt();
+        assert_eq!(album(), "");
         assert_eq!((pending.title(), pending.artist()), ("", ""));
         cpu.write(text + 4, &utf16_record("Second track", false));
         let partial = poll_bt();
@@ -1492,6 +1500,15 @@ void live_projection(uint8_t *out4) {
             ("Second track", "New artist")
         );
         assert_ne!(complete.item, n.item);
+        cpu.write(text + 140, &utf16_record("\u{feff}東京 🎵", true));
+        assert_eq!(poll_bt(), complete);
+        assert_eq!(album(), "東京 🎵");
+        cpu.write(text + 140, &[2, 9, 0xc0, 0xaf, 0]);
+        assert_eq!(poll_bt(), complete);
+        assert_eq!(album(), "");
+        cpu.write(text + 140, &utf16_record("Album Two", false));
+        assert_eq!(poll_bt(), complete);
+        assert_eq!(album(), "Album Two");
 
         cpu.write(disp, &[16]);
         cpu.write(disp + 3, &[3]);
@@ -1509,6 +1526,7 @@ void live_projection(uint8_t *out4) {
         cpu.write(disp + 0x1f6ff, &[2, 4]);
         cpu.write(text + 152, b"\x02\x09\x00USB track\0");
         let n = playback(4);
+        assert_eq!(album(), "");
         assert_eq!((n.title(), n.modes), ("USB track", 24));
         assert_eq!(
             (n.state, n.caps, n.position_ms, n.duration_ms),

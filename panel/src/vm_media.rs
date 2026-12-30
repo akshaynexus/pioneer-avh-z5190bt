@@ -22,10 +22,11 @@ pub struct Mailbox {
     art_revision: u32,
     art_len: u32,
     now: Now,
+    album: [u8; 96],
     blocks: [u8; BYTES],
 }
 
-const _: () = assert!(size_of::<Mailbox>() == 12 + 256 + BYTES);
+const _: () = assert!(size_of::<Mailbox>() == 12 + 352 + BYTES);
 
 fn clock() -> u64 {
     SystemTime::now()
@@ -77,6 +78,7 @@ fn thumbnail(encoded: &str) -> Option<Vec<u8>> {
 
 struct Snapshot {
     now: Now,
+    album: [u8; 96],
     at: u64,
     rate: f64,
     art_revision: u32,
@@ -99,7 +101,7 @@ impl Snapshot {
 
     fn publish(&self, dst: &mut Mailbox, us: u64) {
         let now = self.report(us);
-        if dst.now == now && dst.art_revision == self.art_revision {
+        if dst.now == now && dst.album == self.album && dst.art_revision == self.art_revision {
             return;
         }
         if dst.art_revision != self.art_revision {
@@ -113,6 +115,7 @@ impl Snapshot {
             }
         }
         dst.now = now;
+        dst.album = self.album;
         dst.seq = dst.seq.wrapping_add(1).max(1);
     }
 }
@@ -128,15 +131,11 @@ struct Stream {
 
 impl Stream {
     fn update(&mut self, v: &Value, received: u64) -> Snapshot {
-        let id: Vec<_> = [
-            "bundleIdentifier",
-            "uniqueIdentifier",
-            "title",
-            "artist",
-            "album",
-        ]
-        .map(|field| v[field].clone())
-        .into();
+        // The phone may publish album text after the title. Match the
+        // controller's treatment of album as metadata on the same track.
+        let id: Vec<_> = ["bundleIdentifier", "uniqueIdentifier", "title", "artist"]
+            .map(|field| v[field].clone())
+            .into();
         if id != self.identity {
             self.item = self.item.wrapping_add(1).max(1);
             self.identity = id;
@@ -204,6 +203,7 @@ impl Stream {
         }
         Snapshot {
             now,
+            album: if available { text(&v["album"]) } else { [0; 96] },
             at,
             rate,
             art_revision: self.revision,
@@ -334,9 +334,19 @@ mod tests {
             art_revision: 0,
             art_len: 0,
             now: first.now,
+            album: [0; 96],
             blocks: [0; BYTES],
         };
         assert_eq!(first.now.caps & media::SEEK, 0);
+        input["album"] = "夜の音".into();
+        reader.update(&input, 1000000).publish(&mut dst, 1000000);
+        assert_eq!(dst.now.item, first.now.item);
+        assert_eq!(crate::bridge::cstr_clean(&dst.album), "夜の音");
+        assert_eq!(dst.seq, 1);
+        input["album"] = Value::Null;
+        reader.update(&input, 1000000).publish(&mut dst, 1000000);
+        assert_eq!(dst.album, [0; 96]);
+        assert_eq!(dst.seq, 2);
         let mut image = tiny_skia::Pixmap::new(7, 5).unwrap();
         image.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
         input["artworkData"] = STANDARD.encode(image.encode_png().unwrap()).into();

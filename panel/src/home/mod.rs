@@ -390,7 +390,15 @@ impl Home {
         let s = &self.panel.settings;
         let enabled = u32::from(s.value("dolby_enable") != 0);
         let profile = (s.value("dolby_profile").clamp(0, 5)) as u32;
-        let ieq = (s.value("dolby_ieq").clamp(0, 5)) as u32;
+        // DAP1 uses the processor IDs from linux-dap/avh_dap_cfg.h, not
+        // the four indices stored in the Material Intelligent EQ menu.
+        use avh_controls::DolbyIeq;
+        let ieq = match DolbyIeq::from_index(s.value("dolby_ieq")) {
+            DolbyIeq::Off => 0,
+            DolbyIeq::Detailed => 5,
+            DolbyIeq::Balanced => 1,
+            DolbyIeq::Warm => 2,
+        };
         let dialogue = (s.value("dolby_dialogue").clamp(0, 3)) as u32;
         let bass = u32::from(s.value("dolby_bass") != 0);
         let leveler = u32::from(s.value("dolby_leveler") != 0);
@@ -542,6 +550,7 @@ impl Home {
                 v.state != 0 && v.source == u32::from(self.panel.settings.mixer.active_source())
             });
         self.panel.now = None;
+        self.panel.bt_album.clear();
         self.panel.cover = None;
         if self.panel.factory_home
             && !resume_player
@@ -573,6 +582,7 @@ impl Home {
     }
     fn new_session(&mut self) -> i32 {
         self.panel.now = None;
+        self.panel.bt_album.clear();
         self.panel.cover = None;
         self.command = (0, 0);
         let source = self.panel.settings.mixer.active_source();
@@ -587,6 +597,14 @@ impl Home {
     /// Late status for a previous selection, even the same source, must not
     /// change the meaning of a finger already down on the new controls.
     pub fn playback(&mut self, focus: u32, report: crate::media::Now) -> Reply<i32> {
+        self.playback_with_album(focus, report, "")
+    }
+    fn playback_with_album(
+        &mut self,
+        focus: u32,
+        report: crate::media::Now,
+        album: &str,
+    ) -> Reply<i32> {
         self.require(focus)?;
         if self.session == 0
             || self.session != report.session
@@ -597,9 +615,23 @@ impl Home {
         if !report.valid() {
             return Err(INVALID);
         }
-        self.command = (0, 0);
-        if self.panel.now == Some(report) {
+        let album = if report.source == 2 && report.state != 0 {
+            album
+        } else {
+            ""
+        };
+        let same_report = self.panel.now == Some(report);
+        let album_changed = self.panel.bt_album != album;
+        // A late album alone doesn't acknowledge a pending transport request.
+        if !same_report || !album_changed {
+            self.command = (0, 0);
+        }
+        if same_report && !album_changed {
             return Ok(0);
+        }
+        if album_changed {
+            self.panel.bt_album.clear();
+            self.panel.bt_album.push_str(album);
         }
         let was_available = self.panel.now.is_some_and(|old| old.state != 0);
         let stable = self.panel.now.is_some_and(|old| old.same_controls(&report));

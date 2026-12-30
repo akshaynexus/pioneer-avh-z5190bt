@@ -150,6 +150,8 @@ pub struct Panel {
     pub thermal_limit: Option<u8>,
     pub refresh_millihz: Option<u32>,
     pub now: Option<Now>,
+    /// Current Bluetooth album. Cleared with the playback session.
+    pub bt_album: String,
     pub cover: Option<crate::artwork::Cover>,
     pub source_settings: Option<Page>,
     pub menu: crate::menu::Menu,

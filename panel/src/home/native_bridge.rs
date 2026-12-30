@@ -318,6 +318,65 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_album_updates_are_atomic_and_legacy_reports_clear_them() {
+        use crate::home::abi::{material_playback, NowWithAlbum};
+        use crate::media::{Now, PLAYBACK, PLAYING, SKIP};
+        let _serial = TEST_APP_LOCK.lock().unwrap();
+        let _cleanup = ClearApp;
+        let mut home = crate::home::tests::native_opened();
+        home.apply(Act::Source(2), 0, 0);
+        let focus = home.focus;
+        let mut record = NowWithAlbum {
+            now: Now {
+                session: home.session,
+                source: 2,
+                item: 7,
+                state: PLAYING,
+                caps: PLAYBACK | SKIP,
+                modes: 0,
+                position_ms: 1000,
+                duration_ms: 3000,
+                band: 0,
+                khz: 0,
+                presets: [0; 6],
+                title: [0; 96],
+                artist: [0; 96],
+            },
+            album: [0; 96],
+        };
+        record.now.title[..4].copy_from_slice(b"Song");
+        *APP.lock() = Some(alloc::boxed::Box::new(home));
+        let send = |r: &NowWithAlbum, bytes| {
+            // SAFETY: both the legacy prefix and extension are initialized.
+            unsafe { material_playback(focus, core::ptr::addr_of!(r.now), bytes) }
+        };
+        let album = || APP.lock().as_ref().unwrap().panel.bt_album.clone();
+        assert_eq!(send(&record, 256), FRAME);
+        let next = record.now.command(crate::media::Transport::Next, 0).unwrap();
+        APP.lock().as_mut().unwrap().command = next;
+        record.album[..6].copy_from_slice("東京".as_bytes());
+        assert_eq!(send(&record, 351), INVALID);
+        assert_eq!(send(&record, 352), FRAME);
+        assert_eq!(album(), "東京");
+        assert_eq!(APP.lock().as_ref().unwrap().command, next);
+        assert_eq!(send(&record, 352), 0);
+        assert_eq!(APP.lock().as_ref().unwrap().command, (0, 0));
+        record.now.source = 4;
+        assert_eq!(send(&record, 352), INVALID);
+        record.now.source = 2;
+        record.now.session += 1;
+        assert_eq!(send(&record, 352), STALE);
+        assert_eq!(album(), "東京");
+        record.now.session -= 1;
+        assert_eq!(send(&record, 256), FRAME);
+        assert!(album().is_empty());
+        assert_eq!(send(&record, 352), FRAME);
+        record.album[0] = 0xff;
+        assert_eq!(send(&record, 352), FRAME);
+        assert!(album().is_empty());
+    }
+
+    #[test]
     fn telemetry_layout_is_exact_384_bytes() {
         assert_eq!(size_of::<NativeTelemetry>(), 384);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_main), 0);

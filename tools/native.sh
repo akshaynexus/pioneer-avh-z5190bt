@@ -226,7 +226,7 @@ if ! use_prebuilt_log sound-check; then
 fi
 
 # Required isolated ARM32 CPU verification of panel/port/avh811/sources.h
-# against mock routes and the 28 resolved India 8.11 VMAs (reuse stamped run if current).
+# against mock routes and resolved India 8.11 VMAs (reuse stamped run if current).
 if ! use_prebuilt_log sources-check; then
     rustc --edition=2021 -O -D warnings -L tools/lib tools/sources-check.rs -o "$scratch/sources-check"
     sources_harness="$scratch/sources-harness"
@@ -427,12 +427,11 @@ Explicit limits and unverified areas:
   stock heap and zero late stock_malloc calls). Guard fallback retires Home in
   RAM only and is NOT physical hardware recovery.
 - Wireless CarPlay and Wireless Android Auto are NOT verified.
-- Native six-source routing and read-only playback/projection status bindings
-  (sources.h -> 28 stock UI/STSMNG VMAs, CPU-verified in logs/sources-check.log)
-  dispatch eligible AV sources and hand off to existing wired USB CarPlay and
-  Android Auto sessions only. There is NO track or transport control binding
-  (MATERIAL_TRANSPORT is intentionally unbound; Pioneer's native source UI owns
-  playback controls, tuning, presets, and driving prohibitions).
+- Native routing uses Pioneer services for eligible source changes and
+  supported playback controls. The Bluetooth player reads title, artist and
+  album independently. See logs/sources-check.log for the emulated tests.
+  Phone projection hands off to existing wired USB CarPlay and Android Auto
+  sessions. Verify actual phone metadata and controls on the receiver.
 - The Task-31 bridge (sound.h) uses stock_audio_value and stock_audio_cmd
   for user-initiated EQ, Stage (balance/fader) and subwoofer adjustments,
   including subwoofer level steps. Bass Boost, Loudness, Auto Level and

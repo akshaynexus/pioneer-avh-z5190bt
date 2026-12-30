@@ -15,7 +15,8 @@ use std::{fs, path::Path};
 const APP: usize = 0x800;
 const LINUX: usize = 0x1f01a00;
 const MAP: usize = LINUX + 0x1000;
-const ROOT: usize = 0x225f400;
+pub(crate) const ZIMAGE: usize = MAP + 512;
+pub(crate) const ROOT: usize = 0x225f400;
 const TAIL: usize = 0x354b400;
 const SUMS: usize = LINUX + 0x58;
 const END: usize = 0x35cbc00;
@@ -136,7 +137,7 @@ fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Resu
         "Wrong product or source version",
     )?;
     // The section-relative offsets are independent of NOR device addresses.
-    let mut expected = MAP + 512;
+    let mut expected = ZIMAGE;
     for (i, (target, offset, size)) in [
         (0x790000, 0x200, 0x35be00),
         (0xaebe00, 0x35c000, 0xa00),
@@ -167,6 +168,7 @@ fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Resu
         expected == END,
         "Unexpected Linux data after component table",
     )?;
+    crate::inspect::boot_sizes(data)?;
     check(
         &data[ROOT..ROOT + 4] == b"hsqs"
             && word(data, ROOT + 12) == 131072
@@ -430,6 +432,23 @@ mod tests {
             return;
         }
         let mut original = crate::checked_image().unwrap();
+        assert_eq!(
+            crate::inspect::boot_sizes(&original).unwrap(),
+            (3522048, 2520)
+        );
+        // Check the structural validator directly, independently of block
+        // sums. A regenerated sum must not hide a bad kernel or DTB header.
+        for offset in [
+            ZIMAGE + 0x24,
+            ZIMAGE + 0x2c,
+            0x1f04614,
+            crate::board::FDT,
+            crate::board::FDT + 4,
+        ] {
+            original[offset] ^= 1;
+            assert!(structure(&original).is_err(), "bad header at {offset:#x}");
+            original[offset] ^= 1;
+        }
         assert_eq!(compose(&original, &original[ROOT..TAIL]).unwrap(), original);
         for p in [
             0x30,

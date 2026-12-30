@@ -80,6 +80,7 @@ stock_bt_connected = 0x2036b670;
 stock_bt_play_state = 0x203e15e0;
 stock_bt_title = 0x203e1458;
 stock_bt_artist = 0x203e1448;
+stock_bt_album = 0x203e1438;
 stock_usb_media_type = 0x20389128;
 stock_usb_play_state = 0x20388fa0;
 stock_master_vol = 0x203844d4;

@@ -2089,6 +2089,21 @@ fn native_display_slider_has_64px_touch_height_without_overlap() {
 }
 
 #[test]
+fn intelligent_eq_sends_the_linux_processor_id_and_preserves_menu_indices() {
+    let mut m = native_opened();
+    for (menu, processor) in [(0, 0), (1, 5), (2, 1), (3, 2)] {
+        m.panel.settings.set("dolby_ieq", menu);
+        m.queue_dap_sync();
+        let (op, payload, width) = m.native_actions.pop_front().unwrap();
+        assert_eq!(
+            (op, (payload >> 4) & 7, width),
+            (AVH_ACT_DAP_SYNC, processor, 100)
+        );
+        assert_eq!(m.panel.settings.value("dolby_ieq"), menu);
+    }
+}
+
+#[test]
 fn evolution_x_dolby_atmos_generates_hardware_eq_and_tone_intents() {
     let mut m = native_opened();
     // Grant all 4 tone fields valid & editable (boost, loudness, leveler, retriever).

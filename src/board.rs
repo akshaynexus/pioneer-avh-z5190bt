@@ -7,7 +7,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs};
-const FDT: usize = 0x225ea00;
+pub(crate) const FDT: usize = 0x225ea00;
 pub const ROOT_BUDGET: usize = 20 * 1024 * 1024;
 fn int(b: &[u8], i: usize) -> Result<usize> {
     Ok(u32::from_be_bytes(b.get(i..i + 4).ok_or("Short FDT word")?.try_into()?) as usize)

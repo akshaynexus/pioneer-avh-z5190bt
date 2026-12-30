@@ -487,10 +487,13 @@ static int32_t application(void *arg) {
     } else if (r->op == PLAYBACK) {
         if (!r->payload)
             return MATERIAL_INVALID;
-        flags = material_playback(load(&state.focus), r->payload, sizeof(struct material_now));
+        const struct material_now_with_album *track = r->payload;
+        flags = material_playback(load(&state.focus), &track->now,
+                                  track->now.source == MATERIAL_BLUETOOTH
+                                      ? sizeof *track : sizeof track->now);
 #ifdef AVH_VM_DISPLAY
         if (flags >= 0 && r->value) {
-            const struct material_now *fb = r->payload;
+            const struct material_now *fb = &track->now;
             int32_t art = material_cover(load(&state.focus), fb->session, fb->item,
                                          VM_MEDIA->blocks, VM_MEDIA->art_len);
             if (art < 0) return art;
@@ -836,7 +839,7 @@ static void apply_light_once(uint32_t now) {
 
 /* Read-only playback and wired projection feedback on Task 31's stock stack.
  * Delivered into Rust via avh_call only when state actually changes. Kept
- * noinline so struct material_now (256 B) stays out of avh_drain's frame. */
+ * noinline so the track snapshot (352 B) stays out of avh_drain's frame. */
 __attribute__((noinline))
 static void sync_source_feedback(uint32_t now, uint32_t root) {
     if (load(&state.disabled) || load(&state.lost) || load(&state.bypass) ||
@@ -871,38 +874,43 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
     if (sess && src == MATERIAL_BLUETOOTH && word(VM_MEDIA_BASE)) {
         if (state.vm_session == sess && state.vm_seq == VM_MEDIA->seq)
             return;
-        struct material_now fb = VM_MEDIA->now;
-        fb.session = sess;
+        struct material_now_with_album fb = VM_MEDIA->track;
+        fb.now.session = sess;
         uint32_t art = VM_MEDIA->art_len ? VM_MEDIA->art_revision : 0;
         int changed = art != state.vm_art ||
-                      (art && (state.vm_session != sess || state.vm_item != fb.item));
-        if (issue(PLAYBACK, now, fb.state && changed, &fb, 0, 0) < 0)
+                      (art && (state.vm_session != sess || state.vm_item != fb.now.item));
+        if (issue(PLAYBACK, now, fb.now.state && changed, &fb, 0, 0) < 0)
             return;
         state.vm_seq = VM_MEDIA->seq;
         state.vm_session = sess;
-        state.vm_item = fb.item;
+        state.vm_item = fb.now.item;
         state.vm_art = art;
         return;
     }
 #endif
     if (sess != 0u && src >= MATERIAL_BLUETOOTH && src <= MATERIAL_AUX) {
-        struct material_now fb;
-        if (avh_source_playback(sess, src, &fb)) {
-            uint32_t detail = avh_fnv1a_u32(2166136261u, fb.position_ms);
-            detail = avh_fnv1a_u32(detail, fb.duration_ms);
-            detail = avh_fnv1a_u32(detail, fb.caps);
-            detail = avh_fnv1a_u32(detail, fb.modes);
+        struct material_now_with_album track;
+        if (avh_source_playback(sess, src, &track)) {
+            const struct material_now *fb = &track.now;
+            uint32_t detail = avh_fnv1a_u32(2166136261u, fb->position_ms);
+            detail = avh_fnv1a_u32(detail, fb->duration_ms);
+            detail = avh_fnv1a_u32(detail, fb->caps);
+            detail = avh_fnv1a_u32(detail, fb->modes);
+            /* Late album text refreshes the display without invalidating
+             * a pending play/skip command for the same track. */
+            if (src == MATERIAL_BLUETOOTH)
+                detail = avh_fnv1a_text(detail, track.album, sizeof track.album);
             for (unsigned i = 0; i < 6; ++i)
-                detail = avh_fnv1a_u32(detail, fb.presets[i]);
+                detail = avh_fnv1a_u32(detail, fb->presets[i]);
             if (detail != state.last_fb_detail || sess != state.last_fb_session || src != state.last_fb_source ||
-                fb.state != state.last_fb_state || fb.item != state.last_fb_item) {
-                if (issue(PLAYBACK, now, 0, &fb, 0, 0) < 0)
+                fb->state != state.last_fb_state || fb->item != state.last_fb_item) {
+                if (issue(PLAYBACK, now, 0, &track, 0, 0) < 0)
                     return;
                 state.last_fb_detail = detail;
                 state.last_fb_session = sess;
                 state.last_fb_source = src;
-                state.last_fb_state = fb.state;
-                state.last_fb_item = fb.item;
+                state.last_fb_state = fb->state;
+                state.last_fb_item = fb->item;
             }
         }
     }

@@ -277,10 +277,13 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 156, "stock ABI changed");
+    assert_eq!(expected.len(), 157, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
+        ("bt_title", 0x203e_1458),
+        ("bt_artist", 0x203e_1448),
+        ("bt_album", 0x203e_1438),
         ("listen_pos", 0x2038_439c),
         ("ta_mode", 0x2038_43b4),
         ("autoeq_enabled", 0x2038_43cc),

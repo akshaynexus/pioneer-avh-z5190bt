@@ -695,6 +695,16 @@ impl Frame {
             false,
             false,
         );
+        if src == 2 && !m.bt_album.is_empty() && !n.title().is_empty() {
+            self.p.text(
+                Area(SEEK_LEFT, y + 68, SEEK_WIDTH, 26),
+                &short(&m.bt_album, 36),
+                17,
+                t.hint,
+                false,
+                false,
+            );
+        }
         self.draw_progress(n, m.current_cover().is_some() && !t.contrast);
     }
 

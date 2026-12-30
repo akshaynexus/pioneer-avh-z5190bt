@@ -55,6 +55,8 @@ I ran the [ebjerk01 scanner](https://github.com/ebjerk01/pioneer-firmware-re/blo
 * **Packaging.** The [version tool](https://github.com/ebjerk01/pioneer-firmware-re/blob/f5881d8742e3a70adb75516c80b3b0f94469d28f/tools/set_version.py) edits two strings. On the Z5190BT this would change a settings version and miss numeric version fields and block sums. Keep the [8.11 packager](../src/package.rs), which reproduced the original file byte-for-byte and verified all 37 sums.
 * **UI speed.** None of the three [SPH-DA230DAB timer locations](https://github.com/ebjerk01/pioneer-firmware-re/blob/f5881d8742e3a70adb75516c80b3b0f94469d28f/tools/patch_ui_speed.py) contained the expected instruction on 8.11. Those waits concern source and video transitions. They do not control the Material frame rate.
 
+Run `pioneer inspect` and look under `linux.components` in `analysis/controls.json` for the offsets, lengths and compression of the stock components. Package verification also checks the ARM image magic and length, the full LZO marker in its expected slot and the device tree header and size. These checks run independently of the container sums.
+
 #### Wireless comparison
 
 [LennartF22's AVH18 builder](https://github.com/LennartF22/pioneer-firmware/blob/87d2d0a5ab1090672a4f0bf52577554ae753269f/builder.py) (GPL-3.0) describes the internal SD layout of the AVH-Z9190BT reference unit. Its `PJ180PLT.PRG` path matches the India 1.01 archive used by [our comparison](../src/donor.rs). That unit uses Android on i.MX6. The Z5190BT uses Gerda with µITRON and Linux. The SD image and recovery instructions are incompatible. Neither project supplies a verified Z5190BT Wi-Fi driver, board calibration or wireless phone session. See [native wireless evidence](NATIVE-WIRELESS.md).
@@ -63,9 +65,9 @@ I ran the [ebjerk01 scanner](https://github.com/ebjerk01/pioneer-firmware-re/blo
 
 [EliteScouter's AVIC notes](https://github.com/EliteScouter/Pioneer-AVIC-X850BT-Fixes/blob/7e65fc13bff72a2b7c033077ed9e24ae94214474/docs/TECHNICAL.md) separate track metadata from media browsing. Their EU130 fix uses an older metadata path and sacrifices browsing. Their `Communication.exe` changes do not transfer to Gerda. The MIT tooling license excludes [vendor assets](https://github.com/EliteScouter/Pioneer-AVIC-X850BT-Fixes/blob/7e65fc13bff72a2b7c033077ed9e24ae94214474/NOTICE.md).
 
-On 8.11 the stock Bluetooth library contains names for track changes, `GetElementAttributes` and `SetBrowsedPlayer`. These strings cannot establish which exchanges a phone completes. [The Material bridge](../panel/port/avh811/sources.h) reads title and artist independently and has no separate Bluetooth album field.
+On 8.11 the stock Bluetooth library contains names for track changes, `GetElementAttributes` and `SetBrowsedPlayer`. These strings cannot establish which exchanges a phone completes. [The Material bridge](../panel/port/avh811/sources.h) reads title, artist and album independently through Pioneer's existing getters. It leaves browsing and Bluetooth profile negotiation alone.
 
-[The ARM test](../tools/sources-check.rs) uses real 8.11 getters with synthetic records. While playback stays active, it marks both records pending, then delivers a new title followed by a new artist. It checks that old text disappears and playback controls remain available.
+[The ARM test](../tools/sources-check.rs) uses real 8.11 getters with synthetic records. It checks delayed title, artist and album text, invalid encodings and a switch to USB. [The VM test](../tools/firmware-vm.c) checks that an album can appear and clear on screen while the track title stays in place.
 
 For a live failure, compare the same track on stock and Material. If both are blank, investigate metadata delivery. If only Material is blank, check record status, encoding and polling first.
 
