@@ -26,7 +26,9 @@ fn main() {
         chars.dedup();
         let sizes: &[u8] = match face {
             0 => &[14, 15, 16, 17, 18, 19, 20, 22, 24, 27, 30],
-            1 => &[13, 14, 15, 16, 17, 18, 19, 20, 22, 24],
+            // Keep Settings headings and page titles out of the runtime
+            // glyph cache even after navigating the entire catalog.
+            1 => &[13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 28, 30],
             _ => &[18, 20, 22, 24, 25, 26, 28, 32, 40],
         };
         for &size in sizes {

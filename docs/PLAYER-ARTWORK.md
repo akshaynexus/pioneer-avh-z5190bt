@@ -25,8 +25,9 @@ actual framebuffer under QEMU.
 The player upscales a smoothed 6 × 6 color sample of the cover behind
 the player. The artwork comes into focus as the background gains color.
 The title and controls stay sharp throughout. The current track's colors
-also apply to the navigation rail, source tiles, EQ and settings. Changing
-sources, losing the cover or ending the session restores the saved palette.
+also apply to the navigation rail, Home tile backgrounds, selection badges,
+EQ and settings. Each Home source icon keeps its own colors as tracks change.
+Changing sources, losing the cover or ending the session restores the saved palette.
 Sunlight and high contrast keep their own colors and skip the blur.
 See [Mac Now Playing](CONTROLLER-VM.md#mac-now-playing) for a live VM preview.
 

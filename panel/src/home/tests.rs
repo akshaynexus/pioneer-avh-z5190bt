@@ -355,6 +355,45 @@ fn native_opened() -> Home {
 }
 
 #[test]
+fn native_eq_steps_work_off_center_and_fine_controls_animate() {
+    use crate::ui::Knob;
+    let mut m = native_opened();
+    let f = m.focus;
+    m.input(f, Input::Eq, 0).unwrap();
+    let plus = Act::Adjust(Knob::Equalize(0, 3), 1);
+    let frame = m.frame.as_ref().unwrap();
+    let (x, y) = frame.center(plus).unwrap();
+    for dx in [-32, 32] {
+        for dy in [-29, 29] {
+            assert_eq!(frame.pick(x + dx, y + dy), Some(plus));
+        }
+    }
+    m.input(f, Input::Down(650, 240), 20).unwrap();
+    m.input(f, Input::Up(655, 247), 45).unwrap();
+    assert_eq!(m.panel.settings.mixer.gain(0), 2);
+    assert_eq!(m.panel.settings.mixer.gain(4), 0);
+
+    m.anim_tick(f, 60).unwrap();
+    hit(&mut m, Act::Detail(true), 80);
+    assert!(m.panel.fine);
+    assert_eq!(m.panel.motion.content_offset(), (16, 0));
+    for ms in [108, 140, 210, 335] {
+        m.anim_tick(f, ms).unwrap();
+        check_motion_pixels(&m);
+    }
+    assert!(!m.panel.motion.is_active());
+    hit(&mut m, Act::Adjust(Knob::Band, 1), 350);
+    assert_eq!(m.panel.band, 1);
+    hit(&mut m, Act::Adjust(Knob::Equalize(1, 1), 1), 600);
+    assert_eq!(m.panel.settings.mixer.gain(1), 4);
+    assert_eq!(m.panel.settings.mixer.gain(0), 2);
+    m.panel.settings.mixer.move_group(1, 1, 12);
+    hit(&mut m, Act::Detail(false), 900);
+    assert_eq!(m.panel.motion.content_offset(), (-16, 0));
+    assert!(m.frame.as_ref().unwrap().center(plus).is_none());
+}
+
+#[test]
 fn native_drag_delta_matches_full_frame_and_targets() {
     let mut m = native_opened();
     let f = m.focus;
@@ -378,7 +417,7 @@ fn native_drag_delta_matches_full_frame_and_targets() {
             assert_eq!(diff, None, "Band {band}, y={y}");
             assert_eq!(frame.hits, expected.hits);
             if i == 1 {
-                assert_eq!(m.dirty_rect(f, m.generation), Ok([101, 13, 812, 392]));
+                assert_eq!(m.dirty_rect(f, m.generation), Ok([101, 13, 812, 397]));
             }
         }
         m.input(f, Input::Cancel, 300).unwrap();
@@ -3111,6 +3150,32 @@ fn cover_focus_settles_and_theme_follows_the_current_item_off_player() {
     check_motion_pixels(&m);
     let primary = m.frame.as_ref().unwrap().p.t.key;
     assert_ne!(primary, original);
+
+    // Album colors reach Home, but the six glyphs and their backgrounds
+    // keep their source colors, including the currently playing source.
+    for mode in [0, 1] {
+        let mut home = m.panel.clone();
+        home.page = Page::Home;
+        home.settings.set("theme_mode", mode);
+        let themed = home.render();
+        home.cover = None;
+        let plain = home.render();
+        assert_ne!(themed.p.t.key, plain.p.t.key);
+        for slot in 0..6 {
+            let (x, y) = plain.center(Act::Source(slot)).unwrap();
+            let icon_y = y - 22;
+            // Compare the icon interior without the separate selection badge.
+            for row in icon_y - 16..icon_y + 16 {
+                for col in x - 16..x + 16 {
+                    assert_eq!(
+                        themed.p.pixels.pixel(col as u32, row as u32),
+                        plain.p.pixels.pixel(col as u32, row as u32),
+                        "theme {mode}, source slot {slot} at {col},{row}"
+                    );
+                }
+            }
+        }
+    }
 
     for page in [Page::Home, Page::Eq, Page::Settings] {
         m.panel.page = page;

@@ -552,6 +552,11 @@ static int32_t application(void *arg) {
     struct material_info s;
     if (material_status(&s, sizeof s) || !s.focus || !s.frame)
         return MATERIAL_STATE;
+    /* The animation clock can advance without changing a pixel at the
+     * end of an easing curve. Keep ticking without requesting a second
+     * stock flip for the same generation. */
+    if (r->op == ANIM && s.frame == state.frame && s.focus == load(&state.focus))
+        flags &= ~MATERIAL_FRAME;
     store(&state.focus, s.focus);
     state.frame = s.frame;
     state.peak = material_heap_peak();

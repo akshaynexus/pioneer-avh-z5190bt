@@ -1603,9 +1603,11 @@ impl Home {
                 let new_slot = self.panel.page.rail_slot();
                 let view_changed =
                     old_page != self.panel.page || old_menu_view != self.panel.menu.current();
-                if view_changed {
+                if view_changed || matches!(act, Act::Detail(_)) {
                     if new_slot != old_slot {
                         self.panel.motion.start_nav(old_slot, new_slot, ms);
+                    } else if let Act::Detail(fine) = act {
+                        self.panel.motion.start_page_slide(if fine { 16 } else { -16 }, 0, ms);
                     } else {
                         let back = matches!(act, Act::Menu(Command::Back) | Act::Return)
                             || self.panel.page == Page::Home;
@@ -1676,7 +1678,7 @@ impl Home {
                         .as_mut()
                         .ok_or(STATE)?
                         .repaint_band(&self.panel, band, travel);
-                    self.dirty_rect = [101, 13, 812, 392];
+                    self.dirty_rect = [101, 13, 812, 397];
                     self.generation = token();
                     return Ok(FRAME);
                 }
@@ -1699,7 +1701,8 @@ impl Home {
         }
         self.anim_enabled = true;
         let was_page = self.panel.motion.page_active;
-        let was_nav = self.panel.motion.nav_active;
+        let nav_to = self.panel.motion.nav_to;
+        let old_emphasis = self.panel.motion.nav_emphasis(nav_to, nav_to);
         let was_sw = self.panel.motion.switch_active;
         let was_rip = self.panel.motion.ripple_active;
         let sw_x = i32::from(self.panel.motion.switch_x);
@@ -1754,7 +1757,7 @@ impl Home {
                 include(crate::draw::Area(96, 0, 724, 480));
             }
         }
-        if was_nav {
+        if old_emphasis != frame.motion.nav_emphasis(nav_to, nav_to) {
             include(frame.repaint_nav(&self.panel));
         }
         if was_rip {

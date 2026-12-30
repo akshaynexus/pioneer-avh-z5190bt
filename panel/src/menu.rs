@@ -635,14 +635,18 @@ impl Frame {
     fn cmd(&mut self, r: Area, cmd: Command) {
         self.add(r, Act::Menu(cmd))
     }
+    fn back_button(&mut self, native: bool) {
+        let t = self.p.t;
+        if native {
+            self.p.dot(132, 39, 26., t.rail);
+        }
+        self.p.icon(Icon::Back, 132, 39, 28, t.key);
+        self.cmd(Area(100, 5, 66, 68), Command::Back);
+    }
     fn header(&mut self, title: &str, back: bool, native: bool) {
         let t = self.p.t;
         if back {
-            if native {
-                self.p.dot(132, 39, 22., t.rail);
-            }
-            self.p.icon(Icon::Back, 132, 39, 25, t.key);
-            self.cmd(Area(102, 8, 62, 62), Command::Back);
+            self.back_button(native);
         }
         let x = if back { 170 } else { 116 };
         let end = if native && !back { 310 } else { 724 };
@@ -661,12 +665,12 @@ impl Frame {
             self.add(r, Act::Pioneer);
         }
     }
-    fn tiles(&mut self, items: &[(&str, &str, &str, View)]) {
+    fn tiles(&mut self, items: impl ExactSizeIterator<Item = (&'static str, &'static str, View)>) {
         let t = self.p.t;
         let rows = items.len().div_ceil(2).max(1) as i32;
         let h = (388 / rows).min(96);
-        for (i, &(name, subtitle, hex, view)) in items.iter().enumerate() {
-            let r = Area(116 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 336, h);
+        for (i, (name, hex, view)) in items.enumerate() {
+            let r = Area(112 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 344, h);
             let ch = match hex {
                 "e869" => '\u{e8b8}',
                 "e868" => '\u{e88e}',
@@ -675,19 +679,21 @@ impl Frame {
                     .and_then(char::from_u32)
                     .unwrap_or('?'),
             };
-            let group = Area(r.0 - 4, r.1 + 3, r.2 + 8, r.3 - 6);
-            self.group_item(group, i < 2, i + 2 >= items.len(), t.rail);
-            self.p.icon(Icon::Symbol(ch), r.0 + 26, r.cy(), 28, t.key);
-            let y = if subtitle.is_empty() {
-                r.cy()
-            } else {
-                r.cy() - 12
-            };
-            self.p
-                .left(Area(r.0 + 58, y - 16, 270, 32), name, 20, t.text);
-            if !subtitle.is_empty() {
-                self.p.note(Area(r.0 + 58, y + 12, 270, 26), subtitle, 15)
+            let category = matches!(view, View::Category(_) | View::Favorites);
+            self.p.block(Area(r.0, r.1 + 4, r.2, h - 8), 20, t.rail);
+            if category {
+                self.p.dot(r.0 + 38, r.cy(), 23., t.shade);
             }
+            let ink = if category { t.on_shade } else { t.key };
+            let inset = if category { 76 } else { 60 };
+            self.p.icon(Icon::Symbol(ch), r.0 + inset / 2, r.cy(), 28, ink);
+            self.p.left(
+                Area(r.0 + inset, r.1, r.2 - inset - 42, h),
+                name,
+                if category { 22 } else { 19 },
+                t.text,
+            );
+            self.p.icon(Icon::Next, r.0 + r.2 - 24, r.cy(), 22, t.hint);
             self.cmd(r, Command::Open(view))
         }
     }
@@ -722,8 +728,9 @@ impl Frame {
                 || time_choices_disabled
                 || (m.factory_home && m.time_unset && id == "trigger" && i == 1);
             let on = selected == i as i16 && !disabled;
+            let fill = if on { t.shade } else { t.rail };
+            self.p.block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18, fill);
             if on {
-                self.p.block(Area(r.0, r.1 + 3, r.2, r.3 - 6), 16, t.shade);
                 self.p.icon(Icon::Check, r.0 + 300, r.cy(), 24, t.on_shade);
             }
             let text = if m.factory_home && m.time_unset && id == "trigger" && i == 1 {
@@ -927,15 +934,15 @@ impl Frame {
             self.p.block(Area(a, y - 6, marker - a, 12), 6, t.key);
             self.p.block(Area(marker - 7, y - 20, 14, 40), 5, t.canvas);
             self.p.block(Area(marker - 3, y - 18, 6, 36), 3, t.key);
-            self.cmd(Area(a - 4, y - 28, z - a + 8, 56), Command::Slide(id));
+            let height = b.3.min(68);
+            self.cmd(Area(a, y - height / 2, z - a, height), Command::Slide(id));
             for (x, d, i) in [(a - 34, -1, Icon::Minus), (z + 34, 1, Icon::Plus)] {
                 let live = r.valid(v + d * r.step) && v + d * r.step <= max;
-                if m.factory_home && live {
-                    self.p.dot(x, y, 20., t.rail);
-                }
-                self.p.icon(i, x, y, 24, if live { t.key } else { t.edge });
+                let radius = ((height - 10) / 2).min(25);
+                self.p.dot(x, y, radius as f32, if live { t.shade } else { t.canvas });
+                self.p.icon(i, x, y, 28, if live { t.on_shade } else { t.edge });
                 if live {
-                    self.cmd(Area(x - 28, y - 28, 56, 56), Command::Delta(id, d))
+                    self.cmd(Area(x - 32, y - height / 2, 64, height), Command::Delta(id, d))
                 }
             }
             let right_edge = if m.factory_home { 814 } else { 820 };
@@ -1971,44 +1978,24 @@ impl Frame {
         match m.menu.current() {
             None => {
                 self.header("Settings", false, m.factory_home);
-                let mut links = groups()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        let summary = if m.factory_home {
-                            match g.id.as_str() {
-                                "spatial" => "Dolby Atmos, mix and stereo",
-                                "phones" => "Phone, pairing and calls",
-                                _ => g.summary.as_str(),
-                            }
-                        } else {
-                            g.summary.as_str()
-                        };
-                        (
-                            g.title.as_str(),
-                            summary,
-                            g.icon.as_str(),
-                            View::Category(i),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                links.push((
-                    "Favorites",
-                    "Pinned settings pages",
-                    "f09a",
-                    View::Favorites,
-                ));
-                self.tiles(&links)
+                self.tiles((0..groups().len() + 1).map(|i| match groups().get(i) {
+                    Some(g) => (g.title.as_str(), g.icon.as_str(), View::Category(i)),
+                    None => ("Favorites", "f09a", View::Favorites),
+                }))
             }
             Some(View::Category(i)) => {
                 let g = &groups()[i];
-                self.header(&g.title, true, m.factory_home);
-                self.tiles(
-                    &g.sections
-                        .iter()
-                        .map(|p| (p.title.as_str(), "", p.icon.as_str(), View::Leaf(&p.id)))
-                        .collect::<Vec<_>>(),
-                )
+                self.back_button(m.factory_home);
+                self.p.left(Area(178, 6, 624, 36), &g.title, 24, t.text);
+                let summary = match (m.factory_home, g.id.as_str()) {
+                    (true, "spatial") => "Dolby Atmos, mix and stereo",
+                    (true, "phones") => "Phone, pairing and calls",
+                    _ => &g.summary,
+                };
+                self.p.note(Area(178, 41, 624, 30), summary, 16);
+                self.tiles(g.sections.iter().map(|p| {
+                    (p.title.as_str(), p.icon.as_str(), View::Leaf(&p.id))
+                }))
             }
             Some(View::Favorites) => {
                 self.header("Favorites", true, m.factory_home);
@@ -2029,14 +2016,9 @@ impl Frame {
                         true,
                     )
                 } else {
-                    self.tiles(
-                        &m.settings
-                            .favorites
-                            .iter()
-                            .filter_map(|k| page(k))
-                            .map(|p| (p.title.as_str(), "", p.icon.as_str(), View::Leaf(&p.id)))
-                            .collect::<Vec<_>>(),
-                    )
+                    self.tiles(m.settings.favorites.iter().filter_map(|k| page(k))
+                        .map(|p| (p.title.as_str(), p.icon.as_str(), View::Leaf(&p.id)))
+                        .collect::<Vec<_>>().into_iter())
                 }
             }
             Some(View::PairPhone) => self.pair_phone(m),

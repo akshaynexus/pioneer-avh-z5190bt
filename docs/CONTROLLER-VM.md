@@ -14,6 +14,7 @@ also needs the pinned Pioneer files and Rust dependencies.
 | `./build.sh vm-material` | Run the isolated Material harness with its own simulated services |
 | `./build.sh vm-test` | Run the isolated harness, then boot and navigate with both presenters |
 | `./build.sh vm-bench` | Measure the desktop display path at 60 Hz |
+| `./build.sh vm-render-bench` | Time the receiver's ARM drawing code under QEMU, before display output |
 | `./build.sh vm-native-bench` | Run the same interactions through the ARM rasterizer and Pioneer presenter |
 | `./build.sh vm-native-test` | Run just the native boot and navigation test |
 | `./build.sh vm-stock-test` | Boot stock, navigate Settings and expand the factory AV grid |
@@ -92,6 +93,16 @@ the separate `controller-vm` Cargo profile. The receiver and `vm-native`
 use the regular `receiver` profile with stock flip timing. Both share
 precomputed glyphs and incremental UI redraws. Neither benchmark measures
 the physical head unit or creates an installable update.
+
+Use `./build.sh vm-render-bench` to separate drawing costs from the time
+spent presenting a frame. It requires `qemu-arm` and the ARM build tools.
+The compact harness runs the receiver renderer with its normal memory
+limits. It times presses, page changes, motion and 288 EQ moves with a
+simulated 60 Hz clock. Timings include the host command round trip. The
+harness compares framebuffer checksums outside the timed interval, counts
+only changed images and checks that transitions have visible intermediate
+steps. A render under 16.67 ms leaves the rest of that frame for display
+work. Use `vm-native-bench` to measure the complete emulated presenter.
 
 ## What the tests check
 

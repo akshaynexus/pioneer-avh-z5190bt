@@ -968,6 +968,14 @@ impl<P: Surface> Canvas<P> {
             if vm::send(vm::CURVE, Area(x0, y0, x1, y1), c, [0; 4], "") {
                 continue;
             }
+            // The three-pixel stroke has full coverage on horizontal
+            // segments. Skip the per-column slope and coverage divisions.
+            if y0 == y1 && x0 <= x1 {
+                for y in y0 - 1..=y0 + 1 {
+                    fill_span(buf, y, x0, x1 + 1, px);
+                }
+                continue;
+            }
             let span = (x1 - x0).max(1);
             let dy = y1 - y0;
             for x in x0..=x1 {

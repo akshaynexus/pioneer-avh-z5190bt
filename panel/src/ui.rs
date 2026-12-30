@@ -30,6 +30,9 @@ const BANDS: [&str; 13] = [
     "50", "80", "125", "200", "315", "500", "800", "1.25k", "2k", "3.15k", "5k", "8k", "12.5k",
 ];
 const GROUPS: [(&str, usize, usize); 3] = [("Bass", 0, 3), ("Mids", 4, 8), ("Treble", 9, 12)];
+const EQ_MODE: Area = Area(314, 420, 300, 60);
+const EQ_GAIN: Area = Area(110, 325, 700, 72);
+const EQ_HINT: Area = Area(273, 13, 190, 56);
 
 #[derive(Default, Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Page {
@@ -622,7 +625,7 @@ impl Frame {
     }
     pub fn repaint_nav(&mut self, m: &Panel) -> Area {
         self.motion = m.motion;
-        self.draw_nav_visuals(m);
+        self.draw_nav_visuals(m, true);
         let rail_w = if m.factory_home { 96 } else { 88 };
         Area(0, 0, rail_w, 480)
     }
@@ -654,21 +657,29 @@ impl Frame {
         let (x, width) = if self.native { (20, 76) } else { (0, 88) };
         Area(x, slot as i32 * 96, width, 96)
     }
-    fn draw_nav_visuals(&mut self, m: &Panel) {
+    fn draw_nav_visuals(&mut self, m: &Panel, moving_only: bool) {
         let t = self.p.t;
         // Keep the two 20 px overscan gutters identical. Center within
         // the rail the LCD can actually show, including on uncropped exports.
         let rail = self.rail_item(0);
         let cx = rail.cx();
-        self.p.block(Area(rail.0, 0, rail.2, 480), 0, t.rail);
+        if !moving_only {
+            self.p.block(Area(rail.0, 0, rail.2, 480), 0, t.rail);
+        }
         let current = m.page.rail_slot();
         for (i, (page, icon, size, name)) in RAIL.into_iter().enumerate() {
+            let r = self.rail_item(i);
+            if moving_only {
+                if i as u8 != m.motion.nav_from && i as u8 != m.motion.nav_to {
+                    continue;
+                }
+                self.p.block(r, 0, t.rail);
+            }
             let (icon, name) = if m.rail_action(page) == Act::Return {
                 (Icon::Back, "Back")
             } else {
                 (icon, name)
             };
-            let r = self.rail_item(i);
             let emphasis = m.motion.nav_emphasis(i as u8, current);
             let ink = if emphasis == 0 {
                 t.hint
@@ -687,7 +698,7 @@ impl Frame {
         }
     }
     fn nav(&mut self, m: &Panel) {
-        self.draw_nav_visuals(m);
+        self.draw_nav_visuals(m, false);
         self.nav_hits(m);
     }
     fn nav_hits(&mut self, m: &Panel) {
@@ -926,9 +937,9 @@ impl Frame {
                 id == c.active_source() && (!m.receiver_build || m.source_enabled(id))
             };
             let accent = [0x007349, 0x2451ba, 0x006579, 0xa33d09, 0x6841ae, 0x445569][id as usize];
+            // Album colors belong to the tile and selection indicators.
+            // Keep the icon recognizable when the track changes.
             let (ink, well) = match (t.contrast, t.night) {
-                _ if album && selected => (t.on_key, t.key),
-                _ if album => (t.canvas, tint(t.key, t.text, 74)),
                 (true, _) => (t.on_key, t.key),
                 (false, true) => (tint(accent, 0x0c0e16, 32), tint(accent, 0xffffff, 33)),
                 _ => (0xffffff, accent),
@@ -1047,14 +1058,15 @@ impl Frame {
     fn presets(&mut self, m: &Panel, eq: bool) {
         let c = &m.settings.mixer;
         let t = self.p.t;
-        let x = if eq { 538 } else { 604 };
-        self.p.note(Area(x - 56, 14, 54, 56), "Preset", 15);
-        self.p.block(Area(x - 4, 17, 120, 50), 25, t.rail);
+        let x = if eq { 526 } else { 604 };
+        let width = if eq { 64 } else { 56 };
+        self.p.note(Area(x - 58, 14, 56, 56), "Preset", 15);
+        self.p.block(Area(x, 16, width * 2, 52), 26, t.rail);
         for i in 0..2 {
-            let r = Area(x + 56 * i as i32, 14, 56, 56);
+            let r = Area(x + width * i as i32, 10, width, 64);
             let active = c.slot() == i;
             if active {
-                self.p.block(Area(r.0 + 2, 21, 52, 42), 21, t.shade)
+                self.p.block(Area(r.0 + 3, 19, width - 6, 46), 23, t.shade)
             }
             self.p.label(
                 r,
@@ -1065,7 +1077,10 @@ impl Frame {
             self.add(r, Act::Preset(i));
         }
         if eq {
-            self.text_action(Area(660, 14, 56, 56), "Flat", Act::Flat, false)
+            let flat = Area(658, 10, 62, 64);
+            self.p.block(Area(flat.0, 16, flat.2, 52), 22, t.rail);
+            self.p.label(flat, "Flat", 17, t.key);
+            self.add(flat, Act::Flat);
         }
         self.undo_action(c.undo_ready());
     }
@@ -1079,7 +1094,7 @@ impl Frame {
         self.p.icon(Icon::Undo, 743, 42, 24, ink);
         self.p.label(Area(756, 14, 56, 56), "Undo", 16, ink);
         if enabled {
-            self.add(Area(724, 14, 88, 56), Act::Undo)
+            self.add(Area(724, 10, 88, 64), Act::Undo)
         }
     }
     fn slider(&mut self, k: Knob, y: i32, position: i32, steps: i32, enabled: bool, native: bool) {
@@ -1129,14 +1144,43 @@ impl Frame {
             }
         }
     }
+    fn eq_gain(&mut self, row: Area, a: usize, b: usize, name: &str, m: &Panel) {
+        let t = self.p.t;
+        let mixer = &m.settings.mixer;
+        let gain = mixer.group(a, b);
+        let k = Knob::Equalize(a, b);
+        let y = row.cy();
+        let height = row.3;
+        self.p.block(Area(row.0, row.1 + 2, row.2, height - 4), 18, t.rail);
+        self.p.left(Area(128, row.1, 98, height), name, 19, t.text);
+        self.p.label(Area(712, row.1, 94, height), &db(gain as i8), 18, t.key);
+
+        // Keep the calibrated 296..640 sweep. The two buttons have their
+        // own full-height targets, separated from the track by a small gap.
+        let marker = 296 + (gain + 12) * 344 / 24;
+        self.p.block(Area(296, y - 6, 344, 12), 6, t.track);
+        let width = (marker - 468).abs();
+        self.p.block(Area(marker.min(468), y - 6, width, 12), 6, t.key);
+        self.p.block(Area(467, y - 11, 2, 22), 1, t.hint);
+        self.p.dot(marker, y, 15., t.rail);
+        self.p.dot(marker, y, 12., t.key);
+        self.add(Area(296, row.1, 344, height), Act::Slide(k));
+        for (x, d, icon) in [(258, -1, Icon::Minus), (678, 1, Icon::Plus)] {
+            // A group moves together. One band at its limit blocks a step
+            // in that direction, even if the midpoint is still in range.
+            let enabled = (a..=b).all(|band| i32::from(mixer.gain(band)) * d < 12);
+            let fill = if enabled { t.shade } else { t.canvas };
+            self.p.block(Area(x - 29, y - 24, 58, 48), 20, fill);
+            self.p.icon(icon, x, y, 32, if enabled { t.on_shade } else { t.hint });
+            if enabled {
+                self.add(Area(x - 34, row.1, 68, height), Act::Adjust(k, d));
+            }
+        }
+    }
     fn adjust(&mut self, y: i32, k: Knob, label: &str, m: &Panel) {
         let t = self.p.t;
         let c = &m.settings.mixer;
         let (readout, position, steps) = match k {
-            Knob::Equalize(a, b) => {
-                let v = c.group(a, b);
-                (db(v as i8), (v + 12) / 2, 12)
-            }
             Knob::Cutoff => (
                 format!("{} Hz", c.frequency() as f32 / 10.),
                 i32::from(c.cutoff()),
@@ -1151,7 +1195,7 @@ impl Frame {
             Knob::Width => (format!("{}%", c.width()), i32::from(c.width()) / 5, 30),
             _ => return,
         };
-        let enabled = matches!(k, Knob::Equalize(..) | Knob::Width) || c.sub();
+        let enabled = k == Knob::Width || c.sub();
         self.p.text(
             Area(116, y - 24, 116, 48),
             label,
@@ -1181,15 +1225,14 @@ impl Frame {
         next.apply(Act::TuneBand(band), travel);
         next.held_band = Some(band);
         let t = self.p.t;
-        let label = Area(273, 13, 202, 56);
         if next.receiver_build {
-            self.p.block(label, 0, t.canvas);
+            self.p.block(EQ_HINT, 0, t.canvas);
             self.eq_hint(&next);
         }
         self.p.block(Area(724, 14, 88, 56), 0, t.canvas);
         // At +12 dB the 18 px thumb extends one row above its hit area.
         self.p.block(Area(101, 76, 702, 158), 0, t.canvas);
-        self.p.block(Area(116, 330, 696, 62), 0, t.canvas);
+        self.p.block(EQ_GAIN, 0, t.canvas);
         // Keep the preset buttons. Rebuild the remaining hits in their
         // original order, including +/- at either end of the gain range.
         self.hits
@@ -1197,7 +1240,7 @@ impl Frame {
         self.undo_action(next.settings.mixer.undo_ready());
         self.eq_curve(&next);
         self.eq_band_controls(&next, false);
-        self.add(Area(364, 419, 200, 56), Act::Detail(false));
+        self.add(EQ_MODE, Act::Detail(false));
         self.nav_hits(&next);
     }
     fn eq(&mut self, m: &Panel) {
@@ -1210,7 +1253,7 @@ impl Frame {
             self.eq_band_controls(m, true);
         } else {
             for (i, (name, a, b)) in GROUPS.into_iter().enumerate() {
-                self.adjust(264 + 62 * i as i32, Knob::Equalize(a, b), name, m);
+                self.eq_gain(Area(110, 234 + 62 * i as i32, 700, 62), a, b, name, m);
             }
         }
         let (icon, label) = if m.fine {
@@ -1218,9 +1261,10 @@ impl Frame {
         } else {
             (Icon::Bands, "Adjust 13 bands")
         };
-        self.p.icon(icon, 395, 447, 22, t.key);
-        self.p.label(Area(410, 419, 146, 56), label, 17, t.key);
-        self.add(Area(364, 419, 200, 56), Act::Detail(!m.fine));
+        self.p.block(Area(324, 425, 280, 48), 24, t.shade);
+        self.p.icon(icon, 384, 449, 26, t.on_shade);
+        self.p.label(Area(400, 425, 164, 48), label, 18, t.on_shade);
+        self.add(EQ_MODE, Act::Detail(!m.fine));
     }
     fn eq_hint(&mut self, m: &Panel) {
         let c = &m.settings.mixer;
@@ -1229,10 +1273,7 @@ impl Frame {
             if m.factory_home {
                 if let Some(i) = m.held_band {
                     let hint = format!("{} Hz    {}", HZ[i], db(c.gain(i)));
-                    self.p.left(Area(273, 13, 202, 56), &hint, 17, t.key);
-                } else if m.fine {
-                    let hint = format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)));
-                    self.p.note(Area(273, 13, 202, 56), &hint, 16);
+                    self.p.left(EQ_HINT, &hint, 17, t.key);
                 }
             } else {
                 let hint = if m.fine {
@@ -1240,7 +1281,7 @@ impl Frame {
                 } else {
                     "Drag a band to tune".into()
                 };
-                self.p.note(Area(273, 13, 202, 56), &hint, 16);
+                self.p.note(EQ_HINT, &hint, 16);
             }
         }
     }
@@ -1285,23 +1326,20 @@ impl Frame {
                 if selected {
                     self.p.dot(x, y, 14., tint(t.key, t.canvas, 25))
                 }
-                self.p.dot(x, y, if selected { 7. } else { 5. }, t.key);
+                self.p.dot(x, y, if selected { 8. } else { 6. }, t.key);
             }
         }
     }
     fn eq_band_controls(&mut self, m: &Panel, paint_labels: bool) {
         let t = self.p.t;
-        for (x, d, i) in [(292, -1, Icon::Previous), (636, 1, Icon::Next)] {
+        for (x, d, i) in [(276, -1, Icon::Previous), (652, 1, Icon::Next)] {
             let enabled = if d < 0 { m.band > 0 } else { m.band < 12 };
             if paint_labels {
-                if m.factory_home && enabled {
-                    self.p.dot(x, 279, 24., t.rail);
-                }
-                self.p
-                    .icon(i, x, 279, 32, if enabled { t.key } else { t.edge });
+                self.p.block(Area(x - 54, 251, 108, 56), 24, t.rail);
+                self.p.icon(i, x, 279, 32, if enabled { t.key } else { t.edge });
             }
             if enabled {
-                self.add(Area(x - 36, 249, 72, 60), Act::Adjust(Knob::Band, d))
+                self.add(Area(x - 62, 241, 124, 76), Act::Adjust(Knob::Band, d))
             }
         }
         if paint_labels {
@@ -1314,7 +1352,7 @@ impl Frame {
                 true,
             );
         }
-        self.adjust(361, Knob::Equalize(m.band, m.band), "Gain", m);
+        self.eq_gain(EQ_GAIN, m.band, m.band, "Gain", m);
     }
     pub fn switch(&mut self, x: i32, y: i32, on: bool) {
         self.switches.push((x, y, on));

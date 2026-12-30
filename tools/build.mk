@@ -101,9 +101,16 @@ native-sources-check: out/native/sources-check stock | unicorn
 		printf '%s %s\n' "$${AVH_HOME_SOURCE:-}" "$$(sha256sum out/native/sources-check.log | cut -d' ' -f1)" > out/native/sources-check.stamp
 native-compact-stress-bin: home-host
 	+cargo build --locked --release -p avh-panel --example compact_stress
-native-compact-stress: home-arm native-compact-stress-bin panel/tests/compact_harness.c panel/examples/compact_stress.rs
+.PHONY: vm-render-bench
+native-compact-stress: native-compact-stress-bin
+vm-render-bench native-compact-stress: home-arm panel/tests/compact_harness.c panel/examples/compact_stress.rs
+ifeq ($(MAKECMDGOALS),vm-render-bench)
+	+cargo build --locked --release -p avh-panel --example compact_stress
+endif
 	mkdir -p out/native
+ifneq ($(MAKECMDGOALS),vm-render-bench)
 	rm -f out/native/compact-stress.log out/native/compact-stress.stamp
+endif
 	tmp=$$(mktemp -d out/native/.compact.XXXXXXXX); trap 'rm -rf -- "$$tmp"' EXIT; \
 		clang --target=armv7a-none-eabi -std=c11 -marm -mfloat-abi=soft \
 			-mno-unaligned-access -ffreestanding -fno-builtin -Werror -Wall -Wextra -O2 \
@@ -118,6 +125,10 @@ native-compact-stress: home-arm native-compact-stress-bin panel/tests/compact_ha
 		fi; \
 		ld.lld -m armelf -static -e _start --no-undefined --gc-sections \
 			"$$tmp/compact_harness.o" "$$input" -o "$$tmp/compact-stress"; \
+		if [[ "$@" == vm-render-bench ]]; then \
+			target/release/examples/compact_stress "$$tmp/compact-stress" --render-bench; \
+			exit 0; \
+		fi; \
 		target/release/examples/compact_stress "$$tmp/compact-stress" | tee "$$tmp/log"; \
 		mv -f "$$tmp/log" out/native/compact-stress.log; \
 		printf '%s %s\n' "$${AVH_HOME_SOURCE:-}" "$$(sha256sum out/native/compact-stress.log | cut -d' ' -f1)" > out/native/compact-stress.stamp

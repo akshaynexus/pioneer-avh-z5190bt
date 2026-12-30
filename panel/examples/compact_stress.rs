@@ -1510,14 +1510,96 @@ fn run_gallery(elf: &Path, dir: &Path) {
 #[path = "common/cover.rs"]
 mod cover;
 
+/// Time the receiver's software renderer in qemu-arm, without SDL, the VM
+/// raster device or stock scanout. Host round trips are included. Check the
+/// actual image outside the timed region so duplicate frames don't count.
+fn render_bench(elf: &Path) {
+    use std::time::Instant;
+    let mut r = ArmRunner::start(elf);
+    r.resume();
+    let f = r.last.info.focus;
+    assert_eq!(r.send(16, f, 0, 0, 0, 0).rc, 0);
+    let mut previous = (0, 0);
+    let mut measured = |r: &mut ArmRunner, samples: &mut Vec<f64>, [op, a, b, c, d]: [u32; 5]| {
+        let start = Instant::now();
+        let reply = r.send(op, f, a, b, c, d);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(reply.rc >= 0, "{reply:?}");
+        let image = r.send(12, f, reply.info.frame, 0, 0, 0);
+        assert_eq!(image.rc, 0);
+        let changed = previous != (image.h1, image.h2);
+        previous = (image.h1, image.h2);
+        if changed {
+            samples.push(ms);
+        }
+        changed
+    };
+    let mut presses = vec![];
+    let mut pages = vec![];
+    let mut slides = vec![];
+    let mut drags = vec![];
+    let mut at = 100;
+    for pass in 0..3 {
+        for (x, y) in [
+            (58, 144),
+            (58, 432),
+            (284, 104),
+            (284, 104),
+            (132, 39),
+            (132, 39),
+            (58, 336),
+            (58, 240),
+            (58, 48),
+        ] {
+            assert!(measured(&mut r, &mut presses, [3, 1, x, y, at]));
+            at += 33;
+            assert!(measured(&mut r, &mut pages, [3, 3, x, y, at]));
+            let before = slides.len();
+            for tick in 1..=15 {
+                measured(&mut r, &mut slides, [16, at + (tick * 50 + 1) / 3, 0, 0, 0]);
+            }
+            assert!(slides.len() >= before + 8, "missing transition at {x},{y}");
+            at += 400;
+            if y == 144 {
+                let band_x = 128 + pass * 270;
+                assert!(measured(&mut r, &mut presses, [3, 1, band_x, 141, at]));
+                for tick in 0..96 {
+                    let y = (173 - 8 * (tick % 16_i32 - 8).abs()) as u32;
+                    let ms = at + ((tick as u32 + 1) * 50 + 1) / 3;
+                    assert!(measured(&mut r, &mut drags, [3, 2, band_x, y, ms]));
+                }
+                at += 1617;
+                assert!(r.send(3, f, 3, band_x, 117, at).rc >= 0);
+                at += 400;
+                assert!(r.send(16, f, at, 0, 0, 0).rc >= 0);
+            }
+        }
+    }
+    r.finish();
+    for (name, mut ms) in [
+        ("Press", presses),
+        ("Open", pages),
+        ("Motion", slides),
+        ("EQ drag", drags),
+    ] {
+        ms.sort_by(f64::total_cmp);
+        let n = ms.len();
+        let late = ms.iter().filter(|&&v| v > 1000.0 / 60.0).count();
+        println!(
+            "QEMU ARM render {name}: {n} changed, {late} over 16.67 ms, p50 {:.2} p95 {:.2} max {:.2} ms",
+            ms[(n - 1) / 2], ms[(n * 95 - 1) / 100], ms[n - 1]
+        );
+    }
+}
+
+const USAGE: &str = "usage: compact_stress <elf-path> [--gallery <fresh-output-dir> | --render-bench | --cover <png> <output> <title> <artist>]";
+
 fn main() {
     let mut args = env::args_os().skip(1);
-    let elf = PathBuf::from(
-        args.next()
-            .expect("usage: compact_stress <elf-path> [--gallery <fresh-output-dir>]"),
-    );
+    let elf = PathBuf::from(args.next().expect(USAGE));
     match args.next() {
         None => run_stress(&elf),
+        Some(flag) if flag == "--render-bench" => render_bench(&elf),
         Some(flag) if flag == "--cover" => {
             let a: Vec<_> = args.map(|s| s.into_string().unwrap()).collect();
             assert_eq!(a.len(), 4, "expected cover.png output.png title artist");
@@ -1537,12 +1619,9 @@ fn main() {
                 args.next()
                     .expect("missing <fresh-output-dir> after --gallery"),
             );
-            assert!(
-                args.next().is_none(),
-                "usage: compact_stress <elf-path> [--gallery <fresh-output-dir>]"
-            );
+            assert!(args.next().is_none(), "{USAGE}");
             run_gallery(&elf, &dir);
         }
-        Some(_) => panic!("usage: compact_stress <elf-path> [--gallery <fresh-output-dir>]"),
+        Some(_) => panic!("{USAGE}"),
     }
 }
