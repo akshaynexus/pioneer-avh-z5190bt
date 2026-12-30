@@ -101,9 +101,18 @@ impl Status {
     }
 }
 
-/// Require the local process owner and bound all requests to its private socket.
-#[cfg(not(target_os = "none"))]
-pub fn local(s: &UnixStream) -> io::Result<()> {
+#[cfg(target_os = "macos")]
+fn peer_uid(s: &UnixStream) -> io::Result<libc::uid_t> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: s owns a live socket and both output pointers are writable.
+    if unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+#[cfg(not(any(target_os = "none", target_os = "macos")))]
+fn peer_uid(s: &UnixStream) -> io::Result<libc::uid_t> {
     let mut owner = libc::ucred {
         pid: 0,
         uid: 0,
@@ -123,7 +132,16 @@ pub fn local(s: &UnixStream) -> io::Result<()> {
     if code != 0 {
         return Err(io::Error::last_os_error());
     }
-    if len as usize != std::mem::size_of_val(&owner) || owner.uid != unsafe { libc::geteuid() } {
+    if len as usize != std::mem::size_of_val(&owner) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(owner.uid)
+}
+
+/// Require the local process owner and bound all requests to its private socket.
+#[cfg(not(target_os = "none"))]
+pub fn local(s: &UnixStream) -> io::Result<()> {
+    if peer_uid(s)? != unsafe { libc::geteuid() } {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     s.set_read_timeout(Some(TIMEOUT))?;

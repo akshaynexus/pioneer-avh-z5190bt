@@ -10,13 +10,17 @@ use avh_state::Result;
 #[cfg(not(target_os = "none"))]
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    mem::{size_of, zeroed},
+    io::{self, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{FileExt, FileTypeExt},
     },
     path::Path,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    io::Read,
+    mem::{size_of, zeroed},
     time::Duration,
 };
 #[cfg(not(target_os = "none"))]
@@ -196,7 +200,7 @@ struct Axis {
     max: i32,
 }
 impl Axis {
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     fn new(file: &File, code: u16) -> Result<(Self, i32)> {
         // EVIOCGABS, Linux generic ioctl layout (24-byte input_absinfo).
         let val: [i32; 6] = get(file, 0x8018_4540 + libc::c_ulong::from(code))?;
@@ -278,7 +282,7 @@ impl Decoder {
     // EV_ABS suppresses unchanged coordinates across close/open. Seed the
     // axes on single-touch panels, never the press. Multitouch coordinates
     // may belong to a different slot so those require a new report.
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(target_os = "linux", test))]
     fn restore_single_touch(&mut self, px: i32, py: i32) {
         if self.x.code == 0 && self.y.code == 1 {
             self.px = Some(self.x.scale(px, W));
@@ -437,7 +441,7 @@ impl Decoder {
         None
     }
 }
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 pub struct Touch {
     file: File,
     pub input: Contact,
@@ -448,7 +452,7 @@ pub struct Contact {
     last: Option<(Act, u32)>,
     debounce_ms: u32,
 }
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 impl Touch {
     pub fn open(path: &str) -> Result<Self> {
         if !path.starts_with("/dev/input/event")
@@ -578,7 +582,7 @@ impl Contact {
         self.feed_at(1, 330, down.into(), frame, ms);
         self.feed_at(0, 0, 0, frame, ms)
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(target_os = "linux", test))]
     fn feed(&mut self, kind: u16, code: u16, value: i32, frame: &Frame) -> Option<(Act, i32)> {
         self.feed_at(kind, code, value, frame, Self::now())
     }
