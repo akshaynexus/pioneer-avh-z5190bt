@@ -22,6 +22,7 @@ const EMPH_STD: [u16; 33] = [
 
 pub const NAV_MS: u32 = 240;
 pub const PAGE_MS: u32 = 220;
+const SETTINGS_MS: u32 = 245;
 pub const RIPPLE_MS: u32 = 200;
 pub const SWITCH_MS: u32 = 180;
 pub const FOCUS_MS: u32 = 320;
@@ -63,6 +64,7 @@ pub struct Motion {
     pub page_dy: i16,
     pub page_start: u32,
     pub page_active: bool,
+    pub settings_active: bool,
     pub ripple_area: Area,
     pub ripple_x: i16,
     pub ripple_y: i16,
@@ -89,6 +91,7 @@ impl Default for Motion {
             page_dy: 0,
             page_start: 0,
             page_active: false,
+            settings_active: false,
             ripple_area: Area(0, 0, 0, 0),
             ripple_x: 0,
             ripple_y: 0,
@@ -139,11 +142,38 @@ impl Motion {
     }
 
     pub fn start_page_slide(&mut self, dx: i16, dy: i16, now_ms: u32) {
+        self.settings_active = false;
         self.now_ms = now_ms;
         self.page_dx = dx;
         self.page_dy = dy;
         self.page_start = now_ms;
         self.page_active = dx != 0 || dy != 0;
+    }
+
+    /// Shared horizontal axis for descending into a setting and returning.
+    /// The header leads the rows. Keep the rail and their touch targets fixed.
+    pub fn start_settings(&mut self, back: bool, now_ms: u32) {
+        self.reset();
+        self.start_page_slide(if back { -36 } else { 36 }, 0, now_ms);
+        self.settings_active = true;
+    }
+
+    fn page_duration(&self) -> u32 {
+        if self.settings_active { SETTINGS_MS } else { PAGE_MS }
+    }
+
+    /// Content opacity in percent and remaining tile lift in pixels.
+    pub fn settings_reveal(&self, row: usize) -> (u32, i32) {
+        if !self.settings_active {
+            return (100, 0);
+        }
+        let delay = row.min(5) as u32 * 10;
+        let elapsed = self.now_ms.wrapping_sub(self.page_start).saturating_sub(delay);
+        // Rows also inherit the page fade, so a 50% floor keeps the
+        // earliest row frame at 25% and avoids a black flash on slow LCDs.
+        let opacity = 50 + ((50 * emphasized_std(elapsed, 142) + 2048) >> 12);
+        let lift = (10 * (4096 - emphasized_std(elapsed, 190)) + 2048) >> 12;
+        (opacity, lift as i32)
     }
 
     pub fn start_ripple(&mut self, area: Area, x: i32, y: i32, now_ms: u32) {
@@ -186,8 +216,9 @@ impl Motion {
         if self.nav_active && now_ms.wrapping_sub(self.nav_start) >= NAV_MS {
             self.nav_active = false;
         }
-        if self.page_active && now_ms.wrapping_sub(self.page_start) >= PAGE_MS {
+        if self.page_active && now_ms.wrapping_sub(self.page_start) >= self.page_duration() {
             self.page_active = false;
+            self.settings_active = false;
         }
         if self.ripple_active && now_ms.wrapping_sub(self.ripple_start) >= RIPPLE_MS {
             self.ripple_active = false;
@@ -227,7 +258,7 @@ impl Motion {
         }
         let elapsed = self.now_ms.wrapping_sub(self.page_start);
         // Spread the movement across multiple refreshes even on a slow first frame.
-        let p = emphasized_std(elapsed, PAGE_MS) as i32;
+        let p = emphasized_std(elapsed, self.page_duration()) as i32;
         let rem = 4096 - p;
         let dx = (i32::from(self.page_dx) * rem + 2048) >> 12;
         let dy = (i32::from(self.page_dy) * rem + 2048) >> 12;

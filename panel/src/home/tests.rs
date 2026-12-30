@@ -521,10 +521,10 @@ fn native_page_motion_matches_fresh_render_in_both_directions() {
     m.anim_tick(f, 1).unwrap();
     for (i, (x, y, initial)) in [
         (58, 423, (0, 24)),
-        (284, 104, (28, 0)),
-        (284, 104, (28, 0)),
-        (132, 39, (-28, 0)),
-        (132, 39, (-28, 0)),
+        (284, 104, (36, 0)),
+        (284, 104, (36, 0)),
+        (132, 39, (-36, 0)),
+        (132, 39, (-36, 0)),
         (58, 330, (0, -24)),
         (58, 237, (0, -24)),
         (58, 144, (0, -24)),
@@ -537,7 +537,12 @@ fn native_page_motion_matches_fresh_render_in_both_directions() {
         m.input(f, Input::Down(x, y), start - 20).unwrap();
         m.input(f, Input::Up(x, y), start).unwrap();
         assert_eq!(m.panel.motion.content_offset(), initial, "tap {i}");
-        assert!(m.motion_patch.area().is_some(), "uncached tap {i}");
+        if (1..=4).contains(&i) {
+            assert!(m.panel.motion.settings_active);
+            assert!(m.motion_patch.area().is_none());
+        } else {
+            assert!(m.motion_patch.area().is_some(), "uncached tap {i}");
+        }
         check_motion_pixels(&m);
         let mut previous = initial;
         let mut changes = 0;
@@ -554,6 +559,35 @@ fn native_page_motion_matches_fresh_render_in_both_directions() {
         assert_eq!(previous, (0, 0));
         assert!(!m.panel.motion.is_active());
     }
+}
+
+#[test]
+fn settings_motion_tracks_depth_and_quick_reversals_keep_touch_targets() {
+    use crate::menu::View;
+    let mut m = native_opened();
+    let f = m.focus;
+    m.anim_tick(f, 1).unwrap();
+    m.input(f, Input::Settings, 10).unwrap();
+    let sound = Act::Menu(Command::Open(View::Category(0)));
+    let eq = Act::Menu(Command::Open(View::Leaf("eq")));
+    hit(&mut m, sound, 20);
+    let initial = m.frame.as_ref().unwrap().center(eq);
+    m.anim_tick(f, 80).unwrap();
+    assert_eq!(initial, m.frame.as_ref().unwrap().center(eq));
+    let motion = m.panel.motion;
+    assert!(motion.settings_reveal(1).0 > motion.settings_reveal(4).0);
+    assert!(motion.settings_reveal(1).1 < motion.settings_reveal(4).1);
+    check_motion_pixels(&m);
+    hit(&mut m, eq, 90);
+    assert!(m.panel.motion.content_offset().0 > 0);
+    m.input(f, Input::Back, 120).unwrap();
+    assert!(m.panel.motion.content_offset().0 < 0);
+    m.anim_tick(f, 160).unwrap();
+    check_motion_pixels(&m);
+    m.anim_tick(f, 380).unwrap();
+    assert!(!m.panel.motion.is_active());
+    assert_eq!(initial, m.frame.as_ref().unwrap().center(eq));
+    check_motion_pixels(&m);
 }
 
 #[test]

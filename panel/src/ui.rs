@@ -522,7 +522,11 @@ impl Panel {
             Page::Light => f.light(self),
             Page::Phone(mode) => f.phone(self, mode),
             Page::Player => f.player(self),
-            Page::Settings => f.menu(self),
+            Page::Settings => {
+                f.p.t = t.reveal(self.motion.settings_reveal(0).0);
+                f.menu(self);
+                f.p.t = t;
+            }
         }
         let (dx, dy) = self.motion.content_offset();
         if dx != 0 || dy != 0 {

@@ -109,6 +109,9 @@ impl Menu {
             &TARGETS
         }
     }
+    pub(crate) fn depth(&self) -> usize {
+        self.stack.len()
+    }
     fn push(&mut self, view: View) {
         if let Some(index) = self.stack.iter().position(|&v| v == view) {
             self.stack.truncate(index + 1);
@@ -666,11 +669,13 @@ impl Frame {
         }
     }
     fn tiles(&mut self, items: impl ExactSizeIterator<Item = (&'static str, &'static str, View)>) {
-        let t = self.p.t;
         let rows = items.len().div_ceil(2).max(1) as i32;
         let h = (388 / rows).min(96);
         for (i, (name, hex, view)) in items.enumerate() {
-            let r = Area(112 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 344, h);
+            let hit = Area(112 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 344, h);
+            let (opacity, lift) = self.motion.settings_reveal(1 + i / 2);
+            let t = self.p.t.reveal(opacity);
+            let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
             let ch = match hex {
                 "e869" => '\u{e8b8}',
                 "e868" => '\u{e88e}',
@@ -680,7 +685,7 @@ impl Frame {
                     .unwrap_or('?'),
             };
             let category = matches!(view, View::Category(_) | View::Favorites);
-            self.p.block(Area(r.0, r.1 + 4, r.2, h - 8), 20, t.rail);
+            self.p.block(Area(r.0, r.1 + 4, r.2, h - 8), 20 + lift, t.rail);
             if category {
                 self.p.dot(r.0 + 38, r.cy(), 23., t.shade);
             }
@@ -694,7 +699,7 @@ impl Frame {
                 t.text,
             );
             self.p.icon(Icon::Next, r.0 + r.2 - 24, r.cy(), 22, t.hint);
-            self.cmd(r, Command::Open(view))
+            self.cmd(hit, Command::Open(view))
         }
     }
     fn choices(&mut self, m: &Panel, id: Id) {
@@ -718,18 +723,20 @@ impl Frame {
             _ => m.settings.value(id),
         };
         let h = (388 / entries.len().div_ceil(2) as i32).min(93);
-        let t = self.p.t;
         let tone_block = m.tone_blocked(id);
         let time_choices_disabled =
             m.factory_home && m.time_unset && matches!(id, "clock" | "date_order" | "clock_style");
         for (i, name) in entries.iter().enumerate() {
-            let r = Area(116 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 336, h);
+            let hit = Area(116 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 336, h);
+            let (opacity, lift) = self.motion.settings_reveal(1 + i / 2);
+            let t = self.p.t.reveal(opacity);
+            let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
             let disabled = tone_block.is_some()
                 || time_choices_disabled
                 || (m.factory_home && m.time_unset && id == "trigger" && i == 1);
             let on = selected == i as i16 && !disabled;
             let fill = if on { t.shade } else { t.rail };
-            self.p.block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18, fill);
+            self.p.block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18 + lift, fill);
             if on {
                 self.p.icon(Icon::Check, r.0 + 300, r.cy(), 24, t.on_shade);
             }
@@ -753,7 +760,7 @@ impl Frame {
                 },
             );
             if !disabled {
-                self.cmd(r, Command::Choose(id, i as i16));
+                self.cmd(hit, Command::Choose(id, i as i16));
             }
         }
         if m.factory_home && id == "lp_order" && !m.native_slope_known {
@@ -1484,8 +1491,10 @@ impl Frame {
         }
         let h = ((422 - y) / p.rows.len() as i32).min(88);
         for (i, r) in p.rows.iter().enumerate() {
-            self.group_item(Area(x - 10, y + 2, 828 - x, h - 4), i == 0, i + 1 == p.rows.len(), t.rail);
+            self.p.t = t.reveal(self.motion.settings_reveal(i + 1).0);
+            self.group_item(Area(x - 10, y + 2, 828 - x, h - 4), i == 0, i + 1 == p.rows.len(), self.p.t.rail);
             self.row(m, r, Area(x, y, 812 - x, h));
+            self.p.t = t;
             y += h;
         }
         self.p.note(

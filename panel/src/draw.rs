@@ -22,6 +22,20 @@ pub struct Theme {
     pub contrast: bool,
 }
 impl Theme {
+    /// Blend theme roles before rasterization. This fades text and surfaces
+    /// together without allocating or blending a second 840 × 480 image.
+    pub fn reveal(mut self, opacity: u32) -> Self {
+        if opacity < 100 && !self.contrast {
+            for role in [
+                &mut self.rail, &mut self.edge, &mut self.text, &mut self.hint,
+                &mut self.key, &mut self.on_key, &mut self.shade, &mut self.on_shade,
+                &mut self.track,
+            ] {
+                *role = tint(*role, self.canvas, opacity);
+            }
+        }
+        self
+    }
     pub fn accent(mut self, index: i16, soft: bool) -> Self {
         let colors = match (index, self.night) {
             (1, false) => [0x00695e, 0xb9efe6, 0x00201a, 0xc5e3de, 0xffffff],

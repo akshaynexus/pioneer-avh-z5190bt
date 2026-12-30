@@ -28,6 +28,14 @@ the right sidebar (between the Settings gear and Phone icon) — or press **H**
 another window the shortcut first requests factory Home. **Esc** quits. Exit
 before starting another build in this tree.
 
+## Settings motion
+
+Opening a category, detail or picker moves it in from the right. Going up
+the menu hierarchy reverses direction, including when a choice closes its
+picker automatically. The header fades in first. Each row follows 10 ms
+later and the transition finishes in 245 ms. The sidebar and touch targets
+stay fixed. High contrast skips the fades.
+
 ## Full-screen graphic equalizer
 
 Select **EQ → Expand** from either the quick or the detailed editor. The

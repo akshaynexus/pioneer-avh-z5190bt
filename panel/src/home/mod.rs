@@ -850,6 +850,15 @@ impl Home {
         }
     }
     fn apply(&mut self, act: Act, x: i32, y: i32) -> i32 {
+        self.apply_at(act, x, y, None)
+    }
+    fn apply_at(&mut self, act: Act, x: i32, y: i32, at: Option<u32>) -> i32 {
+        let entering = at.filter(|_| {
+            self.panel.factory_home && self.anim_enabled && self.panel.page == Page::Settings
+                && !self.panel.menu.calibrating()
+        });
+        let depth = self.panel.menu.depth();
+        let previous_view = self.panel.menu.current();
         self.tone_intent = 0;
         let tone = tone_edit(act).filter(|_| self.panel.factory_home);
         let stage = stage_intent_for_action(act);
@@ -1340,6 +1349,16 @@ impl Home {
                 self.stage_intent = 0;
             }
         }
+        if let Some(ms) = entering {
+            if self.panel.page == Page::Settings && previous_view != self.panel.menu.current()
+                && !self.panel.menu.calibrating() && flags & FACTORY == 0
+            {
+                // Begin before drawing the first frame so there's no flash
+                // of the final page or double render on a tap.
+                self.panel.motion.start_settings(self.panel.menu.depth() < depth, ms);
+                return flags | effects | self.paint_snapshot();
+            }
+        }
         flags | effects | self.paint()
     }
     fn emit_native_setting_actions(&mut self, before: &Settings) {
@@ -1511,7 +1530,7 @@ impl Home {
                     _ => return Err(INVALID),
                 };
                 self.cancel();
-                return Ok(self.apply(action, 0, 0));
+                return Ok(self.apply_at(action, 0, 0, Some(ms)));
             }
         };
         if x >= 840 || y >= 480 {
@@ -1597,9 +1616,10 @@ impl Home {
             let old_slot = old_page.rail_slot();
             let old_menu_view = self.panel.menu.current();
             let old_switch = commit_area.and_then(|r| self.frame.as_ref()?.switch_in(r));
-            let f = self.apply(act, cx, cy);
+            let f = self.apply_at(act, cx, cy, Some(ms));
             if self.panel.factory_home
                 && self.anim_enabled
+                && !self.panel.motion.settings_active
                 && f >= 0
                 && f & (FRAME | FACTORY) == FRAME
             {
