@@ -13,7 +13,7 @@ fail(){ echo "$*" >&2; exit 1; }
 for dir in tools drivers third_party third_party/livi third_party/livi/iap2-mfi; do
     [[ -d $dir && ! -L $dir ]] || fail "Missing or linked source directory: $dir"
 done
-trees=(docs src controls state radio-check panel prototype audio receiver wireless viewer fixtures
+trees=(docs src controls state radio-check panel prototype audio receiver wireless viewer fixtures linux-dap
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
 files=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
     drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
@@ -69,7 +69,7 @@ select_files(){
                         [[ ${native_details[${BASH_REMATCH[1]}]:-} ]] || continue ;;
                     *) continue ;;
                 esac ;;
-            .gitignore|fixtures/avh-settings.json|fixtures/android-board.example.json|\
+            .gitignore|linux-dap/Makefile|fixtures/avh-settings.json|fixtures/android-board.example.json|\
             fixtures/*-sysfs/*/.keep|fixtures/sample-sysfs/*/device|fixtures/sample-sysfs/*/vendor|\
             fixtures/openjoc/timestamps.ec3|state/pages.json|state/coverage.json|\
             docs/receiver/*.png|docs/screenshots/*.png|third_party/material/*.ttf|\

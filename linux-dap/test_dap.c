@@ -4,6 +4,7 @@
  * Run with:
  *   LD_PRELOAD=./libavh_dap.so LD_LIBRARY_PATH=. ./test_dap
  */
+#include "avh_audio_status.h"
 #include "avh_dap_cfg.h"
 #include "avh_dap_dsp.h"
 
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -50,6 +52,7 @@ extern snd_pcm_hw_params_t *mock_alsa_hw_params_new(snd_pcm_access_t access, snd
                                                     unsigned int channels, unsigned int rate);
 extern void mock_alsa_hw_params_free(snd_pcm_hw_params_t *hp);
 extern const int16_t *mock_alsa_captured(const snd_pcm_t *pcm, size_t *out_frames);
+extern const int32_t *mock_alsa_captured_s24(const snd_pcm_t *pcm, size_t *out_frames);
 extern const void *mock_alsa_last_buf_ptr(const snd_pcm_t *pcm);
 extern void mock_alsa_reset_capture(snd_pcm_t *pcm);
 extern void mock_alsa_inject_err(snd_pcm_t *pcm, snd_pcm_sframes_t err, int on_call);
@@ -591,6 +594,8 @@ static void test_h_live_hot_reload(const char *cfg_path) {
     size_t cap_frames = 0;
     const int16_t *cap = mock_alsa_captured(pcm, &cap_frames);
     CHECK(cap_frames == chunk * 3u, "expected %zu frames, got %zu", chunk * 3u, cap_frames);
+    CHECK(memcmp(cap + (2u * chunk + 1200u) * 2u, buf + 1200u * 2u,
+                 (chunk - 1200u) * 2u * sizeof(*buf)) == 0, "S16 bypass fade tail changed");
 
     /* Check maximum sample-to-sample jump across both switch boundaries (frames 2398..2410 and 4798..4810).
      * For a 440 Hz sine at 0.25 amp (~8192 peak), natural max step is ~472; with smooth 25 ms
@@ -773,7 +778,21 @@ static void test_l_hw_params_effective_query(const char *cfg_path) {
     CHECK(snd_pcm_open(&pcm1, "hw:2,2", 0, 0) == 0, "open hw:2,2 failed");
     snd_pcm_hw_params_t *hp1 = mock_alsa_hw_params_new(3, 2, 2u, 48000u);
     CHECK(snd_pcm_hw_params(pcm1, hp1) == 0, "hw_params failed");
+    /* An abandoned format proposal must never change the width of a write. */
+    CHECK(snd_pcm_hw_params_set_format(pcm1, hp1, 6) == 0, "S24 proposal failed");
     CHECK(snd_pcm_writei(pcm1, in, frames) == (snd_pcm_sframes_t)frames, "writei failed");
+    snd_pcm_t *reference = NULL;
+    open_hw_params(&reference, "hw:0,2", 0, 2, 2, 48000u, false);
+    _Alignas(4) uint8_t unaligned[sizeof(in) + 1];
+    memcpy(unaligned + 1, in, sizeof(in));
+    CHECK(snd_pcm_writei(reference, unaligned + 1, frames) == (snd_pcm_sframes_t)frames,
+          "unaligned 16-bit write failed");
+    size_t count1 = 0, count2 = 0;
+    const int16_t *a = mock_alsa_captured(pcm1, &count1);
+    const int16_t *b = mock_alsa_captured(reference, &count2);
+    CHECK(count1 == frames && count2 == frames && memcmp(a, b, sizeof(in)) == 0,
+          "uncommitted S24 format or misalignment changed S16 playback");
+    snd_pcm_close(reference);
     CHECK(mock_alsa_last_buf_ptr(pcm1) != (const void *)in,
           "hw_params_get_* must activate DSP even when setters were bypassed");
     mock_alsa_hw_params_free(hp1);
@@ -793,11 +812,277 @@ static void test_l_hw_params_effective_query(const char *cfg_path) {
     printf("  [PASS] (l) snd_pcm_hw_params effective access/format/channels/rate verification\n");
 }
 
+static void fill_stereo_sine_s24(int32_t *buf, size_t frames, uint32_t rate,
+                                 double freq_l, double freq_r, double amp,
+                                 bool zero_pad_upper_byte) {
+    for (size_t i = 0u; i < frames; ++i) {
+        double t = (double)i / (double)rate;
+        int32_t sl = (int32_t)llround(sin(2.0 * TEST_PI * freq_l * t) * amp * 8388607.0);
+        int32_t sr = (int32_t)llround(sin(2.0 * TEST_PI * freq_r * t) * amp * 8388607.0);
+        if (zero_pad_upper_byte) {
+            sl = (int32_t)((uint32_t)sl & 0x00FFFFFFu);
+            sr = (int32_t)((uint32_t)sr & 0x00FFFFFFu);
+        }
+        buf[i * 2u]      = sl;
+        buf[i * 2u + 1u] = sr;
+    }
+}
+
+/* (m) 24-bit S24_LE PCM processing and rollback */
+static void test_m_s24_le_and_rollback(const char *cfg_path) {
+    const size_t total = 2048u;
+    int32_t in_sext[2048 * 2];
+    int32_t in_zpad[2048 * 2];
+    int32_t in_orig[2048 * 2];
+    fill_stereo_sine_s24(in_sext, total, 48000u, 220.0, 2200.0, 0.35, false);
+    fill_stereo_sine_s24(in_zpad, total, 48000u, 220.0, 2200.0, 0.35, true);
+    memcpy(in_orig, in_sext, sizeof(in_sext));
+
+    /* 1. Bypass mode: 100% bit-exact zero-copy pass-through on S24_LE */
+    avh_dap_cfg_t off = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_OFF);
+    CHECK(avh_dap_cfg_write_file(cfg_path, &off) == 0, "write off cfg failed");
+
+    snd_pcm_t *byp = NULL;
+    open_hw_params(&byp, "hw:0,0", 0, 6, 2, 48000u, false);
+    CHECK(snd_pcm_writei(byp, in_sext, total) == (snd_pcm_sframes_t)total, "s24 bypass write failed");
+    CHECK(mock_alsa_last_buf_ptr(byp) == (const void *)in_sext,
+          "S24_LE bypass must be zero-copy pass-through");
+    size_t byp_frames = 0u;
+    const int32_t *byp_cap = mock_alsa_captured_s24(byp, &byp_frames);
+    CHECK(byp_frames == total && memcmp(byp_cap, in_orig, sizeof(in_orig)) == 0,
+          "S24_LE bypass output mismatch");
+    snd_pcm_close(byp);
+
+    /* 2. Active processing: sign-extended and zero-padded upper-byte S24_LE produce
+     * identical output; caller buffer untouched; full-scale regulator stays within 24-bit bounds. */
+    avh_dap_cfg_t active = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_MUSIC);
+    active.dialogue       = 2u;
+    active.bass_enhancer  = 1u;
+    active.volume_leveler = 1u;
+    active.virtualizer    = 2u;
+    active.stereo_width   = 130u;
+    active.space          = AVH_DAP_SPACE_STUDIO;
+    CHECK(avh_dap_cfg_write_file(cfg_path, &active) == 0, "write active cfg failed");
+
+    snd_pcm_t *ref_pcm = NULL, *zpad_pcm = NULL;
+    open_hw_params(&ref_pcm, "hw:0,0", 0, 6, 2, 48000u, false);
+    open_hw_params(&zpad_pcm, "hw:0,0", 0, 6, 2, 48000u, false);
+    CHECK(snd_pcm_writei(ref_pcm, in_sext, total) == (snd_pcm_sframes_t)total, "s24 ref write failed");
+    _Alignas(4) uint8_t unaligned[sizeof(in_zpad) + 1];
+    memcpy(unaligned + 1, in_zpad, sizeof(in_zpad));
+    CHECK(snd_pcm_writei(zpad_pcm, unaligned + 1, total) == (snd_pcm_sframes_t)total,
+          "s24 unaligned zpad write failed");
+    CHECK(mock_alsa_last_buf_ptr(ref_pcm) != (const void *)in_sext,
+          "S24_LE active must route through scratch buffer");
+    CHECK(memcmp(in_sext, in_orig, sizeof(in_orig)) == 0,
+          "S24_LE caller const buffer was mutated");
+
+    size_t ref_n = 0u, zpad_n = 0u;
+    const int32_t *ref_cap = mock_alsa_captured_s24(ref_pcm, &ref_n);
+    const int32_t *zpad_cap = mock_alsa_captured_s24(zpad_pcm, &zpad_n);
+    CHECK(ref_n == total && zpad_n == total, "s24 captured frame count mismatch");
+    CHECK(memcmp(ref_cap, zpad_cap, total * 2u * sizeof(int32_t)) == 0,
+          "Sign-extended and zero-padded S24_LE inputs must produce identical DSP output");
+    CHECK(memcmp(ref_cap, in_orig, total * 2u * sizeof(int32_t)) != 0,
+          "Active S24_LE DSP must modify audio");
+    for (size_t i = 0u; i < total * 2u; ++i) {
+        CHECK(ref_cap[i] >= -8388608 && ref_cap[i] <= 8388607,
+              "S24_LE sample out of signed 24-bit bounds: %d", (int)ref_cap[i]);
+    }
+
+    /* 3. A -96 dBFS tone (~133 LSB in 24-bit) must survive without S16 quantization. */
+    int32_t quiet_in[512 * 2];
+    int32_t quiet_out[512 * 2];
+    fill_stereo_sine_s24(quiet_in, 512u, 48000u, 1000.0, 1000.0, 1.58e-5, false);
+    avh_dap_cfg_t mild = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_CUSTOM);
+    mild.stereo_width = 110u;
+    avh_dap_dsp_t quiet_dsp;
+    CHECK(avh_dap_dsp_init(&quiet_dsp, 48000u, &mild), "quiet dsp init failed");
+    avh_dap_dsp_process_s24_le(&quiet_dsp, quiet_in, quiet_out, 512u);
+    int32_t quiet_peak = 0;
+    for (size_t i = 128u * 2u; i < 512u * 2u; ++i) {
+        int32_t a = abs(quiet_out[i]);
+        if (a > quiet_peak) quiet_peak = a;
+    }
+    CHECK(quiet_peak >= 80 && quiet_peak <= 220,
+          "Expected ~133 LSB 24-bit peak for -96 dBFS tone, got %d", (int)quiet_peak);
+
+    /* 4. Exact rollback on -EAGAIN, partial writes, and -EPIPE for S24_LE */
+    snd_pcm_t *flt_pcm = NULL;
+    open_hw_params(&flt_pcm, "hw:0,0", 0, 6, 2, 48000u, false);
+    size_t pos = 0u;
+    mock_alsa_inject_err(flt_pcm, -EAGAIN, 1);
+    CHECK(snd_pcm_writei(flt_pcm, in_sext + pos * 2u, total - pos) == -EAGAIN, "s24 -EAGAIN");
+    mock_alsa_set_max_write(flt_pcm, 113u);
+    snd_pcm_sframes_t r1 = snd_pcm_writei(flt_pcm, in_sext + pos * 2u, total - pos);
+    CHECK(r1 == 113, "s24 partial 113 got %ld", (long)r1);
+    pos += (size_t)r1;
+    mock_alsa_set_max_write(flt_pcm, 0u);
+    mock_alsa_inject_err(flt_pcm, -EPIPE, 0);
+    CHECK(snd_pcm_writei(flt_pcm, in_sext + pos * 2u, total - pos) == -EPIPE, "s24 -EPIPE");
+    snd_pcm_sframes_t r2 = snd_pcm_writei(flt_pcm, in_sext + pos * 2u, total - pos);
+    CHECK(r2 == (snd_pcm_sframes_t)(total - pos), "s24 tail write got %ld", (long)r2);
+    size_t flt_n = 0u;
+    const int32_t *flt_cap = mock_alsa_captured_s24(flt_pcm, &flt_n);
+    CHECK(flt_n == total && memcmp(ref_cap, flt_cap, total * 2u * sizeof(int32_t)) == 0,
+          "Faulted/partial S24_LE stream must be 100%% bit-exact with uninterrupted stream");
+
+    /* The 25 ms fade-out ends 176 frames into the third scratch chunk. */
+    CHECK(avh_dap_cfg_write_file(cfg_path, &off) == 0, "switch to bypass");
+    mock_alsa_reset_capture(flt_pcm);
+    CHECK(snd_pcm_writei(flt_pcm, unaligned + 1, total) == (snd_pcm_sframes_t)total,
+          "write during S24 fade");
+    flt_cap = mock_alsa_captured_s24(flt_pcm, &flt_n);
+    CHECK(flt_n == total && memcmp(flt_cap + 2400u, in_zpad + 2400u,
+          (total - 1200u) * 2u * sizeof(*flt_cap)) == 0, "S24 bypass fade tail changed");
+
+    snd_pcm_close(ref_pcm);
+    snd_pcm_close(zpad_pcm);
+    snd_pcm_close(flt_pcm);
+    printf("  [PASS] (m) S24_LE PCM: unaligned input, zero-copy bypass, >16-bit dynamic range, bit-exact rollback\n");
+}
+
+/* (n) Live lock-free ALSA stream telemetry (/run/avh-audio-status.bin) */
+static void test_n_live_stream_status_telemetry(const char *cfg_path, const char *status_path) {
+    avh_dap_cfg_t music = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_MUSIC);
+    CHECK(avh_dap_cfg_write_file(cfg_path, &music) == 0, "write music cfg failed");
+
+    snd_pcm_t *cp = NULL, *aa = NULL, *bt = NULL, *usb = NULL;
+    open_hw_params(&cp,  "hw:0,0", 0, 2, 2, 48000u, false); /* CarPlay 16-bit 48k */
+    CHECK(snd_pcm_open(&aa, "hw:0,2", 0, 0) == 0 &&
+          snd_pcm_set_params(aa, 2, 3, 2, 47999u, 1, 50000u) == 0,
+          "Android Auto rate negotiation failed"); /* mock rounds to 48 kHz */
+    open_hw_params(&bt,  "hw:0,3", 0, 2, 2, 44100u, false); /* BT A2DP 16-bit 44.1k */
+    open_hw_params(&usb, "hw:2,2", 0, 2, 1, 16000u, false); /* Ineligible mono 16k */
+
+    uint8_t max_ch = 0u, caps = 0u, atmos = 99u;
+    avh_audio_ep_t eps[AVH_AUDIO_STATUS_ENDPOINTS];
+    CHECK(avh_audio_status_read_file(status_path, &max_ch, &caps, &atmos, eps),
+          "status file read failed");
+    CHECK(max_ch == 2u, "max_ch=%u", max_ch);
+    CHECK(caps == (AVH_AUDIO_CAP_S16_LE | AVH_AUDIO_CAP_S24_LE), "caps=0x%x", caps);
+    CHECK(atmos == 0u, "atmos_transport must be 0, got %u", atmos);
+
+    CHECK(eps[AVH_EP_CARPLAY].active == 1u && eps[AVH_EP_CARPLAY].rate == 48000u &&
+          eps[AVH_EP_CARPLAY].channels == 2u && eps[AVH_EP_CARPLAY].format == 2u &&
+          eps[AVH_EP_CARPLAY].bits == 16u && eps[AVH_EP_CARPLAY].eligible == 1u &&
+          eps[AVH_EP_CARPLAY].dsp_active == 1u,
+          "CarPlay status mismatch");
+    CHECK(eps[AVH_EP_ANDROID_AUTO].active == 1u && eps[AVH_EP_ANDROID_AUTO].rate == 48000u &&
+          eps[AVH_EP_ANDROID_AUTO].channels == 2u && eps[AVH_EP_ANDROID_AUTO].format == 2u &&
+          eps[AVH_EP_ANDROID_AUTO].bits == 16u && eps[AVH_EP_ANDROID_AUTO].eligible == 1u &&
+          eps[AVH_EP_ANDROID_AUTO].dsp_active == 1u,
+          "Android Auto status mismatch");
+    CHECK(eps[AVH_EP_BLUETOOTH].active == 1u && eps[AVH_EP_BLUETOOTH].rate == 44100u &&
+          eps[AVH_EP_BLUETOOTH].channels == 2u && eps[AVH_EP_BLUETOOTH].format == 2u &&
+          eps[AVH_EP_BLUETOOTH].bits == 16u && eps[AVH_EP_BLUETOOTH].eligible == 1u &&
+          eps[AVH_EP_BLUETOOTH].dsp_active == 1u,
+          "Bluetooth status mismatch");
+    CHECK(eps[AVH_EP_USB].active == 1u && eps[AVH_EP_USB].rate == 16000u &&
+          eps[AVH_EP_USB].channels == 1u && eps[AVH_EP_USB].eligible == 0u &&
+          eps[AVH_EP_USB].dsp_active == 0u,
+          "Ineligible USB mono status mismatch");
+
+    CHECK(snd_pcm_set_params(usb, 6, 3, 2, 48000u, 1, 50000u) == 0 &&
+          avh_audio_status_read_file(status_path, NULL, NULL, NULL, eps) &&
+          eps[AVH_EP_USB].bits == 24 && eps[AVH_EP_USB].format == 6 &&
+          eps[AVH_EP_USB].eligible, "USB S24 reconfiguration failed");
+
+    /* Live switch to bypass updates status only after the 25 ms fade. */
+    avh_dap_cfg_t off = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_OFF);
+    CHECK(avh_dap_cfg_write_file(cfg_path, &off) == 0, "write off cfg failed");
+    int16_t dummy[1200 * 2] = {0};
+    CHECK(snd_pcm_writei(cp, dummy, 64u) == 64, "writei after bypass failed");
+    CHECK(avh_audio_status_read_file(status_path, NULL, NULL, NULL, eps) &&
+          eps[AVH_EP_CARPLAY].dsp_active, "reported bypass while still fading");
+    CHECK(snd_pcm_writei(cp, dummy, 1136u) == 1136, "end of fade failed");
+    CHECK(avh_audio_status_read_file(status_path, &max_ch, &caps, &atmos, eps),
+          "status re-read failed");
+    CHECK(eps[AVH_EP_CARPLAY].active == 1u && eps[AVH_EP_CARPLAY].dsp_active == 0u,
+          "CarPlay dsp_active must drop to 0 after bypass transition");
+
+    snd_pcm_close(cp);
+    snd_pcm_close(aa);
+    snd_pcm_close(bt);
+    snd_pcm_close(usb);
+
+    CHECK(avh_audio_status_read_file(status_path, &max_ch, &caps, &atmos, eps),
+          "status read after close failed");
+    for (uint32_t i = 0u; i < AVH_AUDIO_STATUS_ENDPOINTS; ++i) {
+        CHECK(eps[i].active == 0u && eps[i].rate == 0u && eps[i].pid == 0u &&
+              eps[i].format == 0xffu && eps[i].bits == 0u,
+              "Endpoint %u not cleared after close", i);
+    }
+    printf("  [PASS] (n) Live lock-free ALSA stream telemetry (S16_LE/S24_LE, bypass flip, close cleanup)\n");
+}
+
+static void test_status_integrity(const char *path) {
+    avh_audio_ep_t eps[AVH_AUDIO_STATUS_ENDPOINTS];
+    avh_audio_status_bin_t *m = avh_audio_status_map_rw(path);
+    CHECK(m != NULL, "open status map");
+    if (!m) return;
+    avh_audio_ep_t owner = { .pid = INT32_MAX, .active = 1u, .rate = 48000u };
+    avh_audio_status_publish_ep(m, AVH_EP_BLUETOOTH, &owner);
+    CHECK(avh_audio_status_read_file(path, NULL, NULL, NULL, eps) &&
+          !eps[AVH_EP_BLUETOOTH].active, "dead owner must not appear active");
+    atomic_fetch_xor(&m->ep[AVH_EP_BLUETOOTH].payload[0], 1u);
+    CHECK(!avh_audio_status_read_file(path, NULL, NULL, NULL, eps),
+          "corrupt status passed verification");
+    m->magic = 0;
+    CHECK(!avh_audio_status_map_rw(path) && m->magic == 0,
+          "invalid file replaced or overwritten");
+    munmap(m, AVH_AUDIO_STATUS_SIZE);
+    unlink(path);
+    printf("  [PASS] (o) Status checksum, stale owner and invalid-file handling\n");
+}
+
+#if !defined(__arm__)
+static void test_status_startup(const char *path) {
+    int start[2];
+    CHECK(pipe(start) == 0, "start barrier");
+    pid_t children[AVH_AUDIO_STATUS_ENDPOINTS];
+    for (uint32_t i = 0; i < AVH_AUDIO_STATUS_ENDPOINTS; ++i) {
+        pid_t child = fork();
+        if (!child) {
+            close(start[1]);
+            char c;
+            if (read(start[0], &c, 1) != 0) _exit(1);
+            avh_audio_status_bin_t *m = avh_audio_status_map_rw(path);
+            if (!m) _exit(2);
+            avh_audio_ep_t ep = { .pid = (uint32_t)getpid(), .active = 1u };
+            avh_audio_status_publish_ep(m, i, &ep);
+            _exit(0);
+        }
+        children[i] = child;
+    }
+    close(start[0]);
+    close(start[1]);
+    for (uint32_t i = 0; i < AVH_AUDIO_STATUS_ENDPOINTS; ++i) {
+        int rc;
+        CHECK(children[i] > 0 && waitpid(children[i], &rc, 0) == children[i] && rc == 0,
+              "publisher startup failed");
+    }
+    avh_audio_status_bin_t *m = avh_audio_status_map_rw(path);
+    for (uint32_t i = 0; i < AVH_AUDIO_STATUS_ENDPOINTS; ++i) {
+        avh_audio_ep_t ep;
+        CHECK(avh_audio_status_read_ep(m, i, &ep) && ep.pid == (uint32_t)children[i],
+              "lost concurrent status from endpoint %u", i);
+    }
+    if (m) munmap(m, AVH_AUDIO_STATUS_SIZE);
+    unlink(path);
+    printf("  [PASS] (p) Simultaneous endpoint startup uses one status file\n");
+}
+#endif
+
 int main(void) {
     char cfg_path[128];
+    char status_path[128];
     snprintf(cfg_path, sizeof(cfg_path), "/tmp/avh-dap-test-%d.bin", (int)getpid());
+    snprintf(status_path, sizeof(status_path), "/tmp/avh-audio-status-test-%d.bin", (int)getpid());
     setenv("AVH_DAP_CFG_PATH", cfg_path, 1);
+    setenv("AVH_AUDIO_STATUS_PATH", status_path, 1);
     unlink(cfg_path);
+    unlink(status_path);
 
     printf("=== avh_dap Verification & Benchmark Suite ===\n");
     test_j_preload_self_strip();
@@ -811,9 +1096,16 @@ int main(void) {
     test_h_live_hot_reload(cfg_path);
     test_k_partial_and_error_dsp_exact(cfg_path);
     test_l_hw_params_effective_query(cfg_path);
+    test_m_s24_le_and_rollback(cfg_path);
+    test_n_live_stream_status_telemetry(cfg_path, status_path);
+    test_status_integrity(status_path);
+#if !defined(__arm__)
+    test_status_startup(status_path);
+#endif
     test_i_benchmark();
 
     unlink(cfg_path);
+    unlink(status_path);
 
     if (g_failures > 0) {
         fprintf(stderr, "FAILED: %d check(s) failed.\n", g_failures);

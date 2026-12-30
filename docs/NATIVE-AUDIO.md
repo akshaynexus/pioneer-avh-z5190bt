@@ -111,17 +111,29 @@ The byte order in Rust `NativeTone` and C `struct avh_tone` is `boost, loudness,
 
 [Dolby’s CarPlay requirements](https://professional.dolby.com/en-gb/music/dolby-atmos-for-cars/carplay-support-for-dolby-atmos/) specify iOS 18+ on the iPhone and integration of Dolby Car Experience 2.1+ and CarPlay SDK R18A (February 2024) or later on the receiver. The receiver advertises supported formats, and the SDK decodes the projected stream to PCM for in-car rendering ([Dolby and Qualcomm, p. 12, fig. 6](https://professional.dolby.com/globalassets/dolby-qualcomm-white-paper-1.pdf#page=12)).
 
-**Stock AVH-Z5190BT India 8.11** (`CVJ2791-G.avh`) supports at most two channels on the examined projection paths. A stereo downmix of an Atmos track carries only left and right audio. It cannot deliver discrete surround or height channels for native multichannel projection.
+**Stock AVH-Z5190BT India 8.11** (`CVJ2791-G.avh`) supports at most two channels across every examined live phone transport and across the Linux-to-µITRON PCM bridge. A stereo downmix of an Atmos track carries only left and right audio and cannot deliver discrete surround or height channels or Atmos object metadata.
 
-1. **8.11 CarPlay audio stack (`usr/lib/libAirPlay.so`):** `AirPlayAudioFormatToASBD` across all 64 format flags returns 13 mono and 16 stereo formats (max 2 channels, `lpcm`/`alac`/`aac `/`aace`/`opus`), with no Dolby MAT, E-AC-3 JOC, or multichannel spatial format flags.
-2. **8.11 Android Auto sink (`usr/lib/libaapsink.so`):** channel validation accepts only 1 or 2 channels (3–16 route to `"Invalid AAP_AUDIO_CHANNELS"`) and configures 48 kHz, 16-bit stereo LPCM.
-3. **8.11 Linux-to-DSP PCM driver (`lib/modules/3.14.19/extra/gerda_pcm.ko`):** both `snd_pcm_hardware` descriptors in `.rodata` cap `channels_min = 1, channels_max = 2` (verified directly from `firmware/CVJ2791-G.avh`).
-4. **8.11 Bluetooth music** uses A2DP. The stock `usr/lib/libbt_stack.so` contains SBC and AAC codec handlers (`BtSbcDecProcess` and `BtAacDecProcess`). We found no Atmos transport or object decoder for that input. A phone may render a spatial mix to stereo before transmission. Its Atmos badge cannot confirm what the receiver decoded.
-5. **8.11 controller CPU** sends DSP control packets only and does not expose a live multichannel projection PCM stream.
+### Where live phone audio reaches its limit
+
+| Input on stock 8.11 | Evidence from the receiver |
+| --- | --- |
+| CarPlay | `APSAudioSessionGetSupportedFormats` in `libAirPlaySupport.so` advertises media mask `0x8800`. The [format check](../tools/probe.rs) resolves those two bits to 16-bit stereo LPCM at 44.1 or 48 kHz. The general parser in `libAirPlay.so` also recognizes 24-bit and ALAC formats. Those entries are absent from the media mask. |
+| Android Auto | The channel helper in `libaapsink.so` accepts one or two channels. Tests of three through sixteen enter the error path. |
+| Bluetooth | The stock A2DP audio path uses SBC/AAC decoding and opens 16-bit PCM on `hw:0,3`. No Atmos metadata reaches the stereo processing code along this path. |
+
+[The Evolution X Dolby project](https://github.com/Evolution-X-Devices/hardware_dolby) integrates Dolby components into Android. It supplies neither a receiver for a new phone transport nor a standalone renderer for this unit's ARM Linux environment. The Linux driver `gerda_pcm.ko` advertises one or two channels for both playback and capture, with format mask `0x44`. Replacing only the kernel leaves the phone negotiation, renderer and controller interface unchanged. Native Atmos would require a compatible source and receiver, an Atmos renderer, and a verified audio path from the renderer to the speakers. A phone's Atmos badge cannot verify that chain.
+
+### Stereo processing on Linux
+
+The optional Linux overlay runs `libavh_dap.so` on the music endpoints for CarPlay/main (`hw:0,0`), Android Auto (`hw:0,2`), Bluetooth (`hw:0,3`) and USB (`hw:2,2`). It accepts two-channel interleaved `S16_LE` and `S24_LE` PCM from 32 to 192 kHz. In the latter format each sample occupies four bytes. Three-byte packed samples are excluded. The DSP uses floating-point filters. Bypass preserves the original samples, and partial writes advance the filters only for accepted frames. This adds no new phone codec or channel layout.
+
+On a system running the updated Linux overlay, `/usr/lib/avh/avh-dap-ctl --status` reads `/run/avh-audio-status.bin`. The header describes the stock driver and the overlay's transport capability. Each line describes one PCM endpoint. `active=1` means a process has the endpoint open. `rate`, `ch`, `fmt` and `bits` describe its PCM configuration. `eligible` identifies formats that can be processed and `dsp` identifies the selected processing state. These fields cannot establish which song is playing or the format originally streamed to the phone. An absent or unreadable report yields `state=unavailable` and exit status 1.
+
+`pioneer native-linux-check` builds the ARM components from source in a temporary directory against the pinned stock libraries and checks the repacked filesystem. It leaves existing update images untouched. The ARM test uses the original ALSA library with a null output and synthetic samples. Phone negotiation, physical sound and the controller's treatment of 24-bit samples require testing on a receiver.
 
 Under **Settings → Spatial audio**, **Phone audio** shows the three input capabilities. The receiver reports audio focus and Bluetooth connection separately. Neither indication identifies a song’s codec. **Listening presets** changes stereo EQ and tone through the same controls as **Stereo effects**. These settings apply across sources. The controller keeps the existing page IDs for saved favorites.
 
-Local E-AC-3 JOC decoding (`avh-audio --features joc`) remains an offline/host tool and does not add Atmos/Spatial Audio transport to 8.11 CarPlay or Android Auto.
+Local E-AC-3 JOC decoding (`avh-audio --features joc`) remains an offline/host tool and does not add Atmos/Spatial Audio transport to 8.11 CarPlay, Android Auto, or Bluetooth.
 
 ---
 

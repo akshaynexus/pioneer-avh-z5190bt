@@ -1,8 +1,10 @@
 /*
- * avh_dap_dsp.h - Zero-allocation real-time f32 VFPv3-D16 Dolby Atmos / Spatial PCM engine.
+ * avh_dap_dsp.h - Zero-allocation real-time f32 VFPv3-D16 stereo PCM post-processor.
  *
- * Processes interleaved S16_LE stereo PCM at any sample rate in 32000..192000 Hz
- * (44.1 kHz & 48 kHz primary) with:
+ * Processes interleaved S16_LE and S24_LE stereo PCM at any sample rate in
+ * 32000..192000 Hz. The stock gerda_pcm.ko advertises both formats.
+ * Uses the Evolution X dax-default.xml 20-band frequency grid.
+ * Input must already be decoded PCM.
  *   - Zero heap allocations
  *   - Zero per-sample transcendental calls (log10/pow/exp/tanh/sin/cos)
  *   - 25 ms clickless crossfade on every config / profile transition
@@ -11,7 +13,7 @@
  *   - Dynamic Bass Enhancer (OFF by default; 65 Hz punch + sub-harmonic enrichment <120 Hz)
  *   - True Stereo Surround Virtualizer + Spatial Widener (LR2 200 Hz bass-mono, M/S width,
  *     2-stage all-pass interaural decorrelator, static ring-buffer Haas ambience ~11ms/17ms)
- *   - Real-time RMS Volume Leveler + C1-smooth soft-knee Regulator (never clips > 32767)
+ *   - Real-time RMS Volume Leveler + C1-smooth soft-knee Regulator
  */
 #ifndef AVH_DAP_DSP_H
 #define AVH_DAP_DSP_H
@@ -140,6 +142,11 @@ static inline bool avh_dap_dsp_is_bypass(const avh_dap_dsp_t *dsp) {
 /* Process `frames` interleaved stereo S16_LE frames from `in` into `out`.
  * `in` and `out` may alias (in-place) or be distinct (`in` is never mutated when distinct). */
 void avh_dap_dsp_process_s16(avh_dap_dsp_t *dsp, const int16_t *in, int16_t *out, size_t frames);
+
+/* Process `frames` interleaved stereo S24_LE frames (signed 24-bit in low 3 bytes
+ * of little-endian int32_t container, matching ALSA SNDRV_PCM_FORMAT_S24_LE) from
+ * `in` into `out`. Distinct input is read-only. In-place processing is supported. */
+void avh_dap_dsp_process_s24_le(avh_dap_dsp_t *dsp, const int32_t *in, int32_t *out, size_t frames);
 
 /* Process `frames` stereo f32 frames in-place (helper for direct testing/inspection). */
 void avh_dap_dsp_process_f32(avh_dap_dsp_t *dsp, float *left, float *right, size_t frames);

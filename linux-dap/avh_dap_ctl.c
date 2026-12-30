@@ -1,10 +1,11 @@
 /*
- * avh_dap_ctl.c - Tiny CLI config writer (`avh-dap-ctl`) for /run/avh-dap.bin.
+ * avh_dap_ctl.c - Tiny CLI config writer & live ALSA status inspector (`avh-dap-ctl`).
  *
- * Atomically updates /run/avh-dap.bin with valid magic, generation bump, and
- * FNV-1a checksum so Dolby Atmos / Spatial Audio settings can be toggled live
- * from shell scripts or the ISC bridge without interrupting audio playback.
+ * Atomically updates /run/avh-dap.bin (stereo PCM post-processing settings) and
+ * reads /run/avh-audio-status.bin (live negotiated ALSA stream telemetry for
+ * CarPlay, Android Auto, Bluetooth A2DP, and USB playback).
  */
+#include "avh_audio_status.h"
 #include "avh_dap_cfg.h"
 
 #if !(defined(__arm__) && defined(__linux__) && !defined(AVH_DAP_USE_SYSROOT))
@@ -95,13 +96,47 @@ static void print_cfg(const char *path, const avh_dap_cfg_t *c, uint32_t gen) {
            avh_dap_cfg_is_bypass(c) ? 1u : 0u);
 }
 
+static const char *fmt_name(uint8_t fmt) {
+    if (fmt == 2u) return "S16_LE";
+    if (fmt == 6u) return "S24_LE";
+    if (fmt == 0xffu) return "none";
+    return "other";
+}
+
+static int print_stream_status(const char *status_path) {
+    static const char *EP_NAMES[AVH_AUDIO_STATUS_ENDPOINTS] = {
+        "carplay(hw:0,0)", "android_auto(hw:0,2)", "bluetooth(hw:0,3)", "usb(hw:2,2)"
+    };
+    uint8_t max_ch = 0u, caps = 0u, atmos = 0u;
+    avh_audio_ep_t eps[AVH_AUDIO_STATUS_ENDPOINTS];
+    if (!avh_audio_status_read_file(status_path, &max_ch, &caps, &atmos, eps)) {
+        printf("status_path=%s state=unavailable\n", status_path);
+        return 1;
+    }
+    printf("status_path=%s platform_max_channels=%u pcm_formats=%s%s atmos_transport=%u\n",
+           status_path, max_ch,
+           (caps & AVH_AUDIO_CAP_S16_LE) ? "S16_LE" : "",
+           (caps & AVH_AUDIO_CAP_S24_LE) ? ((caps & AVH_AUDIO_CAP_S16_LE) ? ",S24_LE" : "S24_LE") : "",
+           atmos);
+    for (uint32_t i = 0u; i < AVH_AUDIO_STATUS_ENDPOINTS; ++i) {
+        printf("  %s active=%u rate=%u ch=%u fmt=%s(%u) bits=%u eligible=%u dsp=%u pid=%u\n",
+               EP_NAMES[i],
+               eps[i].active, eps[i].rate, eps[i].channels,
+               fmt_name(eps[i].format), eps[i].format, eps[i].bits,
+               eps[i].eligible, eps[i].dsp_active, eps[i].pid);
+    }
+    return 0;
+}
+
 static void usage(const char *argv0) {
     fprintf(stderr,
             "Usage: %s [options]\n"
             "  --path <file>         Config path (default: $AVH_DAP_CFG_PATH or /run/avh-dap.bin)\n"
-            "  --show                Print current config and exit\n"
+            "  --status-path <file>  Stream status path (default: $AVH_AUDIO_STATUS_PATH or /run/avh-audio-status.bin)\n"
+            "  --show                Print current stereo DSP config and exit\n"
+            "  --status              Print live negotiated ALSA stream telemetry and exit\n"
             "  --preset <name|0..5>  Load profile preset (off|dynamic|movie|music|voice|custom)\n"
-            "  --enable <0|1>        Enable/disable Dolby DSP\n"
+            "  --enable <0|1>        Enable/disable stereo PCM post-processing\n"
             "  --profile <name|0..5> Set profile without overwriting other fields\n"
             "  --ieq <name|0..5>     off|balanced|warm|open|focused|detailed\n"
             "  --dialogue <0..3>     off|low|med|high\n"
@@ -115,13 +150,17 @@ static void usage(const char *argv0) {
 
 int main(int argc, char **argv) {
     const char *path = avh_dap_cfg_path();
+    const char *status_path = avh_audio_status_path();
     bool show_only = false;
+    bool show_status = false;
     bool has_updates = false;
 
-    /* First scan for --path so we load existing state from the right file. */
+    /* First scan for --path / --status-path so we load existing state from the right file. */
     for (int i = 1; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--path") == 0) {
             path = argv[++i];
+        } else if (strcmp(argv[i], "--status-path") == 0) {
+            status_path = argv[++i];
         }
     }
 
@@ -136,8 +175,12 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(arg, "--path") == 0 && i + 1 < argc) {
             path = argv[++i];
+        } else if (strcmp(arg, "--status-path") == 0 && i + 1 < argc) {
+            status_path = argv[++i];
         } else if (strcmp(arg, "--show") == 0) {
             show_only = true;
+        } else if (strcmp(arg, "--status") == 0) {
+            show_status = true;
         } else if (strcmp(arg, "--off") == 0) {
             cfg = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_OFF);
             has_updates = true;
@@ -205,9 +248,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (show_only && !has_updates) {
-        print_cfg(path, &cfg, gen);
-        return 0;
+    if ((show_only || show_status) && !has_updates) {
+        int rc = 0;
+        if (show_only) {
+            print_cfg(path, &cfg, gen);
+        }
+        if (show_status) {
+            rc = print_stream_status(status_path);
+        }
+        return rc;
     }
 
     if (!has_updates) {
@@ -223,5 +272,8 @@ int main(int argc, char **argv) {
 
     (void)load_existing(path, &cfg, &gen);
     print_cfg(path, &cfg, gen);
+    if (show_status) {
+        return print_stream_status(status_path);
+    }
     return 0;
 }

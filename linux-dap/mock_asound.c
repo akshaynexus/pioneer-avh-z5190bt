@@ -19,8 +19,8 @@ struct _snd_pcm {
     snd_pcm_format_t  format;
     unsigned int      channels;
     unsigned int      rate;
-    int16_t          *captured;
-    size_t            cap_capacity_samples;
+    uint8_t          *captured;
+    size_t            cap_capacity_bytes;
     size_t            cap_frames;
     const void       *last_buf_ptr;
     int               write_calls;
@@ -57,8 +57,8 @@ int snd_pcm_open(snd_pcm_t **pcm, const char *name, snd_pcm_stream_t stream, int
     strncpy(p->name, name, sizeof(p->name) - 1u);
     p->stream = stream;
     p->access = 3; /* RW_INTERLEAVED */
-    p->cap_capacity_samples = 48000u * 4u * 2u; /* up to 4s stereo */
-    p->captured = (int16_t *)calloc(p->cap_capacity_samples, sizeof(int16_t));
+    p->cap_capacity_bytes = 48000u * 4u * 2u * sizeof(int32_t); /* up to 4s stereo S24_LE */
+    p->captured = (uint8_t *)calloc(p->cap_capacity_bytes, 1u);
     *pcm = p;
     return 0;
 }
@@ -73,7 +73,28 @@ int snd_pcm_set_params(snd_pcm_t *pcm, snd_pcm_format_t format, snd_pcm_access_t
     pcm->access   = access;
     pcm->format   = format;
     pcm->channels = channels;
-    pcm->rate     = rate;
+    /* Simulate a backend selecting the closest supported rate. */
+    pcm->rate     = (rate == 47999u) ? 48000u : rate;
+    return 0;
+}
+
+AVH_EXPORT
+int snd_pcm_hw_params_malloc(snd_pcm_hw_params_t **params) {
+    *params = calloc(1u, sizeof(**params));
+    return *params ? 0 : -ENOMEM;
+}
+
+AVH_EXPORT
+void snd_pcm_hw_params_free(snd_pcm_hw_params_t *params) {
+    free(params);
+}
+
+AVH_EXPORT
+int snd_pcm_hw_params_current(snd_pcm_t *pcm, snd_pcm_hw_params_t *params) {
+    if (!pcm || !params) return -EINVAL;
+    *params = (snd_pcm_hw_params_t){
+        .magic = MOCK_HW_MAGIC, .rate = pcm->rate, .has_rate = 1
+    };
     return 0;
 }
 
@@ -93,10 +114,11 @@ AVH_EXPORT
 int snd_pcm_hw_params_set_format(snd_pcm_t *pcm, snd_pcm_hw_params_t *params,
                                  snd_pcm_format_t val) {
     if (!pcm) return -EINVAL;
-    pcm->format = val;
     if (is_valid_hp(params)) {
         params->format = val;
         params->has_format = 1u;
+    } else {
+        pcm->format = val;
     }
     return 0;
 }
@@ -201,10 +223,11 @@ snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *buffer, snd_pcm_ufr
     }
 
     unsigned int ch = pcm->channels ? pcm->channels : 2u;
-    size_t samples = (size_t)n * (size_t)ch;
-    size_t used = pcm->cap_frames * (size_t)ch;
-    if (pcm->captured && used + samples <= pcm->cap_capacity_samples) {
-        memcpy(pcm->captured + used, buffer, samples * sizeof(int16_t));
+    size_t sample_bytes = (pcm->format == 6) ? sizeof(int32_t) : sizeof(int16_t);
+    size_t bytes = (size_t)n * (size_t)ch * sample_bytes;
+    size_t used = pcm->cap_frames * (size_t)ch * sample_bytes;
+    if (pcm->captured && used + bytes <= pcm->cap_capacity_bytes) {
+        memcpy(pcm->captured + used, buffer, bytes);
     }
     pcm->cap_frames += (size_t)n;
     return (snd_pcm_sframes_t)n;
@@ -244,7 +267,13 @@ void mock_alsa_hw_params_free(snd_pcm_hw_params_t *hp) {
 AVH_EXPORT
 const int16_t *mock_alsa_captured(const snd_pcm_t *pcm, size_t *out_frames) {
     if (out_frames) *out_frames = pcm ? pcm->cap_frames : 0u;
-    return pcm ? pcm->captured : NULL;
+    return pcm ? (const int16_t *)(const void *)pcm->captured : NULL;
+}
+
+AVH_EXPORT
+const int32_t *mock_alsa_captured_s24(const snd_pcm_t *pcm, size_t *out_frames) {
+    if (out_frames) *out_frames = pcm ? pcm->cap_frames : 0u;
+    return pcm ? (const int32_t *)(const void *)pcm->captured : NULL;
 }
 
 AVH_EXPORT

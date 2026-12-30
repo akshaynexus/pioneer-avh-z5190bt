@@ -29,6 +29,8 @@
 #define O_RDWR      2
 #define O_CREAT     0100
 #define O_TRUNC     01000
+#define O_NONBLOCK  04000
+#define O_NOFOLLOW  0100000
 #define O_CLOEXEC   02000000
 
 #define F_OK        0
@@ -49,10 +51,13 @@
 #define RTLD_DEFAULT ((void *)0)
 #define RTLD_NEXT    ((void *)-1)
 
+#define ENOENT      2
+#define ESRCH       3
 #define EINTR       4
 #define EIO         5
 #define EAGAIN      11
 #define ENOMEM      12
+#define EEXIST      17
 #define EINVAL      22
 #define EPIPE       32
 #define ENOSYS      38
@@ -78,6 +83,9 @@ extern long write(int fd, const void *buf, size_t count);
 extern int fchmod(int fd, unsigned int mode);
 extern int fsync(int fd);
 extern int rename(const char *oldpath, const char *newpath);
+extern int mkostemp(char *template_path, int flags);
+extern int link(const char *oldpath, const char *newpath);
+extern int kill(int pid, int sig);
 extern int unlink(const char *pathname);
 extern int access(const char *pathname, int mode);
 extern int execve(const char *pathname, char *const argv[], char *const envp[]);
@@ -152,6 +160,7 @@ extern long long llround(double x);
 #include <fcntl.h>
 #include <math.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

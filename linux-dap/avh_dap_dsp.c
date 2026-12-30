@@ -1,11 +1,12 @@
 /*
- * avh_dap_dsp.c - Ultra-fast, zero-allocation f32 VFPv3-D16 Dolby Atmos / Spatial PCM engine.
+ * avh_dap_dsp.c - Zero-allocation f32 VFPv3-D16 stereo PCM post-processor (S16_LE & S24_LE).
  */
 #include "avh_dap_dsp.h"
 
 #define AVH_PI_F          3.14159265358979323846f
 #define AVH_INV_SQRT2_F   0.70710678118654752440f
 #define AVH_INV_32768_F   (1.0f / 32768.0f)
+#define AVH_INV_8388608_F (1.0f / 8388608.0f)
 
 /* Evolution X hardware_dolby (dax-default.xml) 20-band 48 kHz frequency grid (Hz). */
 static const float IEQ_FREQS_HZ[20] = {
@@ -588,6 +589,25 @@ static inline int16_t float_to_s16(float x) {
     return (int16_t)v;
 }
 
+static inline float s24_le_to_float(int32_t raw) {
+    uint32_t u = (uint32_t)raw & 0x00FFFFFFu;
+    int32_t s = (u & 0x00800000u) ? (int32_t)(u | 0xFF000000u) : (int32_t)u;
+    return (float)s * AVH_INV_8388608_F;
+}
+
+static inline int32_t float_to_s24_le(float x) {
+    if (AVH_UNLIKELY(!(x >= -1.0f && x <= 1.0f))) {
+        if (x > 1.0f) return 8388607;
+        if (x < -1.0f) return -8388608;
+        return 0; /* NaN */
+    }
+    float scaled = x * 8388607.0f;
+    int32_t v = (int32_t)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+    if (v > 8388607) v = 8388607;
+    if (v < -8388608) v = -8388608;
+    return v;
+}
+
 bool avh_dap_dsp_init(avh_dap_dsp_t *dsp, uint32_t rate, const avh_dap_cfg_t *cfg) {
     if (!dsp || !cfg || rate < AVH_DAP_MIN_RATE || rate > AVH_DAP_MAX_RATE) {
         return false;
@@ -696,59 +716,68 @@ void avh_dap_dsp_process_f32(avh_dap_dsp_t *dsp, float *left, float *right, size
     dsp->haas_pos = pos;
 }
 
-void avh_dap_dsp_process_s16(avh_dap_dsp_t *dsp, const int16_t *in, int16_t *out, size_t frames) {
+/* Each wrapper supplies a constant sample format so the compiler can specialize
+ * the loop. Keep one fade, delay and bypass implementation for both widths. */
+static inline void process_pcm(avh_dap_dsp_t *dsp, const void *in, void *out,
+                               size_t frames, bool s24) {
     if (!dsp || !in || !out || frames == 0u) return;
-
-    if (AVH_LIKELY(dsp->xfade_rem == 0u)) {
-        if (dsp->cur.is_bypass) {
-            if (in != out) {
-                memcpy(out, in, frames * 2u * sizeof(int16_t));
-            }
-            return;
+    size_t processed = frames;
+    if (dsp->cur.is_bypass && dsp->xfade_rem < frames) {
+        /* The fade can finish in the middle of a chunk. Preserve the entire
+         * remainder, including the unused upper byte in S24_LE containers. */
+        processed = dsp->xfade_rem;
+        if (in != out) {
+            size_t stride = s24 ? 2u * sizeof(int32_t) : 2u * sizeof(int16_t);
+            size_t offset = processed * stride;
+            memcpy((uint8_t *)out + offset, (const uint8_t *)in + offset,
+                   (frames - processed) * stride);
         }
-        uint32_t pos = dsp->haas_pos;
-        avh_dap_bank_t *cur = &dsp->cur;
-        float *sring = dsp->haas_side_ring;
-        float *mring = dsp->haas_mid_ring;
-        for (size_t i = 0; i < frames; ++i) {
-            float il = (float)in[i * 2u] * AVH_INV_32768_F;
-            float ir = (float)in[i * 2u + 1u] * AVH_INV_32768_F;
-            float ol, or_;
-            bank_tick(cur, sring, mring, pos, true, il, ir, &ol, &or_);
-            out[i * 2u]      = float_to_s16(ol);
-            out[i * 2u + 1u] = float_to_s16(or_);
-            pos = (pos + 1u) & AVH_DAP_HAAS_BUF_MASK;
-        }
-        dsp->haas_pos = pos;
-        return;
+        if (!processed) return;
     }
 
     uint32_t pos = dsp->haas_pos;
-    float inv_len = 1.0f / (float)dsp->xfade_len;
+    float inv_len = dsp->xfade_rem ? 1.0f / (float)dsp->xfade_len : 0.0f;
     float *sring = dsp->haas_side_ring;
     float *mring = dsp->haas_mid_ring;
-
-    for (size_t i = 0; i < frames; ++i) {
-        float il = (float)in[i * 2u] * AVH_INV_32768_F;
-        float ir = (float)in[i * 2u + 1u] * AVH_INV_32768_F;
-        if (dsp->xfade_rem > 0u) {
-            float ol_prev, or_prev, ol_cur, or_cur;
-            bank_tick(&dsp->prev, sring, mring, pos, false, il, ir, &ol_prev, &or_prev);
-            bank_tick(&dsp->cur,  sring, mring, pos, true,  il, ir, &ol_cur,  &or_cur);
+    for (size_t i = 0; i < processed; ++i) {
+        size_t j = i * 2u;
+        float il, ir, ol, or_;
+        if (s24) {
+            il = s24_le_to_float(((const int32_t *)in)[j]);
+            ir = s24_le_to_float(((const int32_t *)in)[j + 1u]);
+        } else {
+            il = (float)((const int16_t *)in)[j] * AVH_INV_32768_F;
+            ir = (float)((const int16_t *)in)[j + 1u] * AVH_INV_32768_F;
+        }
+        if (AVH_UNLIKELY(dsp->xfade_rem > 0u)) {
+            float old_l, old_r;
+            bank_tick(&dsp->prev, sring, mring, pos, false, il, ir, &old_l, &old_r);
+            bank_tick(&dsp->cur, sring, mring, pos, true, il, ir, &ol, &or_);
             float t = 1.0f - (float)dsp->xfade_rem * inv_len;
-            float om = 1.0f - t;
-            out[i * 2u]      = float_to_s16(ol_prev * om + ol_cur * t);
-            out[i * 2u + 1u] = float_to_s16(or_prev * om + or_cur * t);
+            ol = old_l * (1.0f - t) + ol * t;
+            or_ = old_r * (1.0f - t) + or_ * t;
             dsp->xfade_rem--;
         } else {
-            float ol, or_;
             bank_tick(&dsp->cur, sring, mring, pos, true, il, ir, &ol, &or_);
-            out[i * 2u]      = float_to_s16(ol);
-            out[i * 2u + 1u] = float_to_s16(or_);
+        }
+        if (s24) {
+            ((int32_t *)out)[j] = float_to_s24_le(ol);
+            ((int32_t *)out)[j + 1u] = float_to_s24_le(or_);
+        } else {
+            ((int16_t *)out)[j] = float_to_s16(ol);
+            ((int16_t *)out)[j + 1u] = float_to_s16(or_);
         }
         pos = (pos + 1u) & AVH_DAP_HAAS_BUF_MASK;
     }
     dsp->haas_pos = pos;
+}
+
+void avh_dap_dsp_process_s16(avh_dap_dsp_t *dsp, const int16_t *in, int16_t *out, size_t frames) {
+    process_pcm(dsp, in, out, frames, false);
+}
+
+void avh_dap_dsp_process_s24_le(avh_dap_dsp_t *dsp, const int32_t *in, int32_t *out, size_t frames) {
+    process_pcm(dsp, in, out, frames, true);
 }
 
 void avh_dap_dsp_save_ckpt(const avh_dap_dsp_t *dsp, avh_dap_dsp_ckpt_t *ckpt, size_t frames) {

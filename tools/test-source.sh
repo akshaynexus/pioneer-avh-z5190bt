@@ -11,12 +11,13 @@ mkdir -p "$root/tools"
 cp "$(dirname "$0")/source.sh" "$root/tools/"
 cd "$root"
 
-public=(.gitignore Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
+public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
     "docs/guide with spaces [1].md" docs/receiver/settings/theme.png docs/screenshots/pioneer/home.png
     docs/licenses/NOTICE.txt src/main.rs controls/src/lib.rs state/{pages,coverage}.json
     radio-check/src/main.rs panel/src/home/mod.rs panel/port/avh811/task.S prototype/panel.html.in
     panel/src/home/native_tone.rs panel/port/avh811/tone.h
     audio/src/main.rs receiver/platform/profiles.rs wireless/src/boot.rs viewer/src/main.rs
+    linux-dap/{Makefile,avh_arm_crt.S,avh_arm_glibc219.ld,avh_dap_alsa.c,avh_audio_status.h}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
     tools/{probe.rs,build.mk,packages.txt,test-source.sh}
@@ -26,6 +27,7 @@ public=(.gitignore Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
     third_party/livi/{src/lib.rs,sdp/AA.xml,NOTICE,LICENSE,Cargo.toml,Cargo.lock}
     third_party/livi/iap2-mfi/{src/lib.rs,Cargo.toml})
 private=(settings.json board.json avh-profile-1.json wallpaper.rgb headunit.html
+    linux-dap/{build/arm/scratch.c,libavh_dap.so,avh-dap-ctl,test_dap}
     docs/{.env,.env.local,qa.key,qa.pem,qa.log,qa.avh,qa.candidate,qa.zip} panel/qa.rgba
     docs/nested/{.ENV.PROD,app.Env,app.env.toml,.envrc,.netrc,.git-credentials,credentials.TXT}
     docs/nested/{API_KEY.txt,client_secret.txt,auth-token.txt,debug.txt,controller.dump.txt}
@@ -54,11 +56,11 @@ check_list(){
 
 # Test absent, partial and complete native galleries with synthetic IDs so
 # an exporter hard-coding the current product catalog cannot pass.
-jq -n '[{sections: [range(61) | {id: "page_\(.)"}]}]' > state/pages.json
+jq -n '[{sections: [range(64) | {id: "page_\(.)"}]}]' > state/pages.json
 check_list
 mkdir -p docs/native/details/nested docs/native/other
 unapproved=(docs/native/{capture,HOME,home-with-clock,page_0,other/home}.png
-    docs/native/details/{page_61,Page_0,capture,nested/page_0,home,eq}.png
+    docs/native/details/{page_64,Page_0,capture,nested/page_0,home,eq}.png
     docs/native/home.PNG docs/native/details/page_0.PNG docs/native/home.rgba)
 private+=("${unapproved[@]}")
 touch "${unapproved[@]}" docs/native/home.png docs/native/details/page_0.png
@@ -67,7 +69,7 @@ public+=(docs/native/home.png docs/native/details/page_0.png)
 check_list
 rm docs/native/details/page_1.png
 gallery=(docs/native/{equalizer,subwoofer,display,settings,spatial,atmos}.png
-    docs/native/details/{page_{1..60},home-with-clock}.png)
+    docs/native/details/{page_{1..63},home-with-clock}.png)
 touch "${gallery[@]}"
 public+=("${gallery[@]}")
 check_list

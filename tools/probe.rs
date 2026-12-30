@@ -35,6 +35,17 @@ fn read(name: &str) -> Vec<u8> {
     out.stdout
 }
 fn airplay() {
+    // Pioneer restricts media independently of the general format parser.
+    // Exercise the media comparison result and return mask in
+    // APSAudioSessionGetSupportedFormats, stopping before the stack pop.
+    let support = read("usr/lib/libAirPlaySupport.so");
+    assert_eq!(&support[0x1990..0x1996], b"media\0");
+    let session = Cpu::new(true);
+    session.load(0x1876, &support[0x1876..0x18b6]);
+    session.call(0x1877, 0x18b4, &[1]);
+    let media = session.reg(R0) as u64;
+    assert_eq!((session.reg(R0 + 1), media), (0, 0x8800));
+
     // AirPlayAudioFormatToASBD takes a 64-bit format, a descriptor and optional bit depth.
     let data = read("usr/lib/libAirPlay.so");
     let c = Cpu::new(true);
@@ -52,6 +63,12 @@ fn airplay() {
             &[flag as u32, (flag >> 32) as u32, OUT, OUT + 64],
         );
         let rc = c.reg(R0) as i32;
+        if media & flag != 0 {
+            assert_eq!(rc, 0);
+            assert_eq!(c.get(OUT), if bit == 11 { 44100 } else { 48000 });
+            assert_eq!(c.get(OUT + 4).to_be_bytes(), *b"lpcm");
+            assert_eq!((c.get(OUT + 24), c.get(OUT + 28)), (2, 16));
+        }
         if rc != 0 {
             s += &format!("{bit},{rc},,,,,\n");
             continue;
@@ -70,6 +87,9 @@ fn airplay() {
     }
     assert!(layouts[1] > 0 && layouts[2] > 0);
     fs::write("analysis/carplay-formats.csv", s).unwrap();
+    println!(
+        "8.11 CarPlay media mask {media:#x} advertises only stereo LPCM, 16-bit at 44.1/48 kHz."
+    );
     println!(
         "AirPlayAudioFormatToASBD, 64 single-bit inputs, {} mono and {} stereo, none above two.",
         layouts[1], layouts[2]

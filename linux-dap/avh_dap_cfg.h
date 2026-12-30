@@ -119,7 +119,7 @@ static inline void avh_dap_cfg_clamp(avh_dap_cfg_t *c) {
     if (c->space > AVH_DAP_SPACE_WIDE_CABIN) c->space = AVH_DAP_SPACE_OFF;
 }
 
-/* Default preset for each Dolby profile. Bass Enhancer is ALWAYS off by default. */
+/* Stereo processing presets. Bass Enhancer is off by default. */
 static inline avh_dap_cfg_t avh_dap_cfg_for_profile(uint8_t profile) {
     avh_dap_cfg_t c;
     c.enabled        = 0u;

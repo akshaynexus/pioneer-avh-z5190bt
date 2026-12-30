@@ -759,19 +759,23 @@ fn verify_linux_pcm_channel_ceiling(stock: &[u8]) {
         }
     }
     let ro = rodata.expect("missing .rodata in gerda_pcm.ko");
-    for (label, base, exp_max_rate) in [("sub", 0x30usize, 48000u32), ("main", 0x70usize, 192000u32)]
-    {
+    for (label, base, exp_max_rate) in [
+        ("capture", 0x30usize, 48000u32),
+        ("playback", 0x70usize, 192000u32),
+    ] {
+        let fmts = u64::from_le_bytes(ro[base + 0x08..base + 0x10].try_into().unwrap());
         let rmin = u32::from_le_bytes(ro[base + 0x14..base + 0x18].try_into().unwrap());
         let rmax = u32::from_le_bytes(ro[base + 0x18..base + 0x1c].try_into().unwrap());
         let cmin = u32::from_le_bytes(ro[base + 0x1c..base + 0x20].try_into().unwrap());
         let cmax = u32::from_le_bytes(ro[base + 0x20..base + 0x24].try_into().unwrap());
+        // 0x44 = SNDRV_PCM_FMTBIT_S16_LE (1 << 2) | SNDRV_PCM_FMTBIT_S24_LE (1 << 6)
         assert_eq!(
-            (rmin, rmax, cmin, cmax),
-            (8000, exp_max_rate, 1, 2),
+            (fmts, rmin, rmax, cmin, cmax),
+            (0x44, 8000, exp_max_rate, 1, 2),
             "unexpected gerda_pcm {label} snd_pcm_hardware"
         );
     }
-    println!("Verified gerda_pcm.ko directly from CVJ2791-G.avh: both Linux-to-DSP PCM streams cap at 1..2 channels.");
+    println!("Verified gerda_pcm.ko directly from CVJ2791-G.avh: capture and playback support 1..2 channels (S16_LE|S24_LE only).");
 }
 
 fn verify_native_sound_rust(work_dir: &Path) {

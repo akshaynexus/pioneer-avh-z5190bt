@@ -30,13 +30,13 @@ all: libavh_dap.so libavh_isc_bridge.so avh-dap-ctl
 
 # ==================== Host (x86_64) Builds ====================
 
-libavh_dap.so: avh_dap_dsp.c avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_dap_sys.h
+libavh_dap.so: avh_dap_dsp.c avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	$(CC) $(CFLAGS) -fPIC -shared -Wl,-soname,libavh_dap.so -o $@ avh_dap_dsp.c avh_dap_alsa.c -lm -ldl $(LDFLAGS)
 
 libavh_isc_bridge.so: avh_isc_bridge.c avh_dap_cfg.h avh_dap_sys.h
 	$(CC) $(CFLAGS) -fPIC -shared -Wl,-soname,libavh_isc_bridge.so -o $@ avh_isc_bridge.c -ldl $(LDFLAGS)
 
-avh-dap-ctl: avh_dap_ctl.c avh_dap_cfg.h avh_dap_sys.h
+avh-dap-ctl: avh_dap_ctl.c avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	$(CC) $(CFLAGS) -o $@ avh_dap_ctl.c $(LDFLAGS)
 
 libmock_asound.so: mock_asound.c avh_dap_sys.h
@@ -45,7 +45,7 @@ libmock_asound.so: mock_asound.c avh_dap_sys.h
 libmock_isc.so: mock_isc.c avh_dap_sys.h
 	$(CC) $(CFLAGS) -fPIC -shared -o $@ mock_isc.c
 
-test_dap: test_dap.c avh_dap_dsp.c avh_dap_dsp.h avh_dap_cfg.h avh_dap_sys.h libmock_asound.so
+test_dap: test_dap.c avh_dap_dsp.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h libmock_asound.so
 	$(CC) $(CFLAGS) -o $@ test_dap.c avh_dap_dsp.c -L. -lmock_asound -Wl,-rpath,'$$ORIGIN' -lm
 
 test_bridge: test_bridge.c avh_dap_cfg.h avh_dap_sys.h libmock_isc.so
@@ -75,13 +75,14 @@ test: wireless-test libavh_dap.so libavh_isc_bridge.so avh-dap-ctl libmock_asoun
 	@echo "=== [HOST] libavh_isc_bridge.so (multi-entry LD_PRELOAD self-strip) ==="
 	AVH_TEST_EXPECT_LD_PRELOAD=./libmock_asound.so:./libmock_isc.so LD_PRELOAD=./libmock_asound.so:./libavh_isc_bridge.so:./libmock_isc.so ./test_bridge
 	@echo "=== [HOST] avh-dap-ctl atomic CLI config roundtrip ==="
-	@tmp=$$(mktemp /tmp/avh-dap-ctl-test.XXXXXX.bin); \
+	@set -e; tmp=$$(mktemp /tmp/avh-dap-ctl-test.XXXXXX.bin); trap 'rm -f "$$tmp"' EXIT; \
 	./avh-dap-ctl --path "$$tmp" --preset music --ieq warm --width 120 --space studio; \
 	./avh-dap-ctl --path "$$tmp" --show | grep -q "profile=3(music) ieq=2(warm).*bass=0.*width=120 space=1(studio)"; \
 	./avh-dap-ctl --path "$$tmp" --preset off; \
 	./avh-dap-ctl --path "$$tmp" --show | grep -q "bypass=1"; \
-	rm -f "$$tmp"
-	@echo "  [PASS] avh-dap-ctl atomic CLI config roundtrip"
+	rc=0; result=$$(./avh-dap-ctl --status-path "$$tmp.missing" --status) || rc=$$?; \
+	test "$$rc" = 1 && test "$$result" = "status_path=$$tmp.missing state=unavailable"
+	@echo "  [PASS] avh-dap-ctl atomic CLI config roundtrip & status check"
 	@echo "=== [HOST] avh_wrap execve wrapper (argv[0], env, LD_PRELOAD, /tmp/avh-bypass) ==="
 	@bash -c '\
 	set -e; \
@@ -115,7 +116,7 @@ build/arm/avh_dap_dsp.o: avh_dap_dsp.c avh_dap_dsp.h avh_dap_cfg.h avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_dsp.c -o $@
 
-build/arm/avh_dap_alsa.o: avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_dap_sys.h
+build/arm/avh_dap_alsa.o: avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_alsa.c -o $@
 
@@ -123,7 +124,7 @@ build/arm/avh_isc_bridge.o: avh_isc_bridge.c avh_dap_cfg.h avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_isc_bridge.c -o $@
 
-build/arm/avh_dap_ctl.o: avh_dap_ctl.c avh_dap_cfg.h avh_dap_sys.h
+build/arm/avh_dap_ctl.o: avh_dap_ctl.c avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_ctl.c -o $@
 
@@ -213,7 +214,7 @@ build/arm/libmock_isc.so: mock_isc.c avh_dap_sys.h
 	$(ARM_LD) $(ARM_SOFLAGS) -soname=libmock_isc.so \
 	    build/arm/mock_isc.o $(ARM_LIBC) -o $@
 
-build/arm/test_dap: test_dap.c avh_dap_dsp.h avh_dap_cfg.h avh_dap_sys.h build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/libmock_asound.so
+build/arm/test_dap: test_dap.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/libmock_asound.so
 	$(ARM_CC) $(ARM_CFLAGS) -c test_dap.c -o build/arm/test_dap.o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/test_dap.o build/arm/avh_dap_dsp.o \
 	    build/arm/libmock_asound.so $(ARM_LIBM) $(ARM_LIBC) -rpath '$$ORIGIN' -o $@
@@ -234,7 +235,7 @@ build/arm/test_wrap: avh_wrap.c avh_dap_sys.h build/arm/avh_arm_crt.o build/arm/
 	    -c avh_wrap.c -o build/arm/test_wrap.o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/test_wrap.o $(ARM_LIBC) -o $@
 
-build/arm/test_arm_real_asound: test_arm_real_asound.c avh_dap_sys.h build/arm/avh_arm_crt.o
+build/arm/test_arm_real_asound: test_arm_real_asound.c avh_dap_sys.h avh_audio_status.h build/arm/avh_arm_crt.o
 	$(ARM_CC) $(ARM_CFLAGS) -c test_arm_real_asound.c -o build/arm/test_arm_real_asound.o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/test_arm_real_asound.o \
 	    $(ARM_LIBDL) $(ARM_LIBC) -o $@
@@ -259,20 +260,29 @@ arm-test: $(ARM_PRODUCTION) build/arm/test_dap build/arm/test_bridge build/arm/t
 	    -E "LD_PRELOAD=./build/arm/libmock_asound.so:./build/arm/libavh_isc_bridge.so:./build/arm/libmock_isc.so" \
 	    ./build/arm/test_bridge
 	@echo "=== [ARMv7 qemu-arm] REAL Pioneer libasound.so.2.0.0 & libisc.so RTLD_LOCAL integration ==="
+	@set -e; work=$$(mktemp -d /tmp/avh-alsa.XXXXXXXX); trap 'rm -rf "$$work"' EXIT; \
+	printf '%s\n' 'pcm.hw { @args [ CARD DEV ] @args.CARD { type integer } @args.DEV { type integer } type null }' > "$$work/alsa.conf"; \
+	export AVH_DAP_CFG_PATH="$$work/config.bin" AVH_AUDIO_STATUS_PATH="$$work/status.bin"; \
+	$(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib ./build/arm/avh-dap-ctl --preset music; \
 	$(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib \
-	    -E "LD_PRELOAD=./build/arm/libavh_dap.so" \
-	    ./build/arm/test_arm_real_asound
+	    -E "ALSA_CONFIG_PATH=$$work/alsa.conf" -E "LD_PRELOAD=./build/arm/libavh_dap.so" \
+	    ./build/arm/test_arm_real_asound; \
+	report=$$($(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib ./build/arm/avh-dap-ctl --status); \
+	echo "$$report" | grep -q 'platform_max_channels=2 pcm_formats=S16_LE,S24_LE atmos_transport=0'; \
+	test "$$(echo "$$report" | grep -c ' active=0 rate=0 ')" -eq 4
 	$(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib \
 	    -E "LD_PRELOAD=./build/arm/libavh_isc_bridge.so" \
 	    ./build/arm/test_arm_real_asound --isc
 	@echo "=== [ARMv7 qemu-arm] avh-dap-ctl CLI config roundtrip ==="
-	@tmp=$$(mktemp /tmp/avh-dap-ctl-arm.XXXXXX.bin); \
+	@set -e; tmp=$$(mktemp /tmp/avh-dap-ctl-arm.XXXXXX.bin); trap 'rm -f "$$tmp"' EXIT; \
 	$(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib \
 	    ./build/arm/avh-dap-ctl --path "$$tmp" --preset movie --dialogue high --width 135 --space wide; \
 	$(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib \
 	    ./build/arm/avh-dap-ctl --path "$$tmp" --show | grep -q "profile=2(movie).*dialogue=3.*width=135 space=2(wide)"; \
-	rm -f "$$tmp"
-	@echo "  [PASS] ARMv7 avh-dap-ctl atomic CLI config roundtrip"
+	rc=0; result=$$($(QEMU_ARM) -L $(ARM_SYSROOT) -E LD_LIBRARY_PATH=/lib:/usr/lib \
+	    ./build/arm/avh-dap-ctl --status-path "$$tmp.missing" --status) || rc=$$?; \
+	test "$$rc" = 1 && test "$$result" = "status_path=$$tmp.missing state=unavailable"
+	@echo "  [PASS] ARMv7 avh-dap-ctl atomic CLI config roundtrip & status check"
 	@echo "=== [ARMv7 qemu-arm] avh_wrap execve wrapper (argv[0], env, LD_PRELOAD, /tmp/avh-bypass) ==="
 	@bash -c '\
 	set -e; \

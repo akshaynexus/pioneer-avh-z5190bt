@@ -6,9 +6,12 @@
  * libisc.so — reproducing Pioneer's mediaplay (which dlopen()s GStreamer's
  * libgstalsa.so RTLD_LOCAL at runtime).
  */
-#include "avh_dap_sys.h"
+#include "avh_audio_status.h"
 
 typedef int (*fn_snd_pcm_open_t)(void **, const char *, int, int);
+typedef int (*fn_set_params_t)(void *, int, int, unsigned int, unsigned int, int, unsigned int);
+typedef long (*fn_writei_t)(void *, const void *, unsigned long);
+typedef int (*fn_close_t)(void *);
 typedef int (*fn_ISC_read_t)(int, void *, int);
 
 int main(int argc, char **argv) {
@@ -29,18 +32,42 @@ int main(int argc, char **argv) {
         }
         /* Calling through global scope hits LD_PRELOAD'd libavh_dap.so first */
         fn_snd_pcm_open_t fn = (fn_snd_pcm_open_t)(uintptr_t)dlsym(RTLD_DEFAULT, "snd_pcm_open");
-        if (!fn) {
-            fprintf(stderr, "FAIL: dlsym(RTLD_DEFAULT, snd_pcm_open) returned NULL\n");
+        fn_set_params_t configure = (fn_set_params_t)(uintptr_t)dlsym(RTLD_DEFAULT, "snd_pcm_set_params");
+        fn_writei_t send = (fn_writei_t)(uintptr_t)dlsym(RTLD_DEFAULT, "snd_pcm_writei");
+        fn_close_t finish = (fn_close_t)(uintptr_t)dlsym(RTLD_DEFAULT, "snd_pcm_close");
+        if (!fn || !configure || !send || !finish || !getenv("ALSA_CONFIG_PATH") ||
+            !getenv("AVH_AUDIO_STATUS_PATH") || !getenv("AVH_DAP_CFG_PATH")) {
+            fprintf(stderr, "FAIL: missing PCM symbols or isolated ALSA null configuration\n");
             return 3;
         }
-        void *pcm = NULL;
-        int rc = fn(&pcm, "hw:0,0", 0, 0);
-        /* -ENOSYS (-38) would mean libavh_dap.so failed to resolve real libasound.so.2! */
-        if (rc == -ENOSYS) {
-            fprintf(stderr, "FAIL: libavh_dap.so returned -ENOSYS (failed RTLD_LOCAL fallback!)\n");
-            return 4;
+        /* Real ALSA plugin, synthetic frames, no hardware I/O. Use only the
+         * stock 16-bit width for phone examples. Exercise S24_LE on USB. */
+        const char *devices[] = {"hw:0,0", "hw:0,2", "hw:0,3", "hw:2,2"};
+        uint8_t samples[513 * 8 + 1] = {0};
+        samples[1] = 0x40;
+        for (unsigned int i = 0; i < AVH_AUDIO_STATUS_ENDPOINTS; ++i) {
+            avh_audio_ep_t ep[AVH_AUDIO_STATUS_ENDPOINTS];
+            void *pcm = NULL;
+            unsigned int rate = i == AVH_EP_BLUETOOTH ? 44100u : 48000u;
+            int fmt = i == AVH_EP_USB ? 6 : 2;
+            int rc = fn(&pcm, devices[i], 0, 0);
+            if (rc == 0) rc = configure(pcm, fmt, 3, 2, rate, 1, 50000);
+            if (rc != 0 || send(pcm, samples + 1, 513) != 513 ||
+                !avh_audio_status_read_file(avh_audio_status_path(), NULL, NULL, NULL, ep) ||
+                !ep[i].active || !ep[i].eligible || !ep[i].dsp_active ||
+                ep[i].channels != 2 || ep[i].format != fmt || ep[i].rate != rate ||
+                ep[i].pid != (uint32_t)getpid()) {
+                fprintf(stderr, "FAIL: ARM ALSA null configure/write/status on %s (rc=%d)\n", devices[i], rc);
+                return 4;
+            }
+            if (finish(pcm) != 0 ||
+                !avh_audio_status_read_file(avh_audio_status_path(), NULL, NULL, NULL, ep) ||
+                ep[i].active) {
+                fprintf(stderr, "FAIL: ARM ALSA null close/status on %s\n", devices[i]);
+                return 5;
+            }
         }
-        printf("  [PASS] ARMv7 real Pioneer libasound.so.2.0.0 RTLD_LOCAL (mediaplay) -> rc=%d (!=-ENOSYS), LD_PRELOAD=<unset>\n", rc);
+        printf("  [PASS] ARMv7 Pioneer libasound RTLD_LOCAL, null PCM open/configure/write/status/close on all four endpoints\n");
         dlclose(h);
         return 0;
     } else {

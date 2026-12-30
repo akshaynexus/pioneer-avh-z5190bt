@@ -486,8 +486,42 @@ fn pack(tmp: &str, lab: bool) -> Result<()> {
     Ok(())
 }
 
+/// Build in a private directory with the firmware's own hard-float libraries.
+/// Never let a previously built overlay supply stale wrappers or audio code.
+fn build_dap_binaries(tmp: &str, workers: &str) -> Result<()> {
+    let source = Path::new(tmp).join("linux-dap");
+    let lib = Path::new(tmp).join("sysroot/lib");
+    fs::create_dir(&source)?;
+    fs::create_dir_all(&lib)?;
+    for entry in fs::read_dir("linux-dap")? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && (entry.file_name() == "Makefile"
+                || matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("c" | "h" | "ld" | "S")
+                ))
+        {
+            fs::copy(path, source.join(entry.file_name()))?;
+        }
+    }
+    for (name, abi) in [("c", 6), ("dl", 2), ("m", 6), ("pthread", 0)] {
+        let stock = format!("lib/lib{name}-2.19-2014.04.so");
+        let bytes = inspect::squash(&["-cat", ROOTFS, &stock])?;
+        fs::write(lib.join(format!("lib{name}.so.{abi}")), bytes)?;
+    }
+    run(Command::new("make").current_dir(source).args([
+        "-j",
+        workers,
+        "ARM_SYSROOT=../sysroot",
+        "arm",
+    ]))?;
+    Ok(())
+}
+
 /// Repack stock `analysis/resources/rootfs.squashfs` (128 KiB XZ) with the
-/// native ARMv7 hard-float real-time ALSA PCM Spatial/Dolby library
+/// native ARMv7 hard-float real-time stereo ALSA PCM library
 /// (`libavh_dap.so`), `funcmng` ISC bridge (`libavh_isc_bridge.so`), CLI tool
 /// (`avh-dap-ctl`), five same-basename `execve` wrappers (keeping every stock
 /// binary byte-identical under `/usr/lib/avh/real/<name>`), and — when built
@@ -495,6 +529,11 @@ fn pack(tmp: &str, lab: bool) -> Result<()> {
 /// USB Wi-Fi 6 kernel modules, U02 firmware, `aic-modeswitch` helper, and
 /// non-blocking `S75avh-wifi` boot watcher.
 pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
+    check(
+        sha(&fs::read(ROOTFS)?)
+            == "032ef86f8c3f43c80a173a5cd6c4e5ac5e9e3737f0ddc2504809774e1af5c351",
+        "Expected the unmodified 8.11 Linux filesystem for ARM linking and staging",
+    )?;
     const WRAPPED: [&str; 5] = [
         "airplayclient",
         "aap_manager",
@@ -503,7 +542,10 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         "funcmng",
     ];
     let artifacts: [(&str, &str); 8] = [
-        ("usr/lib/avh/libavh_dap.so", "linux-dap/build/arm/libavh_dap.so"),
+        (
+            "usr/lib/avh/libavh_dap.so",
+            "linux-dap/build/arm/libavh_dap.so",
+        ),
         (
             "usr/lib/avh/libavh_isc_bridge.so",
             "linux-dap/build/arm/libavh_isc_bridge.so",
@@ -521,12 +563,6 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         ("usr/bin/mediaplay", "linux-dap/build/arm/wrap/mediaplay"),
         ("usr/bin/funcmng", "linux-dap/build/arm/wrap/funcmng"),
     ];
-    for (_, src) in artifacts {
-        check(
-            Path::new(src).is_file(),
-            &format!("Missing ARMv7 Linux DAP artifact {src} (run make -C linux-dap arm)"),
-        )?;
-    }
 
     let wifi_artifacts = [
         (
@@ -624,16 +660,6 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         ),
     ];
     let include_wifi = Path::new("drivers/aic8800/out/rootfs").is_dir();
-    if include_wifi {
-        for (_, src, _) in wifi_artifacts {
-            check(
-                Path::new(src).is_file(),
-                &format!(
-                    "Incomplete AIC8800D80 Wi-Fi overlay: missing {src} (run ./drivers/aic8800/build.sh)"
-                ),
-            )?;
-        }
-    }
 
     let tmp = format!("out/staging-dap-{}", std::process::id());
     if Path::new(&tmp).exists() {
@@ -690,6 +716,26 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             .filter(|v| *v > 0)
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .to_string();
+        build_dap_binaries(&tmp, &workers)?;
+        let artifacts = artifacts.map(|(dst, src)| (dst, format!("{tmp}/{src}")));
+        let wifi_artifacts = wifi_artifacts.map(|(dst, src, mode)| {
+            let input = if src.starts_with("linux-dap/") {
+                format!("{tmp}/{src}")
+            } else {
+                src.to_owned()
+            };
+            (dst, input, mode)
+        });
+        if include_wifi {
+            for (_, src, _) in &wifi_artifacts {
+                check(
+                    Path::new(src).is_file(),
+                    &format!(
+                        "Incomplete AIC8800D80 Wi-Fi overlay: missing {src} (run ./drivers/aic8800/build.sh)"
+                    ),
+                )?;
+            }
+        }
         let mut builder = Command::new("tools/bin/mksquashfs");
         builder.arg(&empty).args([
             &candidate,
@@ -721,7 +767,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             "-p",
             "usr/lib/avh/real D 1542223442 755 0 0",
         ]);
-        for (dst, src) in artifacts {
+        for (dst, src) in &artifacts {
             builder.args(["-p", &format!("{dst} F 1542223442 755 0 0 cat {src}")]);
         }
         if include_wifi {
@@ -731,7 +777,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 "-p",
                 "usr/sbin/avh-wpa S 1542223442 777 0 0 /usr/sbin/wpa_supplicant",
             ]);
-            for (dst, src, mode) in wifi_artifacts {
+            for (dst, src, mode) in &wifi_artifacts {
                 builder.args(["-p", &format!("{dst} F 1542223442 {mode} 0 0 cat {src}")]);
             }
         }
@@ -740,7 +786,12 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         // Verify exact readback of all 5 relocated stock ELFs, all 8 DAP binaries,
         // and all included wireless drivers, helpers and configuration.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
-        let extra = 10 + if include_wifi { wifi_artifacts.len() + 2 } else { 0 };
+        let extra = 10
+            + if include_wifi {
+                wifi_artifacts.len() + 2
+            } else {
+                0
+            };
         check(
             built.len() == original.len() + extra,
             &format!(
@@ -773,7 +824,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 }) && built.contains_key("usr/sbin/wpa_supplicant"),
                 "Wireless supplicant link failed readback",
             )?;
-            for (dst, src, _) in wifi_artifacts {
+            for (dst, src, _) in &wifi_artifacts {
                 let got = inspect::squash(&["-cat", &candidate, dst])?;
                 check(
                     got == fs::read(src)?,

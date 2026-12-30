@@ -796,7 +796,7 @@ pub fn export_stock_version() -> Result<()> {
 }
 
 /// Export Material 07 Part 0 (`MM.mm`) combined with the Part 1 Linux
-/// real-time ALSA PCM Spatial/Dolby rootfs (`part1_ver`, e.g. `821`).
+/// real-time stereo ALSA PCM rootfs (`part1_ver`, e.g. `821`).
 pub fn export_linux_dap() -> Result<()> {
     let ver_str = env::args()
         .nth(2)
