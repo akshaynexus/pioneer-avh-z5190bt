@@ -19,8 +19,9 @@ if subprocess.run([*qemu, helper]).returncode != 2:
     sys.exit("Expected usage error")
 cbw = bytes.fromhex("555342438765432100000000000010fd0000000000000000000000000000")
 for i, code in enumerate([0, 4, 4, 4, 4, 5, 6], 1):
-    result = subprocess.run([*qemu, "-E", f"LD_PRELOAD={mock}", helper,
-                             f"/dev/bus/usb/00{i}/002"], stdout=subprocess.PIPE)
+    # LD_PRELOAD splits on spaces, including the one in "Pioneer firmware".
+    result = subprocess.run([*qemu, "-E", f"LD_PRELOAD=./{mock.name}", helper,
+                             f"/dev/bus/usb/00{i}/002"], cwd=mock.parent, stdout=subprocess.PIPE)
     expected = {1: cbw + b"\xf3" + cbw + b"\xf2restored", 7: b"restored"}.get(i, b"")
     if result.returncode != code or result.stdout != expected:
         sys.exit(f"Unexpected usbfs case {i}: {result}")
@@ -65,6 +66,9 @@ sleep() { echo scanned >> scans; /usr/bin/sleep 0.05; }
     receiver = base / "usr/sbin/avh-receiver"
     receiver.write_text("""#!/bin/sh
 echo "$@ $AVH_WPA_SUPPLICANT $AVH_WPA_CLI $AVH_UDHCPD"
+# First launch simulates an early exit. Stay alive across the next USB replug.
+[ -e failed-once ] || { touch failed-once; exit 1; }
+while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
 """)
     receiver.chmod(0o755)
     bypass = base / "tmp/avh-bypass"
@@ -93,10 +97,12 @@ echo "$@ $AVH_WPA_SUPPLICANT $AVH_WPA_CLI $AVH_UDHCPD"
         wait_for(lambda: (base / "scans").exists())
         assert not wireless.exists() and not (base / "sys/module/usbip_core").exists()
         (net / "wlan0").mkdir()
-        wait_for(lambda: wireless.exists() and wireless.stat().st_size)
+        wait_for(lambda: wireless.exists() and len(wireless.read_text().splitlines()) == 2)
         assert (base / "var/run/avh-rcv").stat().st_mode & 0o777 == 0o700
         (dev / "devnum").write_text("3\n")
         wait_for(lambda: log.read_text().count("WLAN interface wlan0 present") == 2)
+        scans = len((base / "scans").read_text().splitlines())
+        wait_for(lambda: len((base / "scans").read_text().splitlines()) >= scans + 2)
     finally:
         bypass.touch()
         wait_for(lambda: not lock.exists())
@@ -105,10 +111,10 @@ echo "$@ $AVH_WPA_SUPPLICANT $AVH_WPA_CLI $AVH_UDHCPD"
     assert (base / "modules").read_text().splitlines() == [
         "aic_load_fw.ko", "aic8800_fdrv.ko", "usbip-core.ko", "vhci-hcd.ko"]
     assert wireless.read_text() == (f"pioneer {config} /usr/sbin/wpa_supplicant "
-                                    "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n")
+                                    "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n") * 2
 
 
 with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     test_watcher(Path(tmp))
 print("Stock BusyBox watcher: bypass, delayed WLAN, module order, private directory, "
-      "receiver arguments, helpers and single launch across replug passed")
+      "receiver arguments, helpers, retry and single live process across replug passed")

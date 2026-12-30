@@ -58,8 +58,10 @@ processes alone. Set bypass before starting Bluetooth to skip both preloads.
 3. Only a `wlan*` interface under the operational adapter's own USB interface
    triggers receiver startup. Keep it down for the receiver's nl80211 checks.
    The watcher loads the optional USB/IP core followed by VHCI, creates
-   `/var/run/avh-rcv` with mode 0700 and launches the receiver once in
-   `pioneer` mode, including across replug. Check `/run/avh-wireless.log` and
+   `/var/run/avh-rcv` with mode 0700 and keeps one receiver in
+   `pioneer` mode across replug. An early exit causes a delayed retry.
+   The receiver locks this directory before reclaiming a stale SPP socket.
+   Check `/run/avh-wireless.log` and
    `/run/avh-wireless.status`. The watcher never opens a physical phone port.
 
 ### Part 1 runtime files
@@ -72,7 +74,11 @@ The standalone driver build does not package the receiver or its settings.
 | Source | Destination | Mode |
 | --- | --- | --- |
 | Fresh ARMv7 musl build of `avh-receiver` | `/usr/sbin/avh-receiver` | 0755 |
-| `out/libavh-spp.so` | `/usr/lib/avh/libavh-spp.so` | 0644 |
+| `linux-dap/build/arm/libavh_bt_spp.so` | `/usr/lib/avh/libavh_bt_spp.so` | 0755 |
+| `linux-dap/build/arm/libavh_aap_bus.so` | `/usr/lib/avh/libavh_aap_bus.so` | 0755 |
+| `linux-dap/build/arm/libavh_airplay_iface.so` | `/usr/lib/avh/libavh_airplay_iface.so` | 0755 |
+| `out/airplay-info-armv7` | `/usr/sbin/airplay-info` | 0755 |
+| `out/airplay-server-armv7` | `/usr/sbin/airplay-server` | 0755 |
 | `drivers/reference/usbip-core.ko` | `/lib/modules/3.14.19/extra/usbip-core.ko` | 0644 |
 | `drivers/reference/vhci-hcd.ko` | `/lib/modules/3.14.19/extra/vhci-hcd.ko` | 0644 |
 | `drivers/aic8800/avh-wireless.json` | `/etc/avh-wireless.json` | 0644 |
@@ -81,23 +87,36 @@ Rebuild the DAP wrappers too. The Bluetooth wrapper appends the SPP library
 when installed. The receiver checks the executable inode at either the stock
 location or `/usr/lib/avh/real/bluetooth`. Validate the exact binary being
 staged with `qemu-arm -cpu cortex-a9 out/receiver-armv7 validate drivers/aic8800/avh-wireless.json`
-after copying the fresh build there. Older binaries reject `transport`.
+after copying the fresh build there. The packaged `aic8800d80` transport
+checks that the netdev belongs to the operational `a69c:8d81` USB device.
+It leaves unrelated adapters alone, including after unplug.
 
 The default enables Android Auto only. The receiver waits for an authorized
 SPP event before starting a channel 36 WPA2 AP and DHCP. Stock 8.11 provides
 `/usr/sbin/wpa_supplicant`, `/usr/sbin/wpa_cli` and the BusyBox symlink
 `/usr/sbin/udhcpd`. AP startup requires an unused USB PHY that permits channel
 36 and disabled IPv4 forwarding. AOA attaches only after phone negotiation
-on a free virtual port. Pioneer requires VHCI on USB bus 1 or 2. If both
-are occupied by EHCI, changing the virtual port cannot fix the bus number.
+on a free virtual port. The stock manager accepts USB buses 1 and 2.
+For higher VHCI bus numbers the receiver requires the bus adapter to be
+mapped as executable in the running, relocated AAP manager.
 
-The SPP library has no registration constructor. The Bluetooth application
-still needs to call `avh_spp_register` on stack readiness and bridge authorized
-connection, data and disconnect events per `receiver/platform/avh-spp.h`.
-Preloading alone leaves the receiver waiting. Wireless CarPlay also needs an
+The native Bluetooth adapter listens for the matching stock stack's
+registration callbacks and checks link security before passing events to
+the receiver. This differs from the generic VM integration in
+`receiver/platform/avh-spp.h`. USB detection does not redirect wired
+CarPlay to Wi-Fi. Wireless CarPlay needs an
 explicit `carplay` profile, verified device identity, a dedicated MFi I²C
 bus and compatible handoff to the local projection service. No bus or
 identity is assumed here.
+
+Run `make -C linux-dap wireless-test` for the isolated Bluetooth, USB and
+interface fixtures. To run the same cases in QEMU with the extracted stock
+glibc, use `make -C linux-dap wireless-arm-test ARM_SYSROOT=/absolute/path/to/stock-rootfs`.
+Once the ARM artifacts and driver overlay are built,
+`cargo run --release --locked -p pioneer -- native-linux-check` repacks
+and reads back the Linux filesystem without exporting a firmware image.
+These checks cover packaging and simulated events. Actual radio operation
+and phone projection require a connected head unit.
 
 ## Firmware selection and verification limits
 

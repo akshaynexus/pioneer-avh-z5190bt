@@ -1,5 +1,5 @@
 {
-  "transport": "usb_wifi",
+  "transport": "aic8800d80",
   "ssid": "AVH-Z5190BT",
   "channel": 36,
   "android_virtual_port": 1

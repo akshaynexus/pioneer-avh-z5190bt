@@ -1,0 +1,51 @@
+#!/bin/sh
+# All sockets and mode switches live in a temporary, private directory.
+set -eu
+src=$(cd "$(dirname "$0")" && pwd)
+stock=
+if [ "$#" -eq 1 ]; then
+    stock=$(cd "$1" && pwd)
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+compile() {
+    if [ -z "$stock" ]; then
+        "${CC:-cc}" -std=c11 -O2 -fPIC -I"$src" -L. -Wl,-rpath,'$ORIGIN' "$@" -ldl -pthread
+        return
+    fi
+    if [ "$1" != -shared ]; then
+        set -- -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 "$src/build/arm/avh_arm_crt.o" "$@"
+    fi
+    "${CC:-clang}" --target=armv7a-linux-gnueabihf -march=armv7-a -mfpu=vfpv3-d16 \
+        -mfloat-abi=hard -mno-unaligned-access -std=c11 -O2 -fPIC -nostdlib -fuse-ld=lld \
+        -Wl,-T,"$src/avh_arm_glibc219.ld" -Wl,--hash-style=both -Wl,-z,max-page-size=0x1000 \
+        -L. "$@" "$stock/lib/libdl.so.2" "$stock/lib/libpthread.so.0" "$stock/lib/libc.so.6"
+}
+exercise() {
+    library=$1
+    shift
+    if [ -n "$stock" ]; then
+        "${QEMU_ARM:-qemu-arm}" -cpu cortex-a9 -L "$stock" -E LD_LIBRARY_PATH=.:/lib:/usr/lib \
+            -E "LD_PRELOAD=$library" "$@"
+    else
+        LD_PRELOAD="$library" "$@"
+    fi
+}
+compile -shared "$src/mock_bt_stack.c" -o libmock_bt_stack.so
+compile -shared -DAVH_BT_TEST -DAVH_SPP_SOCKET='"./spp"' -DAVH_SPP_BYPASS='"./bypass"' \
+    "$src/avh_bt_spp.c" -o libavh_bt_spp.so
+compile "$src/test_bt_spp.c" -lmock_bt_stack -o test_bt
+exercise ./libavh_bt_spp.so ./test_bt
+exercise ./libavh_bt_spp.so ./test_bt bypass
+
+compile -shared -DAVH_BUILD_MOCK_LIBUSB "$src/test_aap_bus.c" -o libmock_usb.so
+compile -shared -DAVH_AAP_BYPASS_PATH='"./bypass"' "$src/avh_aap_bus.c" -o libavh_aap_bus.so
+compile -DAVH_TEST_WITH_MOCK_SO "$src/test_aap_bus.c" -lmock_usb -o test_usb
+exercise ./libavh_aap_bus.so ./test_usb
+
+compile -shared -DAVH_BUILD_MOCK_AIRPLAY "$src/test_aap_bus.c" -o libmock_airplay.so
+compile -shared -DAVH_AIRPLAY_BYPASS_PATH='"./bypass"' -DAVH_CARPLAY_IFACE_PATH='"./iface"' \
+    "$src/avh_airplay_iface.c" -o libavh_airplay_iface.so
+compile -DAVH_TEST_AIRPLAY "$src/test_aap_bus.c" -lmock_airplay -o test_apple
+exercise ./libavh_airplay_iface.so ./test_apple

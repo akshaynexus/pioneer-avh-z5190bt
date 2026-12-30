@@ -56,8 +56,14 @@ int main(int argc, char **argv, char **envp) {
     const char *prefix = "LD_PRELOAD=" AVH_WRAP_PRELOAD;
     const char *suffix = "";
     if (strcmp(AVH_WRAP_TARGET, "/usr/lib/avh/real/bluetooth") == 0 &&
-        access("/usr/lib/avh/libavh-spp.so", F_OK) == 0) {
-        suffix = ":/usr/lib/avh/libavh-spp.so";
+        access("/usr/lib/avh/libavh_bt_spp.so", F_OK) == 0) {
+        suffix = ":/usr/lib/avh/libavh_bt_spp.so";
+    } else if (strcmp(AVH_WRAP_TARGET, "/usr/lib/avh/real/aap_manager") == 0 &&
+               access("/usr/lib/avh/libavh_aap_bus.so", F_OK) == 0) {
+        suffix = ":/usr/lib/avh/libavh_aap_bus.so";
+    } else if (strcmp(AVH_WRAP_TARGET, "/usr/lib/avh/real/airplayclient") == 0 &&
+               access("/usr/lib/avh/libavh_airplay_iface.so", F_OK) == 0) {
+        suffix = ":/usr/lib/avh/libavh_airplay_iface.so";
     }
     size_t prefix_len = strlen(prefix);
     size_t suffix_len = strlen(suffix);

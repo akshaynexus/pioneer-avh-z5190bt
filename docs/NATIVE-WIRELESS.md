@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **Bottom line:** Stock Pioneer AVH-Z5190BT India firmware (`CVJ2791-G`, version `8.11`) does **not** support native integrated wireless Apple CarPlay or wireless Android Auto, and cannot enable either feature from the shipped software image alone. Pioneer India documents the AVH-Z5190BT as a wired-USB CarPlay and Android Auto receiver with Bluetooth 4.1, and static inspection of the stock 8.11 firmware finds no configured Wi-Fi driver, no Wi-Fi device-tree bindings, no qualified RF calibration, and no wireless projection services.
 
-Because no verified built-in Wi-Fi hardware or usable stock wireless service has been established on this receiver, this repository adds **no** speculative native wireless driver, UI toggle, demo mode, or simulated hardware bridge. Isolated virtual-radio experiments remain confined to the laboratory tests documented in [WIRELESS.md](WIRELESS.md).
+This assessment describes the original unit. The optional [AIC8800D80 USB adapter overlay](../drivers/aic8800/README.md) uses the stock Bluetooth stack with a separate Wi-Fi adapter. Its default receiver profile selects Android Auto. Wireless CarPlay still requires the accessory identity, authentication hardware connection and a compatible session handoff. The driver and transport tests use simulated devices. Neither phone session has been verified on a physical receiver.
 
 ---
 

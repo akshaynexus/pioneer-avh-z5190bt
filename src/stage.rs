@@ -528,7 +528,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         )?;
     }
 
-    let wifi_artifacts: [(&str, &str, &str); 17] = [
+    let wifi_artifacts = [
         (
             "lib/firmware/aic8800D80/aic_userconfig_8800d80.txt",
             "drivers/aic8800/out/rootfs/lib/firmware/aic8800D80/aic_userconfig_8800d80.txt",
@@ -585,15 +585,23 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             "644",
         ),
         (
-            "usr/lib/avh/libavh-spp.so",
-            "out/libavh-spp.so",
-            "644",
-        ),
-        (
-            "usr/sbin/avh-receiver",
-            "out/receiver-armv7",
+            "usr/lib/avh/libavh_bt_spp.so",
+            "linux-dap/build/arm/libavh_bt_spp.so",
             "755",
         ),
+        (
+            "usr/lib/avh/libavh_aap_bus.so",
+            "linux-dap/build/arm/libavh_aap_bus.so",
+            "755",
+        ),
+        (
+            "usr/lib/avh/libavh_airplay_iface.so",
+            "linux-dap/build/arm/libavh_airplay_iface.so",
+            "755",
+        ),
+        ("usr/sbin/avh-receiver", "out/receiver-armv7", "755"),
+        ("usr/sbin/airplay-info", "out/airplay-info-armv7", "755"),
+        ("usr/sbin/airplay-server", "out/airplay-server-armv7", "755"),
         (
             "etc/avh-wireless.json",
             "drivers/aic8800/avh-wireless.json",
@@ -717,7 +725,12 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             builder.args(["-p", &format!("{dst} F 1542223442 755 0 0 cat {src}")]);
         }
         if include_wifi {
-            builder.args(["-p", "lib/firmware/aic8800D80 D 1542223442 755 0 0"]);
+            builder.args([
+                "-p",
+                "lib/firmware/aic8800D80 D 1542223442 755 0 0",
+                "-p",
+                "usr/sbin/avh-wpa S 1542223442 777 0 0 /usr/sbin/wpa_supplicant",
+            ]);
             for (dst, src, mode) in wifi_artifacts {
                 builder.args(["-p", &format!("{dst} F 1542223442 {mode} 0 0 cat {src}")]);
             }
@@ -725,9 +738,9 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         run(&mut builder)?;
 
         // Verify exact readback of all 5 relocated stock ELFs, all 8 DAP binaries,
-        // and (when present) all 12 AIC8800D80 Wi-Fi driver/firmware/watcher files.
+        // and all included wireless drivers, helpers and configuration.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
-        let extra = 10 + if include_wifi { wifi_artifacts.len() + 1 } else { 0 };
+        let extra = 10 + if include_wifi { wifi_artifacts.len() + 2 } else { 0 };
         check(
             built.len() == original.len() + extra,
             &format!(
@@ -753,6 +766,13 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             )?;
         }
         if include_wifi {
+            check(
+                built.get("usr/sbin/avh-wpa").is_some_and(|record| {
+                    record.split_whitespace().nth(1) == Some("S")
+                        && record.ends_with(" /usr/sbin/wpa_supplicant")
+                }) && built.contains_key("usr/sbin/wpa_supplicant"),
+                "Wireless supplicant link failed readback",
+            )?;
             for (dst, src, _) in wifi_artifacts {
                 let got = inspect::squash(&["-cat", &candidate, dst])?;
                 check(
@@ -761,7 +781,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 )?;
             }
             println!(
-                "Verified AIC8800D80 USB Wi-Fi overlay ({} files + S75avh-wifi).",
+                "Verified AIC8800D80 USB Wi-Fi overlay ({} files including S75avh-wifi).",
                 wifi_artifacts.len()
             );
         }

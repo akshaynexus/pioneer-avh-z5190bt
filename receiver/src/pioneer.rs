@@ -8,7 +8,7 @@ use std::{
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
-            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -103,6 +103,20 @@ fn connection(mut s: UnixStream) -> Result<(Mode, Session)> {
         },
     ))
 }
+// A process exit releases the directory lock but leaves the socket name.
+// Only the current owner may reclaim a stale socket in this private directory.
+fn bind_spp(path: &Path) -> Result<(File, UnixListener)> {
+    let owner = File::open(path.parent().ok_or("Missing SPP directory")?)?;
+    owner.try_lock()?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => fs::remove_file(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err("Unexpected file at SPP endpoint".into()),
+        Err(e) => return Err(e.into()),
+    }
+    Ok((owner, UnixListener::bind(path)?))
+}
+
 pub fn serve(config: Config, gateway: Gateway) -> Result<()> {
     if !Path::new(DIR).try_exists()? {
         fs::DirBuilder::new().mode(0o700).create(DIR)?
@@ -116,7 +130,7 @@ pub fn serve(config: Config, gateway: Gateway) -> Result<()> {
     }
     let path = std::ffi::CStr::from_bytes_with_nul(profiles::PATH)?.to_str()?;
     let _control = gateway.listen_if_configured()?;
-    let server = UnixListener::bind(path)?;
+    let (_owner, server) = bind_spp(Path::new(path))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     println!("Waiting for authorized SPP notifications from the Pioneer Bluetooth application.");
     let mut worker: Option<std::thread::JoinHandle<()>> = None;
@@ -152,6 +166,22 @@ pub fn serve(config: Config, gateway: Gateway) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_reclaims_only_an_abandoned_socket() {
+        let dir = std::env::temp_dir().join(format!("avh-spp-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("spp");
+        let live = bind_spp(&path).unwrap();
+        assert!(bind_spp(&path).is_err());
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(live);
+        drop(bind_spp(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"keep").unwrap();
+        assert!(bind_spp(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn trusted_application_and_authorization_are_both_required() {
         let mut packet = [0; 18];

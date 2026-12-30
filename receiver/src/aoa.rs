@@ -116,6 +116,29 @@ pub fn wait(fds: &mut [libc::pollfd], ms: i32) -> io::Result<bool> {
     }
 }
 
+// The installed library is insufficient if a stock or fallback process is
+// running. Confirm that the real AAP manager loaded the adapter executable.
+fn aap_bus_adapter_loaded(procfs: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(procfs) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            return false;
+        }
+        let dir = entry.path();
+        fs::read_link(dir.join("exe"))
+            .is_ok_and(|p| p == Path::new("/usr/lib/avh/real/aap_manager"))
+            && fs::read_to_string(dir.join("maps")).is_ok_and(|maps| {
+                maps.lines().any(|line| {
+                    let mut fields = line.split_ascii_whitespace();
+                    fields.nth(1).is_some_and(|perms| perms.contains('x'))
+                        && fields.nth(3) == Some("/usr/lib/avh/libavh_aap_bus.so")
+                })
+            })
+    })
+}
+
 // The root-hub port is not the libusb bus number. The two selectors in
 // PipeTransport::initDevice apply to the bus. A third bus cannot work simply
 // by attaching to port zero on it. Check before advertising the service.
@@ -134,7 +157,7 @@ fn pioneer_bus(controller: &Path) -> Result<u8> {
             .trim()
             .parse::<u8>()?;
         require(n == bus, "VHCI root hub name and busnum disagree")?;
-        if !matches!(bus, 1 | 2) {
+        if !matches!(bus, 1 | 2) && !aap_bus_adapter_loaded(Path::new("/proc")) {
             // Root hubs expose the HCD in their product or manufacturer text.
             let ehci = controller.parent().is_some_and(|platform| {
                 (1..=2).all(|n| {
@@ -367,6 +390,20 @@ fn relay(
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+    #[test]
+    fn only_a_live_aap_process_with_the_adapter_can_use_high_buses() {
+        let root = std::env::temp_dir().join(format!("avh-aap-{}", std::process::id()));
+        let dir = root.join("123");
+        fs::create_dir_all(&dir).unwrap();
+        let entry = "1000-2000 r-xp 00000000 01:00 12 /usr/lib/avh/libavh_aap_bus.so\n";
+        fs::write(dir.join("maps"), entry).unwrap();
+        assert!(!aap_bus_adapter_loaded(&root));
+        std::os::unix::fs::symlink("/usr/lib/avh/real/aap_manager", dir.join("exe")).unwrap();
+        assert!(aap_bus_adapter_loaded(&root));
+        fs::write(dir.join("maps"), entry.replace("r-xp", "r--p")).unwrap();
+        assert!(!aap_bus_adapter_loaded(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn bus_and_root_port_must_not_be_confused() {
         let dir = std::env::temp_dir().join(format!("avh-hub-{}", std::process::id()));

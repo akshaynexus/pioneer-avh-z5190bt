@@ -238,7 +238,7 @@ fn main() -> Result<()> {
         println!("Usage: avh-receiver <android|carplay|pioneer|bluez|validate> BOARD.json");
         println!("android and carplay require an authorized RFCOMM socket as stdin.");
         println!("bluez requires the bluez feature and an existing BlueZ system service.");
-        println!("pioneer requires Bluetooth application integration of libavh-spp.so.");
+        println!("pioneer requires the stock Bluetooth application with the SPP adapter.");
         println!("No device changes were made.");
         if args.len() > 1 && args[1] != "--help" {
             return Err("Missing board configuration".into());

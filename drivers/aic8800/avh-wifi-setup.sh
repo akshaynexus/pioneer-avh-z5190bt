@@ -24,6 +24,18 @@ load_module() {
 
 start_receiver() {
     [ ! -e "$bypass" ] || return
+    if [ -n "$receiver_pid" ]; then
+        kill -0 "$receiver_pid" 2>/dev/null && return
+        wait "$receiver_pid" 2>/dev/null || :
+        receiver_pid=
+        echo "Wireless receiver exited. Retrying after a delay."
+    fi
+    # Bound retries when a helper fails, without requiring a power cycle.
+    if [ "$retry" -gt 0 ]; then
+        retry=$((retry - 1))
+        return
+    fi
+    retry=5
     [ -x "$receiver" ] && [ -r "$config" ] || {
         echo "Wireless receiver or configuration missing"
         return
@@ -37,17 +49,18 @@ start_receiver() {
     fi
     # The watcher owns the launch across unplug/replug. Leave existing
     # sessions and their sockets alone if a watcher is started again.
-    [ -z "$started" ] || return
     pidof avh-receiver >/dev/null 2>&1 && return
     [ ! -L "$runtime" ] && [ ! -L "$wireless_log" ] || return
     [ -d "$runtime" ] || mkdir -m 700 "$runtime" || return
     [ ! -e "$bypass" ] || return
     echo "Starting wireless receiver in Pioneer SPP mode"
-    AVH_WPA_SUPPLICANT=/usr/sbin/wpa_supplicant \
+    wpa=/usr/sbin/wpa_supplicant
+    [ -x /usr/sbin/avh-wpa ] && wpa=/usr/sbin/avh-wpa
+    AVH_WPA_SUPPLICANT="$wpa" \
     AVH_WPA_CLI=/usr/sbin/wpa_cli \
     AVH_UDHCPD=/usr/sbin/udhcpd \
         "$receiver" pioneer "$config" >> "$wireless_log" 2>&1 &
-    started=yes
+    receiver_pid=$!
 }
 
 scan() {
@@ -89,19 +102,27 @@ scan() {
             fi
             last=$key
             reported=
+            retry=0
         fi
-        if [ "$pid" = 8d81 ] && [ -z "$reported" ]; then
+        if [ "$pid" = 8d81 ]; then
             for net in "$dev":*/net/wlan*; do
                 [ -d "$net" ] || continue
-                echo "$key WLAN interface ${net##*/} present"
-                reported=yes
+                iface=${net##*/}
+                if [ "$reported" != "$iface" ]; then
+                    echo "$key WLAN interface $iface present"
+                    reported=$iface
+                fi
+                # USB detection alone must not redirect wired CarPlay.
+                # A provisioned wireless session binds its own server.
                 start_receiver
                 break
             done
         fi
         return
     done
-    [ -z "$last" ] || echo "$last disconnected"
+    if [ -n "$last" ]; then
+        echo "$last disconnected"
+    fi
     last=
 }
 
@@ -114,7 +135,8 @@ scan() {
     exec >> "$log" 2>&1
     echo "Watching for AIC 88M80 USB"
     last=
-    started=
+    receiver_pid=
+    retry=0
     while [ ! -e "$bypass" ]; do
         scan
         sleep 2 || exit 0

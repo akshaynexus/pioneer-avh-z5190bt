@@ -58,7 +58,14 @@ test_wrap: avh_wrap.c avh_dap_sys.h test_wrap_target
 	$(CC) $(CFLAGS) -DAVH_WRAP_TARGET="\"$(CURDIR)/test_wrap_target\"" \
 	      -DAVH_WRAP_PRELOAD="\"/usr/lib/avh/libavh_dap.so\"" -o $@ avh_wrap.c
 
-test: libavh_dap.so libavh_isc_bridge.so avh-dap-ctl libmock_asound.so libmock_isc.so test_dap test_bridge test_wrap
+.PHONY: wireless-test wireless-arm-test
+wireless-test:
+	CC="$(CC)" sh test-wireless.sh
+
+wireless-arm-test: build/arm/avh_arm_crt.o
+	CC="$(ARM_CC)" QEMU_ARM="$(QEMU_ARM)" sh test-wireless.sh "$(ARM_SYSROOT)"
+
+test: wireless-test libavh_dap.so libavh_isc_bridge.so avh-dap-ctl libmock_asound.so libmock_isc.so test_dap test_bridge test_wrap
 	@echo "=== [HOST] libavh_dap.so (sole LD_PRELOAD) ==="
 	LD_PRELOAD=./libavh_dap.so ./test_dap
 	@echo "=== [HOST] libavh_dap.so (multi-entry LD_PRELOAD self-strip) ==="
@@ -120,7 +127,19 @@ build/arm/avh_dap_ctl.o: avh_dap_ctl.c avh_dap_cfg.h avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_ctl.c -o $@
 
-arm-objs: build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o build/arm/avh_isc_bridge.o build/arm/avh_dap_ctl.o
+build/arm/avh_bt_spp.o: avh_bt_spp.c avh_dap_sys.h
+	@mkdir -p build/arm
+	$(ARM_CC) $(ARM_CFLAGS) -c avh_bt_spp.c -o $@
+
+build/arm/avh_aap_bus.o: avh_aap_bus.c avh_dap_sys.h
+	@mkdir -p build/arm
+	$(ARM_CC) $(ARM_CFLAGS) -c avh_aap_bus.c -o $@
+
+build/arm/avh_airplay_iface.o: avh_airplay_iface.c avh_dap_sys.h
+	@mkdir -p build/arm
+	$(ARM_CC) $(ARM_CFLAGS) -c avh_airplay_iface.c -o $@
+
+arm-objs: build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o build/arm/avh_isc_bridge.o build/arm/avh_dap_ctl.o build/arm/avh_bt_spp.o build/arm/avh_aap_bus.o build/arm/avh_airplay_iface.o
 
 build/arm/libavh_dap.so: build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o
 	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_dap.so \
@@ -131,6 +150,19 @@ build/arm/libavh_isc_bridge.so: build/arm/avh_isc_bridge.o
 	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_isc_bridge.so \
 	    build/arm/avh_isc_bridge.o \
 	    $(ARM_LIBDL) $(ARM_LIBC) -o $@
+
+build/arm/libavh_bt_spp.so: build/arm/avh_bt_spp.o
+	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_bt_spp.so \
+	    --no-undefined $< $(ARM_LIBDL) \
+	    $(ARM_SYSROOT)/lib/libpthread.so.0 $(ARM_LIBC) -o $@
+
+build/arm/libavh_aap_bus.so: build/arm/avh_aap_bus.o
+	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_aap_bus.so \
+	    --no-undefined $< $(ARM_LIBDL) $(ARM_LIBC) -o $@
+
+build/arm/libavh_airplay_iface.so: build/arm/avh_airplay_iface.o
+	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_airplay_iface.so \
+	    --no-undefined $< $(ARM_LIBDL) $(ARM_LIBC) -o $@
 
 build/arm/avh-dap-ctl: build/arm/avh_arm_crt.o build/arm/avh_dap_ctl.o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/avh_dap_ctl.o \
@@ -158,7 +190,9 @@ build/arm/wrap/funcmng: avh_wrap.c avh_dap_sys.h build/arm/avh_arm_crt.o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/wrap/funcmng.o $(ARM_LIBC) -o $@
 	rm -f build/arm/wrap/funcmng.o
 
-ARM_PRODUCTION = build/arm/libavh_dap.so build/arm/libavh_isc_bridge.so build/arm/avh-dap-ctl \
+ARM_PRODUCTION = build/arm/libavh_dap.so build/arm/libavh_isc_bridge.so \
+                 build/arm/libavh_bt_spp.so build/arm/libavh_aap_bus.so build/arm/libavh_airplay_iface.so \
+                 build/arm/avh-dap-ctl \
                  $(addprefix build/arm/wrap/,$(ALL_WRAPPERS))
 
 arm: $(ARM_PRODUCTION)

@@ -16,6 +16,8 @@ use std::{
 pub enum RadioTransport {
     OnboardSdio,
     UsbWifi,
+    #[serde(rename = "aic8800d80")]
+    Aic8800D80,
     ExistingInterface,
 }
 
@@ -113,8 +115,22 @@ impl RadioBackend {
         if bus == "sdio" || transport == RadioTransport::OnboardSdio {
             onboard::check_interface(sys, iface)?;
         }
-        if transport == RadioTransport::UsbWifi {
+        if matches!(
+            transport,
+            RadioTransport::UsbWifi | RadioTransport::Aic8800D80
+        ) {
             require(bus == "usb", "Expected USB Wi-Fi")?;
+        }
+        if transport == RadioTransport::Aic8800D80 {
+            // The netdev's device is a USB interface. Only the parent USB
+            // device has the VID/PID, and only 8d81 is the running radio.
+            let device = fs::canonicalize(node.join("device"))?;
+            let parent = device.parent().ok_or("Missing USB device")?;
+            require(
+                fs::read_to_string(parent.join("idVendor"))?.trim() == "a69c"
+                    && fs::read_to_string(parent.join("idProduct"))?.trim() == "8d81",
+                "Expected an active AIC8800D80 adapter",
+            )?;
         }
         let phy = name(&fs::canonicalize(node.join("phy80211"))?);
         let index = fs::read_to_string(node.join("ifindex"))?.trim().parse()?;
@@ -203,7 +219,10 @@ impl Selection<'_> {
         let sys = root.join("sys");
         let net = sys.join("class/net");
         require(net.is_dir(), "Cannot inspect network devices")?;
-        let allow_sdio = self.transport != Some(RadioTransport::UsbWifi);
+        let allow_sdio = !matches!(
+            self.transport,
+            Some(RadioTransport::UsbWifi | RadioTransport::Aic8800D80)
+        );
         let allow_usb = self.transport != Some(RadioTransport::OnboardSdio);
         let onboard_seen = allow_sdio
             && entries(&sys.join("bus/sdio/devices"))?
@@ -348,6 +367,28 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn packaged_adapter_does_not_take_over_another_usb_radio() {
+        let f = Fixture::new("aic");
+        let other = f.add("wlan0", "phy0", "usb", 1);
+        fs::write(other.join("idVendor"), "0bda").unwrap();
+        fs::write(other.join("idProduct"), "8d81").unwrap();
+        let adapter = f.add("wlan1", "phy1", "usb", 2);
+        fs::write(adapter.join("idVendor"), "a69c\n").unwrap();
+        fs::write(adapter.join("idProduct"), "8d80\n").unwrap();
+        let pick = Selection {
+            transport: Some(RadioTransport::Aic8800D80),
+            ..Default::default()
+        };
+        let mut status = WirelessStatus::new("AVH", 36);
+        let available = |_: &str| Ok(vec![36]);
+        assert!(pick.find(&f.0, &mut status, false, &available).is_err());
+        fs::write(adapter.join("idProduct"), "8d81\n").unwrap();
+        let selected = pick.find(&f.0, &mut status, false, &available).unwrap();
+        assert_eq!(selected.interface, "wlan1");
+        fs::remove_dir_all(adapter).unwrap();
+        assert!(pick.find(&f.0, &mut status, false, &available).is_err());
     }
     #[test]
     fn discovers_capable_usb_and_tracks_replug() {
