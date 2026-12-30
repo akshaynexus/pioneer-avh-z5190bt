@@ -447,6 +447,22 @@ impl ArmRunner {
         self.cached_frame = None;
     }
 
+    fn cover(&mut self, n: &Now, pixels: &[u8]) {
+        for word in [17u32, self.last.info.focus, n.session, n.item, 0, 0] {
+            self.tx.write_all(&word.to_le_bytes()).unwrap();
+        }
+        self.tx.write_all(pixels).unwrap();
+        self.tx.flush().unwrap();
+        let reply = read_reply(&mut self.rx, &mut self.child);
+        assert_eq!(reply.rc, 1, "cover update failed: {reply:?}");
+        assert_eq!(reply.pixels_ok, 1);
+        assert!(reply.peak < MAX_PEAK);
+        self.renders += 1;
+        self.last = reply;
+        self.shadow.cover = avh_panel::artwork::Cover::from_blocks(n, pixels);
+        self.cached_frame = None;
+    }
+
     fn check_native_sound_and_stage(&mut self) -> [u8; 13] {
         let rev = self.last.info.revision;
         let srev = self.last.info.sound_revision;
@@ -1220,6 +1236,10 @@ fn run_stress(elf: &Path) {
             full.position_ms = 97_000;
             full.duration_ms = 244_000;
             r.playback(&full);
+            let plain = r.check_frame();
+            let cover = [0x1f, 0x00].repeat(avh_panel::artwork::BYTES / 2);
+            r.cover(&full, &cover);
+            assert_ne!(plain, r.check_frame());
             let sp = r
                 .shadow_frame()
                 .center(Act::Media(Transport::Seek))
@@ -1331,6 +1351,35 @@ fn run_stress(elf: &Path) {
         r.key(5);
     }
 
+    // Exercise the real slide and ripple cache after the long session, with
+    // glyphs and pinned settings already resident in the controller arena.
+    let focus = r.last.info.focus;
+    assert_eq!(r.send(16, focus, r.ms, 0, 0, 0).rc, 0);
+    for act in [
+        Act::Show(Page::Settings),
+        Act::Menu(MenuCmd::Open(View::Category(4))),
+        Act::Menu(MenuCmd::Open(View::Leaf("paired"))),
+        Act::Menu(MenuCmd::Open(View::PairPhone)),
+        Act::Menu(MenuCmd::Back),
+        Act::Menu(MenuCmd::Open(View::HandsFree)),
+        Act::Show(Page::Light),
+        Act::Contrast,
+    ] {
+        r.tap_act(act);
+        let entry = r.check_frame();
+        let start = r.ms;
+        for dt in [17, 34, 67, 100, 134, 167, 250] {
+            let state = r.send(16, focus, start.wrapping_add(dt), 0, 0, 0);
+            assert_eq!(state.rc, if dt == 250 { 2 } else { 1 }, "{act:?}");
+            r.renders += 1;
+            if dt == 34 {
+                assert_ne!(entry, r.check_frame(), "stationary animation {act:?}");
+            }
+        }
+        let settled = r.check_frame();
+        assert_eq!(r.send(16, focus, start.wrapping_add(275), 0, 0, 0).rc, 0);
+        assert_eq!(settled, r.check_frame());
+    }
     let (peak, stack, renders, frame_checks) = r.finish();
     // The factory receiver disables atmos_mode (no decoder), keeps speaker_mode
     // read-only for speaker safety, opens Pioneer TA window 63 for time_align,
@@ -1439,6 +1488,9 @@ fn run_gallery(elf: &Path, dir: &Path) {
     );
 }
 
+#[path = "common/cover.rs"]
+mod cover;
+
 fn main() {
     let mut args = env::args_os().skip(1);
     let elf = PathBuf::from(
@@ -1447,6 +1499,20 @@ fn main() {
     );
     match args.next() {
         None => run_stress(&elf),
+        Some(flag) if flag == "--cover" => {
+            let a: Vec<_> = args.map(|s| s.into_string().unwrap()).collect();
+            assert_eq!(a.len(), 4, "expected cover.png output.png title artist");
+            let mut r = ArmRunner::start(&elf);
+            r.resume();
+            r.tap_act(Act::Source(2));
+            let now = cover::track(r.last.info.session, 2, &a[2], &a[3]);
+            r.playback(&now);
+            r.cover(&now, &cover::blocks(&a[0]));
+            r.capture_png(Path::new(&a[1]), "Bluetooth cover", &mut BTreeSet::new());
+            let (peak, stack, _, _) = r.finish();
+            assert!(peak < MAX_PEAK && stack < MAX_STACK);
+            println!("ARM player capture complete, {peak} heap bytes and {stack} stack bytes");
+        }
         Some(flag) if flag == "--gallery" => {
             let dir = PathBuf::from(
                 args.next()

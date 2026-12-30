@@ -171,22 +171,22 @@ impl Task {
                         assert_eq!(self.info[11], 65);
                         assert_eq!(&self.info[17..], [request, 0]);
                     }
-                    self.expect_command(592, 312, toggle, 0);
-                    self.expect_command(429, 312, 1, 0);
-                    self.expect_command(755, 312, 4, 0);
-                    self.expect_command(478, 432, 6, u32::from(source == 4));
-                    self.expect_command(706, 432, 7, u32::from(source == 2));
-                    self.event(1, 482, 201);
-                    self.event(2, 702, 201);
+                    self.expect_command(620, 316, toggle, 0);
+                    self.expect_command(476, 316, 1, 0);
+                    self.expect_command(764, 316, 4, 0);
+                    self.expect_command(522, 430, 6, u32::from(source == 4));
+                    self.expect_command(718, 430, 7, u32::from(source == 2));
+                    self.event(1, 528, 201);
+                    self.event(2, 712, 201);
                     if source == 2 {
                         self.capture("seek");
                     }
-                    self.event(3, 702, 201);
+                    self.event(3, 712, 201);
                     assert_eq!(&self.info[17..], [5, 183000]);
                     assert_eq!(self.info[11], 65);
-                    self.event(1, 592, 312);
+                    self.event(1, 620, 316);
                     self.report(session, 2);
-                    self.event(3, 592, 312);
+                    self.event(3, 620, 316);
                     assert_eq!(self.info[11] & 64, 0);
                 }
                 3 => {

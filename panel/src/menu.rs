@@ -29,6 +29,8 @@ pub enum View {
     Choices(Id),
     Reset(Id),
     Calibrate,
+    PairPhone,
+    HandsFree,
     Code(Id),
 }
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -645,10 +647,8 @@ impl Frame {
         let x = if back { 170 } else { 116 };
         let end = if native && !back { 310 } else { 724 };
         self.p
-            .text(Area(x, 7, end - x, 64), title, 27, t.text, false, false);
+            .text(Area(x, 7, end - x, 64), title, 28, t.text, true, false);
         if native && !back {
-            self.p
-                .note(Area(316, 14, 336, 50), "Material 07 · Not saved", 16);
             let r = Area(662, 10, 150, 60);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
             self.p.icon(Icon::Back, r.0 + 24, r.cy(), 22, t.on_shade);
@@ -675,19 +675,18 @@ impl Frame {
                     .and_then(char::from_u32)
                     .unwrap_or('?'),
             };
-            self.p.icon(Icon::Symbol(ch), r.0 + 20, r.cy(), 26, t.key);
+            let group = Area(r.0 - 4, r.1 + 3, r.2 + 8, r.3 - 6);
+            self.group_item(group, i < 2, i + 2 >= items.len(), t.rail);
+            self.p.icon(Icon::Symbol(ch), r.0 + 26, r.cy(), 28, t.key);
             let y = if subtitle.is_empty() {
                 r.cy()
             } else {
                 r.cy() - 12
             };
             self.p
-                .left(Area(r.0 + 48, y - 16, 287, 32), name, 18, t.text);
+                .left(Area(r.0 + 58, y - 16, 270, 32), name, 20, t.text);
             if !subtitle.is_empty() {
-                self.p.note(Area(r.0 + 48, y + 11, 287, 26), subtitle, 14)
-            }
-            if i + 2 < items.len() {
-                self.p.block(Area(r.0, r.1 + r.3 - 1, r.2, 1), 0, t.edge)
+                self.p.note(Area(r.0 + 58, y + 12, 270, 26), subtitle, 15)
             }
             self.cmd(r, Command::Open(view))
         }
@@ -795,6 +794,7 @@ impl Frame {
             "frame_rate" if m.factory_home => "CarPlay frame rate",
             "resolution" if m.factory_home => "CarPlay resolution",
             "firmware" if m.factory_home => "Reference firmware (India)",
+            "bt_pin" if m.factory_home => "Pair with a PIN",
             "bt_name" if m.factory_home => "Receiver model",
             "side" if m.factory_home => "Driver position (local)",
             "aa_launch" if m.factory_home => "Android Auto auto-launch (local)",
@@ -970,7 +970,7 @@ impl Frame {
         }
         let actual = m.menu_readout(r, v);
         let native_bt_action = m.factory_home
-            && matches!(id, "bt_scan" | "bt_connect" | "bt_remove" | "bt_purge");
+            && matches!(id, "bt_scan" | "bt_connect" | "bt_remove" | "bt_purge" | "bt_pin" | "ssp");
         let native_ta_action = m.factory_home && id == "time_align";
         let native_autoeq_action = m.factory_home
             && ((id == "run_measure" && m.autoeq_measure_allowed())
@@ -1066,10 +1066,11 @@ impl Panel {
                 Some(t) => format!("{} / 5 paired", t.bt_paired_count),
                 None => "Waiting for BT".into(),
             },
-            "bt_scan" if self.factory_home => "Open BT search".into(),
+            "bt_scan" if self.factory_home => "Pair phone".into(),
             "bt_connect" | "bt_remove" if self.factory_home => "Open BT devices".into(),
             "bt_purge" if self.factory_home => "Clear memory".into(),
-            "bt_pin" | "ssp" if self.factory_home => "Pioneer BT menu".into(),
+            "bt_pin" if self.factory_home => "Legacy pairing".into(),
+            "ssp" if self.factory_home => "Match codes".into(),
             "time_align" if self.factory_home => match &self.telemetry {
                 Some(t) => match t.ta_mode {
                     0 => "Off · Pioneer TA".into(),
@@ -1476,10 +1477,8 @@ impl Frame {
         }
         let h = ((422 - y) / p.rows.len() as i32).min(88);
         for (i, r) in p.rows.iter().enumerate() {
+            self.group_item(Area(x - 10, y + 2, 828 - x, h - 4), i == 0, i + 1 == p.rows.len(), t.rail);
             self.row(m, r, Area(x, y, 812 - x, h));
-            if i + 1 < p.rows.len() && r.kind != Kind::Range {
-                self.rule(y + h - 1)
-            }
             y += h;
         }
         self.p.note(
@@ -1506,6 +1505,148 @@ impl Frame {
             15,
         )
     }
+    fn pair_phone(&mut self, m: &Panel) {
+        self.header("Pair a phone", true, true);
+        let t = self.p.t;
+        let radio = m.telemetry.as_ref();
+        let visible = radio.map(|v| v.bt_visibility);
+        let full = radio.is_some_and(|v| v.bt_paired_count >= 5);
+        let busy = radio.is_some_and(|v| v.bt_hfp_state >= 2);
+        let status = match visible {
+            _ if busy => "Finish the call to pair",
+            _ if full => "Five saved phones",
+            Some(1) => "Visible to nearby phones",
+            Some(0) => "Bluetooth visibility is off",
+            _ => "Waiting for Bluetooth",
+        };
+        self.p.block(Area(112, 82, 700, 104), 28, t.shade);
+        self.p.icon(Icon::Source(2), 157, 134, 38, t.on_shade);
+        self.p.left(Area(198, 91, 484, 46), status, 23, t.on_shade);
+        let address = radio.map_or("", |v| v.bt_local_mac_str());
+        self.p.left(
+            Area(198, 136, 470, 32),
+            if address.is_empty() {
+                "AVH-Z5190BT"
+            } else {
+                address
+            },
+            16,
+            t.on_shade,
+        );
+        if matches!(visible, Some(0 | 1)) && !busy && !full {
+            self.switch(751, 134, visible == Some(1));
+            self.cmd(Area(112, 82, 700, 104), Command::Tap("visible"));
+        }
+        let steps = if full {
+            [
+                "Open Saved phones and remove an unused registration.",
+                "Then return here to add your phone.",
+            ]
+        } else {
+            [
+                "Enable visibility and select the receiver in your phone’s Bluetooth list.",
+                "Check that both screens show the same digits before accepting.",
+            ]
+        };
+        for (i, step) in steps.iter().enumerate() {
+            let y = 229 + i as i32 * 61;
+            self.p.dot(139, y, 18., t.rail);
+            self.p.label(
+                Area(121, y - 18, 36, 36),
+                if i == 0 { "1" } else { "2" },
+                17,
+                t.key,
+            );
+            self.p.left(Area(175, y - 26, 632, 52), step, 17, t.text);
+        }
+        self.p.note(
+            Area(116, 321, 692, 50),
+            "If your phone asks for a PIN, enter the receiver’s PIN on the phone.",
+            16,
+        );
+        let r = Area(112, 388, 700, 70);
+        self.p.block(r, 35, t.key);
+        self.p.label(
+            r,
+            &radio.map_or_else(
+                || "Saved phones".into(),
+                |v| format!("Saved phones   ·   {} / 5", v.bt_paired_count),
+            ),
+            19,
+            t.on_key,
+        );
+        self.cmd(r, Command::Open(View::Leaf("paired")));
+    }
+
+    fn hands_free(&mut self, m: &Panel) {
+        self.header("Phone", true, true);
+        let t = self.p.t;
+        let radio = m.telemetry.as_ref();
+        let slot = radio.map_or(0, |v| v.bt_hfp_slot);
+        let hfp = radio.map_or(0, |v| v.bt_hfp_state);
+        let name = radio
+            .filter(|_| hfp != 0 && (1..=5).contains(&slot))
+            .map_or("", |v| v.bt_name_str(usize::from(slot - 1)));
+        let status = match (radio, hfp) {
+            (None, _) => "Waiting for Bluetooth",
+            (_, 0) => "No hands-free connection",
+            (_, 1) => "Hands-free connected",
+            _ => "Call in progress",
+        };
+        self.p.block(Area(112, 82, 700, 120), 32, t.shade);
+        self.p
+            .icon(Icon::Symbol('\u{e0cd}'), 167, 142, 38, t.on_shade);
+        self.p.left(
+            Area(217, 94, 550, 53),
+            if name.is_empty() { status } else { name },
+            25,
+            t.on_shade,
+        );
+        self.p.left(
+            Area(217, 147, 550, 34),
+            if name.is_empty() {
+                "Bluetooth hands-free"
+            } else {
+                status
+            },
+            17,
+            t.on_shade,
+        );
+        let auto = radio.map_or(0, |v| v.bt_autoanswer);
+        let r = Area(112, 215, 700, 83);
+        self.p.block(r, 24, t.rail);
+        self.p
+            .left(Area(138, r.1, 395, r.3), "Auto answer", 20, t.text);
+        if matches!(auto, 1 | 2) && hfp < 2 {
+            self.switch(752, r.cy(), auto == 2);
+            self.cmd(r, Command::Tap("answer"));
+        } else {
+            self.p.label(
+                Area(574, r.1, 226, r.3),
+                if hfp >= 2 {
+                    "During call"
+                } else {
+                    "Awaiting status"
+                },
+                16,
+                t.hint,
+            );
+        }
+        for (x, label, view) in [
+            (112, "Saved phones", "paired"),
+            (470, "Call settings", "calls"),
+        ] {
+            let r = Area(x, 318, 342, 76);
+            self.p.block(r, 28, t.shade);
+            self.p.label(r, label, 19, t.on_shade);
+            self.cmd(r, Command::Open(View::Leaf(view)));
+        }
+        self.p.note(
+            Area(116, 410, 696, 48),
+            "Incoming calls use the receiver’s answer and end buttons.",
+            16,
+        );
+    }
     fn native_paired_view(&mut self, m: &Panel, full: bool) {
         use crate::bridge::{AVH_BT_CAP_AUDIO, AVH_BT_CAP_HFP, AVH_BT_CAP_IAP, AVH_BT_CAP_SPP};
         let t = self.p.t;
@@ -1523,8 +1664,11 @@ impl Frame {
                 let hfp_active = tel.bt_hfp_slot == slot && tel.bt_hfp_state != 0;
                 let active = audio_active || hfp_active;
                 if active {
-                    self.p
-                        .block(Area(info_r.0, info_r.1 + 3, info_r.2, info_r.3 - 6), 14, t.shade);
+                    self.p.block(
+                        Area(info_r.0, info_r.1 + 3, info_r.2, info_r.3 - 6),
+                        14,
+                        t.shade,
+                    );
                 }
                 self.p.left(
                     Area(info_r.0 + 14, y + 4, info_r.2 - 22, 26),
@@ -1598,44 +1742,49 @@ impl Frame {
             }
         }
         if shown == 0 {
+            self.p.icon(Icon::Source(2), 464, 142, 44, t.key);
             self.p.label(
-                Area(116, 174, 696, 40),
+                Area(116, 180, 696, 40),
                 if m.telemetry.is_some() {
-                    "No paired Bluetooth devices"
+                    "No saved phones"
                 } else {
-                    "Waiting for Bluetooth device list"
+                    "Loading saved phones…"
                 },
-                20,
-                t.hint,
+                24,
+                t.text,
             );
             self.p.text(
-                Area(116, 218, 696, 36),
-                "Use Search or Pioneer BT below to pair a phone.",
-                16,
+                Area(116, 224, 696, 36),
+                "To pair a phone, open its Bluetooth settings.",
+                18,
                 t.hint,
                 false,
                 true,
             );
         }
-        for (x, label, kind) in [
-            (116, "Search", 2u8),
-            (352, "Pioneer BT", 1u8),
-            (588, "Phone", 3u8),
+        for (x, label, view) in [
+            (116, "Pair phone", View::PairPhone),
+            (352, "Pairing settings", View::Leaf("pairing")),
+            (588, "Phone", View::HandsFree),
         ] {
             let r = Area(x, 358, 224, 62);
-            self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
-            self.p.label(r, label, 17, t.on_shade);
-            self.add(r, Act::BtOpenMenu(kind));
+            let primary = view == View::PairPhone;
+            self.p.block(
+                Area(x, 361, 224, 56),
+                if primary { 28 } else { 18 },
+                if primary { t.key } else { t.shade },
+            );
+            self.p
+                .label(r, label, 18, if primary { t.on_key } else { t.on_shade });
+            self.cmd(r, Command::Open(view));
         }
-        self.p.note(
-            Area(116, 428, 696, 39),
-            if full {
-                "12 session favorites pinned. Unpin one to add another."
-            } else {
-                "Connect, disconnect or delete paired devices directly, or open Pioneer BT."
-            },
-            15,
-        );
+        if full {
+            self.p.note(
+                Area(116, 428, 696, 39),
+                "12 favorites pinned. Unpin one to add another.",
+                15,
+            );
+        }
     }
     fn native_projection_view(&mut self, m: &Panel, full: bool) {
         let t = self.p.t;
@@ -1890,6 +2039,8 @@ impl Frame {
                     )
                 }
             }
+            Some(View::PairPhone) => self.pair_phone(m),
+            Some(View::HandsFree) => self.hands_free(m),
             Some(View::Leaf(id)) => self.detail(m, id),
             Some(View::Choices(id)) => self.choices(m, id),
             Some(View::Reset(id)) => {

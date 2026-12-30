@@ -285,11 +285,11 @@ fn reject_unknown_transport_and_late_metadata_but_keep_live_dragging() {
         .unwrap()
         .center(Act::Media(Transport::Next))
         .is_none());
-    m.input(f, Input::Down(400, 201), 300).unwrap();
-    m.input(f, Input::Move(620, 201), 330).unwrap();
+    m.input(f, Input::Down(456, 201), 300).unwrap();
+    m.input(f, Input::Move(658, 201), 330).unwrap();
     track.position_ms = 2400;
     m.playback(f, track).unwrap();
-    assert_eq!(m.input(f, Input::Up(592, 201), 390), Ok(TRANSPORT | FRAME));
+    assert_eq!(m.input(f, Input::Up(620, 201), 390), Ok(TRANSPORT | FRAME));
     assert_eq!(m.command, (5, 90000));
     assert_eq!(m.panel.now.unwrap().position_ms, 2400);
     assert_eq!(m.snapshot().unwrap(), initial);
@@ -398,7 +398,7 @@ fn native_rail_highlight_cancels_and_animation_settles_exactly() {
     assert!(m.frame.as_ref().unwrap().p.pixels.data() == before);
     hit(&mut m, Act::Show(Page::Light), 30);
     assert_eq!(m.anim_tick(f, 60), Ok(1));
-    assert_eq!(m.dirty_rect(f, m.generation), Ok([0, 0, 96, 480]));
+    assert_eq!(m.dirty_rect(f, m.generation), Ok([0, 0, 820, 480]));
     assert_eq!(m.anim_tick(f, 300), Ok(2));
     assert!(m.frame.as_ref().unwrap().p.pixels.data() == m.panel.render().p.pixels.data());
     let (x, y) = m.frame.as_ref().unwrap().center(Act::Contrast).unwrap();
@@ -411,12 +411,94 @@ fn native_rail_highlight_cancels_and_animation_settles_exactly() {
     assert!(m.frame.as_ref().unwrap().p.pixels.data() == m.panel.render().p.pixels.data());
 }
 
+fn check_motion_pixels(m: &Home) {
+    let expected = m.panel.render();
+    let actual = m.frame.as_ref().unwrap();
+    let mismatch = actual
+        .p
+        .pixels
+        .data()
+        .iter()
+        .zip(expected.p.pixels.data())
+        .position(|(a, b)| a != b)
+        .map(|i| (i / 4 % 840, i / 4 / 840));
+    assert_eq!(mismatch, None, "motion {:?}", m.panel.motion);
+    assert_eq!(actual.hits, expected.hits);
+}
+
+#[test]
+fn native_page_motion_matches_fresh_render_in_both_directions() {
+    let mut m = native_opened();
+    let f = m.focus;
+    m.anim_tick(f, 1).unwrap();
+    for (i, (x, y, initial)) in [
+        (58, 423, (0, 24)),
+        (284, 104, (28, 0)),
+        (284, 104, (28, 0)),
+        (132, 39, (-28, 0)),
+        (132, 39, (-28, 0)),
+        (58, 330, (0, -24)),
+        (58, 237, (0, -24)),
+        (58, 144, (0, -24)),
+        (58, 51, (0, -24)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 40 + i as u32 * 350;
+        m.input(f, Input::Down(x, y), start - 20).unwrap();
+        m.input(f, Input::Up(x, y), start).unwrap();
+        assert_eq!(m.panel.motion.content_offset(), initial, "tap {i}");
+        assert!(m.motion_patch.area().is_some(), "uncached tap {i}");
+        check_motion_pixels(&m);
+        let mut previous = initial;
+        let mut changes = 0;
+        for dt in [
+            16, 33, 50, 67, 83, 100, 117, 134, 150, 167, 184, 200, 217, 234, 250,
+        ] {
+            m.anim_tick(f, start + dt).unwrap();
+            let next = m.panel.motion.content_offset();
+            changes += usize::from(previous != next);
+            previous = next;
+            check_motion_pixels(&m);
+        }
+        assert!(changes >= 8, "tap {i} had only {changes} slide steps");
+        assert_eq!(previous, (0, 0));
+        assert!(!m.panel.motion.is_active());
+    }
+}
+
+#[test]
+fn native_wide_pill_and_switch_have_ripples_without_trails() {
+    let mut m = native_opened();
+    let f = m.focus;
+    m.input(f, Input::Light, 1).unwrap();
+    m.anim_tick(f, 2).unwrap();
+    for (i, act) in [Act::LightStep(25), Act::Contrast, Act::Contrast]
+        .into_iter()
+        .enumerate()
+    {
+        let t = 40 + i as u32 * 300;
+        hit(&mut m, act, t - 10);
+        let area = m.panel.motion.ripple_area;
+        assert!(area.2 * area.3 * 4 > 24 * 1024);
+        assert!(m.panel.motion.ripple_active);
+        assert_eq!(m.panel.motion.switch_active, i > 0);
+        check_motion_pixels(&m);
+        for dt in [17, 40, 70, 115, 167, 185, 205] {
+            m.anim_tick(f, t + dt).unwrap();
+            check_motion_pixels(&m);
+        }
+        assert!(!m.panel.motion.is_active());
+    }
+}
+
 fn assert_compact_frame_clean(frame: &Frame, label: &str) {
     // 1. Every hitbox must be reasonably sized, non-overlapping, and inside the
     //    visible 800x480 viewport (columns 20..819) except the left rail whose
-    //    visible band is 20..88 while preserving physical tap center x=44.
+    //    visible band is 20..96 with a shared visual and touch center at x=58.
     for (i, (r, act)) in frame.hits.iter().enumerate() {
-        let is_rail = r.0 == 0 && r.2 == 88;
+        let is_rail = r.0 == 20 && r.2 == 76;
         if is_rail {
             assert!(r.1 >= 0 && r.1 + r.3 <= 480 && r.3 >= 56, "{label} {act:?} {r:?}");
         } else {
@@ -438,15 +520,9 @@ fn assert_compact_frame_clean(frame: &Frame, label: &str) {
         }
     }
     // 2. Cropped bezel strips (columns 0..19 on the left, 820..839 on the right)
-    //    must contain only uniform rail / canvas background pixels — no clipped
+    //    must contain only uniform canvas background pixels — no clipped
     //    text, pills, icons, or controls.
     let pixels = frame.p.pixels.data();
-    let rail_px = [
-        (frame.p.t.rail >> 16) as u8,
-        (frame.p.t.rail >> 8) as u8,
-        frame.p.t.rail as u8,
-        255,
-    ];
     let canvas_px = [
         (frame.p.t.canvas >> 16) as u8,
         (frame.p.t.canvas >> 8) as u8,
@@ -458,7 +534,7 @@ fn assert_compact_frame_clean(frame: &Frame, label: &str) {
             let idx = (y * 840 + x) * 4;
             assert_eq!(
                 &pixels[idx..idx + 4],
-                &rail_px,
+                &canvas_px,
                 "{label}: clipped left-bezel pixel at ({x},{y})"
             );
         }
@@ -479,11 +555,11 @@ fn native_compact_viewport_preserves_tap_centers_and_avoids_clipping_or_overlap(
     // Preserved physical tap centers on Home
     {
         let f = m.frame.as_ref().unwrap();
-        assert_eq!(f.center(Act::Show(Page::Home)), Some((44, 51)));
-        assert_eq!(f.center(Act::Show(Page::Eq)), Some((44, 144)));
-        assert_eq!(f.center(Act::Show(Page::Sub)), Some((44, 237)));
-        assert_eq!(f.center(Act::Show(Page::Light)), Some((44, 330)));
-        assert_eq!(f.center(Act::Show(Page::Settings)), Some((44, 423)));
+        assert_eq!(f.center(Act::Show(Page::Home)), Some((58, 48)));
+        assert_eq!(f.center(Act::Show(Page::Eq)), Some((58, 144)));
+        assert_eq!(f.center(Act::Show(Page::Sub)), Some((58, 240)));
+        assert_eq!(f.center(Act::Show(Page::Light)), Some((58, 336)));
+        assert_eq!(f.center(Act::Show(Page::Settings)), Some((58, 432)));
         assert_eq!(f.center(Act::Pioneer), Some((545, 42)));
         assert_compact_frame_clean(f, "home");
     }
@@ -903,12 +979,12 @@ fn native_all_six_sources_emit_select_source_query_and_honest_readonly_feedback(
     let mut m = native_opened();
     // Exact tap centers on native Home for all six sources.
     let expected = [
-        (0u32, (220, 168), 5u32),
-        (1, (456, 168), 6),
-        (2, (692, 168), 7),
-        (3, (220, 348), 7),
-        (4, (456, 348), 7),
-        (5, (692, 348), 7),
+        (0u32, (222, 176), 5u32),
+        (1, (458, 176), 6),
+        (2, (694, 176), 7),
+        (3, (222, 372), 7),
+        (4, (458, 372), 7),
+        (5, (694, 372), 7),
     ];
     let mut ms = 10;
     for (src, (tx, ty), expected_page) in expected {
@@ -1302,21 +1378,21 @@ fn native_usb_projection_discovery_never_exposes_wireless_policy_controls() {
 #[test]
 fn native_home_selection_requires_confirmed_state_and_preserves_arrangement() {
     let badge_drawn = |frame: &Frame, slot: usize| -> bool {
-        let cx = 220 + 236 * (slot % 3);
-        let cy = 168 + 180 * (slot / 3);
-        let y = cy - 20;
+        let cx = 222 + 236 * (slot % 3);
+        let cy = 176 + 196 * (slot / 3);
+        let y = cy - 22;
         let pixels = frame.p.pixels.data();
-        let canvas = [
-            (frame.p.t.canvas >> 16) as u8,
-            (frame.p.t.canvas >> 8) as u8,
-            frame.p.t.canvas as u8,
+        let badge = [
+            (frame.p.t.key >> 16) as u8,
+            (frame.p.t.key >> 8) as u8,
+            frame.p.t.key as u8,
             255,
         ];
         // Sample the outer edge of the checkmark badge (outside main radius 36, above label).
         (y + 23..=y + 29).any(|py| {
             (cx + 29..=cx + 35).any(|px| {
                 let idx = (py * 840 + px) * 4;
-                pixels[idx..idx + 4] != canvas
+                pixels[idx..idx + 4] == badge
             })
         })
     };
@@ -1387,20 +1463,20 @@ fn native_home_selection_requires_confirmed_state_and_preserves_arrangement() {
 #[test]
 fn native_home_av_badge_repaints_only_on_availability_toggle() {
     let badge_drawn = |frame: &Frame, slot: usize| -> bool {
-        let cx = 220 + 236 * (slot % 3);
-        let cy = 168 + 180 * (slot / 3);
-        let y = cy - 20;
+        let cx = 222 + 236 * (slot % 3);
+        let cy = 176 + 196 * (slot / 3);
+        let y = cy - 22;
         let pixels = frame.p.pixels.data();
-        let canvas = [
-            (frame.p.t.canvas >> 16) as u8,
-            (frame.p.t.canvas >> 8) as u8,
-            frame.p.t.canvas as u8,
+        let badge = [
+            (frame.p.t.key >> 16) as u8,
+            (frame.p.t.key >> 8) as u8,
+            frame.p.t.key as u8,
             255,
         ];
         (y + 23..=y + 29).any(|py| {
             (cx + 29..=cx + 35).any(|px| {
                 let idx = (py * 840 + px) * 4;
-                pixels[idx..idx + 4] != canvas
+                pixels[idx..idx + 4] == badge
             })
         })
     };
@@ -1922,7 +1998,7 @@ fn oneshot_brightness_preset_pills_emit_light_immediately() {
 }
 
 #[test]
-fn native_interactive_player_master_volume_and_floating_hud() {
+fn native_player_uses_hardware_volume_hud_and_resumes_after_interruption() {
     use crate::bridge::{AVH_MUTE_ATT, AVH_MUTE_CLEAR, AVH_MUTE_MUTED};
     use crate::media::{Now, PLAYBACK, PLAYING, REPEAT, SEEK, SHUFFLE, SKIP};
 
@@ -1952,20 +2028,17 @@ fn native_interactive_player_master_volume_and_floating_hud() {
         assert!(f.center(Act::Media(crate::media::Transport::Pause)).is_some());
         assert!(f.center(Act::Media(crate::media::Transport::Next)).is_some());
         assert!(f.center(Act::OpenPioneerSource).is_some());
-        assert!(f.center(Act::MasterVol(-1)).is_some());
-        assert!(f.center(Act::MasterVol(1)).is_some());
-        assert!(f.center(Act::MasterMute).is_some());
+        assert!(f.center(Act::MasterVol(-1)).is_none());
+        assert!(f.center(Act::MasterVol(1)).is_none());
+        assert!(f.center(Act::MasterMute).is_none());
         assert_compact_frame_clean(f, "native-live-player");
     }
 
-    // Master Volume buttons & Pioneer header button queue exact AVH_ACT_* actions.
-    hit(&mut m, Act::MasterVol(1), 50);
-    hit(&mut m, Act::MasterVol(-1), 90);
-    hit(&mut m, Act::MasterMute, 130);
+    // The only stock action on the player is the top-bar shortcut.
+    for x in [154, 234, 314] {
+        assert!(m.frame.as_ref().unwrap().pick(x, 438).is_none());
+    }
     hit(&mut m, Act::OpenPioneerSource, 170);
-    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_VOL_UP, 0, 0)));
-    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_VOL_DOWN, 0, 0)));
-    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_MUTE_TOGGLE, 0, 0)));
     assert_eq!(
         m.native_actions.pop_front(),
         Some((AVH_ACT_OPEN_PIONEER_SRC, 2, 0))
@@ -1985,6 +2058,64 @@ fn native_interactive_player_master_volume_and_floating_hud() {
         m.paint();
         assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("player-hud-mute-{mute}"));
     }
+    m.release(focus).unwrap();
+    assert_ne!(m.acquire().unwrap() & QUERY, 0);
+    assert_eq!(m.panel.page, Page::Player);
+    assert!(m.panel.now.is_none());
+    assert!(m.native_actions.is_empty());
+    assert_eq!(m.playback(m.focus, live), Err(STALE));
+    live.session = m.session;
+    assert_eq!(m.playback(m.focus, live), Ok(FRAME));
+    assert_eq!(m.panel.page, Page::Player);
+}
+
+#[test]
+fn receiver_pairing_and_phone_controls_stay_in_material() {
+    let mut m = native_opened();
+    let f = m.focus;
+    let mut tel = crate::bridge::NativeTelemetry {
+        bt_visibility: 0,
+        bt_autoanswer: 1,
+        bt_hfp_state: 1,
+        bt_hfp_slot: 2,
+        bt_paired_count: 1,
+        ..Default::default()
+    };
+    tel.bt_names[1][..5].copy_from_slice(b"Phone");
+    m.panel.telemetry = Some(tel);
+    m.panel.settings.set("visible", 0);
+    m.panel.settings.set("answer", 0);
+    m.input(f, Input::Settings, 1).unwrap();
+    let menu = |v| Act::Menu(Command::Open(v));
+    let back = Act::Menu(Command::Back);
+    hit(&mut m, menu(View::Category(4)), 30);
+    hit(&mut m, menu(View::Leaf("paired")), 60);
+    m.anim_tick(f, 80).unwrap();
+    hit(&mut m, menu(View::HandsFree), 100);
+    assert_eq!(m.panel.menu.current(), Some(View::HandsFree));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "hands-free");
+    hit(&mut m, Act::Menu(Command::Tap("answer")), 170);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_BT_AUTOANSWER, 1, 0)));
+    hit(&mut m, back, 200);
+    hit(&mut m, menu(View::Leaf("pairing")), 240);
+    for (i, row) in ["bt_pin", "ssp"].into_iter().enumerate() {
+        let start = 300 + i as u32 * 100;
+        hit(&mut m, Act::Menu(Command::Tap(row)), start);
+        assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), "pair-with-phone");
+        hit(&mut m, back, start + 50);
+        assert_eq!(m.panel.menu.current(), Some(View::Leaf("pairing")));
+    }
+    hit(&mut m, back, 510);
+    hit(&mut m, menu(View::PairPhone), 550);
+    hit(&mut m, Act::Menu(Command::Tap("visible")), 600);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_BT_VISIBILITY, 1, 0)));
+    assert!(m.native_actions.is_empty());
+    m.release(f).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
+    assert!(m.frame.as_ref().unwrap().center(Act::Menu(Command::Tap("visible"))).is_none());
+    assert!(m.native_actions.is_empty());
 }
 
 #[test]
@@ -2058,21 +2189,20 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     assert!(m.panel.debug_log.is_empty());
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "debug-log-empty");
 
-    // 3. Paired BT devices page renders clickable paired slots + Search/Pioneer BT/Phone.
+    // 3. Paired BT devices page renders clickable paired slots without leaving Material.
     hit(&mut m, Act::Show(Page::Settings), 210);
     hit(&mut m, Act::Menu(Command::Open(View::Category(phones))), 230);
     hit(&mut m, Act::Menu(Command::Open(View::Leaf("paired"))), 250);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "paired-bt-live");
     hit(&mut m, Act::BtSelectDevice(2), 280);
-    hit(&mut m, Act::BtOpenMenu(2), 310);
+    hit(&mut m, Act::Menu(Command::Open(View::PairPhone)), 310);
     assert_eq!(
         m.native_actions.pop_front(),
         Some((AVH_ACT_BT_SELECT_DEV, 2, 0))
     );
-    assert_eq!(
-        m.native_actions.pop_front(),
-        Some((AVH_ACT_BT_OPEN_MENU, 2, 0))
-    );
+    assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "pair-phone");
+    assert!(m.native_actions.is_empty());
 
     // 4. Camera view exposes Live view button (AVH_ACT_OPEN_CAMERA) + settings bridge actions.
     hit(&mut m, Act::Show(Page::Settings), 330);
@@ -2531,7 +2661,9 @@ fn dolby_preserves_bass_enhancer_toggle_and_stereo_soundstage_bridges_pioneer_ds
 
 #[test]
 fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources() {
-    use crate::media::{Now, BAND, PAUSED, PLAYBACK, PLAYING, PRESETS, REPEAT, SCAN, SEEK, SHUFFLE, SKIP, STEP};
+    use crate::media::{
+        Now, BAND, PAUSED, PLAYBACK, PLAYING, PRESETS, REPEAT, SCAN, SEEK, SHUFFLE, SKIP, STEP,
+    };
 
     let mut m = native_opened();
     let focus = m.focus;
@@ -2555,23 +2687,54 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     track_a.title[..12].copy_from_slice(b"Midnight Run");
     track_a.artist[..10].copy_from_slice(b"Synth Wave");
     assert_eq!(m.playback(focus, track_a), Ok(FRAME));
+    let red = [0, 0xf8].repeat(crate::artwork::BYTES / 2);
+    assert_eq!(
+        m.cover(focus, track_a.session, track_a.item + 1, &red),
+        Err(STALE)
+    );
+    assert_eq!(
+        m.cover(focus, track_a.session, track_a.item, &red[1..]),
+        Err(INVALID)
+    );
+    assert_eq!(
+        m.cover(focus, track_a.session, track_a.item, &red),
+        Ok(FRAME)
+    );
     let frame_a_art = {
         let f = m.frame.as_ref().unwrap();
         assert_compact_frame_clean(f, "player-bt-playing-a");
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Previous)), Some((429, 312)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Pause)), Some((592, 312)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Next)), Some((755, 312)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Shuffle)), Some((478, 432)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Repeat)), Some((706, 432)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Seek)), Some((592, 201)));
-        assert_eq!(f.center(Act::MasterVol(-1)), Some((154, 438)));
-        assert_eq!(f.center(Act::MasterMute), Some((234, 438)));
-        assert_eq!(f.center(Act::MasterVol(1)), Some((314, 438)));
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Previous)),
+            Some((476, 316))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Pause)),
+            Some((620, 316))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Next)),
+            Some((764, 316))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Shuffle)),
+            Some((522, 430))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Repeat)),
+            Some((718, 430))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Seek)),
+            Some((620, 201))
+        );
+        assert!(f.center(Act::MasterVol(-1)).is_none());
+        assert!(f.center(Act::MasterMute).is_none());
+        assert!(f.center(Act::MasterVol(1)).is_none());
         assert_eq!(f.center(Act::OpenPioneerSource), Some((547, 39)));
-        f.p.pixels.pixel(140, 110).unwrap()
+        (f.p.pixels.pixel(260, 270).unwrap(), f.p.t.key)
     };
 
-    // Different track title/artist dynamically shifts Material You album art palette.
+    // A new item retires the cover. A late callback cannot recolor the new track.
     let mut track_b = Now {
         item: 2,
         state: PAUSED,
@@ -2582,13 +2745,33 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     track_b.title[..14].copy_from_slice(b"Golden Horizon");
     track_b.artist[..11].copy_from_slice(b"Solar Drift");
     assert_eq!(m.playback(focus, track_b), Ok(FRAME));
+    assert!(m.panel.cover.is_none());
+    assert_eq!(
+        m.cover(focus, track_a.session, track_a.item, &red),
+        Err(STALE)
+    );
+    let blue = [0x1f, 0].repeat(crate::artwork::BYTES / 2);
+    assert_eq!(
+        m.cover(focus, track_b.session, track_b.item, &blue),
+        Ok(FRAME)
+    );
     let frame_b_art = {
         let f = m.frame.as_ref().unwrap();
         assert_compact_frame_clean(f, "player-bt-paused-b");
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Play)), Some((592, 312)));
-        f.p.pixels.pixel(140, 110).unwrap()
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Play)),
+            Some((620, 316))
+        );
+        (f.p.pixels.pixel(260, 270).unwrap(), f.p.t.key)
     };
-    assert_ne!(frame_a_art, frame_b_art);
+    assert_eq!(frame_a_art.0.red(), 255);
+    assert_eq!(frame_b_art.0.blue(), 255);
+    assert_ne!(frame_a_art.1, frame_b_art.1);
+    m.panel.sunlight = true;
+    let day = m.panel.render();
+    assert_eq!(day.p.t.canvas, 0xffffff);
+    assert_eq!(day.p.pixels.pixel(260, 270).unwrap(), frame_b_art.0);
+    m.panel.sunlight = false;
 
     // Native USB with ALL capabilities (PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT) + Folder/Browse.
     hit(&mut m, Act::Show(Page::Home), 30);
@@ -2610,18 +2793,22 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     };
     usb_full.title[..18].copy_from_slice(b"Light on the Water");
     assert_eq!(m.playback(focus, usb_full), Ok(FRAME));
-    assert_eq!(usb_full.position(crate::ui::map_seek_x(702)), 183_000);
+    assert_eq!(usb_full.position(crate::ui::map_seek_x(712)), 183_000);
     {
         let f = m.frame.as_ref().unwrap();
         assert_compact_frame_clean(f, "player-usb-full-modes");
-        assert!(f.center(Act::Media(crate::media::Transport::Shuffle)).is_some());
-        assert!(f.center(Act::Media(crate::media::Transport::Repeat)).is_some());
+        assert!(f
+            .center(Act::Media(crate::media::Transport::Shuffle))
+            .is_some());
+        assert!(f
+            .center(Act::Media(crate::media::Transport::Repeat))
+            .is_some());
         assert!(f.center(Act::FolderStep(-1)).is_some());
         assert!(f.center(Act::MediaList).is_some());
         assert!(f.center(Act::FolderStep(1)).is_some());
-        assert!(f.center(Act::MasterVol(-1)).is_some());
-        assert!(f.center(Act::MasterMute).is_some());
-        assert!(f.center(Act::MasterVol(1)).is_some());
+        assert!(f.center(Act::MasterVol(-1)).is_none());
+        assert!(f.center(Act::MasterMute).is_none());
+        assert!(f.center(Act::MasterVol(1)).is_none());
     }
 
     // Interactive Radio Tuner with all 6 presets, Seek-/Band/Seek+, Step-/Step+.
@@ -2647,13 +2834,34 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     {
         let f = m.frame.as_ref().unwrap();
         assert_compact_frame_clean(f, "player-radio-interactive");
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Down)), Some((410, 152)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Up)), Some((774, 152)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::ScanDown)), Some((441, 244)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Band)), Some((592, 244)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::ScanUp)), Some((743, 244)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Recall(0))), Some((441, 337)));
-        assert_eq!(f.center(Act::Media(crate::media::Transport::Recall(5))), Some((743, 429)));
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Down)),
+            Some((410, 152))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Up)),
+            Some((774, 152))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::ScanDown)),
+            Some((441, 244))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Band)),
+            Some((592, 244))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::ScanUp)),
+            Some((743, 244))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Recall(0))),
+            Some((441, 337))
+        );
+        assert_eq!(
+            f.center(Act::Media(crate::media::Transport::Recall(5))),
+            Some((743, 429))
+        );
     }
 
     // Portable AUX compact volume pod hitboxes match receiver_capture.
@@ -2662,7 +2870,10 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     {
         let f = p.frame.as_ref().unwrap();
         assert_eq!(f.center(Act::Level(-1)), Some((154, 438)));
-        assert_eq!(f.center(Act::Menu(Command::Tap("monitor_mute"))), Some((234, 438)));
+        assert_eq!(
+            f.center(Act::Menu(Command::Tap("monitor_mute"))),
+            Some((234, 438))
+        );
     }
     hit(&mut p, Act::Level(-1), 30);
     {

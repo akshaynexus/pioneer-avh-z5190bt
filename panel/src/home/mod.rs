@@ -5,7 +5,7 @@ use crate::{
     bridge::{
         ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUTOANSWER,
         AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_AUDIO_EN, AVH_ACT_BT_CLEAR_MEM, AVH_ACT_BT_CONNECT,
-        AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_OPEN_MENU, AVH_ACT_BT_SELECT_DEV,
+        AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_SELECT_DEV,
         AVH_ACT_BT_VISIBILITY, AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
         AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
         AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST, AVH_ACT_MUTE_TOGGLE,
@@ -329,8 +329,7 @@ pub struct Home {
     native_actions: VecDeque<(u32, i32, i32)>,
     anim_enabled: bool,
     dirty_rect: [u16; 4],
-    ripple_patch: Vec<u8>,
-    ripple_patch_area: crate::draw::Area,
+    motion_patch: crate::draw::MotionPatch,
     session: u32,
     command: (u32, u32),
 }
@@ -374,8 +373,7 @@ impl Home {
             native_actions: VecDeque::new(),
             anim_enabled: false,
             dirty_rect: [0, 0, 840, 480],
-            ripple_patch: Vec::new(),
-            ripple_patch_area: crate::draw::Area(0, 0, 0, 0),
+            motion_patch: crate::draw::MotionPatch::default(),
             session: 0,
             command: (0, 0),
         };
@@ -495,8 +493,7 @@ impl Home {
             self.panel.preview_into(prev, self.touch.preview())
         });
         self.dirty_rect = [0, 0, 840, 480];
-        self.ripple_patch.clear();
-        self.ripple_patch_area = crate::draw::Area(0, 0, 0, 0);
+        self.motion_patch.clear();
         self.generation = token();
         FRAME
     }
@@ -513,8 +510,7 @@ impl Home {
         }
         self.cancel();
         self.panel.motion.reset();
-        self.ripple_patch.clear();
-        self.ripple_patch_area = crate::draw::Area(0, 0, 0, 0);
+        self.motion_patch.clear();
         self.dirty_rect = [0, 0, 840, 480];
         self.focus = token();
         let mut query = self.new_session();
@@ -529,8 +525,7 @@ impl Home {
         self.generation = 0;
         self.preview_visible = false;
         self.panel.motion.reset();
-        self.ripple_patch.clear();
-        self.ripple_patch_area = crate::draw::Area(0, 0, 0, 0);
+        self.motion_patch.clear();
         self.dirty_rect = [0, 0, 840, 480];
         self.frame = None;
         self.policy = 0;
@@ -540,8 +535,18 @@ impl Home {
         self.panel.connection = None;
         self.session = 0;
         self.command = (0, 0);
+        // A call or pairing prompt can interrupt an active player. Keep its
+        // destination but throw away transport handles and stale track data.
+        let resume_player = self.panel.page == Page::Player
+            && self.panel.now.is_some_and(|v| {
+                v.state != 0 && v.source == u32::from(self.panel.settings.mixer.active_source())
+            });
         self.panel.now = None;
-        if self.panel.factory_home && matches!(self.panel.page, Page::Player | Page::Phone(_)) {
+        self.panel.cover = None;
+        if self.panel.factory_home
+            && !resume_player
+            && matches!(self.panel.page, Page::Player | Page::Phone(_))
+        {
             self.panel.page = Page::Home;
             self.panel.source_settings = false;
         }
@@ -568,6 +573,7 @@ impl Home {
     }
     fn new_session(&mut self) -> i32 {
         self.panel.now = None;
+        self.panel.cover = None;
         self.command = (0, 0);
         let source = self.panel.settings.mixer.active_source();
         if source >= 2 && self.panel.source_enabled(source) && self.focus != 0 {
@@ -597,6 +603,14 @@ impl Home {
         }
         let was_available = self.panel.now.is_some_and(|old| old.state != 0);
         let stable = self.panel.now.is_some_and(|old| old.same_controls(&report));
+        if self
+            .panel
+            .cover
+            .as_ref()
+            .is_some_and(|c| !c.matches(&report))
+        {
+            self.panel.cover = None;
+        }
         self.panel.now = Some(report);
         if self.panel.page == Page::Player {
             if !stable {
@@ -612,6 +626,31 @@ impl Home {
             return Ok(self.paint());
         }
         Ok(0)
+    }
+    fn cover(&mut self, focus: u32, session: u32, item: u32, pixels: &[u8]) -> Reply<i32> {
+        self.require(focus)?;
+        let n = self.panel.now.as_ref().ok_or(STALE)?;
+        if n.session != session
+            || self.session != session
+            || n.item != item
+            || n.state == 0
+            || !matches!(n.source, 2 | 4)
+        {
+            return Err(STALE);
+        }
+        if !pixels.is_empty() && pixels.len() != crate::artwork::BYTES {
+            return Err(INVALID);
+        }
+        // Drop the old thumbnail before copying a replacement in the compact arena.
+        self.panel.cover = None;
+        if !pixels.is_empty() {
+            self.panel.cover = crate::artwork::Cover::from_blocks(n, pixels);
+        }
+        Ok(if self.panel.page == Page::Player {
+            self.paint()
+        } else {
+            0
+        })
     }
     fn environment(&mut self) {
         self.panel.sync_illumination();
@@ -861,10 +900,6 @@ impl Home {
                     self.queue_native_action(AVH_ACT_BT_CLEAR_MEM, 0, 0);
                     return self.paint();
                 }
-                Act::BtOpenMenu(kind) if (1..=3).contains(&kind) => {
-                    self.queue_native_action(AVH_ACT_BT_OPEN_MENU, i32::from(kind), 0);
-                    return self.paint();
-                }
                 Act::SmartphoneMode(mode) if (2..=4).contains(&mode) => {
                     self.panel.smartphone_mode = mode;
                     self.queue_native_action(AVH_ACT_SMARTPHONE_MODE, i32::from(mode), 0);
@@ -936,12 +971,12 @@ impl Home {
                     self.queue_native_action(AVH_ACT_EXPORT_LOGS, 0, 0);
                     return self.paint();
                 }
-                Act::Menu(Command::Tap("bt_scan")) => {
-                    self.queue_native_action(AVH_ACT_BT_OPEN_MENU, 2, 0);
+                Act::Menu(Command::Tap("bt_scan" | "bt_pin" | "ssp")) => {
+                    self.panel.menu_action(Command::Open(View::PairPhone), 0);
                     return self.paint();
                 }
                 Act::Menu(Command::Tap("bt_connect" | "bt_remove")) => {
-                    self.queue_native_action(AVH_ACT_BT_OPEN_MENU, 1, 0);
+                    self.panel.menu_action(Command::Open(View::Leaf("paired")), 0);
                     return self.paint();
                 }
                 _ => (),
@@ -1508,11 +1543,10 @@ impl Home {
             .pressed_act()
             .and_then(hit_area)
             .and_then(|area| {
-                if area.0 == 0 && area.2 == 88 {
-                    // Keep the press highlight inside the physical crop. The
-                    // original hit box and release-to-commit semantics stay intact.
+                if area.0 == 20 && area.2 == 76 {
+                    // Inset the highlight equally on every side.
                     self.anim_enabled
-                        .then_some(crate::draw::Area(22, area.1, 72, area.3))
+                        .then_some(crate::draw::Area(22, area.1 + 2, 72, area.3 - 4))
                 } else {
                     Some(area)
                 }
@@ -1563,50 +1597,54 @@ impl Home {
                 let new_slot = rail_slot(self.panel.page);
                 let view_changed =
                     old_page != self.panel.page || old_menu_view != self.panel.menu.current();
-                if new_slot != old_slot {
-                    self.panel.motion.start_nav(old_slot, new_slot, ms);
-                    if let Some(frame) = self.frame.as_mut() {
-                        frame.repaint_nav(&self.panel);
-                    }
-                } else if view_changed {
-                    // The VM raster device can move a whole page in one
-                    // command. Avoid a full redraw per tick on the controller.
-                    if cfg!(feature = "vm-display") {
-                        let back = matches!(act, Act::Menu(Command::Back) | Act::Return);
+                if view_changed {
+                    if new_slot != old_slot {
+                        self.panel.motion.start_nav(old_slot, new_slot, ms);
+                    } else {
+                        let back = matches!(act, Act::Menu(Command::Back) | Act::Return)
+                            || self.panel.page == Page::Home;
                         self.panel
                             .motion
                             .start_page_slide(if back { -28 } else { 28 }, 0, ms);
+                    }
+                    if self.panel.vol_hud_active {
+                        // The volume overlay stays fixed above the moving page.
                         self.paint_snapshot();
+                    } else if let Some(frame) = self.frame.as_mut() {
+                        self.motion_patch
+                            .start_slide(&mut frame.p, self.panel.motion.content_offset());
+                        frame.motion = self.panel.motion;
+                        if frame.motion.nav_active {
+                            frame.repaint_nav(&self.panel);
+                        }
                     }
                 } else if let (Some(area), Some(frame)) = (commit_area, self.frame.as_mut()) {
-                    if let Some((x, y, on)) = frame.switch_in(area) {
-                        // Use the rendered switch position, never the finger
-                        // coordinate. A rejected toggle must stay stationary.
-                        if old_switch == Some((x, y, !on)) && !self.panel.vol_hud_active {
-                            self.panel.motion.start_switch(x, y, on, ms);
-                            frame.repaint_switch(&self.panel, x, y, on);
-                        }
-                    } else if area.0 >= 96
-                        && area.0 + area.2 <= 820
-                        && area.1 >= 0
-                        && area.1 + area.3 <= 480
-                        && area.2 > 8
-                        && area.3 > 8
-                        && area.2 * area.3 * 4 <= 24 * 1024
-                        && !self.panel.vol_hud_active
-                    {
-                        frame.capture_patch(area, &mut self.ripple_patch);
-                        if !self.ripple_patch.is_empty() {
-                            self.ripple_patch_area = area;
-                            self.panel
-                                .motion
-                                .start_ripple(area, self.touch.last_x(), cy, ms);
-                            if let Some((clip, rx, ry, rad, alpha)) = self.panel.motion.ripple() {
-                                let corner = (clip.3 / 2).min(24);
-                                frame
-                                    .p
-                                    .ripple(clip, corner, (rx, ry), rad, frame.p.t.key, alpha);
+                    if area.0 >= 96 && area.0 + area.2 <= 820 && area.2 > 8 && area.3 > 8 {
+                        if let Some((x, y, on)) = frame.switch_in(area) {
+                            // Only animate the thumb when the value actually changed.
+                            if old_switch == Some((x, y, !on)) {
+                                self.panel.motion.start_switch(x, y, on, ms);
                             }
+                        }
+                        self.panel
+                            .motion
+                            .start_ripple(area, self.touch.last_x(), cy, ms);
+                        if self.panel.vol_hud_active {
+                            self.paint_snapshot();
+                        } else {
+                            // Save the clean final control before either effect is drawn.
+                            self.motion_patch.capture(&frame.p, area);
+                            let motion = self.panel.motion;
+                            frame.motion = motion;
+                            if motion.switch_active {
+                                frame.repaint_switch(
+                                    &self.panel,
+                                    motion.switch_x.into(),
+                                    motion.switch_y.into(),
+                                    motion.switch_to_on,
+                                );
+                            }
+                            frame.draw_ripple(true);
                         }
                     }
                 }
@@ -1661,8 +1699,11 @@ impl Home {
         let sw_x = i32::from(self.panel.motion.switch_x);
         let sw_y = i32::from(self.panel.motion.switch_y);
         let sw_on = self.panel.motion.switch_to_on;
+        let old_offset = self.panel.motion.content_offset();
         let state = self.panel.motion.advance(ms);
-        if was_page {
+        if (was_page || was_rip) && self.motion_patch.area().is_none() {
+            // Rich images may exceed the patch budget. Keep the same motion
+            // and composition order with a fresh render in the existing surface.
             self.paint_snapshot();
             return Ok(state);
         }
@@ -1682,23 +1723,40 @@ impl Home {
             x1 = x1.max((r.0 + r.2).min(840));
             y1 = y1.max((r.1 + r.3).min(480));
         };
+        frame.motion = self.panel.motion;
+        if was_page {
+            let offset = frame.motion.content_offset();
+            if offset != old_offset {
+                // Shift retained pixels by just the delta. Expose the clipped
+                // edge at its absolute position, including the last resting frame.
+                frame.p.shift_content(
+                    offset.0 - old_offset.0,
+                    offset.1 - old_offset.1,
+                    frame.p.t.canvas,
+                    96,
+                    820,
+                );
+                self.motion_patch.restore(&mut frame.p, offset);
+                include(crate::draw::Area(96, 0, 724, 480));
+            }
+        }
         if was_nav {
             include(frame.repaint_nav(&self.panel));
+        }
+        if was_rip {
+            let area = self.motion_patch.area().ok_or(STATE)?;
+            frame.p.block(area, 0, frame.p.t.canvas);
+            self.motion_patch.restore(&mut frame.p, (0, 0));
+            include(area);
         }
         if was_sw && sw_x >= 0 && sw_y >= 0 {
             include(frame.repaint_switch(&self.panel, sw_x, sw_y, sw_on));
         }
-        if was_rip && !self.ripple_patch.is_empty() {
-            let patch_area = self.ripple_patch_area;
-            frame.restore_patch(patch_area, &self.ripple_patch);
-            if let Some((clip, rx, ry, rad, alpha)) = self.panel.motion.ripple() {
-                let corner = (clip.3 / 2).min(24);
-                let key = frame.p.t.key;
-                frame.p.ripple(clip, corner, (rx, ry), rad, key, alpha);
-            } else {
-                self.ripple_patch.clear();
-            }
-            include(patch_area);
+        if was_rip {
+            frame.draw_ripple(true);
+        }
+        if !frame.motion.page_active && !frame.motion.ripple_active {
+            self.motion_patch.clear();
         }
         if x0 < x1 && y0 < y1 {
             self.dirty_rect = [x0 as u16, y0 as u16, x1 as u16, y1 as u16];

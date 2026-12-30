@@ -1,7 +1,7 @@
 //! Software rendering for the 840 x 480 AVH application surface. No GPU, window
 //! manager, external font service, browser, or online resources are needed.
 use ab_glyph::{point, Font, FontRef, ScaleFont};
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use tiny_skia::Pixmap;
 
 pub use avh_state::surface::{HEIGHT as H, WIDTH as W};
@@ -325,6 +325,103 @@ fn fill_span(buf: &mut [u8], y: i32, x0: i32, x1: i32, px: [u8; 4]) {
     } else {
         for chunk in slice.as_chunks_mut::<4>().0 {
             *chunk = px;
+        }
+    }
+}
+
+/// Save only the pixels clipped off a sliding page, or covered by a ripple.
+/// Solid canvas pixels are implicit. Bound memory even for photos and glyphs.
+#[derive(Default)]
+pub(crate) struct MotionPatch {
+    runs: Vec<Run>,
+    area: Option<Area>,
+}
+
+struct Run {
+    x0: u16,
+    x1: u16,
+    y: u16,
+    pixel: [u8; 4],
+}
+
+impl MotionPatch {
+    const LIMIT: usize = 18 * 1024 / core::mem::size_of::<Run>();
+
+    pub fn clear(&mut self) {
+        self.runs.clear();
+        self.area = None;
+    }
+
+    pub fn area(&self) -> Option<Area> {
+        self.area
+    }
+
+    pub fn start_slide(&mut self, canvas: &mut Canvas, (dx, dy): (i32, i32)) {
+        // Slides use a single axis and move monotonically back to zero.
+        let edge = if dy != 0 {
+            Area(96, if dy > 0 { 480 - dy } else { 0 }, 724, dy.abs())
+        } else {
+            Area(if dx > 0 { 820 - dx } else { 96 }, 0, dx.abs(), 480)
+        };
+        self.capture(canvas, edge);
+        canvas.shift_content(dx, dy, canvas.t.canvas, 96, 820);
+    }
+
+    pub fn capture(&mut self, canvas: &Canvas, area: Area) {
+        self.clear();
+        let Area(x, y, w, h) = area;
+        if x < 96
+            || y < 0
+            || w <= 0
+            || h <= 0
+            || x + w > 820
+            || y + h > 480
+            || self.runs.try_reserve_exact(Self::LIMIT).is_err()
+        {
+            return;
+        }
+        let bg = ink_rgba(canvas.t.canvas);
+        let pixels = canvas.pixels.data().as_chunks::<4>().0;
+        for row in y..y + h {
+            let start = (row * W as i32 + x) as usize;
+            let line = &pixels[start..start + w as usize];
+            let mut i = 0;
+            while i < line.len() {
+                let from = i;
+                let pixel = line[i];
+                i += 1;
+                while i < line.len() && line[i] == pixel {
+                    i += 1;
+                }
+                if pixel != bg {
+                    if self.runs.len() == Self::LIMIT {
+                        // Let the renderer draw the complete animated frame instead.
+                        self.clear();
+                        return;
+                    }
+                    self.runs.push(Run {
+                        x0: x as u16 + from as u16,
+                        x1: x as u16 + i as u16,
+                        y: row as u16,
+                        pixel,
+                    });
+                }
+            }
+        }
+        self.area = Some(area);
+    }
+
+    /// The caller has already cleared the exposed strip or control to canvas.
+    pub fn restore(&self, canvas: &mut Canvas, (dx, dy): (i32, i32)) {
+        let buf = canvas.pixels.data_mut();
+        for run in &self.runs {
+            fill_span(
+                buf,
+                i32::from(run.y) + dy,
+                (i32::from(run.x0) + dx).max(96),
+                (i32::from(run.x1) + dx).min(820),
+                run.pixel,
+            );
         }
     }
 }

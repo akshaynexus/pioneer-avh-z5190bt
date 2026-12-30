@@ -1,0 +1,224 @@
+//! Covers are scoped to a source session and track. Decode them outside the
+//! controller. Store eight bytes per 4×4 block in the private ARM arena.
+use crate::{
+    draw::{Area, Canvas, Theme, W},
+    media::Now,
+    tones::TONES,
+};
+use alloc::sync::Arc;
+
+pub const SIDE: usize = 224;
+pub const BYTES: usize = SIDE * SIDE / 2;
+
+#[derive(Clone)]
+pub struct Cover {
+    session: u32,
+    source: u32,
+    item: u32,
+    side: usize,
+    blocks: bool,
+    pixels: Arc<[u8]>,
+    hues: Option<(usize, usize)>,
+}
+
+pub fn rgb565(bytes: [u8; 2]) -> [u8; 3] {
+    let c = u16::from_le_bytes(bytes);
+    let (r, g, b) = ((c >> 11) as u8, ((c >> 5) & 63) as u8, (c & 31) as u8);
+    [
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    ]
+}
+
+// Opaque four-color interpolation. Each row has four two-bit palette indices.
+pub fn block_colors(a: [u8; 2], b: [u8; 2]) -> [[u8; 3]; 4] {
+    let a = rgb565(a);
+    let b = rgb565(b);
+    let blend = |n: u16| {
+        core::array::from_fn(|i| ((n * u16::from(a[i]) + (3 - n) * u16::from(b[i])) / 3) as u8)
+    };
+    [a, b, blend(2), blend(1)]
+}
+
+// Weight by population and chroma. Ignore near-neutrals, shadows and glare.
+// Smooth adjacent buckets to keep near-identical hues together at boundaries.
+fn seeds(cover: &Cover) -> Option<(usize, usize)> {
+    let mut score = [0u32; 24];
+    let step = (cover.side / 48).max(1);
+    let mut row = [[0u8; 3]; 288];
+    for y in (0..cover.side).step_by(step) {
+        cover.row(y, &mut row);
+        for pixel in row[..cover.side].iter().step_by(step) {
+            let [r, g, b] = pixel.map(i32::from);
+            let hi = r.max(g).max(b);
+            let lo = r.min(g).min(b);
+            let d = hi - lo;
+            if d < 26 || hi < 82 || lo > 215 {
+                continue;
+            }
+            let hue = if hi == r {
+                g - b
+            } else if hi == g {
+                2 * d + b - r
+            } else {
+                4 * d + r - g
+            };
+            let bin = ((8 * hue + 49 * d) / (2 * d)) as usize % 24;
+            score[bin] += (d * d) as u32;
+        }
+    }
+    let rank = |i: usize| (score[(i + 23) % 24] + 2 * score[i] + score[(i + 1) % 24], i);
+    let (best, primary) = (0..24).map(rank).max().filter(|(count, _)| *count > 8192)?;
+    // Use a second family for surface tones only when it is well represented
+    // and separated from the primary by at least 60 degrees.
+    let surface = (0usize..24)
+        .filter(|&i| (4..=20).contains(&i.abs_diff(primary)))
+        .map(rank)
+        .max()
+        .filter(|(count, _)| *count > best / 5)
+        .map_or(primary, |(_, i)| i);
+    Some((primary, surface))
+}
+
+impl Cover {
+    #[cfg(not(target_os = "none"))]
+    pub fn from_rgb565(now: &Now, side: usize, bytes: &[u8]) -> Option<Self> {
+        if !(1..=288).contains(&side) || bytes.len() != side * side * 2 {
+            return None;
+        }
+        Self::new(now, side, bytes, false)
+    }
+    pub fn from_blocks(now: &Now, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != BYTES {
+            return None;
+        }
+        Self::new(now, SIDE, bytes, true)
+    }
+    fn new(now: &Now, side: usize, bytes: &[u8], blocks: bool) -> Option<Self> {
+        if !matches!(now.source, 2 | 4) || now.state == 0 || !now.valid() {
+            return None;
+        }
+        let mut cover = Self {
+            session: now.session,
+            source: now.source,
+            item: now.item,
+            side,
+            blocks,
+            pixels: Arc::from(bytes),
+            hues: None,
+        };
+        cover.hues = seeds(&cover);
+        Some(cover)
+    }
+    fn row(&self, y: usize, out: &mut [[u8; 3]; 288]) {
+        if self.blocks {
+            let offset = y / 4 * SIDE * 2;
+            for (block, pixels) in self.pixels[offset..offset + SIDE * 2]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                let palette = block_colors([block[0], block[1]], [block[2], block[3]]);
+                let mut bits = block[4 + y % 4];
+                for dest in pixels {
+                    *dest = palette[(bits & 3) as usize];
+                    bits >>= 2;
+                }
+            }
+        } else {
+            let offset = y * self.side * 2;
+            for (dest, src) in out.iter_mut().zip(
+                self.pixels[offset..offset + self.side * 2]
+                    .as_chunks::<2>()
+                    .0,
+            ) {
+                *dest = rgb565(*src);
+            }
+        }
+    }
+    pub fn matches(&self, n: &Now) -> bool {
+        n.state != 0 && (n.session, n.source, n.item) == (self.session, self.source, self.item)
+    }
+    pub fn theme(&self, t: Theme) -> Theme {
+        let Some((primary, surface)) = self.hues.filter(|_| !t.contrast) else {
+            return t;
+        };
+        let [canvas, rail, edge, text, hint, _, _, shade, on_shade, track] =
+            TONES[surface][t.night as usize];
+        let [_, _, _, _, _, key, on_key, _, _, _] = TONES[primary][t.night as usize];
+        Theme {
+            canvas,
+            rail,
+            edge,
+            text,
+            hint,
+            key,
+            on_key,
+            shade,
+            on_shade,
+            track,
+            ..t
+        }
+    }
+    // Linear filtering with fixed-point coordinates. No per-frame image allocations.
+    pub(crate) fn draw(&self, canvas: &mut Canvas, rect: Area) {
+        let Area(left, top, width, height) = rect;
+        debug_assert!(width == height && width <= 288);
+        let last = (self.side - 1) as i32;
+        let sample = |i: i32| {
+            let x = (((2 * i + 1) * self.side as i32 * 128) / width - 128).clamp(0, last * 256);
+            (
+                (x / 256) as usize,
+                (x / 256 + 1).min(last) as usize,
+                (x % 256) as u32,
+            )
+        };
+        let mut cols = [(0u16, 0u16, 0u16); 288];
+        for x in 0..width {
+            let (a, b, q) = sample(x);
+            cols[x as usize] = (a as u16, b as u16, q as u16);
+        }
+        let data = canvas.pixels.data_mut();
+        // Only two decoded rows are live, even while scaling a full cover.
+        let mut rows = [[[0u8; 3]; 288]; 2];
+        let mut cached = [usize::MAX; 2];
+        let radius = 28;
+        let mut inset;
+        for y in 0..height {
+            let k = y.min(height - 1 - y);
+            if k < radius {
+                let dy = radius - k;
+                inset = 0;
+                while (radius - inset) * (radius - inset) + dy * dy > radius * radius {
+                    inset += 1;
+                }
+            } else {
+                inset = 0;
+            }
+            let (a, b, fy) = sample(y);
+            for line in [a, b] {
+                if cached[line % 2] != line {
+                    self.row(line, &mut rows[line % 2]);
+                    cached[line % 2] = line;
+                }
+            }
+            let row = ((top + y) as usize * W as usize + left as usize) * 4;
+            let dst = &mut data[row..row + width as usize * 4];
+            for x in inset as usize..(width - inset) as usize {
+                let (l, r, fx) = cols[x];
+                let get = |y: usize, x: u16| rows[y % 2][x as usize];
+                let (tl, tr, bl, br) = (get(a, l), get(a, r), get(b, l), get(b, r));
+                let fx = fx as u32;
+                for c in 0..3 {
+                    let lerp = |s: u8, e: u8| (256 - fx) * u32::from(s) + fx * u32::from(e);
+                    dst[x * 4 + c] =
+                        (((256 - fy) * lerp(tl[c], tr[c]) + fy * lerp(bl[c], br[c]) + 32768) >> 16)
+                            as u8;
+                }
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    }
+}

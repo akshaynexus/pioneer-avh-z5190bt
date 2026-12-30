@@ -125,6 +125,13 @@ struct material_now {
     uint8_t title[96], artist[96];
 };
 int32_t material_playback(uint32_t focus, const struct material_now *now, size_t bytes);
+/* Optional 224x224 cover for this session and track, copied synchronously.
+ * Row-major 4x4 blocks: two little-endian RGB565 colors A and B, then
+ * four bytes of indices (one row per byte, leftmost in low two bits).
+ * Palette: A, B, (2A+B)/3, (A+2B)/3, always opaque. NULL and 0 clear it. */
+#define MATERIAL_COVER_BYTES (224u * 224u / 2u)
+int32_t material_cover(uint32_t focus, uint32_t session, uint32_t item,
+                       const uint8_t *blocks, size_t bytes);
 uint32_t material_abi(void);
 extern const uint8_t MATERIAL_SOURCE[64]; /* Build input SHA-256 in ASCII. */
 /* Bare-metal link only. Supply an aligned, private region valid for the

@@ -82,7 +82,6 @@ pub enum Act {
     OpenCamera,
     DisplayOff,
     BtSelectDevice(u8),
-    BtOpenMenu(u8),
     BtConnect(u8),
     BtDisconnect(u8),
     BtDelete(u8),
@@ -119,6 +118,7 @@ pub struct Panel {
     pub thermal_limit: Option<u8>,
     pub refresh_millihz: Option<u32>,
     pub now: Option<Now>,
+    pub cover: Option<crate::artwork::Cover>,
     pub source_settings: bool,
     pub menu: crate::menu::Menu,
     pub settings: Settings,
@@ -369,7 +369,6 @@ impl Panel {
             | OpenCamera
             | DisplayOff
             | BtSelectDevice(_)
-            | BtOpenMenu(_)
             | BtConnect(_)
             | BtDisconnect(_)
             | BtDelete(_)
@@ -429,6 +428,15 @@ impl Panel {
         }
         None
     }
+    pub fn current_cover(&self) -> Option<&crate::artwork::Cover> {
+        let now = self.now.as_ref()?;
+        self.cover.as_ref().filter(|cover| {
+            self.page == Page::Player
+                && !self.disc_view
+                && now.source == u32::from(self.settings.mixer.active_source())
+                && cover.matches(now)
+        })
+    }
     pub fn render(&self) -> Frame {
         self.render_into(None)
     }
@@ -437,8 +445,10 @@ impl Panel {
             self.settings.value("accent"),
             self.page == Page::Home && self.settings.value("home_background") == 1,
         );
+        let t = self.current_cover().map_or(t, |cover| cover.theme(t));
         let mut f = Frame {
             p: Canvas::reuse(existing, t),
+            native: self.factory_home,
             hits: Vec::with_capacity(64),
             switches: Vec::new(),
             motion: self.motion,
@@ -480,16 +490,7 @@ impl Panel {
             f.p.shift_content(dx, dy, t.canvas, rail_w, right_edge);
         }
         f.nav(self);
-        if let Some((mut clip, cx, cy, radius, alpha)) = self.motion.ripple() {
-            if self.factory_home {
-                // Never bleed a ripple into the 20 px physical LCD overscan gutters.
-                let x0 = clip.0.max(20);
-                let x1 = (clip.0 + clip.2).min(820);
-                clip = Area(x0, clip.1, (x1 - x0).max(0), clip.3);
-            }
-            let corner = (clip.3 / 2).min(24);
-            f.p.ripple(clip, corner, (cx, cy), radius, t.key, alpha);
-        }
+        f.draw_ripple(self.factory_home);
         if let Some(area) = self.pressed_area {
             f.pressed_ring(area);
         }
@@ -559,6 +560,7 @@ fn db(v: i8) -> String {
 }
 
 pub struct Frame {
+    native: bool,
     pub p: Canvas,
     pub hits: Vec<(Area, Act)>,
     switches: Vec<(i32, i32, bool)>,
@@ -598,55 +600,38 @@ impl Frame {
     pub fn repaint_switch(&mut self, m: &Panel, x: i32, y: i32, on: bool) -> Area {
         self.motion = m.motion;
         let r = Area(x - 26, y - 16, 52, 32);
-        self.p.block(r, 0, self.p.t.canvas);
+        // The top-left corner lies outside the round track. Retain the
+        // row's actual surface color, including grouped Settings surfaces.
+        let bg = self.p.pixels.pixel(r.0 as u32, r.1 as u32).map_or(self.p.t.canvas, |c|
+            u32::from_be_bytes([0, c.red(), c.green(), c.blue()]));
+        self.p.block(r, 0, bg);
         self.draw_switch(x, y, on);
         r
     }
-    pub fn capture_patch(&self, r: Area, dst: &mut Vec<u8>) {
-        let x0 = r.0.max(0) as usize;
-        let y0 = r.1.max(0) as usize;
-        let x1 = (r.0 + r.2).min(840) as usize;
-        let y1 = (r.1 + r.3).min(480) as usize;
-        dst.clear();
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let row_bytes = (x1 - x0) * 4;
-        if dst.try_reserve_exact(row_bytes * (y1 - y0)).is_err() {
-            return;
-        }
-        let src = self.p.pixels.data();
-        for y in y0..y1 {
-            let off = (y * 840 + x0) * 4;
-            dst.extend_from_slice(&src[off..off + row_bytes]);
+    pub(crate) fn draw_ripple(&mut self, factory_home: bool) {
+        if let Some((mut clip, cx, cy, radius, alpha)) = self.motion.ripple() {
+            if factory_home {
+                // Never bleed a ripple into the 20 px physical LCD overscan gutters.
+                let x0 = clip.0.max(20);
+                let x1 = (clip.0 + clip.2).min(820);
+                clip = Area(x0, clip.1, (x1 - x0).max(0), clip.3);
+            }
+            let corner = (clip.3 / 2).min(24);
+            self.p
+                .ripple(clip, corner, (cx, cy), radius, self.p.t.key, alpha);
         }
     }
-    pub fn restore_patch(&mut self, r: Area, src: &[u8]) {
-        let x0 = r.0.max(0) as usize;
-        let y0 = r.1.max(0) as usize;
-        let x1 = (r.0 + r.2).min(840) as usize;
-        let y1 = (r.1 + r.3).min(480) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let row_bytes = (x1 - x0) * 4;
-        if src.len() != row_bytes * (y1 - y0) {
-            return;
-        }
-        let dst = self.p.pixels.data_mut();
-        for (i, y) in (y0..y1).enumerate() {
-            let off = (y * 840 + x0) * 4;
-            dst[off..off + row_bytes].copy_from_slice(&src[i * row_bytes..(i + 1) * row_bytes]);
-        }
+    fn rail_item(&self, slot: usize) -> Area {
+        let (x, width) = if self.native { (20, 76) } else { (0, 88) };
+        Area(x, slot as i32 * 96, width, 96)
     }
     fn draw_nav_visuals(&mut self, m: &Panel) {
         let t = self.p.t;
-        let (rail_w, cx, label_x, label_w) = if m.factory_home {
-            (96, 58, 21, 74)
-        } else {
-            (88, 44, 2, 84)
-        };
-        self.p.block(Area(0, 0, rail_w, 480), 0, t.rail);
+        // Keep the two 20 px overscan gutters identical. Center within
+        // the rail the LCD can actually show, including on uncropped exports.
+        let rail = self.rail_item(0);
+        let cx = rail.cx();
+        self.p.block(Area(rail.0, 0, rail.2, 480), 0, t.rail);
         let current_slot = match m.page {
             Page::Home | Page::Phone(_) | Page::Player => 0u8,
             Page::Eq => 1,
@@ -675,7 +660,7 @@ impl Frame {
                 (icon, name)
             };
             let selected = i as u8 == current_slot;
-            let r = Area(0, 5 + 93 * i as i32, 88, 92);
+            let r = self.rail_item(i);
             self.p.icon(
                 icon,
                 cx,
@@ -684,9 +669,9 @@ impl Frame {
                 if selected { t.on_shade } else { t.hint },
             );
             self.p.label(
-                Area(label_x, r.cy() + 10, label_w, 22),
+                Area(r.0 + 6, r.cy() + 9, r.2 - 12, 22),
                 name,
-                14,
+                if self.native { 13 } else { 14 },
                 if selected { t.text } else { t.hint },
             );
         }
@@ -702,7 +687,7 @@ impl Frame {
         {
             let returning =
                 page == Page::Settings && m.page != Page::Settings && m.menu.current().is_some();
-            let r = Area(0, 5 + 93 * i as i32, 88, 92);
+            let r = self.rail_item(i);
             self.add(
                 r,
                 if returning {
@@ -713,9 +698,21 @@ impl Frame {
             );
         }
     }
+    /// Joined Material list items have rounded outer ends and small inner corners.
+    pub(crate) fn group_item(&mut self, r: Area, first: bool, last: bool, color: u32) {
+        let Area(x, y, w, h) = r;
+        let outer = 24.min(h / 2);
+        self.p
+            .block(r, if first || last { outer } else { 6 }, color);
+        if first != last {
+            let half = h / 2 + 1;
+            let top = if first { y + h - half } else { y };
+            self.p.block(Area(x, top, w, half), 6, color);
+        }
+    }
     fn title(&mut self, name: &str) {
         self.p
-            .text(Area(116, 8, 300, 68), name, 30, self.p.t.text, false, false)
+            .text(Area(116, 8, 300, 68), name, 30, self.p.t.text, true, false)
     }
     pub fn rule(&mut self, y: i32) {
         self.p.block(Area(116, y, 696, 1), 0, self.p.t.edge)
@@ -750,7 +747,7 @@ impl Frame {
         };
         if native_clock || native_disc_ready {
             self.p
-                .text(Area(116, 8, 200, 68), heading, 30, t.text, false, false);
+                .text(Area(116, 8, 200, 68), heading, 30, t.text, true, false);
         } else {
             self.title(heading);
         }
@@ -768,8 +765,7 @@ impl Frame {
                 } else {
                     self.p
                         .label(Area(start, 18, width, 26), &stamp.time(style), 16, t.text);
-                    self.p
-                        .label(Area(start, 42, width, 22), &date, 13, t.hint);
+                    self.p.label(Area(start, 42, width, 22), &date, 13, t.hint);
                 }
                 if dial {
                     self.p.dot(346, 42, 15., t.shade);
@@ -806,21 +802,37 @@ impl Frame {
                     r.0 + 26,
                     r.cy(),
                     22,
-                    if native_disc_playing { t.on_shade } else { t.key },
+                    if native_disc_playing {
+                        t.on_shade
+                    } else {
+                        t.key
+                    },
                 );
                 self.p.label(
                     Area(r.0 + 40, r.1, r.2 - 48, r.3),
-                    if native_disc_playing { "Disc · On" } else { "Disc" },
+                    if native_disc_playing {
+                        "Disc · On"
+                    } else {
+                        "Disc"
+                    },
                     17,
-                    if native_disc_playing { t.on_shade } else { t.key },
+                    if native_disc_playing {
+                        t.on_shade
+                    } else {
+                        t.key
+                    },
                 );
                 self.add(r, Act::DiscOpen);
             }
             let r = Area(470, 10, 150, 64);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
             self.p.icon(Icon::Back, r.0 + 22, r.cy(), 20, t.on_shade);
-            self.p
-                .label(Area(r.0 + 36, r.1, r.2 - 42, r.3), "Pioneer UI", 16, t.on_shade);
+            self.p.label(
+                Area(r.0 + 36, r.1, r.2 - 42, r.3),
+                "Pioneer",
+                18,
+                t.on_shade,
+            );
             self.add(r, Act::Pioneer);
         } else if style != 0 && !m.time_unset {
             let stamp = m.settings.clock();
@@ -886,10 +898,10 @@ impl Frame {
             let id = c.source_at(i) as u8;
             let r = if m.factory_home {
                 Area(
-                    104 + 236 * (i % 3) as i32,
-                    80 + 180 * (i / 3) as i32,
+                    106 + 236 * (i % 3) as i32,
+                    80 + 196 * (i / 3) as i32,
                     232,
-                    176,
+                    192,
                 )
             } else {
                 Area(
@@ -915,35 +927,59 @@ impl Frame {
             } else {
                 id == c.active_source() && (!m.receiver_build || m.source_enabled(id))
             };
-            let accent = [0x137333, 0x1556be, 0x00758e, 0xaf450b, 0x7050a9, 0x555e6e][id as usize];
+            let accent = [0x007349, 0x2451ba, 0x006579, 0xa33d09, 0x6841ae, 0x445569][id as usize];
             let (ink, well) = match (t.contrast, t.night) {
-                (true, _) => (t.text, t.rail),
-                (false, true) => (tint(accent, 0xffffff, 30), tint(accent, t.canvas, 50)),
-                _ => (accent, tint(accent, t.canvas, 14)),
+                (true, _) => (t.on_key, t.key),
+                (false, true) => (tint(accent, 0x0c0e16, 32), tint(accent, 0xffffff, 33)),
+                _ => (0xffffff, accent),
             };
-            if m.arranging {
-                self.p.block(r, 26, if selected { t.shade } else { t.rail })
-            }
+            let surface = if selected {
+                t.shade
+            } else if t.contrast || m.arranging {
+                t.rail
+            } else {
+                tint(accent, t.rail, if t.night { 12 } else { 6 })
+            };
+            let tile = Area(r.0 + 4, r.1 + 4, r.2 - 8, r.3 - 8);
+            self.group_item(tile, i < 3, i >= 3, surface);
             let (x, y) = if m.factory_home {
-                (r.cx(), r.cy() - 20)
+                (r.cx(), r.cy() - 22)
             } else {
                 (r.cx(), r.cy() - 18)
             };
-            let radius = if m.factory_home { 36. } else { 40. };
-            let icon_size = if m.factory_home { 40 } else { 44 };
-            let badge = if m.factory_home { 26 } else { 28 };
+            let radius = 36.;
+            let icon_size = 40;
+            let badge = 28;
             let live_playing = !m.arranging
                 && selected
-                && m.now.as_ref().is_some_and(|v| {
-                    v.state == crate::media::PLAYING && v.source == u32::from(id)
-                });
+                && m.now
+                    .as_ref()
+                    .is_some_and(|v| v.state == crate::media::PLAYING && v.source == u32::from(id));
             if live_playing {
                 self.p.dot(x, y, radius + 4., tint(ink, t.canvas, 18));
             }
-            self.p.dot(x, y, radius, well);
+            let size = radius as i32;
+            // Use a distinct shape for each pair of source types. Identity
+            // follows the source when the user rearranges the grid.
+            match id {
+                0 | 3 => self.p.block(
+                    Area(x - size - 5, y - size, 2 * size + 10, 2 * size),
+                    24,
+                    well,
+                ),
+                1 | 4 => {
+                    let d = size * 3 / 5;
+                    for (a, b) in [(-d, 0), (d, 0), (0, -d), (0, d)] {
+                        self.p.dot(x + a, y + b, (size - d + 3) as f32, well);
+                    }
+                    self.p
+                        .block(Area(x - d - 3, y - d - 3, 2 * d + 6, 2 * d + 6), 10, well);
+                }
+                _ => self.p.dot(x, y, radius, well),
+            }
             self.p.icon(Icon::Source(id), x, y, icon_size, ink);
             if selected {
-                self.p.dot(x + badge, y + badge, 15., t.canvas);
+                self.p.dot(x + badge, y + badge, 15., surface);
                 self.p.dot(x + badge, y + badge, 12., t.key);
                 self.p.icon(Icon::Check, x + badge, y + badge, 18, t.on_key)
             }
@@ -970,15 +1006,15 @@ impl Frame {
                     self.p.block(Area(bx, by, 3, h), 1, t.on_shade);
                 }
             }
-            let label_y = if m.factory_home { y + 43 } else { y + 49 };
+            let label_y = y + 47;
             self.p.label(
-                Area(r.0, label_y, r.2, 36),
+                Area(r.0 + 6, label_y, r.2 - 12, 36),
                 if m.receiver_build && id == 3 && m.settings.value("radio_band") == 3 {
                     "AM radio"
                 } else {
                     SOURCES[id as usize]
                 },
-                20,
+                21,
                 if m.receiver_build && !m.source_enabled(id) {
                     t.hint
                 } else if selected {
@@ -1006,27 +1042,6 @@ impl Frame {
                 }
             }
             self.add(r, Act::Source(i));
-        }
-        if m.factory_home {
-            self.p.block(Area(106, 440, 702, 1), 0, t.edge);
-            self.p.text(
-                Area(106, 444, 702, 30),
-                if m.arranging {
-                    "Order resets on exit  ·  Tap two tiles to swap"
-                } else if native_clock && native_disc_ready {
-                    if native_disc_playing {
-                        "Disc playing on Pioneer  ·  Open Input or Player for controls"
-                    } else {
-                        "Disc detected  ·  Open Input settings to launch Disc"
-                    }
-                } else {
-                    "Session only  ·  Pioneer returns to factory Home"
-                },
-                15,
-                t.hint,
-                false,
-                true,
-            );
         }
     }
     fn presets(&mut self, m: &Panel, eq: bool) {
@@ -1081,8 +1096,8 @@ impl Frame {
             tint(t.key, t.canvas, 36)
         };
         self.p
-            .block(Area(left, y - 6, right - left, 12), 6, t.track);
-        self.p.block(Area(left, y - 6, marker - left, 12), 6, ink);
+            .block(Area(left, y - 8, right - left, 16), 8, t.track);
+        self.p.block(Area(left, y - 8, marker - left, 16), 8, ink);
         self.p.block(Area(marker - 7, y - 20, 14, 40), 6, t.canvas);
         self.p.block(Area(marker - 3, y - 18, 6, 36), 3, ink);
         if enabled {
@@ -1215,12 +1230,8 @@ impl Frame {
                 if let Some(i) = m.held_band {
                     let hint = format!("{} Hz    {}", HZ[i], db(c.gain(i)));
                     self.p.left(Area(273, 13, 202, 56), &hint, 17, t.key);
-                } else {
-                    let hint = if m.fine {
-                        format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)))
-                    } else {
-                        "Drag band · Sends on edit".into()
-                    };
+                } else if m.fine {
+                    let hint = format!("{} Hz    {}", HZ[m.band], db(c.gain(m.band)));
                     self.p.note(Area(273, 13, 202, 56), &hint, 16);
                 }
             } else {
@@ -1640,6 +1651,7 @@ impl Frame {
         self.p
             .text(Area(178, 10, 576, 64), name, 30, t.text, false, false);
         if m.factory_home {
+            self.text_action(Area(662, 10, 150, 64), "Pioneer", Act::Pioneer, true);
             let usb_active = m
                 .connection
                 .filter(|s| s.active == Some(mode) && s.step == Step::Transport);
@@ -1681,7 +1693,8 @@ impl Frame {
                 ),
             };
             let src_id = if mode == Mode::Apple { 0 } else { 1 };
-            self.p.dot(464, 152, 42., t.rail);
+            self.p.block(Area(112, 84, 700, 272), 32, t.rail);
+            self.p.dot(464, 152, 42., t.shade);
             self.p.icon(
                 Icon::Source(src_id),
                 464,
@@ -1706,7 +1719,6 @@ impl Frame {
                         .text(Area(130, 308, 668, 40), &detail, 17, t.key, true, true);
                 }
             }
-            self.rule(366);
             if usb_ready {
                 let open_id = if mode == Mode::Apple {
                     "carplay"
@@ -1717,42 +1729,11 @@ impl Frame {
                 self.p.block(Area(r.0 + 4, r.cy() - 26, r.2 - 8, 52), 26, t.key);
                 self.p.label(r, "Open USB session", 18, t.on_key);
                 self.add(r, Act::Menu(crate::menu::Command::Tap(open_id)));
-                self.text_action(
-                    Area(392, 386, 198, 68),
-                    "Pioneer",
-                    Act::Pioneer,
-                    true,
-                );
-                self.text_action(
-                    Area(606, 386, 198, 68),
-                    "Equalizer",
-                    Act::Show(Page::Eq),
-                    true,
-                );
             } else {
-                let r = Area(116, 386, 260, 68);
-                self.p.block(Area(r.0 + 4, r.cy() - 24, r.2 - 8, 48), 24, t.shade);
-                self.p.icon(Icon::Back, r.0 + 34, r.cy(), 22, t.on_shade);
-                self.p.label(
-                    Area(r.0 + 48, r.1, r.2 - 58, r.3),
-                    "Return to Pioneer",
-                    18,
-                    t.on_shade,
-                );
-                self.add(r, Act::Pioneer);
-                self.text_action(
-                    Area(392, 386, 198, 68),
-                    "Bluetooth",
-                    Act::OpenSourceSetting("bluetooth"),
-                    true,
-                );
-                self.text_action(
-                    Area(606, 386, 198, 68),
-                    "Equalizer",
-                    Act::Show(Page::Eq),
-                    true,
-                );
+                self.text_action(Area(116, 386, 260, 68), "Phone setup", Act::OpenSourceSetting("projection"), true);
             }
+            self.text_action(Area(392, 386, 198, 68), "Bluetooth", Act::OpenSourceSetting("bluetooth"), true);
+            self.text_action(Area(606, 386, 198, 68), "Equalizer", Act::Show(Page::Eq), true);
             return;
         }
         let (status, caption) = match m.connection {

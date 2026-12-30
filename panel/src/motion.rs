@@ -118,8 +118,7 @@ impl Motion {
         self.nav_to = to.min(4);
         self.nav_start = now_ms;
         self.nav_active = true;
-        // Keep page content stationary during the rail glide.
-        self.page_active = false;
+        self.start_page_slide(0, if to > from { 24 } else { -24 }, now_ms);
         self.ripple_active = false;
         self.switch_active = false;
     }
@@ -185,17 +184,24 @@ impl Motion {
 
     /// Returns `(pill_cy, pill_width)` for the Navigation Rail active indicator.
     pub fn nav_pill(&self, current_slot: u8) -> (i32, i32) {
-        let slot_cy = |slot: u8| 5 + 93 * i32::from(slot.min(4)) + 46;
+        let slot_cy = |slot: u8| 96 * i32::from(slot.min(4)) + 48;
         if !self.nav_active {
             return (slot_cy(current_slot), 62);
         }
         let elapsed = self.now_ms.wrapping_sub(self.nav_start);
-        let p = emphasized_decel(elapsed, NAV_MS) as i32;
+        let p = emphasized_std(elapsed, NAV_MS) as i32;
         let y0 = slot_cy(self.nav_from);
         let y1 = slot_cy(self.nav_to);
         let cy = y0 + (((y1 - y0) * p + 2048) >> 12);
-        // Subtle M3 width expansion from 42 px at takeoff to 62 px at rest.
-        let w = 42 + ((20 * p + 2048) >> 12);
+        // Compress in transit, stretch slightly on arrival, then settle.
+        // Keep the shape within the 76 px visible part of the rail.
+        let w = if p < 1536 {
+            62 - 18 * p / 1536
+        } else if p < 3480 {
+            44 + 24 * (p - 1536) / 1944
+        } else {
+            68 - 6 * (p - 3480) / 616
+        };
         (cy, w)
     }
 
@@ -205,7 +211,8 @@ impl Motion {
             return (0, 0);
         }
         let elapsed = self.now_ms.wrapping_sub(self.page_start);
-        let p = emphasized_decel(elapsed, PAGE_MS) as i32;
+        // Spread the movement across multiple refreshes even on a slow first frame.
+        let p = emphasized_std(elapsed, PAGE_MS) as i32;
         let rem = 4096 - p;
         let dx = (i32::from(self.page_dx) * rem + 2048) >> 12;
         let dy = (i32::from(self.page_dy) * rem + 2048) >> 12;

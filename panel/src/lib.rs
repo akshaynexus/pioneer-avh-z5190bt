@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "none", no_std)]
 extern crate alloc;
 
+pub mod artwork;
 pub mod bridge;
 pub mod draw;
 #[cfg(target_os = "none")]
@@ -12,4 +13,5 @@ pub mod media;
 pub mod menu;
 pub mod motion;
 pub mod screen;
+mod tones;
 pub mod ui;

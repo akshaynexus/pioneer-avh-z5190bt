@@ -36,9 +36,8 @@ pub(super) fn push_volume(
     home.panel.mute_mode = mute_mode;
     home.panel.vol_hud_active = next_hud;
 
-    let visible_vol = home.panel.page == Page::Player
-        || (home.panel.page == Page::Settings
-            && home.panel.menu.current() == Some(View::Leaf("diagnostics")));
+    let visible_vol = home.panel.page == Page::Settings
+        && home.panel.menu.current() == Some(View::Leaf("diagnostics"));
     if hud_changed || (vol_changed && (next_hud || visible_vol)) {
         Ok(home.paint())
     } else {
@@ -154,7 +153,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         || (home.panel.page == Page::Settings
             && matches!(
                 home.panel.menu.current(),
-                Some(View::Leaf(
+                Some(View::PairPhone | View::HandsFree) | Some(View::Leaf(
                     "diagnostics"
                         | "device"
                         | "info"

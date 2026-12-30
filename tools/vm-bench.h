@@ -28,6 +28,17 @@ static void report(const char *name, struct samples *s) {
          name, n, s->changed, s->late, s->ms[(n - 1) / 2],
          s->ms[(n * 95 - 1) / 100], s->ms[(n * 99 - 1) / 100], s->ms[n - 1]);
 }
+// Ignore the navigation rail and both cropped gutters. A moving indicator
+// alone must never qualify a stationary page as a successful transition.
+static bool pane_changed(const unsigned char *previous, const SDL_Surface *surface) {
+  for (unsigned row = 0; row < HEIGHT; ++row) {
+    unsigned off = (row * 800 + 76) * 4;
+    if (memcmp(previous + off, (const unsigned char *)surface->pixels + off,
+               (800 - 76) * 4))
+      return true;
+  }
+  return false;
+}
 static void benchmark(SDL_Window *win, SDL_Surface *surface) {
   struct samples nav = {0}, drag = {0}, touch_down = {0}, release = {0};
   const uint64_t hz = SDL_GetPerformanceFrequency();
@@ -40,7 +51,8 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
   unsigned before = word(state + 92), changes = 0;
   double drag_seconds = 0, max_gap = 0;
   unsigned slow_gaps = 0;
-  unsigned unanswered = 0;
+  unsigned unanswered = 0, min_nav = 24, min_settings = 24;
+  struct samples slides = {0};
   printf("Paced 60 Hz, %s, dummy SDL. Frame time runs from scheduled input "
          "through display update, including any late start.\n",
          refresh ? "ARM UI with VM raster and display plane"
@@ -48,7 +60,7 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
   // A two-frame press, release, then 21 frames to see the page settle.
   // Exercise every destination, including the first cold transition.
   for (unsigned i = 0; i < 15; ++i) {
-    unsigned dest = pages[i % 5];
+    unsigned dest = pages[i % 5], steps = 0;
     int y = 51 + 93 * (int)dest;
     uint64_t next = SDL_GetPerformanceCounter(), pressed = 0, released = 0;
     for (unsigned j = 0; j < 24; ++j) {
@@ -71,14 +83,10 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
       if (changed) {
         // A late rail highlight can arrive after release on the two-slot
         // presenter. Require visible page pixels to change for navigation.
-        bool page_changed = false;
-        for (unsigned row = 0; row < HEIGHT && released; ++row) {
-          unsigned off = (row * 800 + 76) * 4;
-          if (memcmp(previous + off, (unsigned char *)surface->pixels + off,
-                     (800 - 76) * 4)) {
-            page_changed = true;
-            break;
-          }
+        bool page_changed = pane_changed(previous, surface);
+        if (j > 2 && !released && page_changed) {
+          record(&slides, (end - next) * 1000.0 / hz, true);
+          ++steps;
         }
         memcpy(previous, surface->pixels, sizeof previous);
         if (pressed) {
@@ -95,6 +103,8 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
     }
     if (released || word(state + 80) != dest)
       verify(false, "Navigation release reached destination");
+    if (steps < min_nav)
+      min_nav = steps;
     if (dest != 1)
       continue;
     // Each drag lasts 1.6 guest seconds and commits one edit on release.
@@ -151,7 +161,7 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
               {470, 348, 3, 0}, {470, 348, 3, 0}};
   uint64_t next = SDL_GetPerformanceCounter();
   for (unsigned i = 0; i < sizeof taps / sizeof *taps; ++i) {
-    unsigned changed_before = settings.changed;
+    unsigned changed_before = settings.changed, steps = 0;
     unsigned canvas = frame()[478 * WIDTH + 810];
     for (unsigned j = 0; j < 24; ++j) {
       if (j == 0 || j == 2)
@@ -161,17 +171,28 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
         verify(false, "Material settings frame");
       uint64_t end = SDL_GetPerformanceCounter();
       bool changed = memcmp(previous, surface->pixels, sizeof previous) != 0;
-      if (changed)
+      if (changed) {
+        if (i >= 1 && i <= 4 && j >= 2 && pane_changed(previous, surface)) {
+          // Exclude the first appearance of the new page.
+          if (steps++)
+            record(&slides, (end - next) * 1000.0 / hz, true);
+        }
         memcpy(previous, surface->pixels, sizeof previous);
+      }
       record(&settings, (end - next) * 1000.0 / hz, changed);
       pace(&next);
     }
+    if (i >= 1 && i <= 4 && steps <= min_settings)
+      min_settings = steps ? steps - 1 : 0;
     if (word(state + 80) != taps[i].page ||
         word(state + 88) != taps[i].detail ||
         settings.changed == changed_before ||
         (i >= 6 && frame()[478 * WIDTH + 810] == canvas))
       verify(false, "Settings navigation or contrast feedback");
   }
+  printf("  Minimum visible slide steps after entry: rail %u, Settings %u\n",
+         min_nav, min_settings);
+  report("Page movement", &slides);
   report("Settings and switch", &settings);
   report("Navigation", &nav);
   report("Down to feedback", &touch_down);
@@ -183,6 +204,8 @@ static void benchmark(SDL_Window *win, SDL_Surface *surface) {
          unanswered);
   printf("  Longest gap between visible EQ moves %.2f ms, %u over 25 ms\n",
          max_gap, slow_gaps);
+  verify(min_nav >= (refresh ? 8u : 2u) && min_settings >= (refresh ? 8u : 2u),
+         "Every destination moved beyond its first visible frame");
   verify(changes == 3 && release.n == 15 && drag.changed > 0,
          "Three EQ edits and 15 page transitions");
   if (refresh)

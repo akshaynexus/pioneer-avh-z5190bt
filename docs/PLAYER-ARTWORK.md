@@ -1,0 +1,41 @@
+# Now Playing artwork
+
+Run the Rust player with your own local PNG from the repository root.
+
+```sh
+cargo run --release --locked -p avh-panel --example player_cover -- cover.png player.png "Song title" "Artist"
+```
+
+Append `light`, `usb` or `thumb` to change the theme, select USB playback or
+preview the compact artwork encoding. The example supplies the playback
+time, duration and capabilities. Keep personal artwork and exports outside
+the source tree.
+
+For an ARM capture, run the compact harness used by the
+`native-compact-stress` build target with
+`target/release/examples/compact_stress <harness-elf> --cover cover.png player.png "Song title" "Artist"`.
+The harness sends the packed pixels to the ARM application and reads its
+actual framebuffer under QEMU.
+
+## Receiver integration
+
+The current stock Bluetooth and USB status readers provide metadata.
+They have no verified cover byte source. Until a media provider supplies
+an image, the player uses a record illustration and the user's theme.
+The harness supplies art independently of the radio.
+
+The optional `material_cover` call in [material_home.h](../panel/port/material_home.h)
+follows an accepted `material_playback` report. Pass its focus, session and
+item together with the decoded 224 × 224 image packed into 25,088 bytes.
+The [example encoder](../panel/examples/common/cover.rs) shows the block
+format. No full image decode is needed on the controller. The player
+discards late or stale images and clears the cover on a track or session
+change. The original 256-byte metadata record stays compatible.
+
+The player selects a primary and a supporting hue by chroma and population.
+The [palette generator](../panel/tools/player-colors.cjs) precomputes 24
+light and dark Tonal Spot pairs with Google's
+[Material Color Utilities](https://github.com/material-foundation/material-color-utilities).
+The controller uses the checked-in table and needs no JavaScript runtime.
+Neutral images keep the user palette. High-contrast mode takes priority
+over artwork colors.

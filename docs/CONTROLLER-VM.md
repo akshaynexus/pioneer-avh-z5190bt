@@ -1,5 +1,7 @@
 # AVH-Z5190BT controller emulator
 
+For player renders with your own PNG, see [Now Playing artwork](PLAYER-ARTWORK.md).
+
 From the repository root, use the [macOS prerequisites](../README.md#run-the-firmware-emulator-on-macos).
 The emulator uses Unicorn 2 and SDL2 on a little-endian host. The first run
 also needs the pinned Pioneer files and Rust dependencies.

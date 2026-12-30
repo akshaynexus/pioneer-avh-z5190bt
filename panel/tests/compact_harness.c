@@ -12,6 +12,7 @@ _Static_assert(sizeof(struct material_now) == 256, "playback layout");
 
 extern int32_t material_native_start(uint8_t *base, size_t bytes, uint32_t minutes);
 extern uint8_t *material_native_pixels(uint32_t focus, uint32_t frame);
+extern int32_t material_native_anim(uint32_t focus, uint32_t ms);
 extern int32_t material_native_sound(uint32_t revision, uint32_t sound_revision,
                                      uint8_t *dest, size_t bytes);
 extern int32_t material_native_seed(const uint8_t *src, size_t bytes);
@@ -38,6 +39,7 @@ enum {
 static _Alignas(16) uint8_t arena[COMPACT_ARENA];
 static __attribute__((used)) _Alignas(16) uint8_t private_stack[COMPACT_STACK];
 static struct material_now now_buf;
+static uint8_t cover[MATERIAL_COVER_BYTES];
 
 static int syscall3(uint32_t n, uint32_t fd, void *p, uint32_t len) {
     register uint32_t a __asm__("r0") = fd;
@@ -238,6 +240,15 @@ __attribute__((used, noinline)) static void exercise(void) {
                      (uint32_t)tone.reserved << 24;
             break;
         }
+        case 16:
+            out.rc = material_native_anim(cmd.a, cmd.b);
+            break;
+        case 17:
+            read_exact(cover, sizeof cover);
+            REQUIRE(material_cover(cmd.a, cmd.b, cmd.c, cover, sizeof cover - 1) == MATERIAL_INVALID);
+            REQUIRE(material_cover(cmd.a, cmd.b, cmd.c + 1, cover, sizeof cover) == MATERIAL_STALE);
+            out.rc = material_cover(cmd.a, cmd.b, cmd.c, cover, sizeof cover);
+            break;
         default:
             quit(200);
         }

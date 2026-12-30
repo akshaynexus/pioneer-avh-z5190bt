@@ -266,6 +266,24 @@ pub unsafe extern "C" fn material_playback(
     with(|s| s.playback(focus, report))
 }
 /// # Safety
+/// The pointer must be readable for len bytes during this synchronous call.
+/// Pass packed blocks per material_home.h, or null and zero to clear.
+#[no_mangle]
+pub unsafe extern "C" fn material_cover(
+    focus: u32,
+    session: u32,
+    item: u32,
+    blocks: *const u8,
+    len: usize,
+) -> i32 {
+    with(|s| {
+        // SAFETY: input is bounded and copied before returning to the caller.
+        s.cover(focus, session, item, unsafe {
+            input(blocks, len, crate::artwork::BYTES)
+        }?)
+    })
+}
+/// # Safety
 /// key points to len readable UTF-8 bytes. out is a separate aligned i16.
 /// An invalid key, action or stale revision leaves the output untouched.
 #[no_mangle]
