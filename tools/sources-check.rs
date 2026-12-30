@@ -295,8 +295,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 const MEDIA_WRAPPERS: &str = r#"
 #include "sources.h"
 int entry_disc_open(void) { return avh_disc_open(); }
-int entry_folder(int32_t step) { return avh_folder_step(step); }
-int entry_list(void) { return avh_media_list(); }
+int entry_folder(int32_t step, uint32_t front) { return avh_folder_step(step, front); }
+int entry_list(uint32_t front) { return avh_media_list(front); }
 void entry_media(struct avh_telemetry *t) {
     t->front_source = stock_front_source();
     avh_media_telemetry(t);
@@ -314,7 +314,9 @@ fn check_freestanding_imports(work: &Path, include_dir: &Path) {
 int wrap_eligible(uint32_t s) { return avh_source_eligible(s); }
 int wrap_select(uint32_t s) { return avh_source_select(s); }
 int wrap_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
-int wrap_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
+int wrap_transport(uint32_t s, uint32_t cmd, uint32_t arg, uint32_t front) {
+    return avh_source_transport(s, cmd, arg, front);
+}
 int wrap_playback(uint32_t sess, uint32_t s, struct material_now_with_album *n) {
     return avh_source_playback(sess, s, n);
 }
@@ -550,7 +552,9 @@ const uint8_t *stock_usb_total_sec(uint32_t t) { return t == 1 ? times + 10 : 0;
 int entry_eligible(uint32_t s) { return avh_source_eligible(s); }
 int entry_select(uint32_t s) { return avh_source_select(s); }
 int entry_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
-int entry_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
+int entry_transport(uint32_t s, uint32_t cmd, uint32_t arg, uint32_t front) {
+    return avh_source_transport(s, cmd, arg, front);
+}
 int entry_playback(uint32_t sess, uint32_t s, struct material_now_with_album *n) {
     return avh_source_playback(sess, s, n);
 }
@@ -768,7 +772,7 @@ SECTIONS {{
             cpu.write_u32(env_addr + O_BT_CONN, 1);
             cpu.write_u32(env_addr + O_BT_ST, 3);
             setup();
-            assert_eq!(cpu.call(fn_transport, &[2, 4, 0]), 0);
+            assert_eq!(cpu.call(fn_transport, &[2, 4, 0, 22]), 0);
             assert_eq!(cpu.call(fn_playback, &[11, 2, NOW_BUF]), 1);
             assert_eq!(
                 validate_material_now(&cpu.read_bytes(NOW_BUF, 256)).state,
@@ -949,7 +953,7 @@ SECTIONS {{
     cpu.write_u32(env_addr + O_BT_CONN, 1);
     for &(src, cmd, arg, op) in TRANSPORT {
         cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
-        assert_eq!(cpu.call(fn_transport, &[src, cmd, arg]), 1);
+        assert_eq!(cpu.call(fn_transport, &[src, cmd, arg, FRONT[src as usize].into()]), 1);
         assert_eq!(read_log(), [(src + 3, op, u32::from(src == 3), 0)]);
         cpu.write_u32(env_addr + O_LOG_CNT, 0);
     }
@@ -962,15 +966,15 @@ SECTIONS {{
         (5, 2, 0),
     ] {
         cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
-        assert_eq!(cpu.call(fn_transport, &[src, cmd, arg]), 0);
+        assert_eq!(cpu.call(fn_transport, &[src, cmd, arg, FRONT[src as usize].into()]), 0);
     }
     cpu.write_u32(env_addr + O_FRONT, 22);
-    assert_eq!(cpu.call(fn_transport, &[4, 2, 0]), 0);
+    assert_eq!(cpu.call(fn_transport, &[4, 2, 0, 16]), 0);
     cpu.write_u32(env_addr + O_BT_CONN, 0);
-    assert_eq!(cpu.call(fn_transport, &[2, 2, 0]), 0);
+    assert_eq!(cpu.call(fn_transport, &[2, 2, 0, 22]), 0);
     cpu.write_u32(env_addr + O_BT_CONN, 1);
     cpu.write_u32(env_addr + O_WINDOW, 31);
-    assert_eq!(cpu.call(fn_transport, &[2, 2, 0]), 0);
+    assert_eq!(cpu.call(fn_transport, &[2, 2, 0, 22]), 0);
     assert!(read_log().is_empty());
 
     // 6. Playback feedback and invalid/stale metadata checks.
@@ -1129,35 +1133,58 @@ SECTIONS {{
         cpu.call(media, &[NOW_BUF]);
         assert_eq!(cpu.read_bytes(NOW_BUF + 303, 5), [1, 3, 6, repeat, 2]);
         assert_eq!(cpu.read_bytes(NOW_BUF + 344, 7), b"Folder\0");
-        assert_eq!(cpu.call(folder, &[0]), 0);
-        assert_eq!(cpu.call(folder, &[2]), 0);
-        assert_eq!(cpu.call(folder, &[1]), 1);
-        assert_eq!(cpu.call(folder, &[u32::MAX]), 1);
+        // The same Material source can change stock routes between DOWN
+        // and dispatch. Neither a stale identifier nor a camera may retarget it.
+        let other = if front == 16 { 6 } else { 16 };
+        for stale in [0, other, 0x100 + front] {
+            assert_eq!(cpu.call(fn_transport, &[4, 4, 0, stale]), 0);
+            assert_eq!(cpu.call(folder, &[1, stale]), 0);
+            assert_eq!(cpu.call(list, &[stale]), 0);
+        }
+        set_win(17, 1);
+        assert_eq!(cpu.call(folder, &[1, front]), 0);
+        assert_eq!(cpu.call(list, &[front]), 0);
+        set_win(17, 0);
+        assert!(read_log().is_empty());
+        assert_eq!(cpu.call(folder, &[0, front]), 0);
+        assert_eq!(cpu.call(folder, &[2, front]), 0);
+        assert_eq!(cpu.call(folder, &[1, front]), 1);
+        assert_eq!(cpu.call(folder, &[u32::MAX, front]), 1);
         assert_eq!(read_log(), [(tag, next, 0, 0), (tag, next + 1, 0, 0)]);
         cpu.write_u32(env_addr + O_LOG_CNT, 0);
         if front == 16 {
-            assert_eq!(cpu.call(list, &[]), 1);
+            assert_eq!(cpu.call(list, &[front]), 1);
             assert_eq!(read_log(), [(8, 0, 0, 0)]);
             continue;
         }
         set_win(20, 1);
-        assert_eq!(cpu.call(list, &[]), 0);
+        assert_eq!(cpu.call(list, &[front]), 0);
         set_win(20, 0);
-        assert_eq!(cpu.call(list, &[]), 1);
+        assert_eq!(cpu.call(list, &[front]), 1);
         assert_eq!(read_log(), [(3, 43, 0, 0)]);
-        for (form, state, expected) in [(3, 7, 3), (3, 1, 1), (0, 3, 0), (19, 3, 0), (3, 20, 0)] {
+        cpu.write_u32(env_addr + O_LOG_CNT, 0);
+        for (form, state, expected) in [
+            (3, 7, 3), (3, 1, 1), (0, 3, 0), (19, 3, 0),
+            (3, 8, 0), (3, 9, 0), (3, 19, 0), (3, 20, 0),
+        ] {
             cpu.write_u32(env_addr + O_DISC_FORM, form);
             cpu.write_u32(env_addr + O_DISC_STATE, state);
             assert_eq!(playback().state, expected);
+            if expected == 0 {
+                assert_eq!(cpu.call(fn_transport, &[4, 4, 0, 6]), 0);
+                assert_eq!(cpu.call(folder, &[1, 6]), 0);
+                assert_eq!(cpu.call(list, &[6]), 0);
+            }
         }
-        cpu.write_u32(env_addr + O_LOG_CNT, 0);
+        assert!(read_log().is_empty());
+        cpu.write_u32(env_addr + O_DISC_STATE, 6);
         set_win(17, 1);
-        assert_eq!(cpu.call(fn_transport, &[4, 2, 0]), 0);
+        assert_eq!(cpu.call(fn_transport, &[4, 2, 0, 6]), 0);
         set_win(17, 0);
-        assert_eq!(cpu.call(fn_transport, &[4, 6, 2]), 0);
+        assert_eq!(cpu.call(fn_transport, &[4, 6, 2, 6]), 0);
         assert!(read_log().is_empty());
         for &(cmd, arg, op) in DISC_TRANSPORT {
-            assert_eq!(cpu.call(fn_transport, &[4, cmd, arg]), 1);
+            assert_eq!(cpu.call(fn_transport, &[4, cmd, arg, 6]), 1);
             assert_eq!(read_log(), [(9, op, 0, 0)]);
             cpu.write_u32(env_addr + O_LOG_CNT, 0);
         }
@@ -1277,7 +1304,9 @@ uint32_t trap_win_status(uint32_t a0) {
 int live_eligible(uint32_t s) { return avh_source_eligible(s); }
 int live_select(uint32_t s) { return avh_source_select(s); }
 int live_pioneer(uint32_t s) { return avh_source_open_pioneer(s); }
-int live_transport(uint32_t s, uint32_t cmd, uint32_t arg) { return avh_source_transport(s, cmd, arg); }
+int live_transport(uint32_t s, uint32_t cmd, uint32_t arg, uint32_t front) {
+    return avh_source_transport(s, cmd, arg, front);
+}
 int live_playback(uint32_t sess, uint32_t s, struct material_now_with_album *n) {
     return avh_source_playback(sess, s, n);
 }
@@ -1551,7 +1580,7 @@ void live_projection(uint8_t *out4) {
         assert!(read_traps().is_empty());
         for &(cmd, arg, op) in DISC_TRANSPORT {
             clear_traps();
-            assert_eq!(cpu.call(fn_transport, &[4, cmd, arg]), 1);
+            assert_eq!(cpu.call(fn_transport, &[4, cmd, arg, 6]), 1);
             assert_eq!(read_traps(), [(12, 32768, 6, op)]);
             assert_eq!(cpu.get(traps_addr + 20), 0);
         }
@@ -1566,7 +1595,7 @@ void live_projection(uint8_t *out4) {
                 4 => (1024, 21),
                 _ => unreachable!(),
             };
-            assert_eq!(cpu.call(fn_transport, &[src, cmd, arg]), 1);
+            assert_eq!(cpu.call(fn_transport, &[src, cmd, arg, FRONT[src as usize].into()]), 1);
             assert_eq!(read_traps(), [(12, mask, class, op)]);
             assert_eq!(cpu.get(traps_addr + 20), 0);
         }
@@ -1576,16 +1605,22 @@ void live_projection(uint8_t *out4) {
     let list = sym_addr(&live_elf, "entry_list");
     for (front, mask, class, next) in [(16, 1024, 21, 10), (6, 32768, 6, 8)] {
         cpu.write(disp, &[front]);
+        clear_traps();
+        let other = if front == 16 { 6 } else { 16 };
+        assert_eq!(cpu.call(fn_transport, &[4, 1, 0, other]), 0);
+        assert_eq!(cpu.call(folder, &[1, other]), 0);
+        assert_eq!(cpu.call(list, &[other]), 0);
+        assert!(read_traps().is_empty(), "stale command reached a new source");
         for (step, op) in [(1, next), (u32::MAX, next + 1)] {
             clear_traps();
-            assert_eq!(cpu.call(folder, &[step]), 1);
+            assert_eq!(cpu.call(folder, &[step, front.into()]), 1);
             assert_eq!(read_traps(), [(12, mask, class, op)]);
             assert_eq!(cpu.get(traps_addr + 20), 0);
         }
     }
     clear_traps();
     cpu.write(disp, &[16]);
-    assert_eq!(cpu.call(list, &[]), 1);
+    assert_eq!(cpu.call(list, &[16]), 1);
     assert_eq!(read_traps(), [(12, 1024, 71, 16)]);
 
     // Uninitialized stsmng_disp bank (0xa0415160 == 0 -> front_source == 0) fails closed.
@@ -1639,7 +1674,7 @@ void live_projection(uint8_t *out4) {
         assert_eq!(cpu.call(fn_eligible, &[2]), 0, "guard {guard}");
         assert_eq!(cpu.call(fn_select, &[2]), 0);
         assert_eq!(cpu.call(fn_pioneer, &[2]), 0);
-        assert_eq!(cpu.call(fn_transport, &[2, 4, 0]), 0);
+        assert_eq!(cpu.call(fn_transport, &[2, 4, 0, 22]), 0);
         assert_eq!(cpu.call(fn_playback, &[1, 2, NOW_BUF]), 1);
         assert_eq!(
             validate_material_now(&cpu.read_bytes(NOW_BUF, 256)).state,

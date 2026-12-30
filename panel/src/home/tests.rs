@@ -1,4 +1,8 @@
 use super::*;
+use crate::bridge::{
+    AVH_ACT_BT_AUTOANSWER, AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_CLEAR_MEM, AVH_ACT_BT_CONNECT,
+    AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_SELECT_DEV, AVH_ACT_BT_VISIBILITY,
+};
 use avh_state::catalog;
 const NOW: u32 = 29_974_208;
 
@@ -2226,7 +2230,7 @@ fn native_player_uses_hardware_volume_hud_and_resumes_after_interruption() {
         assert!(f.center(Act::OpenPioneerSource).is_some());
         assert!(f.center(Act::MasterVol(-1)).is_none());
         assert!(f.center(Act::MasterVol(1)).is_none());
-        assert!(f.center(Act::MasterMute).is_none());
+        assert!(!f.hits.iter().any(|(_, a)| matches!(a, Act::MasterMute(_))));
         assert_compact_frame_clean(f, "native-live-player");
     }
 
@@ -2263,6 +2267,16 @@ fn native_player_uses_hardware_volume_hud_and_resumes_after_interruption() {
     live.session = m.session;
     assert_eq!(m.playback(m.focus, live), Ok(FRAME));
     assert_eq!(m.panel.page, Page::Player);
+
+    // The last slow telemetry sample predates the confirmed playback reply.
+    // Changing pages must leave the player subscribed to cover/track updates.
+    m.panel.telemetry = Some(crate::bridge::NativeTelemetry {
+        front_source: 1,
+        ..Default::default()
+    });
+    m.apply(Act::Show(Page::Eq), 0, 0);
+    assert_eq!(m.session, live.session);
+    assert_eq!(m.panel.now.as_ref().map(|n| n.item), Some(live.item));
 }
 
 #[test]
@@ -2328,6 +2342,7 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     tel.bt_audio_en = 2;
     tel.bt_active_slot = 1;
     tel.bt_paired_count = 2;
+    tel.bt_generation = 9;
     tel.bt_names[0][..8].copy_from_slice(b"Pixel 9P");
     tel.bt_names[1][..9].copy_from_slice(b"iPhone 16");
     tel.wifi_state = AVH_WIFI_AP_READY;
@@ -2336,6 +2351,9 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     tel.thermal_cap = 100;
     tel.stock_heap_free = 131_072;
     tel.speaker_mode = 1;
+    tel.sla_db = 0;
+    tel.spk_levels = [0; 4];
+    tel.rear_out = 1;
     tel.front_source = 1;
     tel.ext_mode = 0;
     m.panel.telemetry = Some(tel);
@@ -2394,7 +2412,7 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     hit(&mut m, Act::Menu(Command::Open(View::PairPhone)), 310);
     assert_eq!(
         m.native_actions.pop_front(),
-        Some((AVH_ACT_BT_SELECT_DEV, 2, 0))
+        Some((AVH_ACT_BT_SELECT_DEV, 2, 9))
     );
     assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "pair-phone");
@@ -2413,7 +2431,9 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     m.apply(Act::Menu(Command::Choose("seat", 2)), 0, 0);
     m.apply(Act::Menu(Command::Tap("time_align")), 0, 0);
     m.apply(Act::Menu(Command::Choose("front_hp", 5)), 0, 0);
+    m.panel.telemetry.as_mut().unwrap().front_source = 22;
     m.apply(Act::Menu(Command::Delta("src2", 1)), 0, 0);
+    m.panel.telemetry.as_mut().unwrap().front_source = 1;
     m.apply(Act::Menu(Command::Choose("rear_output", 1)), 0, 0);
     m.apply(Act::Menu(Command::Delta("temp", 1)), 0, 0);
     m.apply(Act::Menu(Command::Tap("bt_audio")), 0, 0);
@@ -2428,7 +2448,7 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
             (AVH_ACT_LISTEN_POS, 2, 0),
             (AVH_ACT_TA_MODE, 0, 0),
             (AVH_ACT_CROSSOVER_HP, 0, (1 << 8) | (1 << 5) | 5),
-            (AVH_ACT_SLA, 1, 0),
+            (AVH_ACT_SLA, 1, 22),
             (AVH_ACT_REAR_OUT, 1, 0),
             (AVH_ACT_PIC_ADJUST, 5, 1),
             (AVH_ACT_BT_AUDIO_EN, 0, 0),
@@ -2451,12 +2471,16 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     tel.bt_connected = 1;
     tel.bt_active_slot = 1;
     tel.bt_paired_count = 2;
+    tel.bt_generation = 9;
     tel.bt_names[0][..8].copy_from_slice(b"Pixel 9P");
     tel.bt_names[1][..9].copy_from_slice(b"iPhone 16");
     tel.bt_slot_caps[0] = AVH_BT_CAP_AUDIO | AVH_BT_CAP_HFP;
     tel.bt_slot_caps[1] = AVH_BT_CAP_AUDIO;
     tel.bt_hfp_state = 1;
     tel.bt_hfp_slot = 1;
+    tel.bt_autoconn = 1;
+    tel.bt_autoanswer = 1;
+    tel.bt_visibility = 0;
     tel.smartphone_mode = 3;
     tel.usb_mtp_mode = 2;
     tel.proj_audio_focus = AVH_PROJ_AA_MEDIA | AVH_PROJ_AA_NAV;
@@ -2506,11 +2530,17 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     ms += 30;
     hit(&mut m, Act::BtConnect(2), ms);
     ms += 30;
+    hit(&mut m, Act::Menu(Command::Open(View::ForgetPhone(Some(2)))), ms);
+    ms += 30;
+    assert_eq!(m.panel.menu.current(), Some(View::ForgetPhone(Some(2))));
     hit(&mut m, Act::BtDelete(2), ms);
     ms += 30;
     open_leaf(&mut m, "phones", "bt_clear", &mut ms);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "bt-clear-v2");
     hit(&mut m, Act::Menu(Command::Tap("bt_purge")), ms);
+    ms += 30;
+    assert_eq!(m.panel.menu.current(), Some(View::ForgetPhone(None)));
+    hit(&mut m, Act::BtClearMem, ms);
     ms += 30;
     open_leaf(&mut m, "phones", "bluetooth", &mut ms);
     hit(&mut m, Act::Menu(Command::Tap("auto_connect")), ms);
@@ -2524,10 +2554,10 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     assert_eq!(
         bt_acts,
         vec![
-            (AVH_ACT_BT_DISCONNECT, 1, 0),
-            (AVH_ACT_BT_CONNECT, 2, 0),
-            (AVH_ACT_BT_DELETE, 2, 0),
-            (AVH_ACT_BT_CLEAR_MEM, 0, 0),
+            (AVH_ACT_BT_DISCONNECT, 1, 9),
+            (AVH_ACT_BT_CONNECT, 2, 9),
+            (AVH_ACT_BT_DELETE, 2, 9),
+            (AVH_ACT_BT_CLEAR_MEM, 0, 9),
             (AVH_ACT_BT_AUTOCONN, 0, 0),
             (AVH_ACT_BT_VISIBILITY, 1, 0),
             (AVH_ACT_BT_AUTOANSWER, 1, 0),
@@ -2629,6 +2659,7 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-disc-ready");
     assert!(m.frame.as_ref().unwrap().center(Act::DiscOpen).is_some());
     hit(&mut m, Act::Source(4), ms);
+    m.panel.telemetry.as_mut().unwrap().front_source = 16;
     ms += 30;
     let usb_live = Now {
         session: m.status().session,
@@ -2657,9 +2688,9 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     assert_eq!(
         m.native_actions.drain(..).collect::<Vec<_>>(),
         vec![
-            (AVH_ACT_FOLDER_STEP, -1, 0),
-            (AVH_ACT_MEDIA_LIST, 0, 0),
-            (AVH_ACT_FOLDER_STEP, 1, 0),
+            (AVH_ACT_FOLDER_STEP, -1, 16),
+            (AVH_ACT_MEDIA_LIST, 0, 16),
+            (AVH_ACT_FOLDER_STEP, 1, 16),
         ]
     );
 
@@ -2667,18 +2698,16 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     hit(&mut m, Act::Show(Page::Home), ms);
     ms += 30;
     hit(&mut m, Act::DiscOpen, ms);
-    ms += 30;
     assert_eq!(m.panel.page, Page::Player);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "disc-player-v2");
     assert_eq!(
         m.native_actions.pop_front(),
         Some((AVH_ACT_DISC_OPEN, 0, 0))
     );
-    hit(&mut m, Act::FolderStep(1), ms);
-    assert_eq!(
-        m.native_actions.pop_front(),
-        Some((AVH_ACT_FOLDER_STEP, 1, 0))
-    );
+    assert!(m.frame.as_ref().unwrap().center(Act::FolderStep(1)).is_none());
+    assert!(m.frame.as_ref().unwrap().center(Act::MediaList).is_none());
+    assert_eq!(m.playback(focus, usb_live), Err(STALE));
+    assert!(m.native_actions.is_empty());
 }
 
 #[test]
@@ -2944,7 +2973,7 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
             assert_ne!(pixel(458), active);
         }
         assert!(f.center(Act::MasterVol(-1)).is_none());
-        assert!(f.center(Act::MasterMute).is_none());
+        assert!(!f.hits.iter().any(|(_, a)| matches!(a, Act::MasterMute(_))));
         assert!(f.center(Act::MasterVol(1)).is_none());
         assert_eq!(f.center(Act::OpenPioneerSource), Some((547, 39)));
         (f.p.pixels.pixel(260, 270).unwrap(), f.p.t.key)
@@ -3027,7 +3056,7 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         assert!(f.center(Act::MediaList).is_some());
         assert!(f.center(Act::FolderStep(1)).is_some());
         assert!(f.center(Act::MasterVol(-1)).is_none());
-        assert!(f.center(Act::MasterMute).is_none());
+        assert!(!f.hits.iter().any(|(_, a)| matches!(a, Act::MasterMute(_))));
         assert!(f.center(Act::MasterVol(1)).is_none());
     }
 

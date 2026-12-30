@@ -875,7 +875,7 @@ fn run_stress(elf: &Path) {
     r.tap_act(Act::Sunlight);
     r.tap_act(Act::Max);
 
-    // 3. All 61 detailed pages + all unblocked choice lists + 12 pins + maxed Settings.
+    // 3. All detailed pages + all unblocked choice lists + 12 pins + maxed Settings.
     // Exercise unseeded stage (defaults unavailable), then seed live balance/fader stage.
     let mut visited_pages = 0;
     let mut visited_choices = 0usize;
@@ -1418,7 +1418,9 @@ fn run_stress(elf: &Path) {
     // The factory receiver replaces the local JOC page with presets, keeps speaker_mode
     // read-only for speaker safety, opens Pioneer TA window 63 for time_align,
     // and replaces the generic projection choice list with native_projection_view.
-    assert_eq!(visited_choices, 72, "missing native choice lists");
+    // Three high-pass choices require live hardware. The two steering pages
+    // show live controls, and the phone view replaces two local call choices.
+    assert_eq!(visited_choices, 65, "missing native choice lists");
     assert_eq!(pinned, catalog::MAX_PINS);
     assert!(frame_checks >= 12, "missing frame verification checks");
     assert!(

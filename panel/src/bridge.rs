@@ -133,7 +133,7 @@ pub struct NativeTelemetry {
     pub pic_vals: [i8; 5],
     pub wifi_platform: u8,
     pub wifi_error: u8,
-    pub _pad1: u8,
+    pub bt_generation: u8,
     pub bt_names: [[u8; 24]; 5],
     /* v2 fields (offset 268..384) */
     pub bt_local_mac: [u8; 18],
@@ -193,7 +193,7 @@ impl Default for NativeTelemetry {
             cam_en: 0,
             listen_pos: 0xff,
             ta_mode: 0xff,
-            sla_db: 0,
+            sla_db: 127,
             autoeq_en: 0,
             wifi_state: 0,
             wifi_configured: 0,
@@ -203,7 +203,7 @@ impl Default for NativeTelemetry {
             pic_vals: [i8::MAX; 5],
             wifi_platform: 0,
             wifi_error: 0,
-            _pad1: 0,
+            bt_generation: 0,
             bt_names: [[0; 24]; 5],
             bt_local_mac: [0; 18],
             bt_autoconn: 0xff,
@@ -239,6 +239,13 @@ pub fn cstr_clean(raw: &[u8]) -> &str {
 }
 
 impl NativeTelemetry {
+    pub fn disc_active(&self) -> bool {
+        self.front_source == 6
+            && (1..=18).contains(&self.disc_form)
+            && self.disc_state < 19
+            && !matches!(self.disc_state, 8 | 9)
+    }
+
     pub fn fw_main_str(&self) -> &str {
         cstr_clean(&self.fw_main)
     }

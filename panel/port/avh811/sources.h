@@ -444,20 +444,33 @@ static inline uint32_t avh_disc_open(void) {
     return AVH_SOURCE_DISPATCHED;
 }
 
-static inline uint32_t avh_folder_step(int32_t step) {
-    if (step != 1 && step != -1) return 0;
-    switch (stock_front_source()) {
+/* A drive can retain its form and text after eject or power-off. */
+static inline int avh_disc_active(uint32_t form, uint32_t state) {
+    return form && form <= 18 && state < 19 && state != 8 && state != 9;
+}
+
+/* Never retarget a delayed media action to another stock input. USB and
+ * Disc share a Material source, but use different command dispatchers. */
+static inline int avh_media_route_live(uint32_t front) {
+    return stock_window() == AVH_WIN_HOME && !avh_source_interrupt_blocked(front) &&
+           (front != AVH_SYS_DISC || avh_disc_active(stock_disc_form(), stock_disc_state())) &&
+           stock_front_source() == front;
+}
+
+static inline uint32_t avh_folder_step(int32_t step, uint32_t front) {
+    if ((step != 1 && step != -1) || !avh_media_route_live(front)) return 0;
+    switch (front) {
     case AVH_SYS_USB: return stock_usb_cmd(step > 0 ? 10 : 11, 0);
     case AVH_SYS_DISC: return stock_disc_cmd(step > 0 ? 8 : 9, 0);
     default: return 0;
     }
 }
 
-static inline uint32_t avh_media_list(void) {
-    switch (stock_front_source()) {
-    case AVH_SYS_USB: return stock_usb_list_req();
+static inline uint32_t avh_media_list(uint32_t front) {
+    switch (front) {
+    case AVH_SYS_USB: return avh_media_route_live(front) ? stock_usb_list_req() : 0;
     case AVH_SYS_DISC:
-        if (avh_overlay_state() != 0) return 0;
+        if (avh_overlay_state() != 0 || !avh_media_route_live(front)) return 0;
         stock_win_close(AVH_WIN_HOME, 0);
         return AVH_SOURCE_DISPATCHED;
     default: return 0;
@@ -466,11 +479,10 @@ static inline uint32_t avh_media_list(void) {
 
 /* Commands are scoped to the current front source. A late tap must never
  * control another source or override a call, speech or priority window. */
-static inline int avh_source_transport(uint32_t source, uint32_t cmd, uint32_t arg) {
-    uint32_t cur = stock_front_source(), op;
-    if (stock_window() != AVH_WIN_HOME || avh_source_interrupt_blocked(cur))
-        return 0;
-    if (source == MATERIAL_RADIO && cur == AVH_SYS_RADIO) {
+static inline int avh_source_transport(uint32_t source, uint32_t cmd, uint32_t arg,
+                                       uint32_t front) {
+    uint32_t op;
+    if (source == MATERIAL_RADIO && front == AVH_SYS_RADIO) {
         switch (cmd) {
         case MATERIAL_STEP_DOWN: op = 1; break;
         case MATERIAL_STEP_UP: op = 0; break;
@@ -486,12 +498,12 @@ static inline int avh_source_transport(uint32_t source, uint32_t cmd, uint32_t a
             break;
         default: return 0;
         }
-        return stock_radio_cmd(op, 1) == 1;
+        return avh_media_route_live(front) && stock_radio_cmd(op, 1) == 1;
     }
-    int bt = source == MATERIAL_BLUETOOTH && cur == AVH_SYS_BTAUDIO;
+    int bt = source == MATERIAL_BLUETOOTH && front == AVH_SYS_BTAUDIO;
     /* Disc shares the existing Material USB media player ABI. */
-    int disc = source == MATERIAL_USB && cur == AVH_SYS_DISC;
-    int usb = source == MATERIAL_USB && cur == AVH_SYS_USB;
+    int disc = source == MATERIAL_USB && front == AVH_SYS_DISC;
+    int usb = source == MATERIAL_USB && front == AVH_SYS_USB;
     if (!usb && !disc && !(bt && stock_bt_connected() == 1)) return 0;
     switch (cmd) {
     case MATERIAL_NEXT: op = 0; break;
@@ -508,6 +520,7 @@ static inline int avh_source_transport(uint32_t source, uint32_t cmd, uint32_t a
         break;
     default: return 0;
     }
+    if (!avh_media_route_live(front)) return 0;
     if (bt) return stock_btaudio_cmd(op) == 1;
     return (disc ? stock_disc_cmd(op, 0) : stock_usb_cmd(op, 0)) == 1;
 }
@@ -858,7 +871,7 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
 
     if (source == MATERIAL_USB && cur == AVH_SYS_DISC) {
         uint32_t form = stock_disc_form(), st = stock_disc_state();
-        if (!form || form > 18 || st > 19) return 1;
+        if (!avh_disc_active(form, st)) return 1;
         /* Stock play/pause handlers 0x204931f4 and 0x20595be4 send Pause
          * in states 3, 6 and 13, Resume in the other states. */
         out->state = st == 3 || st == 6 || st == 13 ? MATERIAL_PLAYING :

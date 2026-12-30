@@ -714,6 +714,21 @@ impl Board {
         self.forward_ctx(0, kind);
     }
 
+    // Run the actual key producer up to its queue call, then deliver the
+    // message at the patched Task 31 dispatcher. Stop before stock processes
+    // it, so each test can supply an independent (possibly delayed) result.
+    fn forward_key(&self, kind: u32, key: u32, held_ms: u32) {
+        assert!(matches!(kind, 5 | 6));
+        let p = self.d.run(0x3259d8, 0x319f4c, &[u32::from(kind == 5), held_ms, key, 0]);
+        let msg = self.d.bytes(p, 16);
+        self.d.write(MSG, &msg);
+        self.forward(kind);
+        assert_eq!(self.d.bytes(MSG, 16), msg);
+        for (i, v) in [kind, 0, key, held_ms].into_iter().enumerate() {
+            assert_eq!(read_u32(&msg, i * 4), v);
+        }
+    }
+
     fn tap(&self, ms: u32, x: u32, y: u32) {
         self.touch(ms, 0, x, y);
         self.touch(ms + 60, 1, x, y);
@@ -1039,6 +1054,31 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     b.d.put(TOP, 43);
     b.tick(20060);
     assert_eq!(b.s(FOCUS), 0);
+    // A logical Home may still be behind an active call or a lockout.
+    b.d.write(STSMNG_DISP_SEL, &[0x10]);
+    for (address, blocked) in [
+        (STSMNG_DISP_BASE0, 7),
+        (STSMNG_DISP_BASE0 + 0x1c9d2, 2),
+        (STSMNG_COMMON + 0x8d6, 1),
+        (STSMNG_DISP_BASE0 + 0x1c41f, 1),
+    ] {
+        b.d.write(address, &[blocked]);
+        b.forward_key(5, 14, 0);
+        b.write_msg(0, 0, 759, 232);
+        b.forward(0);
+        b.tick(20061);
+        assert_eq!(b.s(FOCUS), 0);
+        b.d.write(address, &[0]);
+    }
+    // A transient overlay between a pill DOWN and UP cancels the gesture.
+    b.dispatch_swallowed(20062, 0, 759, 232);
+    b.d.put(TOP, 17);
+    b.tick(20063);
+    b.d.put(TOP, 43);
+    b.dispatch_swallowed(20064, 1, 759, 232);
+    b.tick(20064);
+    assert_eq!(b.s(FOCUS), 0);
+    b.d.write(STSMNG_DISP_SEL, &[0]);
     // Tapping the touchscreen Material UI pill on Pioneer Home returns immediately.
     b.dispatch_swallowed(20070, 0, 759, 232);
     b.dispatch_swallowed(20075, 1, 759, 232);
@@ -1102,6 +1142,65 @@ fn settings(image: &[u8], state: u32, dir: &Path) -> String {
         b.check_stack(),
         b.s(PEAK)
     )
+}
+
+fn hardware_volume(image: &[u8], state: u32, avh_call: u32) -> String {
+    let b = Board::init(image, state);
+    let d = &b.d;
+    d.write(STSMNG_DISP_SEL, &[0x10]);
+    d.write(STSMNG_DISP_BASE0, &[1]);
+    let level = STSMNG_DISP_BASE0 + 0x28;
+    let mute = STSMNG_DISP_BASE0 + 0x1c492;
+    d.write(level, &[18]);
+    d.write(mute, &[1]);
+    b.start();
+    b.present(0, true);
+    let focus = b.s(FOCUS);
+    let mut writes = 0;
+    let mut reports = Vec::new();
+    d.with_code_hook(0x2038_4660, 0x2038_4660, |_| writes += 1, || {
+        d.with_code_hook(avh_call, avh_call, |_| {
+            let r = d.reg(R0 + 1);
+            if d.get(r) == 107 { // VOLUME
+                reports.push(d.get(r + 8) & 0xff_ffff);
+            }
+        }, || {
+            b.tick(3100);
+            let home = b.present(1, true);
+            b.forward_key(5, 4, 0);
+            b.tick(3105); // Key alone cannot confirm any level change.
+            assert_eq!(b.s(DIRTY), 0);
+            for (i, (kind, key, held, vol, mode)) in [
+                (5, 4, 125, 19, 1),
+                (6, 4, 250, 20, 1),
+                (5, 62, 0, 20, 2),
+                (6, 5, 125, 20, 3),
+                (5, 15, 0, 21, 1),
+                (5, 16, 0, 20, 1),
+                (5, 3, 0, 19, 1),
+            ].into_iter().enumerate() {
+                b.forward_key(kind, key, held);
+                d.write(level, &[vol]);
+                d.write(mute, &[mode]);
+                b.tick(3110 + i as u32 * 5);
+                assert_eq!(b.s(DIRTY), 1, "key {key}, kind {kind}");
+            }
+            assert!(b.present(0, true) != home);
+            d.write(level, &[0]); // Asynchronous readback, no key or OSD.
+            b.tick(3200);
+            assert!(b.present(1, true) != home);
+            b.tick(4400);
+            assert!(b.present(0, true) == home, "hardware HUD did not expire");
+        });
+    });
+    assert_eq!(writes, 0, "hardware reports echoed as amplifier commands");
+    assert_eq!(reports, [
+        0x0112, 0x10113, 0x10114, 0x10214, 0x10314,
+        0x10115, 0x10114, 0x10113, 0x10100, 0x0100,
+    ]);
+    assert_eq!((b.s(FOCUS), b.s(DISABLED)), (focus, 0));
+    b.check_stack();
+    "Stock key down/repeat/release, mute, ATT, rotary and asynchronous zero volume updated the transient HUD without command echo.".into()
 }
 
 // Exercise the real logical layers used by owner_continuity. The other
@@ -3161,6 +3260,14 @@ fn main() {
         (
             "volume-osd",
             Box::new(|img, st, _, m| volume_osd(img, st, m.avh_call)),
+        ),
+        (
+            "hardware-volume",
+            Box::new(|img, st, _, m| hardware_volume(img, st, m.avh_call)),
+        ),
+        (
+            "hardware-sources",
+            Box::new(|img, st, _, m| native_sources::hardware_sources(img, st, m.avh_call)),
         ),
         (
             "telemetry",

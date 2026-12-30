@@ -252,6 +252,20 @@ impl SourceFixture {
         d.write(STSMNG_DISP + 393, &avail);
     }
 
+    fn set_bt_phones(&self) {
+        let d = &self.b.d;
+        d.write(STSMNG_COMMON + 0x486, &[1]);
+        d.write(STSMNG_COMMON + 0x175, &[1]);
+        d.write(STSMNG_COMMON + 0x4b5, &[2]);
+        let list = STSMNG_DISP + 0x1ca1c;
+        d.write(list, &[2, 0]);
+        for (off, id) in [(0x80, b"020000000002"), (0x100, b"020000000003")] {
+            d.write(list + off + 0x0d, id);
+            d.write(list + off + 0x2d, b"Phone\0");
+            d.write(list + off + 6, &[0xc0]);
+        }
+    }
+
     fn set_carplay(&self, active: bool, interrupt: bool) {
         self.b
             .d
@@ -691,7 +705,7 @@ pub(super) fn valid_handoffs_and_reentry(image: &[u8], state: u32) -> usize {
             f.set_underlay_windows(2, &[win]);
             match front {
                 22 => {
-                    f.b.d.write(STSMNG_COMMON + 0x486, &[1]);
+                    f.set_bt_phones();
                     f.b.d.write(STSMNG_DISP + 0x1f6fc, &[3]);
                 }
                 2 => f.set_radio_playing(2, [15, 15, 9, 3, 5, 0], 4, b"RED FM  "),
@@ -958,6 +972,108 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
     })
 }
 
+// Simulate status changes from a steering adapter or the stock UI. The key
+// messages always reach stock. Only the display bank supplies the new item.
+pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> String {
+    SourceFixture::new(image, state).run_scoped(|f| {
+        f.reset_stock();
+        f.set_stock_av(2, AVAIL_ALL, 2);
+        f.set_radio_playing(1, [15, 15, 9, 3, 5, 0], 4, b"RED FM  ");
+        let b = &f.b;
+        let d = &b.d;
+        b.start();
+        b.present(0, true);
+        let focus = b.s(FOCUS);
+        let mut site = 1;
+        let playback = |ms| b.sample_payload(avh_call, 104, 256, ms);
+        let radio = playback(3100);
+        assert_eq!(super::read_u32(&radio, 4), 3);
+        assert!(radio[64..].starts_with(b"RED FM\0"));
+        f.flush_if_dirty(&mut site);
+        let mut tap_ms = 3200;
+        assert!(f.tap_raw(&mut tap_ms, TILE_RADIO, None).is_empty());
+        f.assert_player(focus);
+        let tuner = f.flush_if_dirty(&mut site).unwrap();
+
+        let mut ipc = 0;
+        d.with_code_hook(0x2036_b270, 0x2036_b270, |_| ipc += 1, || {
+            b.forward_key(5, 1, 0);
+            b.tick(3270); // No status transition yet.
+            assert_eq!(b.s(DIRTY), 0);
+            d.write(STSMNG_DISP, &[22]);
+            d.write(STSMNG_COMMON + 0x486, &[1]);
+            d.write(STSMNG_DISP + 0x1f6fc, &[3]);
+            let title = |name: &str| {
+                let mut row = [0u8; 68];
+                row[..2].copy_from_slice(&[2, 9]);
+                row[2..2 + name.len()].copy_from_slice(name.as_bytes());
+                d.write(STSMNG_TEXT + 4, &row);
+            };
+            title("Track A");
+            // No additional event. A deferred SRC result must open a fresh
+            // session in the same drain, before the 1-second telemetry poll.
+            let first = playback(3280);
+            let session = super::read_u32(&first, 0);
+            assert_ne!(session, super::read_u32(&radio, 0));
+            assert_eq!(super::read_u32(&first, 4), 2);
+            assert!(first[64..].starts_with(b"Track A\0"));
+            f.assert_player(focus);
+            let player = f.flush_if_dirty(&mut site).unwrap();
+            assert!(player != tuner);
+            for (ms, kind, key, name) in [
+                (3290, 5, 9, "Track B"),
+                (3300, 6, 8, "Track A"),
+                (3310, 5, 66, "Track B"),
+                (3320, 6, 67, "Track A"),
+            ] {
+                b.forward_key(kind, key, 125);
+                title(name);
+                let fb = playback(ms);
+                assert_eq!(super::read_u32(&fb, 0), session);
+                assert!(fb[64..].starts_with(name.as_bytes()));
+                assert_eq!(super::read_u32(&fb, 8) == super::read_u32(&first, 8), name == "Track A");
+                f.assert_player(focus);
+                f.flush_if_dirty(&mut site).expect("external skip did not repaint");
+            }
+            // USB and Disc share a Material source but not a transport session.
+            d.write(STSMNG_DISP, &[16, 0, 0, 3]);
+            d.write(STSMNG_DISP + 0x1f6fc, &[4]);
+            let usb = playback(3340);
+            f.flush_if_dirty(&mut site);
+            d.write(STSMNG_DISP, &[6, 0, 3]);
+            d.write(STSMNG_DISP + 0x1f6fc, &[6]);
+            let disc = playback(3360);
+            assert_eq!(super::read_u32(&usb, 4), 4);
+            assert_eq!(super::read_u32(&disc, 4), 4);
+            assert_ne!(super::read_u32(&usb, 0), super::read_u32(&disc, 0));
+            f.flush_if_dirty(&mut site);
+            f.assert_player(focus);
+            // Hold Disc Next while stock switches to USB. No skip may
+            // reach either command dispatcher when the finger is lifted.
+            b.touch(3362, 0, 764, 330);
+            assert_eq!(b.s(PRESSED), 1);
+            d.write(STSMNG_DISP, &[16, 0, 0, 3]);
+            d.write(STSMNG_DISP + 0x1f6fc, &[4]);
+            b.touch(3365, 1, 764, 330);
+            f.flush_if_dirty(&mut site);
+            b.tick(3369);
+            f.flush_if_dirty(&mut site);
+            f.assert_player(focus);
+            d.write(STSMNG_DISP, &[7]); // A TEL interruption is not Source OFF.
+            let tel = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, 3370);
+            assert_eq!((tel[101], tel[124]), (7, 127));
+            f.assert_player(focus);
+            f.flush_if_dirty(&mut site);
+            d.write(STSMNG_DISP, &[1]);
+            b.tick(3380);
+            assert_eq!((b.s(PAGE), b.s(FOCUS), b.s(DISABLED)), (0, focus, 0));
+        });
+        assert_eq!(ipc, 0, "readback unexpectedly submitted a stock command");
+        b.check_stack();
+    });
+    "External tuner, delayed source switch, Bluetooth skips, USB/Disc session changes and Source OFF followed stock without echoing commands.".into()
+}
+
 pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
     SourceFixture::new(image, state).run_scoped(|f| {
         f.reset_stock();
@@ -981,7 +1097,7 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
         f.assert_player(focus);
         let waiting = f.flush_if_dirty(&mut site).unwrap();
         d.write(STSMNG_DISP, &[22]);
-        d.write(STSMNG_COMMON + 0x486, &[1]);
+        f.set_bt_phones();
         d.write(STSMNG_DISP + 0x1f6fc, &[3]);
         d.put(STSMNG_DISP + 0x1f700, 42);
         d.put(STSMNG_DISP + 0x1f704, 210);
@@ -1006,7 +1122,7 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
         assert!(playing != waiting);
         f.assert_player(focus);
 
-        for (x, op, next_state) in [(592, 4, 2), (592, 2, 3), (755, 0, 3), (429, 1, 3)] {
+        for (x, op, next_state) in [(620, 4, 2), (620, 2, 3), (764, 0, 3), (476, 1, 3)] {
             ms += 100;
             let mut commands = Vec::new();
             let mut messages = Vec::new();
@@ -1023,7 +1139,7 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
                         |_| {
                             messages.push(d.bytes(d.reg(R0), 4));
                         },
-                        || f.tap_raw(&mut ms, (x, 312), None),
+                        || f.tap_raw(&mut ms, (x, 358), None),
                     )
                 },
             );
@@ -1044,9 +1160,32 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
             let _ = f.flush_if_dirty(&mut site);
             f.assert_player(focus);
         }
+        // A second phone can have the same name and play the same item.
+        // Neither a slot change nor a replacement in the original slot
+        // may inherit an in-flight Next tap.
+        for replace in [false, true] {
+            ms += 1200;
+            f.b.tick(ms);
+            f.flush_if_dirty(&mut site);
+            f.b.touch(ms + 20, 0, 764, 358);
+            assert_eq!(f.b.s(PRESSED), 1);
+            if replace {
+                d.write(STSMNG_DISP + 0x1ca1c + 0x100 + 0x0d, b"020000000004");
+            } else {
+                d.write(STSMNG_COMMON + 0x4b5, &[3]);
+            }
+            let mut sent = 0;
+            d.with_code_hook(BT_CMD, BT_CMD, |_| sent += 1, || {
+                f.b.touch(ms + 60, 1, 764, 358);
+                f.b.tick(ms + 100);
+            });
+            assert_eq!(sent, 0, "held Next reached a different phone");
+            f.flush_if_dirty(&mut site);
+            f.assert_player(focus);
+        }
         f.b.check_stack();
     });
-    "CarPlay state 3, UTF-16 Bluetooth Now Playing, live capabilities and pause/play/next/previous through stock_btaudio_cmd and the IPC boundary passed.".into()
+    "CarPlay state 3, UTF-16 Bluetooth Now Playing, live capabilities, stock pause/play/next/previous IPC and cancellation of held skips across phone changes passed.".into()
 }
 
 pub(super) fn sources(image: &[u8], state: u32) -> String {

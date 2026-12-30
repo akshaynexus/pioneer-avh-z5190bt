@@ -17,6 +17,14 @@ use avh_state::{
     connection::Mode,
 };
 
+#[path = "ui/phone.rs"]
+mod phone;
+#[path = "ui/settings.rs"]
+mod settings;
+#[path = "ui/steering.rs"]
+mod steering;
+pub(crate) use settings::active_sla_row;
+
 type Id = &'static str;
 // Row order matches the native valid and editable mask bits.
 const TONE_ROWS: [Id; 4] = ["boost", "loudness", "leveler", "retriever"];
@@ -31,6 +39,7 @@ pub enum View {
     Calibrate,
     PairPhone,
     HandsFree,
+    ForgetPhone(Option<u8>),
     Code(Id),
 }
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -76,6 +85,8 @@ pub struct Menu {
     points: Vec<(i16, i16)>,
     fine_cal: bool,
     digits: String,
+    forget_names: Option<alloc::boxed::Box<[[u8; 24]; 5]>>,
+    forget_generation: u8,
 }
 impl Menu {
     pub fn current(&self) -> Option<View> {
@@ -216,12 +227,22 @@ impl Panel {
         | Open(View::Choices(id))
         | AcceptCode(id) = cmd
         {
-            if self.tone_blocked(id).is_some() {
+            if self.tone_blocked(id).is_some() || self.native_audio_blocked(id).is_some() {
                 return;
             }
         }
+        if self.factory_home {
+            match cmd {
+                Open(View::ForgetPhone(slot)) => return self.confirm_forget(slot),
+                Tap("bt_purge") => return self.confirm_forget(None),
+                Tap("bt_audio") if self.bt_blocked("bt_audio").is_some() => return,
+                Back if matches!(self.menu.current(), Some(View::ForgetPhone(_))) => {
+                    self.menu.forget_names = None;
+                }
+                _ => (),
+            }
+        }
         let preserve_slope = self.preserve_native_slope(cmd);
-        let rear_out_ok = self.rear_output_allowed();
         let s = &mut self.settings;
         match cmd {
             Open(view) => self.menu.push(view),
@@ -275,9 +296,6 @@ impl Panel {
                 if self.factory_home && id == "speaker_mode" {
                     return;
                 }
-                if self.factory_home && id == "rear_output" && !rear_out_ok {
-                    return;
-                }
                 if self.factory_home
                     && self.time_unset
                     && ((id == "trigger" && index == 1)
@@ -327,9 +345,6 @@ impl Panel {
             }
             Tap(id) => {
                 if self.factory_home && id == "speaker_mode" {
-                    return;
-                }
-                if self.factory_home && id == "rear_output" && !rear_out_ok {
                     return;
                 }
                 if id == "source_picture" && self.menu.current() == Some(View::Leaf("camera_view"))
@@ -437,13 +452,24 @@ impl Panel {
                 }
             }
             Confirm(id) => {
-                // These controls are driven by Pioneer, independent of local presets.
+                // Native recall already has a receiver command. Replaying a
+                // session copy as relative gain steps or output changes could
+                // apply it twice, or to a different set of physical speakers.
+                const LIVE_AUDIO: [Id; 13] = [
+                    "balance", "fader", "speaker_mode", "rear_output", "seat", "time_align",
+                    "gain0", "gain1", "gain2", "gain3", "front_hp", "rear_hp", "hp_order",
+                ];
                 let live = (self.factory_home
                     && matches!(id, "load_audio" | "reset_audio" | "reset_all"))
                 .then(|| {
-                    let stage = ["balance", "fader"].map(|key| s.value(key));
                     let slope = preserve_slope.then(|| s.value("lp_order"));
-                    (TONE_ROWS.map(|key| s.value(key)), stage, slope)
+                    let trim = self
+                        .telemetry
+                        .as_ref()
+                        .and_then(active_sla_row)
+                        .map(|key| (key, s.value(key)));
+                    let audio = LIVE_AUDIO.map(|key| s.value(key));
+                    (TONE_ROWS.map(|key| s.value(key)), audio, slope, trim)
                 });
                 match id {
                     "save_audio" => {
@@ -459,19 +485,36 @@ impl Panel {
                     "reset_screen" => s.clear_display(),
                     "reset_picture" => s.clear_picture(),
                     "reset_all" => {
+                        // An unchanged receiver snapshot may not be sent again.
+                        const INPUTS: [Id; 7] = [
+                            "bt_audio", "visible", "auto_connect", "answer",
+                            "aux", "camera_input", "usb_mtp",
+                        ];
+                        let inputs = self.factory_home.then(|| {
+                            (s.mixer.active_source(), INPUTS.map(|key| s.value(key)))
+                        });
                         *s = Default::default();
+                        if let Some((active, values)) = inputs {
+                            s.mixer.choose_source(usize::from(active));
+                            for (key, value) in INPUTS.into_iter().zip(values) {
+                                s.set(key, value);
+                            }
+                        }
                         self.native_saved_slope_known = false;
                         self.menu = Menu::default();
                         self.fine = false;
                     }
                     _ => (),
                 }
-                if let Some((tone, [balance, fader], slope)) = live {
-                    for (key, value) in TONE_ROWS.into_iter().zip(tone) {
+                if let Some((tone, audio, slope, trim)) = live {
+                    for (key, value) in TONE_ROWS
+                        .into_iter()
+                        .zip(tone)
+                        .chain(LIVE_AUDIO.into_iter().zip(audio))
+                        .chain(trim)
+                    {
                         s.set(key, value);
                     }
-                    s.set("balance", balance);
-                    s.set("fader", fader);
                     if let Some(value) = slope {
                         s.set("lp_order", value);
                     }
@@ -509,6 +552,9 @@ fn section_title(m: &Panel, p: &'static catalog::Page) -> &'static str {
     match (m.factory_home, p.id.as_str()) {
         (true, "joc_render") => "Listening presets",
         (true, "formats") => "Phone audio",
+        (true, "paired") => "Saved phones",
+        (true, "pairing") => "Pairing",
+        (true, "calls") => "Phone",
         _ => &p.title,
     }
 }
@@ -531,20 +577,19 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
             } else if (st & (STAGE_UI_BAL_OOR | STAGE_UI_FAD_OOR)) != 0 {
                 "Pioneer stage exceeds ±15. Center resets permitted axes."
             } else {
-                "Balance and fader edits go to Pioneer. Center also resets local settings."
+                "Center resets balance, fader, listening position and ambience."
             }
         }
         "tone" if m.native_tone_valid & m.native_tone_editable & 0x0f == 0 => {
             "Pioneer tone controls are unavailable. Preamp is local to this session."
         }
         "tone" => "Enabled tone edits go to Pioneer. Preamp is local to this session.",
-        "sources" => "Source Level Adjuster edits go to Pioneer DSP. FM is the 0 dB reference.",
-        "profiles" => "Save and load directly with Pioneer sound memory (cmds 54/55) + session copy.",
-        "other_levels" => "Source trim edits go to Pioneer DSP when the selected source is active.",
-        "volume" => "Use the Player bottom bar or steering keys for Pioneer amplifier master volume.",
+        "sources" | "other_levels" => "Only the active input can be adjusted. FM is the 0 dB reference.",
+        "profiles" => "Save and load request Pioneer sound memory. Profile status is local.",
+        "volume" => "One step per tap. Volume and mute follow receiver feedback.",
         "atmos" => "These effects adjust the stereo EQ and tone for all sources.",
         "stereo" => {
-            "All controls drive Pioneer DSP (GEQ air, Sound Retriever, rear blend & seat). Tap Pioneer TA for ms delay."
+            "Rear delay is a local preview. Use Pioneer TA for speaker timing."
         }
         "speakers" => "Speaker level edits go to Pioneer DSP. Use Subwoofer for live sub level.",
         "timing" => "Listening position sends to Pioneer DSP. Tap Time alignment for Pioneer TA setup.",
@@ -559,17 +604,17 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
                 } else if t.autoeq_mic != 2 {
                     "Parked & Source OFF. Connect the Pioneer measurement microphone."
                 } else {
-                    "Ready: Parked, Source OFF & mic connected. Tap Start measurement."
+                    "Parked with source off and mic connected. Tap Start measurement."
                 }
             }
             None => "Park, turn Source OFF and connect Pioneer mic to start Auto EQ measurement.",
         },
         "filters" if !m.settings.mixer.sub() => {
-            "Front/rear high-pass edits go to Pioneer DSP. Turn subwoofer on for sub cutoff/slope."
+            "High-pass requires Standard mode. Turn the sub on to adjust cutoff and slope."
         }
-        "filters" => "Front/rear high-pass and sub cutoff/slope edits go to Pioneer DSP.",
+        "filters" => "High-pass requires Standard mode. Sub and high-pass edits request DSP changes.",
         "speaker_output" => {
-            "Speaker mode is read-only (change only via Pioneer Restore Settings). Rear out needs Standard + Source OFF."
+            "Change speaker mode only via Pioneer Restore Settings. Mute, mix and beep are local."
         }
         "autoeq" => match &m.telemetry {
             Some(t) => {
@@ -585,14 +630,16 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         },
         "network" => "Preview only. Never drives individual tweeters without hardware.",
         "brightness" if m.time_unset => {
-            "Day/Night dimmer steps persist in Pioneer. Schedule needs valid clock."
+            "Day and Night edits request a save. Schedule needs a valid clock."
         }
         "brightness" => {
-            "Day/Night dimmer steps persist in Pioneer. Schedule uses Material clock."
+            "Day and Night edits request a save. Schedule uses the Material clock."
         }
-        "picture" => "Picture adjustments send directly to Pioneer video hardware.",
-        "source_picture" => {
-            "Picture and dimmer adjustments send to Pioneer display hardware."
+        "picture" | "source_picture" if m.settings.value("picture_source") != 0 => {
+            "Local video preview. Dimmer overrides can change receiver brightness."
+        }
+        "picture" | "source_picture" => {
+            "Picture edits target the current receiver input. Other banks are previews."
         }
         "theme" => "Theme, accent and Home clock apply now. Not saved across reboot.",
         "touch" => "Touch filter and calibration apply now. Not saved across reboot.",
@@ -603,10 +650,8 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "bluetooth" => {
             "Auto connect and Visibility apply directly to Pioneer. Tap Connection to manage devices."
         }
-        "calls" => "Auto answer applies directly to Pioneer HFP. Other call options stay local.",
         "device" => "Live Bluetooth MAC, firmware and Wi-Fi status from Pioneer 8.11 telemetry.",
-        "paired" => "Connect, disconnect or delete paired Bluetooth devices directly on Pioneer.",
-        "pairing" => "Auto connect and Visibility apply directly to Pioneer Bluetooth.",
+        "pairing" => "Search for the receiver from your phone. Check matching codes on both screens.",
         "bt_clear" => "Clear Bluetooth memory resets Pioneer's paired devices and Bluetooth PIN.",
         "guidance" => "Local preference only. Guidance mix requires Pioneer.",
         "input" => "Bluetooth audio, USB MTP and AUX toggles apply directly to Pioneer hardware.",
@@ -616,15 +661,15 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "flash" => "Local preference only. Flash effects use Pioneer.",
         "interrupt" => "Local preference only. Interrupts use Pioneer.",
         "stations" => "Tap Radio on Home for live presets, seek, step and band switching.",
-        "rear" => "Rear camera input toggle applies directly to Pioneer hardware.",
-        "guide" | "camera_view" | "parent" | "licence" => return None,
+        "rear" => "Only the camera input switch updates Pioneer. Other settings are previews.",
+        "camera_view" => "Live view opens the receiver camera. Guide edits affect the illustration only.",
+        "guide" | "parent" | "licence" => return None,
         "signal" => "Local preference only. Video signals use Pioneer.",
         "dvd" => "Local preference only. Disc playback uses Pioneer.",
         "languages" => "Local preference only. Disc languages use Pioneer.",
         "photos" => "Local preference only. Photo playback uses Pioneer.",
         "codes" => "Local four-digit codes only. Disc player uses Pioneer.",
         "general" => "Local preference only. System options use Pioneer.",
-        "wheel" => "Local preference only. Steering controls use Pioneer.",
         "info" => {
             "Live firmware versions from Pioneer 8.11 telemetry. Material runs for this session."
         }
@@ -649,9 +694,6 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "set_clock" if m.time_unset => "No valid receiver clock. Set date and time in Pioneer.",
         "set_clock" => "Adjusts Material’s clock offset only. Pioneer’s RTC is unchanged.",
         "keyboard_lang" => "Local preference only. AppRadio uses Pioneer.",
-        "wheel_learn" => {
-            "Adapter choice is local. Use Pioneer to assign steering controls while parked."
-        }
         _ => return None,
     })
 }
@@ -754,7 +796,7 @@ impl Frame {
         } else {
             (388 / entries.len().div_ceil(2) as i32).min(93)
         };
-        let tone_block = m.tone_blocked(id);
+        let audio_block = m.tone_blocked(id).or_else(|| m.native_audio_blocked(id));
         let time_choices_disabled =
             m.factory_home && m.time_unset && matches!(id, "clock" | "date_order" | "clock_style");
         for (i, name) in entries.iter().enumerate() {
@@ -762,7 +804,7 @@ impl Frame {
             let (opacity, lift) = self.motion.settings_reveal(1 + i / 2);
             let t = self.p.t.reveal(opacity);
             let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
-            let disabled = tone_block.is_some()
+            let disabled = audio_block.is_some()
                 || time_choices_disabled
                 || (m.factory_home && m.time_unset && id == "trigger" && i == 1);
             let on = selected == i as i16 && !disabled;
@@ -774,8 +816,10 @@ impl Frame {
             }
             let text = if m.factory_home && m.time_unset && id == "trigger" && i == 1 {
                 "Schedule · No clock"
+            } else if m.factory_home && matches!(id, "front_hp" | "rear_hp") && i == 0 {
+                if m.settings.mixer.sub() { "Use current sub cutoff" } else { "Sub off · Full range" }
             } else if m.factory_home && id == "picture_source" && i == 0 {
-                "Follow local selection"
+                "Current input"
             } else {
                 name
             };
@@ -821,8 +865,14 @@ impl Frame {
                 },
                 15,
             );
-        } else if let Some(reason) = tone_block {
+        } else if let Some(reason) = audio_block {
             self.p.note(Area(116, 428, 696, 39), reason, 15);
+        } else if m.factory_home && id == "hp_order" {
+            self.p.note(
+                Area(116, 428, 696, 39),
+                "Slope changes resend both high-pass settings. Check the cutoffs first.",
+                15,
+            );
         } else if time_choices_disabled {
             self.p.note(
                 Area(116, 428, 696, 39),
@@ -835,6 +885,13 @@ impl Frame {
         let t = self.p.t;
         let s = &m.settings;
         let id = r.id.as_str();
+        if m.factory_home {
+            match id {
+                "monitor_db" => return self.receiver_volume_row(m, b),
+                "monitor_mute" => return self.receiver_mute_row(m, b),
+                _ => (),
+            }
+        }
         let v = s.value(id);
         let y = b.cy();
         let label = match id {
@@ -848,6 +905,8 @@ impl Frame {
                 "Center balance"
             }
             "preamp" if m.factory_home => "Preamp (local)",
+            "measure_seat" if m.factory_home => "Mic position (local)",
+            "rear_lag" if m.factory_home => "Rear delay (local)",
             "seat" if m.factory_home => "Listening position",
             "space" if m.factory_home => "Stereo ambience",
             "subwoofer" if m.factory_home && m.menu.current() == Some(View::Leaf("filters")) => {
@@ -857,6 +916,7 @@ impl Frame {
             "resolution" if m.factory_home => "CarPlay resolution",
             "firmware" if m.factory_home => "Reference firmware (India)",
             "bt_pin" if m.factory_home => "Pair with a PIN",
+            "ssp" if m.factory_home => "Confirm matching codes",
             "bt_name" if m.factory_home => "Receiver model",
             "side" if m.factory_home => "Driver position (local)",
             "aa_launch" if m.factory_home => "Android Auto auto-launch (local)",
@@ -934,21 +994,15 @@ impl Frame {
                     None
                 }
             }
+            "auto_connect" | "visible" | "answer" | "bt_purge" | "bt_audio"
+                if m.factory_home => m.bt_blocked(id),
             "speaker_mode" if m.factory_home => Some(match &m.telemetry {
                 Some(tel) if tel.speaker_mode == 2 => "Network · Read-only",
                 Some(tel) if tel.speaker_mode == 1 => "Standard · Read-only",
-                _ if s.value("speaker_mode") == 1 => "Network · Read-only",
-                _ => "Standard · Read-only",
-            }),
-            "rear_output" if m.factory_home && !m.rear_output_allowed() => Some(match &m.telemetry {
-                Some(tel) if tel.speaker_mode == 2 => "Standard mode only",
-                Some(tel) if tel.ext_mode != 0 => "Exit CarPlay/AA first",
-                Some(tel) if tel.front_source != 1 => "Source OFF required",
-                _ if s.value("speaker_mode") == 1 => "Standard mode only",
-                _ => "Standard + Source OFF",
+                _ => "Unknown · Read-only",
             }),
             "rear_output" | "fader" if s.value("speaker_mode") == 1 => Some("Standard mode only"),
-            _ => m.tone_blocked(id),
+            _ => m.tone_blocked(id).or_else(|| m.native_audio_blocked(id)),
         };
         if let Some(reason) = blocked {
             self.p.left(Area(122, y - 25, 365, 50), label, 18, t.hint);
@@ -1017,6 +1071,8 @@ impl Frame {
                 y,
                 if id == "contrast" {
                     m.sunlight || s.contrast
+                } else if m.factory_home && matches!(id, "auto_connect" | "visible" | "answer") {
+                    m.bt_switch(id) == Some(true)
                 } else {
                     v == 1
                 },
@@ -1063,6 +1119,7 @@ impl Panel {
         let s = &self.settings;
         let id = r.id.as_str();
         match id {
+            "front_hp" | "rear_hp" if self.factory_home && v == 0 => "Use sub at edit".into(),
             "lp_order" if self.factory_home && !self.native_slope_known => {
                 "Unknown or unlisted".into()
             }
@@ -1077,12 +1134,7 @@ impl Panel {
                 |hz| format!("{}.{:03} Hz", hz / 1000, hz % 1000),
             ),
             "frame_rate" | "resolution" if self.factory_home => "Not measured".into(),
-            "firmware" if self.factory_home => self
-                .telemetry
-                .as_ref()
-                .map(|t| t.fw_main_str())
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| r.caption.clone(), ToString::to_string),
+            "firmware" if self.factory_home => r.caption.clone(),
             "version" if self.factory_home => match &self.telemetry {
                 Some(t) if !t.fw_main_str().is_empty() && !t.fw_bt_str().is_empty() => {
                     format!("{} · BT {}", t.fw_main_str(), t.fw_bt_str())
@@ -1090,12 +1142,7 @@ impl Panel {
                 Some(t) if !t.fw_main_str().is_empty() => t.fw_main_str().into(),
                 _ => "Waiting for telemetry".into(),
             },
-            "bt_name" if self.factory_home => match &self.telemetry {
-                Some(t) if t.bt_connected != 0 && !t.bt_device_str().is_empty() => {
-                    t.bt_device_str().into()
-                }
-                _ => "AVH-Z5190BT".into(),
-            },
+            "bt_name" if self.factory_home => r.caption.clone(),
             "bt_address" if self.factory_home => match &self.telemetry {
                 Some(t) if !t.bt_local_mac_str().is_empty() => t.bt_local_mac_str().into(),
                 _ => "Waiting for BT".into(),
@@ -1103,25 +1150,18 @@ impl Panel {
             "net_id" if self.factory_home => self.wireless_report().label().into(),
             "wifi" | "wifi_status" if self.factory_home || self.wireless.state != 0 =>
                 self.wireless_report().label().into(),
-            "paired" if self.factory_home => match &self.telemetry {
-                Some(t) if t.bt_connected != 0 && !t.bt_device_str().is_empty() => {
-                    format!("{} ({}/5)", t.bt_device_str(), t.bt_paired_count)
+            "paired" | "bt_list" | "bt_store" if self.factory_home => match &self.telemetry {
+                Some(t) if !phone::active_name(t).is_empty() => {
+                    format!("{} · {}/5", phone::active_name(t), t.bt_paired_count)
                 }
                 Some(t) => format!("{} / 5 paired", t.bt_paired_count),
-                None => "Manage devices".into(),
-            },
-            "bt_list" | "bt_store" if self.factory_home => match &self.telemetry {
-                Some(t) if t.bt_connected != 0 && !t.bt_device_str().is_empty() => {
-                    format!("{} · {}/5", t.bt_device_str(), t.bt_paired_count)
-                }
-                Some(t) => format!("{} / 5 paired", t.bt_paired_count),
+                None if id == "paired" => "Manage devices".into(),
                 None => "Waiting for BT".into(),
             },
             "bt_scan" if self.factory_home => "Pair phone".into(),
             "bt_connect" | "bt_remove" if self.factory_home => "Open BT devices".into(),
             "bt_purge" if self.factory_home => "Clear memory".into(),
-            "bt_pin" if self.factory_home => "Legacy pairing".into(),
-            "ssp" if self.factory_home => "Match codes".into(),
+            "bt_pin" | "ssp" if self.factory_home => "Instructions".into(),
             "time_align" if self.factory_home => match &self.telemetry {
                 Some(t) => match t.ta_mode {
                     0 => "Off · Pioneer TA".into(),
@@ -1133,7 +1173,7 @@ impl Panel {
                 None => "Open Pioneer TA".into(),
             },
             "automatic" if self.factory_home => match &self.telemetry {
-                Some(t) if self.autoeq_is_on() => "On".into(),
+                Some(_) if self.autoeq_is_on() => "On".into(),
                 Some(t) if t.autoeq_measured == 2 => "Off · Measured".into(),
                 Some(_) => "Not measured".into(),
                 None => "Waiting for DSP".into(),
@@ -1156,8 +1196,7 @@ impl Panel {
                 Some(_) => "Connect Pioneer mic".into(),
                 None => "Parked + Pioneer mic".into(),
             },
-            "wheel_keys" | "wheel_assign" if self.factory_home => "Steering interface".into(),
-            "bsm" if self.factory_home => "Tuner scan".into(),
+            "bsm" if self.factory_home => "Scan unavailable".into(),
             "updater" if self.factory_home => "USB update only".into(),
             "diag_fw" => match &self.telemetry {
                 Some(t) => {
@@ -1171,16 +1210,15 @@ impl Panel {
             "diag_bt" => match &self.telemetry {
                 Some(t) => {
                     let mac = t.bt_local_mac_str();
-                    if t.bt_connected != 0 {
-                        let dev = if t.bt_device_str().is_empty() {
-                            "Connected"
-                        } else {
-                            t.bt_device_str()
+                    if t.bt_connected != 0 || t.bt_hfp_state != 0 {
+                        let dev = match phone::active_name(t) {
+                            "" => "Connected",
+                            name => name,
                         };
                         if !mac.is_empty() {
                             format!("{dev} · {mac}")
                         } else {
-                            format!("{dev} (S{} · {}/5)", t.bt_active_slot, t.bt_paired_count)
+                            format!("{dev} · {}/5 paired", t.bt_paired_count)
                         }
                     } else if !mac.is_empty() {
                         format!("{mac} · {}/5 paired", t.bt_paired_count)
@@ -1188,7 +1226,7 @@ impl Panel {
                         format!(
                             "Idle · {}/5 paired · Audio {}",
                             t.bt_paired_count,
-                            if t.bt_audio_en == 2 { "On" } else { "Off" }
+                            match t.bt_audio_en { 1 => "Off", 2 => "On", _ => "--" }
                         )
                     }
                 }
@@ -1222,11 +1260,7 @@ impl Panel {
             },
             "diag_hw" => match &self.telemetry {
                 Some(t) => {
-                    let vol = if t.master_vol <= 40 {
-                        format!("{}", t.master_vol)
-                    } else {
-                        "--".into()
-                    };
+                    let vol = self.diagnostic_volume();
                     let zone = if t.thermal_zone < 8 {
                         format!("Z{}", t.thermal_zone)
                     } else {
@@ -1237,7 +1271,7 @@ impl Panel {
                     } else {
                         "--".into()
                     };
-                    let disc = if t.front_source == 6 {
+                    let disc = if t.disc_active() {
                         " Disc:Play"
                     } else if t.disc_avail != 0 {
                         " Disc:In"
@@ -1245,14 +1279,12 @@ impl Panel {
                         ""
                     };
                     format!(
-                        "Vol:{vol} {zone} {cap} H:{}K{disc}",
+                        "{vol} {zone} {cap} H:{}K{disc}",
                         t.stock_heap_free / 1024
                     )
                 }
-                None => match self.master_vol {
-                    Some(v) => format!("Vol:{v} / 40"),
-                    None => "Waiting for telemetry".into(),
-                },
+                None if self.master_vol.is_some() || self.mute_mode != 0 => self.diagnostic_volume(),
+                None => "Waiting for telemetry".into(),
             },
             "export_logs" => {
                 if self.export_requested {
@@ -1375,7 +1407,18 @@ impl Panel {
                     "Offline".into()
                 }
             }
-            k if k.starts_with("lag") => format!("{:.2} ms", s.delay_ms(k[3..].parse().unwrap())),
+            "lag4" if self.factory_home && !s.mixer.sub() => "Off".into(),
+            k if k.starts_with("lag") => {
+                let i = k[3..].parse::<usize>().unwrap();
+                let ms = if self.factory_home {
+                    let cm = s.scene().alignment_cm(s.mixer.sub())[i];
+                    let rear = if matches!(i, 2 | 3) { s.value("rear_lag") } else { 0 };
+                    f32::from(cm) * 10. / 343. + f32::from(rear)
+                } else {
+                    s.delay_ms(i)
+                };
+                format!("{ms:.2} ms")
+            }
             _ => r.formatted(v),
         }
     }
@@ -1411,7 +1454,7 @@ impl Frame {
             self.header(
                 &format!(
                     "{} · {} · {}",
-                    if m.factory_home { "Preview" } else { "Picture" },
+                    if m.factory_home && s.value("picture_source") != 0 { "Preview" } else { "Picture" },
                     s.picture_label(),
                     if s.mixer.night() { "Night" } else { "Day" }
                 ),
@@ -1439,7 +1482,14 @@ impl Frame {
         if !full {
             self.cmd(Area(star_x - 32, 7, 64, 64), Command::Pin(id))
         }
-        if m.factory_home && id == "camera_view" {
+        if m.factory_home && matches!(id, "bluetooth" | "pairing") {
+            let (name, view) = if id == "bluetooth" {
+                ("Phone", View::HandsFree)
+            } else {
+                ("Pair phone", View::PairPhone)
+            };
+            self.text_action(Area(574, 10, 166, 60), name, Act::Menu(Command::Open(view)), true);
+        } else if m.factory_home && id == "camera_view" {
             let r = Area(596, 10, 146, 60);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
             self.p.label(r, "Live view", 17, t.on_shade);
@@ -1451,7 +1501,7 @@ impl Frame {
                     self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
                     self.p.label(
                         r,
-                        if tel.front_source == 6 {
+                        if tel.disc_active() {
                             "Disc · On"
                         } else {
                             "Open Disc"
@@ -1478,6 +1528,14 @@ impl Frame {
         }
         if id == "debug_log" {
             self.debug_log_view(m, full);
+            return;
+        }
+        if m.factory_home && matches!(id, "wheel" | "wheel_learn") {
+            self.steering_controls(m);
+            return;
+        }
+        if m.factory_home && id == "calls" {
+            self.hands_free(m);
             return;
         }
         if m.factory_home && id == "paired" {
@@ -1609,9 +1667,9 @@ impl Frame {
         let radio = m.telemetry.as_ref();
         let visible = radio.map(|v| v.bt_visibility);
         let full = radio.is_some_and(|v| v.bt_paired_count >= 5);
-        let busy = radio.is_some_and(|v| v.bt_hfp_state >= 2);
+        let busy = radio.is_some_and(phone::busy);
         let status = match visible {
-            _ if busy => "Finish the call to pair",
+            _ if busy => "Phone busy",
             _ if full => "Five saved phones",
             Some(1) => "Visible to nearby phones",
             Some(0) => "Bluetooth visibility is off",
@@ -1635,14 +1693,19 @@ impl Frame {
             self.switch(751, 134, visible == Some(1));
             self.cmd(Area(112, 82, 700, 104), Command::Tap("visible"));
         }
-        let steps = if full {
+        let steps = if busy {
+            [
+                "Wait for the current phone activity to finish.",
+                "Then turn on visibility and search from your phone.",
+            ]
+        } else if full {
             [
                 "Open Saved phones and remove an unused registration.",
                 "Then return here to add your phone.",
             ]
         } else {
             [
-                "Enable visibility and select the receiver in your phone’s Bluetooth list.",
+                "Turn on visibility, then find the receiver in your phone’s Bluetooth list.",
                 "Check that both screens show the same digits before accepting.",
             ]
         };
@@ -1677,19 +1740,15 @@ impl Frame {
     }
 
     fn hands_free(&mut self, m: &Panel) {
-        self.header("Phone", true, true);
         let t = self.p.t;
         let radio = m.telemetry.as_ref();
-        let slot = radio.map_or(0, |v| v.bt_hfp_slot);
         let hfp = radio.map_or(0, |v| v.bt_hfp_state);
-        let name = radio
-            .filter(|_| hfp != 0 && (1..=5).contains(&slot))
-            .map_or("", |v| v.bt_name_str(usize::from(slot - 1)));
+        let name = radio.map_or("", phone::hands_free_name);
         let status = match (radio, hfp) {
             (None, _) => "Waiting for Bluetooth",
+            (Some(t), _) if phone::busy(t) => "Phone busy",
             (_, 0) => "No hands-free connection",
-            (_, 1) => "Hands-free connected",
-            _ => "Call in progress",
+            _ => "Hands-free connected",
         };
         self.p.block(Area(112, 82, 700, 120), 32, t.shade);
         self.p
@@ -1710,38 +1769,28 @@ impl Frame {
             17,
             t.on_shade,
         );
-        let auto = radio.map_or(0, |v| v.bt_autoanswer);
         let r = Area(112, 215, 700, 83);
         self.p.block(r, 24, t.rail);
         self.p
             .left(Area(138, r.1, 395, r.3), "Auto answer", 20, t.text);
-        if matches!(auto, 1 | 2) && hfp < 2 {
-            self.switch(752, r.cy(), auto == 2);
-            self.cmd(r, Command::Tap("answer"));
+        if let Some(reason) = m.bt_blocked("answer") {
+            self.p.label(Area(574, r.1, 226, r.3), reason, 16, t.hint);
         } else {
-            self.p.label(
-                Area(574, r.1, 226, r.3),
-                if hfp >= 2 {
-                    "During call"
-                } else {
-                    "Awaiting status"
-                },
-                16,
-                t.hint,
-            );
+            self.switch(752, r.cy(), m.bt_switch("answer") == Some(true));
+            self.cmd(r, Command::Tap("answer"));
         }
         for (x, label, view) in [
-            (112, "Saved phones", "paired"),
-            (470, "Call settings", "calls"),
+            (112, "Saved phones", View::Leaf("paired")),
+            (470, "Pair phone", View::PairPhone),
         ] {
             let r = Area(x, 318, 342, 76);
             self.p.block(r, 28, t.shade);
             self.p.label(r, label, 19, t.on_shade);
-            self.cmd(r, Command::Open(View::Leaf(view)));
+            self.cmd(r, Command::Open(view));
         }
         self.p.note(
             Area(116, 410, 696, 48),
-            "Incoming calls use the receiver’s answer and end buttons.",
+            "Use the receiver’s call controls to answer or end a call.",
             16,
         );
     }
@@ -1804,6 +1853,12 @@ impl Frame {
                     false,
                     false,
                 );
+                if phone::busy(tel) || tel.bt_generation == 0 {
+                    let status = if phone::busy(tel) { "Phone busy" } else { "Refreshing devices" };
+                    self.p.label(Area(544, y, 268, 56), status, 16, t.hint);
+                    shown += 1;
+                    continue;
+                }
                 self.add(info_r, Act::BtSelectDevice(slot));
 
                 let conn_r = Area(544, y, 148, 56);
@@ -1831,7 +1886,7 @@ impl Frame {
                 self.p
                     .block(Area(del_r.0, del_r.cy() - 22, del_r.2, 44), 22, t.rail);
                 self.p.label(del_r, "Delete", 15, t.hint);
-                self.add(del_r, Act::BtDelete(slot));
+                self.cmd(del_r, Command::Open(View::ForgetPhone(Some(slot))));
 
                 if shown < 4 && !active {
                     self.rule(y + 55);
@@ -1923,16 +1978,17 @@ impl Frame {
                 let p = match active {
                     Some(Mode::Apple) => "Apple CarPlay".to_string(),
                     Some(Mode::Android) => "Android Auto".to_string(),
-                    None if tel.bt_connected != 0 && !tel.bt_device_str().is_empty() =>
-                        format!("Bluetooth · {}", tel.bt_device_str()),
+                    None if !phone::active_name(tel).is_empty() =>
+                        format!("Bluetooth · {}", phone::active_name(tel)),
+                    None if tel.bt_hfp_state != 0 => "Bluetooth hands-free".into(),
                     None => "No active phone session".into(),
                 };
                 let f = tel.proj_focus_summary();
                 let w = tel.wifi_label().to_string();
-                let h = if tel.bt_hfp_state != 0 {
-                    format!("Active (Slot {})", tel.bt_hfp_slot)
-                } else {
-                    "Idle".into()
+                let h = match (tel.bt_hfp_state, tel.bt_hfp_slot) {
+                    (0, _) => "Idle".into(),
+                    (_, slot @ 1..=5) => format!("Active (Slot {slot})"),
+                    _ => "Active".into(),
                 };
                 (p, f, w, h)
             }
@@ -1940,7 +1996,7 @@ impl Frame {
                 "Waiting for USB telemetry".into(),
                 "Idle".into(),
                 m.wireless_report().label().into(),
-                "Idle".into(),
+                "Unknown".into(),
             ),
         };
         self.p.left(Area(132, 152, 340, 26), &phone_label, 16, t.text);
@@ -1988,11 +2044,11 @@ impl Frame {
         // Row 5: Wi-Fi & HFP status strip
         self.p.icon(Icon::Wireless, 140, 383, 22, t.hint);
         self.p.note(Area(166, 360, 336, 46), &wifi_label, 16);
-        self.p.label(
-            Area(510, 360, 294, 46),
-            &format!("HFP: {hfp_label}"),
-            15,
-            t.hint,
+        self.text_action(
+            Area(510, 352, 294, 64),
+            &format!("Phone · {hfp_label}"),
+            Act::Menu(Command::Open(View::HandsFree)),
+            true,
         );
 
         self.p.note(
@@ -2118,7 +2174,11 @@ impl Frame {
                 }
             }
             Some(View::PairPhone) => self.pair_phone(m),
-            Some(View::HandsFree) => self.hands_free(m),
+            Some(View::HandsFree) => {
+                self.header("Phone", true, true);
+                self.hands_free(m);
+            }
+            Some(View::ForgetPhone(slot)) => self.forget_phone(m, slot),
             Some(View::Leaf(id)) => self.detail(m, id),
             Some(View::Choices(id)) => self.choices(m, id),
             Some(View::Reset(id)) => {

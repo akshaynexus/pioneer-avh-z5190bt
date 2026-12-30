@@ -80,11 +80,11 @@ enum avh_native_action {
     AVH_ACT_NONE = 0,
     AVH_ACT_VOL_UP = 1,           /* stock_audio_cmd(0, 0) */
     AVH_ACT_VOL_DOWN = 2,         /* stock_audio_cmd(1, 0) */
-    AVH_ACT_MUTE_TOGGLE = 3,      /* stock_audio_cmd(5, 0) */
+    AVH_ACT_MUTE_TOGGLE = 3,      /* arg0 = expected stock mute state */
     AVH_ACT_ATT_TOGGLE = 4,       /* stock_audio_cmd(4, 0) */
     AVH_ACT_SPK_LEVEL = 5,        /* arg0=ch(0..3), arg1=delta(-1/+1) */
     AVH_ACT_LISTEN_POS = 6,       /* arg0=pos(0..4) -> stock_audio_cmd(49+pos, 0) */
-    AVH_ACT_SLA = 7,              /* arg0=db(-4..+4) -> stock_audio_value(6, 1, &db, 0) */
+    AVH_ACT_SLA = 7,              /* arg0=db(-4..+4), arg1=expected stock front source */
     AVH_ACT_TA_MODE = 8,          /* Opens Pioneer TA window 63 (stock_win_open(63,110,0,0)) */
     AVH_ACT_CROSSOVER_HP = 9,     /* arg0=ch(0=Front,1=Rear), arg1=encoded(on<<8|slope<<5|cut) */
     AVH_ACT_REAR_OUT = 10,        /* arg0=0(Rear:67)/1(Sub:68), guarded Standard+SrcOFF+ext0 */
@@ -115,9 +115,9 @@ enum avh_native_action {
     AVH_ACT_SAVE_SOUND = 34,      /* stock_audio_cmd(54, 0) Save Sound Settings */
     AVH_ACT_LOAD_SOUND = 35,      /* arg0=0(Saved:55)/1(AutoEQ&TA:56)/2(Initial:57) */
     AVH_ACT_DIMMER_PERSIST = 36,  /* arg0=0(Day:6)/1(Night:7), arg1=step(1..48) -> 0x203e79a4 */
-    AVH_ACT_FOLDER_STEP = 37,     /* arg0=+1(Next)/-1(Prev) -> USB 10/11 or Disc 8/9 */
+    AVH_ACT_FOLDER_STEP = 37,     /* arg0=+1(Next)/-1(Prev), arg1=expected front USB 16 or Disc 6 */
     AVH_ACT_DISC_OPEN = 38,       /* guarded stock_select_source(6, 0) if disc_avail */
-    AVH_ACT_MEDIA_LIST = 39,      /* USB list request (0x2038aa3c) / open stock browse */
+    AVH_ACT_MEDIA_LIST = 39,      /* arg1=expected front USB 16 or Disc 6 */
     AVH_ACT_DAP_SYNC = 40         /* arg0=packed DAP flags, arg1=width(50..150) -> ISC SYSTEM 0xd4 when Linux>=821 */
 };
 
@@ -153,7 +153,7 @@ struct avh_telemetry {
     uint8_t cam_en;           /* 0/1/2 from stock_cam_setting */
     uint8_t listen_pos;       /* 0..5 from stock_listen_pos */
     uint8_t ta_mode;          /* stock_ta_mode (0x203843b4) */
-    int8_t  sla_db;           /* -4..+4 from stock_sla_level */
+    int8_t  sla_db;           /* -4..+4 from stock_sla_level, 127 when unavailable */
     uint8_t autoeq_en;        /* 1=Off, 2=On from stock_autoeq_enabled (0x203843cc) */
     uint8_t wifi_state;       /* enum avh_wifi_probe_state */
     uint8_t wifi_configured;  /* bit 0 CarPlay, bit 1 Android Auto */
@@ -161,7 +161,9 @@ struct avh_telemetry {
     uint32_t mat_heap_peak;   /* material_heap_peak() */
     int8_t  spk_levels[4];    /* FL, FR, RL, RR (-24..+10 dB) */
     int8_t  pic_vals[5];      /* Brightness, Contrast, Color, Hue, Temp */
-    uint8_t wifi_platform, wifi_error, _pad1; /* state/src/wireless.rs */
+    uint8_t wifi_platform, wifi_error;
+    /* arg1 for BT select/connect/disconnect/delete/clear, 0 unavailable. */
+    uint8_t bt_generation;
     uint8_t bt_names[5][24];  /* Up to 5 paired BT device names */
     /* v2 fields (offset 268..384) */
     uint8_t bt_local_mac[18]; /* Local BT MAC "AA:BB:CC:DD:EE:FF\0" from 0x2039a004+0x1c5ad */

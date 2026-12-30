@@ -183,6 +183,8 @@ static struct {
     uint8_t anim_active;
     uint8_t anim_armed;
     uint8_t realtime_frames;
+    uint8_t telemetry_front, telemetry_ext, pioneer_pill_cancel;
+    uint8_t last_fb_front, transport_front;
     uint32_t pioneer_pill_ms;
     uint32_t anim_ms;
     uint32_t last_drain_ms;
@@ -190,6 +192,10 @@ static struct {
 #ifdef AVH_VM_DISPLAY
     uint32_t vm_seq, vm_session, vm_item, vm_art;
 #endif
+    /* Task 31 only. Never retain raw registration records or publish their digest. */
+    uint64_t bt_fingerprint;
+    uint8_t bt_generation, bt_occupied, bt_audio, bt_hands_free;
+    uint8_t last_fb_bt_generation, transport_bt_generation;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -362,6 +368,8 @@ static void deactivate_services(void) {
     state.proj_packed = 0;
     state.source_sampled = 0;
     state.last_fb_session = 0;
+    state.last_fb_front = 0;
+    state.last_fb_bt_generation = 0;
     state.last_fb_source = 0;
     state.last_fb_state = 0;
     state.last_fb_item = 0;
@@ -570,8 +578,16 @@ static int32_t application(void *arg) {
     state.brightness = s.brightness;
     state.source = s.source;
     state.session = s.session;
+    /* OPEN and an externally changed front source can both start a session.
+     * Query it on the first safe UI pass, even if telemetry queued a frame. */
+    if (flags & MATERIAL_QUERY)
+        state.want_query = 1;
     if (flags & MATERIAL_TRANSPORT) {
         state.want_transport = 1;
+        /* Preserve the stock route behind the displayed controls. Both
+         * USB and Disc report MATERIAL_USB, even during a source switch. */
+        state.transport_front = state.last_fb_front;
+        state.transport_bt_generation = state.last_fb_bt_generation;
         state.transport_source = s.source;
         state.transport_session = s.session;
         state.transport_cmd = s.transport;
@@ -685,6 +701,31 @@ static void release(void) {
 static int pioneer_return_eligible(void) {
     return state.pioneer_mode && !load(&state.disabled) && !load(&state.bypass) &&
            !load(&state.tainted) && !load(&state.focus) && owner() != 0;
+}
+
+/* Only Task 31 may consult the source/call guards. The drawing path uses
+ * pioneer_return_eligible alone and never calls the status manager. */
+static int phone_busy(void) {
+    return stock_bt_hfp_state() >= 2 || stock_aap_call_active() != 0;
+}
+
+static uint32_t pioneer_return_root(void) {
+    if (!pioneer_return_eligible() || !back() || phone_busy() ||
+        avh_source_interrupt_blocked(stock_front_source()))
+        return 0;
+    return owner();
+}
+
+static void return_from_pioneer(uint32_t now, uint32_t home, uint8_t touch) {
+    state.pioneer_mode = 0;
+    /* If HOME wins a race with a held pill, still consume that touch's UP. */
+    state.pioneer_pill_cancel = 1;
+    state.return_home = RETURN_TO_HOME;
+    state.tracking = 1;
+    store(&state.root, home);
+    state.origin = now - STOCK_GRACE_MS;
+    log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, touch, home);
+    state.pioneer_left_home = 0;
 }
 
 static void enter_pioneer_mode(uint32_t now) {
@@ -816,8 +857,6 @@ static void dispatch_contacts(uint32_t ms) {
                     state.want_select = 1;
                     state.select_source = state.source;
                 }
-                if (flags & MATERIAL_QUERY)
-                    state.want_query = 1;
             }
         }
     }
@@ -890,7 +929,24 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
 #endif
     if (sess != 0u && src >= MATERIAL_BLUETOOTH && src <= MATERIAL_AUX) {
         struct material_now_with_album track;
+        uint32_t front = stock_front_source();
         if (avh_source_playback(sess, src, &track)) {
+            /* A switch can land during a multi-getter track snapshot. Retry
+             * on the next pass instead of caching a mixed-source item. */
+            if (stock_front_source() != front || owner() != root || !back()) {
+                state.want_query = 1;
+                return;
+            }
+            /* Link the visible controls to the registration AND active
+             * audio slot that supplied this playback report. A late phone
+             * swap can keep both the title and the stock source identical. */
+            uint8_t bt_generation = 0;
+            if (src == MATERIAL_BLUETOOTH && track.now.state != MATERIAL_UNAVAILABLE) {
+                if (state.bt_occupied && state.bt_audio && state.bt_audio == stock_bt_active_slot())
+                    bt_generation = state.bt_generation;
+                else
+                    track.now.caps = track.now.modes = 0;
+            }
             const struct material_now *fb = &track.now;
             uint32_t detail = avh_fnv1a_u32(2166136261u, fb->position_ms);
             detail = avh_fnv1a_u32(detail, fb->duration_ms);
@@ -902,11 +958,16 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
                 detail = avh_fnv1a_text(detail, track.album, sizeof track.album);
             for (unsigned i = 0; i < 6; ++i)
                 detail = avh_fnv1a_u32(detail, fb->presets[i]);
-            if (detail != state.last_fb_detail || sess != state.last_fb_session || src != state.last_fb_source ||
+            uint32_t reported_front = fb->state == MATERIAL_UNAVAILABLE ? 0 : front;
+            if (bt_generation != state.last_fb_bt_generation ||
+                reported_front != state.last_fb_front || detail != state.last_fb_detail ||
+                sess != state.last_fb_session || src != state.last_fb_source ||
                 fb->state != state.last_fb_state || fb->item != state.last_fb_item) {
                 if (issue(PLAYBACK, now, 0, &track, 0, 0) < 0)
                     return;
                 state.last_fb_detail = detail;
+                state.last_fb_front = reported_front;
+                state.last_fb_bt_generation = bt_generation;
                 state.last_fb_session = sess;
                 state.last_fb_source = src;
                 state.last_fb_state = fb->state;
@@ -962,22 +1023,65 @@ static uint32_t read_bt_devices(struct avh_telemetry *t) {
     _Alignas(4) uint8_t list[0x284];
     avh_zero_bytes(list, sizeof list);
     stock_bt_paired_list(list);
+    uint32_t connected = stock_bt_connected(), slot = stock_bt_active_slot();
+    uint32_t hfp_state = stock_bt_hfp_state(), hfp = stock_bt_hfp_slot();
+    if (t) {
+        t->bt_connected = connected == 1;
+        t->bt_active_slot = slot <= 5 ? slot : 0;
+        t->bt_hfp_state = hfp_state;
+        t->bt_hfp_slot = hfp <= 5 ? hfp : 0;
+    }
     uint32_t occupied = 0;
-    uint32_t slot = t ? stock_bt_active_slot() : 0;
-    if (t) t->bt_active_slot = slot <= 5 ? slot : 0;
-    /* Stock paired-device enumeration at 0x20534b10 uses the name field
-     * within each 128-byte record. Preserve holes for 1-based selection. */
+    uint64_t fingerprint = UINT64_C(14695981039346656037);
+    int valid = connected <= 1 && hfp_state <= 1 && stock_bt_ready() == 1;
+    /* 0x2036e5e0 copies a four-byte header and five 128-byte records.
+     * 0x20534b10 enumerates names, while 0x2036e824 compares the 12
+     * address digits. Include the whole occupied record in the local
+     * FNV-1a fingerprint, even bytes beyond the displayed name. */
     for (unsigned i = 0; i < 5; ++i) {
-        const uint8_t *name = list + 0x2d + 0x80 * i;
-        if (!*name) continue;
+        const uint8_t *entry = list + 0x80 * i;
+        const uint8_t *name = entry + 0x2d;
+        if (!*name) {
+            if (entry[0x0d]) valid = 0;
+            continue;
+        }
         occupied |= 1u << i;
+        for (unsigned j = 0; j < 12; ++j) {
+            uint8_t c = entry[0x0d + j];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+                  (c >= 'a' && c <= 'f'))) valid = 0;
+        }
+        for (unsigned j = 4; j < 4 + 0x80; ++j)
+            fingerprint = (fingerprint ^ entry[j]) * UINT64_C(1099511628211);
         if (!t) continue;
-        t->bt_slot_caps[i] = list[0x06 + 0x80 * i];
+        t->bt_slot_caps[i] = entry[0x06];
         ++t->bt_paired_count;
         avh_copy_utf8(t->bt_names[i], sizeof t->bt_names[i], name, 0x80 - 0x2d);
         if (t->bt_connected && slot == i + 1)
             avh_copy_utf8(t->bt_device, sizeof t->bt_device, name, 0x80 - 0x2d);
     }
+    uint32_t audio = connected ? slot : 0, hands_free = hfp_state ? hfp : 0;
+    if (!valid || !occupied ||
+        (connected && (!audio || audio > 5 || !(occupied & (1u << (audio - 1))))) ||
+        (hfp_state && (!hands_free || hands_free > 5 || !(occupied & (1u << (hands_free - 1)))))) {
+        state.bt_occupied = 0;
+        return 0;
+    }
+    if (state.bt_occupied != occupied || state.bt_fingerprint != fingerprint ||
+        state.bt_audio != audio || state.bt_hands_free != hands_free) {
+        /* Dispatch may invalidate a snapshot, but only telemetry can
+         * establish a new one. Even a later reversal needs fresh consent. */
+        if (!t) {
+            state.bt_occupied = 0;
+            return 0;
+        }
+        state.bt_occupied = occupied;
+        state.bt_fingerprint = fingerprint;
+        state.bt_audio = audio;
+        state.bt_hands_free = hands_free;
+        if (++state.bt_generation == 0) ++state.bt_generation;
+    }
+    if (t) t->bt_generation = state.bt_generation;
     return occupied;
 }
 
@@ -1016,10 +1120,46 @@ static void read_projection(struct avh_telemetry *t) {
     if (label) avh_copy_utf8(t->proj_phone_name, sizeof t->proj_phone_name, label, 64);
 }
 
+/* The stock SLA group switch at 0x205d9e40 checks Disc form and USB
+ * media type (not USB device type). All its getters return the signed byte
+ * at display + 0x1c4b2. Report an unavailable value outside the UI range. */
+static int32_t read_source_level(uint32_t front, uint32_t ext) {
+    if (ext != 0) return INT8_MAX;
+    switch (front) {
+    case AVH_SYS_BTAUDIO:
+    case AVH_SYS_AUX:
+    case 13: /* Composite AV, distinct from AUX */
+        break;
+    case AVH_SYS_USB: {
+        uint32_t type = stock_usb_media_type();
+        if (stock_aap_connected() || type < 1 || type > 2) return INT8_MAX;
+        break;
+    }
+    case AVH_SYS_DISC: {
+        uint32_t form = stock_disc_form();
+        if (form < 2 || form > 18) return INT8_MAX;
+        break;
+    }
+    default: return INT8_MAX;
+    }
+    int32_t db = stock_sla_level();
+    return db >= -4 && db <= 4 ? db : INT8_MAX;
+}
+
 __attribute__((noinline))
 static void sync_telemetry(uint32_t now, uint32_t root) {
-    if (load(&state.pressed) ||
-        (state.telemetry_valid && now - state.telemetry_ms < TELEMETRY_POLL_MS))
+    if (load(&state.pressed))
+        return;
+    /* The stock SRC key and external source changes need no Material tap.
+     * Compare the cheap routing getters each drain. Keep the full snapshot
+     * on its usual cadence unless the receiver actually changed routes. */
+    uint32_t front = stock_front_source(), ext = stock_ext_mode();
+    if (state.telemetry_valid && front == state.telemetry_front && ext == state.telemetry_ext &&
+        now - state.telemetry_ms < TELEMETRY_POLL_MS)
+        return;
+    /* TEL is diagnostic only and never creates a playback session. Keep it
+     * visible while Home owns the display, but defer other interrupted routes. */
+    if (front != AVH_SYS_TEL_INTERRUPT && avh_source_interrupt_blocked(front))
         return;
     struct avh_telemetry t;
     avh_zero_bytes((uint8_t *)&t, sizeof t);
@@ -1029,7 +1169,6 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
         avh_copy_ascii(t.fw_bt, sizeof t.fw_bt, fw + 0x59, 11);
     }
     avh_copy_ascii(t.fw_mecha, sizeof t.fw_mecha, stock_mecha_version(), 12);
-    t.bt_connected = stock_bt_connected() == 1;
     t.bt_audio_en = stock_bt_audio_setting();
     t.bt_play_state = stock_bt_play_state();
     read_bt_devices(&t);
@@ -1038,14 +1177,11 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.bt_autoconn = autoconn <= 1 ? autoconn : 0xff;
     t.bt_visibility = visibility <= 1 ? visibility : 0xff;
     t.bt_autoanswer = stock_bt_autoanswer();
-    t.bt_hfp_state = stock_bt_hfp_state();
-    uint32_t hfp = stock_bt_hfp_slot();
-    t.bt_hfp_slot = hfp <= 5 ? hfp : 0;
-    t.front_source = stock_front_source();
+    t.front_source = front;
     t.carplay_raw = stock_carplay_active();
     t.aap_connected = stock_aap_connected();
     t.aap_allowed = stock_aap_allowed();
-    t.ext_mode = stock_ext_mode();
+    t.ext_mode = ext;
     t.usb_dev_type = stock_usb_device_type();
     read_projection(&t);
     t.speaker_mode = stock_speaker_mode();
@@ -1072,7 +1208,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     uint32_t pos = stock_listen_pos();
     t.listen_pos = pos < sizeof map ? map[pos] : 0xff;
     t.ta_mode = stock_ta_mode();
-    t.sla_db = stock_sla_level();
+    t.sla_db = read_source_level(front, ext);
     t.autoeq_en = stock_autoeq_enabled();
     t.autoeq_mic = stock_autoeq_mic();
     t.autoeq_measured = stock_autoeq_measured();
@@ -1095,13 +1231,24 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.spk_levels[2] = stock_spk_level_rl();
     t.spk_levels[3] = stock_spk_level_rr();
     avh_picture_values(t.pic_vals);
-    if (!grant_live(root) || owner_continuity(0) != root) return;
+    /* Never bind settings or a playback session to a mixed source report. */
+    if (!grant_live(root) || owner_continuity(0) != root ||
+        stock_front_source() != front || stock_ext_mode() != ext ||
+        (front != AVH_SYS_TEL_INTERRUPT && avh_source_interrupt_blocked(front))) return;
     uint8_t bt = t.bt_active_slot | (t.bt_connected << 3) | (t.bt_play_state << 4);
     if (state.last_bt != bt)
         log_event(now, AVH_LOG_BT_EVENT, t.bt_active_slot, t.bt_connected, t.bt_play_state);
     state.last_bt = bt;
+    /* The requested source can become active between drains. The telemetry
+     * repaint must not delay its first playback report behind a pending flip. */
+    if (state.session && state.telemetry_valid &&
+        (front != state.telemetry_front ||
+         (front == AVH_SYS_BTAUDIO && t.bt_generation != state.last_fb_bt_generation)))
+        state.want_query = 1;
     state.telemetry_ms = now;
     state.telemetry_valid = 1;
+    state.telemetry_front = t.front_source;
+    state.telemetry_ext = t.ext_mode;
     issue(TELEMETRY, now, 0, &t, 0, 0);
 }
 
@@ -1207,24 +1354,31 @@ static void sync_services(uint32_t now) {
     }
 }
 
-static uint32_t perform_bt_action(uint32_t op, uint32_t arg) {
-    if (!stock_bt_ready() || stock_bt_hfp_state() >= 2) return 0;
+static uint32_t perform_bt_action(uint32_t op, uint32_t arg, uint32_t generation) {
+    if (stock_bt_ready() != 1 || stock_bt_hfp_state() >= 2) return 0;
     uint32_t busy1 = stock_bt_busy1(), busy2 = stock_bt_busy2();
     if (busy1 == 1 || busy1 == 2 || busy2 == 1 || busy2 == 3) return 0;
     switch (op) {
+    case AVH_ACT_BT_SELECT_DEV:
     case AVH_ACT_BT_CONNECT:
     case AVH_ACT_BT_DISCONNECT:
     case AVH_ACT_BT_DELETE:
-        if (arg < 1 || arg > 5) return 0;
+    case AVH_ACT_BT_CLEAR_MEM: {
+        if (!generation || generation != state.bt_generation || !state.bt_occupied ||
+            stock_bt_connect_busy() != 0 || !read_bt_devices(0)) return 0;
+        if (op == AVH_ACT_BT_CLEAR_MEM)
+            return arg == 0 ? stock_bt_clear_mem() : 0;
+        if (arg < 1 || arg > 5 || !(state.bt_occupied & (1u << (arg - 1)))) return 0;
+        int active = state.bt_audio == arg || state.bt_hands_free == arg;
         if (op == AVH_ACT_BT_CONNECT)
-            return stock_bt_connect_busy() == 1 ? 0 : stock_bt_connect(arg, 0);
+            return active ? 0 : stock_bt_connect(arg, 0);
         if (op == AVH_ACT_BT_DISCONNECT)
-            return stock_bt_disconnect(arg, 255);
-        if (stock_bt_del_ready() != 1 || !(read_bt_devices(0) & (1u << (arg - 1))))
-            return 0;
-        return stock_bt_delete(arg);
-    case AVH_ACT_BT_CLEAR_MEM:
-        return stock_bt_clear_mem();
+            return active ? stock_bt_disconnect(arg, 255) : 0;
+        if (op == AVH_ACT_BT_DELETE)
+            return stock_bt_del_ready() == 1 ? stock_bt_delete(arg) : 0;
+        stock_bt_select_device(arg, 1);
+        return 1;
+    }
     case AVH_ACT_BT_AUTOCONN: {
         if (arg > 1) return 0;
         /* This is a toggle. Never invert an unknown or already correct value. */
@@ -1256,7 +1410,10 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
     switch (op) {
     case AVH_ACT_VOL_UP: return stock_audio_cmd(0, 0);
     case AVH_ACT_VOL_DOWN: return stock_audio_cmd(1, 0);
-    case AVH_ACT_MUTE_TOGGLE: return stock_audio_cmd(5, 0);
+    case AVH_ACT_MUTE_TOGGLE:
+        if (arg < AVH_MUTE_CLEAR || arg > AVH_MUTE_ATT || stock_main_mute() != arg)
+            return 0;
+        return stock_audio_cmd(5, 0);
     case AVH_ACT_ATT_TOGGLE: return stock_audio_cmd(4, 0);
     case AVH_ACT_SPK_LEVEL: return avh_speaker_step(arg, b);
     case AVH_ACT_LISTEN_POS: {
@@ -1267,7 +1424,13 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         return allowed == 1 ? stock_audio_cmd(49 + arg, 0) : 0;
     }
     case AVH_ACT_SLA: {
-        if (a < -4 || a > 4) return 0;
+        /* The wire value at 0x20ce2290 is signed +4..-4, used at 0x205da97c.
+         * The payload carries no source, so revalidate the sender's route. */
+        if (a < -4 || a > 4 || (uint32_t)b != stock_front_source())
+            return 0;
+        int32_t current = read_source_level((uint32_t)b, stock_ext_mode());
+        if (current == INT8_MAX || current == a ||
+            stock_front_source() != (uint32_t)b || stock_ext_mode()) return 0;
         uint8_t db = (uint8_t)a;
         return stock_audio_value(AVH_VAL_SLA, 1, &db, 0);
     }
@@ -1298,6 +1461,7 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         if (arg < 1 || arg > 2) return 0;
         stock_usb_mtp_set(arg);
         break;
+    case AVH_ACT_BT_SELECT_DEV:
     case AVH_ACT_BT_CONNECT:
     case AVH_ACT_BT_DISCONNECT:
     case AVH_ACT_BT_DELETE:
@@ -1305,10 +1469,10 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
     case AVH_ACT_BT_AUTOCONN:
     case AVH_ACT_BT_VISIBILITY:
     case AVH_ACT_BT_AUTOANSWER:
-        return perform_bt_action(op, arg);
-    case AVH_ACT_FOLDER_STEP: return avh_folder_step(a);
+        return perform_bt_action(op, arg, (uint32_t)b);
+    case AVH_ACT_FOLDER_STEP: return avh_folder_step(a, (uint32_t)b);
     case AVH_ACT_DISC_OPEN: return avh_disc_open();
-    case AVH_ACT_MEDIA_LIST: return avh_media_list();
+    case AVH_ACT_MEDIA_LIST: return avh_media_list((uint32_t)b);
     case AVH_ACT_DAP_SYNC: {
         /* Normal Linux version from ISC startup (0x202ea040). Stock 820
          * must never receive the private SYSTEM opcode. */
@@ -1341,10 +1505,6 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         if (arg > 1) return 0;
         stock_bt_audio_set(1 + arg);
         return stock_bt_audio_server(arg);
-    case AVH_ACT_BT_SELECT_DEV:
-        if (arg < 1 || arg > 5) return 0;
-        stock_bt_select_device(arg, 1);
-        break;
     case AVH_ACT_BT_OPEN_MENU:
         if (arg == 3) stock_phone_open(1, 0);
         else if (arg == 1 || arg == 2) stock_bt_open_menu(arg);
@@ -1364,8 +1524,15 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
     case AVH_ACT_DISPLAY_OFF:
         stock_win_open(28, AVH_WIN_EMPTY, 0, 0);
         break;
-    case AVH_ACT_OPEN_PIONEER_SRC:
+    case AVH_ACT_OPEN_PIONEER_SRC: {
+        /* A held player exit must not select the old source again if
+         * steering controls changed input before the finger was lifted. */
+        uint32_t front = arg == MATERIAL_BLUETOOTH ? AVH_SYS_BTAUDIO :
+                         arg == MATERIAL_RADIO ? AVH_SYS_RADIO :
+                         arg == MATERIAL_USB ? AVH_SYS_USB : 0;
+        if (!front || !avh_media_route_live(front)) return 0;
         return avh_source_open_pioneer(arg);
+    }
     case AVH_ACT_EXPORT_LOGS: {
         /* ISC SYSTEM request, no payload and no asynchronous callback.
          * Only a queued request starts the boot-wide cooldown. */
@@ -1405,6 +1572,8 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
                          state.transport_session == state.session &&
                          state.transport_source == state.source;
     uint32_t cmd = state.transport_cmd, arg = state.transport_arg;
+    uint32_t expected_front = state.transport_front;
+    uint32_t expected_phone = state.transport_bt_generation;
     state.want_select = state.want_transport = 0;
     if (transport) source = state.source;
     if (!selecting && !transport &&
@@ -1420,7 +1589,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
      * and keep a preempted export from appearing successful. */
     int log_sys_action = action.op != AVH_ACT_DAP_SYNC;
     uint32_t rc = action.op == AVH_ACT_EXPORT_LOGS ? 0xffu : 0u;
-    if (grant_live(root) && load(&state.focus) == focus && owner() == root) {
+    if (grant_live(root) && load(&state.focus) == focus && owner() == root && !phone_busy()) {
         /* Mirroring previews the Mac's controls without routing commands to
          * either the Mac or the emulated Pioneer Bluetooth stack. */
 #ifdef AVH_VM_DISPLAY
@@ -1430,9 +1599,12 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
 #endif
         if (selecting)
             rc = avh_source_select(source);
-        else if (transport)
-            rc = avh_source_transport(source, cmd, arg);
-        else if (!avh_source_interrupt_blocked(stock_front_source()))
+        else if (transport) {
+            if (source != MATERIAL_BLUETOOTH ||
+                (expected_phone && expected_phone == state.bt_generation &&
+                 state.bt_audio && state.bt_occupied && read_bt_devices(0)))
+                rc = avh_source_transport(source, cmd, arg, expected_front);
+        } else if (!avh_source_interrupt_blocked(stock_front_source()))
             rc = perform_action(action.op, action.a, action.b, &log_sys_action);
     }
     if (!enter()) {
@@ -1503,6 +1675,8 @@ uint32_t avh_drain(void) {
         abandon();
     } else if (state.pioneer_mode) {
         if (!root) state.pioneer_left_home = 1;
+        if (state.pioneer_pill_down && (!root || !pioneer_return_root()))
+            state.pioneer_pill_cancel = 1;
     } else if (load(&state.lost) || !root || !back() || (focus && load(&state.root) != root)) {
         uint32_t tainted = load(&state.tainted);
         uint32_t was_lost = load(&state.lost);
@@ -1528,6 +1702,10 @@ uint32_t avh_drain(void) {
                 state.taint_inval = 0u;
             release();
         }
+    } else if (!focus && !load(&state.tainted) && load(&state.initial_grant_shown) &&
+               (phone_busy() || avh_source_interrupt_blocked(stock_front_source()))) {
+        /* Stock can put Home back on top before a call/lock has cleared. */
+        state.tracking = 0;
     } else if (!focus) {
         if (load(&state.tainted)) {
             /* Keep state.arena untouched while a tainted back slot awaits
@@ -1618,20 +1796,14 @@ uint32_t avh_drain(void) {
 /* The stock 16-byte message already includes the compact panel's +20 X
  * correction. Forward hardware keys, timers, calls and all service messages. */
 uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
-    if (!ctx && msg && !msg->target && msg->kind == 5 && ready() && !load(&state.bypass)) {
-        if (msg->x == 14 && state.pioneer_mode) {
+    if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
+        ready() && !load(&state.bypass)) {
+        if (msg->kind == 5 && msg->x == 14 && state.pioneer_mode) {
             /* Navigation history is diagnostic only. HOME over a priority
              * window still belongs to stock. */
-            uint32_t home = owner();
+            uint32_t home = pioneer_return_root();
             if (home) {
-                uint32_t now = stock_tick();
-                state.pioneer_mode = 0;
-                state.return_home = RETURN_TO_HOME;
-                state.tracking = 1;
-                store(&state.root, home);
-                state.origin = now - STOCK_GRACE_MS;
-                log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, 0, home);
-                state.pioneer_left_home = 0;
+                return_from_pioneer(stock_tick(), home, 0);
                 return 0;
             }
         } else if (load(&state.focus) && (msg->x == 3 || msg->x == 4 || msg->x == 5 ||
@@ -1640,6 +1812,12 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
              * Expedite the next readback. Forward press, repeats and release
              * unchanged so stock retains its source, routing and call guards. */
             state.volume_key = 1;
+        } else if (load(&state.focus) && (msg->x == 1 || msg->x == 8 || msg->x == 9 ||
+                                          msg->x == 66 || msg->x == 67)) {
+            /* 0x20423fd8 emits kind 5/6. Source cycle (0x204152d0) and
+             * skip (0x20480628, 0x20480dcc) are readback hints only.
+             * Stock decides what the key means for this source and hold. */
+            state.want_query = 1;
         }
     }
     if (ctx || !msg || msg->target || msg->kind > 2 || !reserved())
@@ -1650,27 +1828,23 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         state.pioneer_pill_down = 0;
     if (state.pioneer_pill_down) {
         if (kind == 1) {
-            uint32_t home = pioneer_return_eligible() ? owner() : 0;
+            uint32_t home = state.pioneer_pill_cancel ? 0 : pioneer_return_root();
             state.pioneer_pill_down = 0;
             if (home && msg->x >= PILL_X - 12 && msg->x < PILL_X + PILL_W + 12 &&
                 msg->y >= PILL_Y - 12 && msg->y < PILL_Y + PILL_H + 12) {
-                state.pioneer_mode = 0;
-                state.return_home = RETURN_TO_HOME;
-                state.tracking = 1;
-                store(&state.root, home);
-                state.origin = now - STOCK_GRACE_MS;
-                log_event(now, AVH_LOG_PIONEER_RETURN, state.pioneer_left_home, 1, home);
-                state.pioneer_left_home = 0;
+                return_from_pioneer(now, home, 1);
             }
         } else {
+            if (!pioneer_return_root()) state.pioneer_pill_cancel = 1;
             state.pioneer_pill_ms = now;
         }
         return 0;
     }
-    if (kind == 0 && pioneer_return_eligible() &&
+    if (kind == 0 && pioneer_return_root() &&
         msg->x >= PILL_X - 6 && msg->x < PILL_X + PILL_W + 6 &&
         msg->y >= PILL_Y - 6 && msg->y < PILL_Y + PILL_H + 6) {
         state.pioneer_pill_down = 1;
+        state.pioneer_pill_cancel = 0;
         state.pioneer_pill_ms = now;
         return 0;
     }

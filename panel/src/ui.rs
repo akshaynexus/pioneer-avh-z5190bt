@@ -109,7 +109,7 @@ pub enum Act {
     Night(bool),
     LightStep(u8),
     MasterVol(i8),
-    MasterMute,
+    MasterMute(u8),
     OpenPioneerSource,
     OpenCamera,
     DisplayOff,
@@ -405,7 +405,7 @@ impl Panel {
                 self.settings.set_step(i32::from(step));
             }
             MasterVol(_)
-            | MasterMute
+            | MasterMute(_)
             | OpenPioneerSource
             | OpenCamera
             | DisplayOff
@@ -768,13 +768,16 @@ impl Frame {
         let native_disc_playing = m
             .telemetry
             .as_ref()
-            .is_some_and(|tel| tel.front_source == 6);
+            .is_some_and(|tel| tel.disc_active());
         let heading = match (m.arranging, m.first) {
             (false, _) => "Audio sources",
             (true, None) => "Move a source",
             (true, Some(_)) => "Swap with…",
         };
-        if native_clock || native_disc_ready {
+        if native_clock && native_disc_ready {
+            self.p.text(Area(116, 8, 120, 68), "Sources", 27, t.text, true, false);
+            self.text_action(Area(238, 10, 80, 64), "Disc", Act::DiscOpen, native_disc_playing);
+        } else if native_clock || native_disc_ready {
             self.p
                 .text(Area(116, 8, 200, 68), heading, 30, t.text, true, false);
         } else {
@@ -950,9 +953,8 @@ impl Frame {
                         s.active == Some(mode) && s.step == Step::Transport && s.allowed(mode)
                     })
                 } else {
-                    m.now
-                        .as_ref()
-                        .is_some_and(|v| v.state != 0 && v.source == u32::from(id))
+                    !(id == 4 && native_disc_playing)
+                        && m.now.as_ref().is_some_and(|v| v.state != 0 && v.source == u32::from(id))
                 }
             } else {
                 id == c.active_source() && (!m.receiver_build || m.source_enabled(id))

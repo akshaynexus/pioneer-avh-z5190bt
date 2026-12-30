@@ -48,6 +48,13 @@ out/native/controller-vm: $(NATIVE_CHECK_DEPS) tools/controller_vm.rs tools/cont
 
 home-arm:
 	+cargo build --locked --profile receiver --target armv7a-none-eabi --lib -p avh-panel
+# One Cargo process at a time, with the full jobserver available to each.
+# Native ARM fixtures and the receiver gallery can still run in parallel.
+ifeq ($(MAKECMDGOALS),receiver-native)
+host: | home-arm
+native-compact-stress-bin: | native-package-tests
+native-compact-stress: | receiver
+endif
 home-host: host
 	+cargo build --locked --release -p avh-panel --example receiver_capture
 	+cargo test --locked --release -p avh-panel -p avh-state -p avh-controls -p pioneer -p avh-audio --all-features -- --skip module_layout::tests::reference_layout \

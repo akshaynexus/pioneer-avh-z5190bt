@@ -22,7 +22,9 @@ kit="$scratch/kit"
 mkdir -p "$kit"/{application,verification}
 lib=target/armv7a-none-eabi/receiver/libavh_panel.a
 obj="$kit/application/material-home.o"
-roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run,native_start,native_pixels,native_sound,native_seed,native_stage,native_stage_seed,native_tone,native_tone_seed,native_display_report,native_volume,native_telemetry,native_log,native_action_take} MATERIAL_SOURCE)
+roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,cover,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run}
+       material_native_{start,pixels,dirty,anim,sound,seed,stage,stage_seed,tone,tone_seed,display_report,volume,telemetry,log,action_take}
+       MATERIAL_SOURCE)
 printf '%s\n' "${roots[@]}" | sort > "$scratch/exports"
 ld.lld -m armelf -r --gc-sections --strip-debug "${roots[@]/#/-u}" "$lib" -o "$scratch/raw.o"
 # Keep ARM relocations and the public API while making compiler-builtins

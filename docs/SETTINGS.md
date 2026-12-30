@@ -1,14 +1,14 @@
 # Finding settings in Material
 
-Material 07 (native India 8.11 controller link), Material 06 (portable ARM application), the earlier Linux workbench (05), and the browser preview share the same 61-page settings catalog. What each setting actually drives depends on the target.
+Material 07 (native India 8.11 controller link), Material 06 (portable ARM application), the earlier Linux workbench (05), and the browser preview share the same settings catalog. What each setting actually drives depends on the target.
 
 ## Material 07 · native controller behavior
 
-All 61 settings pages are available in Material 07. Only some controls on those pages can request changes from Pioneer. Others affect this session or show information only.
+The [receiver audit](MATERIAL-PARITY.md) covers all 64 settings pages. It distinguishes receiver controls, session preferences, and actions that open a Pioneer screen.
 
 **Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Material keeps preferences, up to 12 starred **Favorites** and source tile order in memory for this boot only. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
 
-For factory-only options, tap **Pioneer** at the top of **Sources** or the main **Settings** screen. This [returns to factory Home](NATIVE.md) for the rest of the boot. Touching Pioneer Home during the initial two-second wait also keeps it active.
+For factory-only options, tap **Pioneer** on **Sources** or **Settings**. To return from Pioneer Home after a normal handoff, tap **Material** or press Home. Wait for calls and priority screens to clear first. The boot-time bypass is separate. See [native behavior](NATIVE.md).
 
 ### Sound and speaker setup
 
@@ -40,7 +40,11 @@ The label appears only after the dimmer has initialized and the brightness ramp 
 
 ### Sources and phone projection
 
-Tap **Bluetooth**, **FM radio**, **USB** or **AUX** on **Sources** to request Pioneer’s player or tuner. Pioneer handles playback and station selection. Press the hardware Home key and wait two seconds for Material to return.
+Choose **Bluetooth**, **FM radio**, **USB**, **Disc** (when present) or **AUX** on **Sources**. Material follows the active input and shows the controls reported by the receiver. USB and disc lists still use the Pioneer browser. AUX playback is controlled on the connected device.
+
+**System → Steering wheel** shows receiver volume, mute and playback feedback. Press a wheel button and check whether the level, track, station or active source changes. The receiver handles the physical button once. Material follows the result. Button assignment and adapter learning still require Pioneer.
+
+**Phone & Bluetooth** shows saved devices, hands-free status, auto-answer and connection preferences. Start pairing on your phone. Pioneer handles approval and the call screen. Connect, disconnect, select, forget and clear require a current registration list. If a device or connection changes during confirmation, check the updated list and try again.
 
 **Phone & Bluetooth → Phone projection** reports USB status. Tap **Apple CarPlay** or **Android Auto** here or on **Sources** to [open an existing, permitted wired session](SOURCE-ROUTING.md). If the connected status screen remains visible, tap **Open USB session** to retry.
 
@@ -52,16 +56,7 @@ On builds with the optional Linux stereo processor (Linux 821 or later), **Intel
 
 ### Other settings by category
 
-| Under Settings | Session only | Unavailable in Material 07 |
-| --- | --- | --- |
-| Sound · Spatial audio | Preamp and playback trim | Native Dolby Atmos decoding over CarPlay, Android Auto and Bluetooth. |
-| Speaker setup | Other speaker levels, Time alignment, Speaker distances, Calculated delays, high-pass filters, Output & muting and Network crossover | Speaker routing. Neither **Auto EQ & time alignment** nor **Auto EQ & measurement** can run a microphone test or load results. |
-| Display & touch | Background & clock, Touch response and calibration, Key illumination preview, Screen format and Picture adjustment | Image import, physical key colors and video processing |
-| Phone & Bluetooth | Bluetooth devices, Pairing & PIN preferences, Phone calls and Phone & guidance audio | Discovery, Device connections, PIN entry, clearing Bluetooth memory, calls and guidance mixing. Device information lacks hardware addresses. |
-| Sources & radio | Input & output, Radio tuning, RDS & interrupts, Alerts & audio, band and program type in Tuner & station memory, MIXTRAX and Flash pattern | Tuning, station memory and effects. Enabling a Bluetooth or AUX tile cannot enable the input in Pioneer. |
-| Camera | Rear camera, Camera view and Parking guide layout previews | Camera feed, reverse trigger changes and calibration. Never use the illustration for parking. |
-| Video & DVD | Video signal, DVD playback, DVD languages, DVD language codes, Photos & screen fit and Parental controls | Disc control, PIN entry and rating enforcement |
-| System | System preferences, Keyboard language and Steering wheel preferences | Steering controls cannot learn buttons. System information, Licenses and Firmware update show reference information only. Installed version is unknown. Keep the development image off USB. |
+See the [complete settings inventory](MATERIAL-PARITY.md#settings-inventory) for receiver support and limits by category. **Sound → Playback volume** follows receiver volume and mute. Source trim applies to the active input only. Speaker distances calculate a preview. Time alignment, microphone measurement, live camera and display off still use Pioneer screens.
 
 ## Material 06, browser preview, and earlier Linux workbench (05)
 
@@ -73,7 +68,7 @@ On builds with the optional Linux stereo processor (Linux 821 or later), **Intel
 
 ## Cross-reference
 
-The [Pioneer India owner’s manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) uses printed page numbers. The table groups all 61 detailed pages, with 72 choice lists and 273 rows including links, status and repeated controls. Favorites and the main rail shortcuts are separate. The rightmost column summarizes the shared catalog baseline; see **Material 07 · native controller behavior** above for which controls invoke Pioneer 8.11 stock services.
+The [Pioneer India owner’s manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) uses printed page numbers. The table groups the shared settings pages. The catalog contains 287 rows including links, status and repeated controls. Favorites and the main rail shortcuts are separate. The rightmost column summarizes the shared catalog baseline; see **Material 07 · native controller behavior** above for which controls invoke Pioneer 8.11 stock services.
 
 Preferences can be edited even when a source is disconnected, while receiver-only status rows stay read-only. Neither profiles nor browser exports store a Bluetooth PIN, Apple account, or DVD lock code.
 

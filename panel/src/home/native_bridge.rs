@@ -37,7 +37,10 @@ pub(super) fn push_volume(
     home.panel.vol_hud_active = next_hud;
 
     let visible_vol = home.panel.page == Page::Settings
-        && home.panel.menu.current() == Some(View::Leaf("diagnostics"));
+        && matches!(
+            home.panel.menu.current(),
+            Some(View::Leaf("diagnostics" | "volume" | "wheel" | "wheel_learn"))
+        );
     if hud_changed || (vol_changed && (next_hud || visible_vol)) {
         Ok(home.paint())
     } else {
@@ -51,15 +54,21 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
     }
     home.require(focus)?;
 
-    if home.panel.telemetry == Some(snap) {
+    // Task 31 polls again after release. Never bind a held hit target to
+    // a different source or cache a report that wasn't applied.
+    if home.pressed.is_some() || home.touch.preview().is_some() {
         return Ok(0);
     }
+    if !home.readback_due && home.panel.telemetry == Some(snap) {
+        return Ok(0);
+    }
+    home.readback_due = false;
     let prev_disc = home
         .panel
         .telemetry
         .as_ref()
-        .map(|t| (t.disc_avail != 0, t.front_source == 6));
-    let next_disc = Some((snap.disc_avail != 0, snap.front_source == 6));
+        .map(|t| (t.disc_avail != 0, t.front_source == 6, t.disc_active()));
+    let next_disc = Some((snap.disc_avail != 0, snap.front_source == 6, snap.disc_active()));
     let disc_changed = prev_disc != next_disc;
     let wireless_changed = home.panel.wireless_report() != snap.wireless();
     home.panel.telemetry = Some(snap);
@@ -73,9 +82,10 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
 
     // Seed hardware settings non-destructively when idle (no outbound actions emitted).
     // speaker_mode is strictly read-only and never emitted back to Pioneer.
-    let mut settings_changed = false;
+    let settings_changed;
     let mut panel_changed = false;
-    if home.pressed.is_none() && home.touch.preview().is_none() {
+    let source_flags;
+    {
         if (2..=4).contains(&snap.smartphone_mode)
             && home.panel.smartphone_mode != snap.smartphone_mode
         {
@@ -131,6 +141,11 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         if snap.cam_en == 1 || snap.cam_en == 2 {
             s.set("camera_input", i16::from(snap.cam_en - 1));
         }
+        if let Some(id) = crate::menu::active_sla_row(&snap) {
+            s.set(id, i16::from(snap.sla_db));
+        }
+        source_flags = home.follow_front(&snap);
+        let s = &mut home.panel.settings;
         for (i, (id, lo, hi)) in [
             ("black", -24i8, 24i8),
             ("picture_contrast", -24, 24),
@@ -142,7 +157,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         .enumerate()
         {
             let v = snap.pic_vals[i];
-            if (lo..=hi).contains(&v) {
+            if s.value("picture_source") == 0 && (lo..=hi).contains(&v) {
                 s.set(id, i16::from(v));
             }
         }
@@ -154,8 +169,16 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         || (home.panel.page == Page::Settings
             && matches!(
                 home.panel.menu.current(),
-                Some(View::PairPhone | View::HandsFree) | Some(View::Leaf(
+                Some(View::PairPhone | View::HandsFree | View::ForgetPhone(_))
+                | Some(View::Choices("front_hp" | "rear_hp" | "hp_order" | "rear_output"))
+                | Some(View::Leaf(
                     "diagnostics"
+                        | "filters"
+                        | "wheel"
+                        | "wheel_learn"
+                        | "volume"
+                        | "sources"
+                        | "other_levels"
                         | "device"
                         | "info"
                         | "update"
@@ -181,8 +204,8 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                 ))
             ));
 
-    if visible || settings_changed || panel_changed {
-        Ok(home.paint())
+    if visible || settings_changed || panel_changed || source_flags != 0 {
+        Ok(home.paint() | source_flags)
     } else {
         Ok(0)
     }
@@ -210,7 +233,11 @@ pub(super) fn take_action(home: &mut Home, focus: u32) -> Reply<Option<(u32, i32
         return Err(STATE);
     }
     home.require(focus)?;
-    Ok(home.native_actions.pop_front())
+    let action = home.native_actions.pop_front();
+    // A rejected command can produce the same exact hardware report as
+    // before the edit. Reconcile even that report with the UI once.
+    home.readback_due |= action.is_some();
+    Ok(action)
 }
 
 /// Push live Master Volume (0..40 or 0xff), mute state (0..3), and HUD visibility (0/1).
@@ -318,6 +345,100 @@ mod tests {
     }
 
     #[test]
+    fn wheel_volume_redraws_and_a_held_mute_cannot_undo_it() {
+        use crate::bridge::AVH_ACT_VOL_DOWN;
+        use crate::home::{tests::native_opened, Input};
+        let mut m = native_opened();
+        let f = m.focus;
+        m.apply(Act::Show(Page::Settings), 0, 0);
+        m.apply(Act::Menu(Command::Open(View::Leaf("volume"))), 0, 0);
+        assert_eq!(push_volume(&mut m, f, 12, AVH_MUTE_CLEAR, 0), Ok(FRAME));
+        let target = Act::MasterMute(AVH_MUTE_CLEAR);
+        let (x, y) = m.frame.as_ref().unwrap().center(target).unwrap();
+        m.input(f, Input::Down(x as u16, y as u16), 10).unwrap();
+        assert_eq!(push_volume(&mut m, f, 13, AVH_MUTE_MUTED, 0), Ok(FRAME));
+        m.input(f, Input::Up(x as u16, y as u16), 40).unwrap();
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        assert_eq!(m.panel.master_vol, Some(13));
+        assert_eq!(m.panel.mute_mode, AVH_MUTE_MUTED);
+        for (key, op, arg) in [
+            (21, AVH_ACT_VOL_DOWN, 0),
+            (22, AVH_ACT_VOL_UP, 0),
+            (23, AVH_ACT_MUTE_TOGGLE, i32::from(AVH_MUTE_MUTED)),
+        ] {
+            m.media_key(f, key, 0, 0).unwrap();
+            assert_eq!(take_action(&mut m, f), Ok(Some((op, arg, 0))));
+            assert_eq!(take_action(&mut m, f), Ok(None));
+        }
+    }
+
+    #[test]
+    fn leaving_failed_usb_selection_restores_the_playing_radio_without_a_switch() {
+        use crate::home::{tests::native_opened, QUERY, SOURCE};
+        let mut m = native_opened();
+        let f = m.focus;
+        let radio = NativeTelemetry { front_source: 2, ..Default::default() };
+        push_telemetry(&mut m, f, radio).unwrap();
+        assert_eq!(m.panel.settings.mixer.active_source(), 3);
+        assert_ne!(m.apply(Act::Source(4), 0, 0) & SOURCE, 0);
+        assert_eq!(m.panel.page, Page::Player);
+        let usb = m.session;
+        push_telemetry(&mut m, f, radio).unwrap();
+        assert_eq!(m.panel.settings.mixer.active_source(), 4);
+        assert_eq!(m.apply(Act::Show(Page::Home), 0, 0) & (SOURCE | QUERY), QUERY);
+        assert_eq!(m.panel.settings.mixer.active_source(), 3);
+        assert_ne!(m.session, usb);
+        assert_ne!(m.session, 0);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+    }
+
+    #[test]
+    fn live_source_and_rejected_edits_follow_the_next_receiver_report() {
+        use crate::home::{tests::native_opened, QUERY};
+        let mut m = native_opened();
+        let f = m.focus;
+        let mut tel = NativeTelemetry {
+            front_source: 22,
+            bt_audio_en: 2,
+            carplay_raw: 3,
+            sla_db: -2,
+            ..Default::default()
+        };
+        assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME | QUERY));
+        assert_eq!(m.panel.settings.mixer.active_source(), 2);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        m.apply(Act::Menu(Command::Delta("src2", 1)), 0, 0);
+        assert_eq!(m.panel.settings.value("src2"), -1);
+        assert_eq!(take_action(&mut m, f), Ok(Some((crate::bridge::AVH_ACT_SLA, -1, 22))));
+        push_telemetry(&mut m, f, tel).unwrap();
+        assert_eq!(m.panel.settings.value("src2"), -2);
+        m.apply(Act::Menu(Command::Tap("bt_audio")), 0, 0);
+        assert_eq!(m.session, 0);
+        assert!(take_action(&mut m, f).unwrap().is_some());
+        assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME | QUERY));
+        assert_ne!(m.session, 0);
+        m.clock(NOW, Some(false)).unwrap();
+        tel.front_source = 6;
+        tel.disc_avail = 1;
+        tel.disc_form = 2;
+        tel.disc_state = 3;
+        assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME | QUERY));
+        let disc = m.session;
+        assert!(m.panel.disc_view);
+        let frame = m.frame.as_ref().unwrap();
+        assert!(frame.center(Act::DiscOpen).is_some());
+        crate::home::tests::assert_compact_frame_clean(frame, "disc-and-clock");
+        tel.front_source = 16;
+        assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME | QUERY));
+        assert_ne!(m.session, disc);
+        assert!(!m.panel.disc_view);
+        tel.front_source = 1;
+        assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME));
+        assert_eq!(m.session, 0);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+    }
+
+    #[test]
     fn bluetooth_album_updates_are_atomic_and_legacy_reports_clear_them() {
         use crate::home::abi::{material_playback, NowWithAlbum};
         use crate::media::{Now, PLAYBACK, PLAYING, SKIP};
@@ -388,6 +509,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(NativeTelemetry, mat_heap_peak), 132);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, spk_levels), 136);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, pic_vals), 140);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, bt_generation), 147);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, bt_names), 148);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, bt_local_mac), 268);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, bt_autoconn), 286);

@@ -28,6 +28,8 @@ const PIC_LAST_STEP: u32 = 0xa0d8_6c16;
 const MODE_BASE: u32 = 0xa040_3abc;
 const STS_SEL: u32 = 0xa041_5160;
 const STS_BASE0: u32 = 0xa041_5164;
+const BT_LIST: u32 = STS_BASE0 + 0x1ca1c;
+const BT_GENERATION: usize = 147;
 const AUDIO_WIRE_BUF: u32 = 0xa047_1f50;
 // µITRON kernel RAM globals initialized by Board::finish_board_init:
 //   0xa0d9_114c: ready-queue head slot pointer (inspected by 0x53a800 dispatcher)
@@ -258,8 +260,11 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(STS_BASE0 + 0x28, &[18]);
     d.write(STS_BASE0 + 0x1c492, &[1]);
     d.write(STS_BASE0 + 393, &[64, 10, 16, 0]);
-    d.write(STS_BASE0 + 0x1ca1c + 0x80 + 0x2d, b"Test phone\0");
-    d.write(STS_BASE0 + 0x1ca1c + 0x80 + 6, &[0xc0]);
+    d.write(MODE_BASE + 0x175, &[1]);
+    d.write(BT_LIST, &[1, 0]);
+    d.write(BT_LIST + 0x80 + 0x0d, b"020000000001");
+    d.write(BT_LIST + 0x80 + 0x2d, b"Test phone\0");
+    d.write(BT_LIST + 0x80 + 6, &[0xc0]);
     let bank = d.run(0x2039_a004 - B, 0, &[]);
     assert!([STS_BASE0, STS_BASE0 + super::STSMNG_DISP_STRIDE].contains(&bank));
     d.write(bank + 0x1c5ad, b"a0b1c2d3e4f5");
@@ -267,6 +272,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(MODE_BASE + 0x4b3, &[2]); // HFP slot
     d.write(STS_BASE0 + 0x1c9b8, &[2]); // auto-answer
     d.write(STS_BASE0 + 0x1c4b0, &[3]); // TA mode
+    d.write(STS_BASE0 + 0x1c4b2, &[0xfc]); // signed SLA
     d.write(STS_BASE0 + 0x1c4a5, &[4, 1, 2, 0, 2]); // status, mic, enabled, reserved, measured
     b.start();
     b.present(0, true);
@@ -274,6 +280,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     assert_eq!(&t[..6], b"08.11\0");
     assert_eq!(&t[16..22], b"BT1.2\0");
     assert_eq!(&t[48..59], b"Test phone\0");
+    assert_ne!(t[BT_GENERATION], 0);
     assert_eq!(&t[172..183], b"Test phone\0");
     assert_eq!(
         (t[96], t[98], t[99], t[100], t[101], t[102]),
@@ -282,6 +289,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     assert_eq!(&t[109..116], &[18, 1, 2, 80, 46, 43, 0]);
     assert_eq!(&t[116..120], &[64, 10, 16, 0]);
     assert_eq!((t[123], t[125]), (3, 2), "TA and Auto EQ enabled");
+    assert_eq!(t[124] as i8, -4);
     assert_eq!(&t[268..286], b"A0:B1:C2:D3:E4:F5\0");
     assert_eq!(&t[286..289], &[1, 1, 2]);
     assert_eq!(&t[290..296], &[2, 0, 0xc0, 0, 0, 0]);
@@ -303,6 +311,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(MODE_BASE + 0x8d5, &[2]);
     let changed = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, 4200);
     assert_eq!(changed[102], 2);
+    assert_eq!(changed[BT_GENERATION], t[BT_GENERATION]);
     assert_eq!(b.s(DIRTY), 1);
     let refreshed = b.present(0, true);
     let row = 249 * 840 * 4..306 * 840 * 4;
@@ -348,6 +357,9 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(STS_BASE0 + 0x1c417, &[2]);
     d.write(STS_BASE0 + 0x1c41a, &[2, 0, 0, 1, 1]);
     d.write(STS_BASE0 + 0x1c354, b"AA track\0");
+    // 0x204635d0 tests whether either HFP registration belongs to this
+    // Android Auto phone. The AA address is colon-separated in STSMNG.
+    d.write(STS_BASE0 + 0x1c3e4, b"02:00:00:00:00:01\0");
     let aa = sample(7500);
     assert_eq!(aa[298], 2 | 4 | 8 | 16); // media, navigation, video and call
     assert!(aa[308..344].starts_with(b"AA track\0"));
@@ -358,6 +370,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(super::STSMNG_TEXT_BASE0 + 300, b"\x02\x09\x00USB folder\0");
     let usb = sample(8600);
     assert_eq!((usb[298], usb[308]), (0, 0));
+    assert_eq!(usb[124] as i8, -4);
     assert_eq!(&usb[306..308], &[4, 2]);
     assert!(usb[344..].starts_with(b"USB folder\0"));
     d.write(STS_BASE0, &[6, 0, 3]);
@@ -369,6 +382,11 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     let disc = sample(9700);
     assert_eq!(&disc[303..308], &[1, 3, 6, 5, 1]);
     assert!(disc[344..].starts_with(b"Disc album\0"));
+    assert_eq!(disc[124] as i8, -4);
+    d.write(STS_BASE0, &[16, 0, 0, 8]); // media type 3
+    assert_eq!(sample(9720)[124], 127);
+    d.write(STS_BASE0, &[2]); // tuner
+    assert_eq!(sample(9740)[124], 127);
     b.check_stack();
     "384-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
 }
@@ -390,6 +408,12 @@ fn return_byte(d: &Cpu, vma: u32, value: u8) {
 #[derive(Debug, PartialEq)]
 enum NativeCall {
     Audio(u32, u32),
+    Value(u32, u32, i8, u32),
+    SelectDevice(u32, u32),
+    Connect(u32, u32),
+    Disconnect(u32, u32),
+    Delete(u32),
+    ClearMemory,
     Isc(u32, u32, u32, Vec<u8>, u32),
     Window(u32, u32, u32, u32),
     Persist(u32, u32, u32),
@@ -402,7 +426,7 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
     init_ready_light_fixture(&b, TIERED_CAPS, 0, 25, 46, 46);
     d.write(STS_BASE0, &[1]); // Source OFF
     d.write(STS_BASE0 + 0x1c543, &[1]); // Standard speaker mode
-    for vma in [B + STOCK_AUDIO_CMD, WIN_OPEN, DIMMER_PERSIST, PERSIST_OK] {
+    for vma in [B + STOCK_AUDIO_CMD, B + STOCK_AUDIO_VALUE, WIN_OPEN, DIMMER_PERSIST, PERSIST_OK] {
         return_byte(d, vma, 1);
     }
     return_byte(d, DIMMER_PROFILE, 0);
@@ -434,6 +458,19 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
     };
 
     let exercise = || {
+        // A button can change mute or the active source while the touch
+        // action is waiting for Task 31. Do not undo the hardware event.
+        return_byte(d, 0x2038_4554, 2); // stock_main_mute, now muted
+        action(3, 0, 0, &[]);
+        action(3, 1, 0, &[]);
+        action(3, 2, 0, &[Audio(5, 0)]);
+        d.write(STS_BASE0, &[6]); // Disc has replaced USB
+        d.with_code_hook(
+            0x2045_fe90, 0x2045_fe90,
+            |_| panic!("stale Pioneer shortcut tried to re-select USB"),
+            || action(20, 4, 0, &[]),
+        );
+        d.write(STS_BASE0, &[1]);
         action(10, 0, 0, &[Audio(67, 0)]);
         action(10, 1, 0, &[Audio(68, 0)]);
         action(10, 2, 0, &[]);
@@ -531,7 +568,167 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
             b.tick(t + 100);
             check(&[]);
         }
+        // The stock direct-value packet has no source field. A delayed
+        // adjustment from another input must never modify the new one.
         ms.set(5300);
+        d.with_code_hook(
+            B + STOCK_AUDIO_VALUE,
+            B + STOCK_AUDIO_VALUE,
+            |_| {
+                let db = d.bytes(d.reg(R0 + 2), 1)[0] as i8;
+                calls.borrow_mut().push(Value(d.reg(R0), d.reg(R0 + 1), db, d.reg(R0 + 3)));
+            },
+            || {
+                let level = STS_BASE0 + 0x1c4b2;
+                d.write(level, &[0xfc]); // stock signed readback, -4 dB
+                d.write(STS_BASE0 + 2, &[3, 3]); // Disc form 3, USB raw 3 -> type 1
+                for front in [22, 16, 14, 6, 13] {
+                    d.write(STS_BASE0, &[front]);
+                    action(7, 4, front.into(), &[Value(6, 1, 4, 0)]);
+                    action(7, 1, if front == 22 { 16 } else { 22 }, &[]);
+                }
+                for front in [0, 1, 2, 7, 34] {
+                    d.write(STS_BASE0, &[front]);
+                    action(7, 1, front.into(), &[]);
+                }
+                d.write(STS_BASE0, &[6, 0, 0]);
+                action(7, 1, 6, &[]);
+                d.write(STS_BASE0, &[16, 0, 0, 8]); // USB raw 8 -> type 3
+                action(7, 1, 16, &[]);
+                d.write(STS_BASE0, &[22]);
+                d.write(level, &[4]);
+                action(7, (-4i32) as u32, 22, &[Value(6, 1, -4, 0)]);
+                for db in [-5i32, 4, 5] {
+                    action(7, db as u32, 22, &[]);
+                }
+                for invalid in [5, 0xfb, 0x80] {
+                    d.write(level, &[invalid]);
+                    action(7, 1, 22, &[]);
+                }
+                d.write(level, &[0]);
+                d.write(MODE_BASE + 0x61b, &[3]); // projection
+                action(7, 1, 22, &[]);
+                d.write(MODE_BASE + 0x61b, &[0]);
+                d.write(STS_BASE0, &[1]);
+            },
+        );
+        // Replace only the five stock command boundaries. Use real stock
+        // registration and connection getters, including sparse, same-name slots.
+        const SELECT: u32 = 0x2036_dac0;
+        const DISCONNECT: u32 = 0x2036_def4;
+        const CONNECT: u32 = 0x2036_e07c;
+        const CLEAR: u32 = 0x2036_e434;
+        const DELETE: u32 = 0x2036_ee5c;
+        for addr in [SELECT, DISCONNECT, CONNECT, CLEAR, DELETE] {
+            return_byte(d, addr, 1);
+        }
+        let generation = || {
+            if b.s(DIRTY) != 0 {
+                b.present(0, true);
+            }
+            ms.set(ms.get() + 1100);
+            let t = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, ms.get());
+            ms.set(ms.get() + 20);
+            i32::from(t[BT_GENERATION])
+        };
+        let second = BT_LIST + 0x80;
+        let fifth = BT_LIST + 4 * 0x80;
+        d.write(BT_LIST, &[2, 0]);
+        for (record, id) in [(second, b"020000000002"), (fifth, b"020000000005")] {
+            d.write(record + 0x0d, id);
+            d.write(record + 0x2d, b"Phone\0");
+        }
+        d.with_code_hook(
+            SELECT,
+            DELETE,
+            |pc| {
+                let call = match pc {
+                    SELECT => SelectDevice(d.reg(R0), d.reg(R0 + 1)),
+                    CONNECT => Connect(d.reg(R0), d.reg(R0 + 1)),
+                    DISCONNECT => Disconnect(d.reg(R0), d.reg(R0 + 1)),
+                    DELETE => Delete(d.reg(R0)),
+                    CLEAR => ClearMemory,
+                    _ => return,
+                };
+                calls.borrow_mut().push(call);
+            },
+            || {
+                assert_eq!(generation(), 0); // not ready
+                d.write(MODE_BASE + 0x175, &[1]);
+                let g = generation();
+                assert_ne!(g, 0);
+                for op in [14, 24, 25, 26, 27] {
+                    let slot = if op == 27 { 0 } else { 2 };
+                    action(op, slot, 0, &[]);
+                    action(op, slot, g + 256, &[]);
+                    action(op, 1, g, &[]); // hole, or nonzero Clear argument
+                }
+                action(14, 2, g, &[SelectDevice(2, 1)]);
+                action(24, 2, g, &[Connect(2, 0)]);
+                action(25, 2, g, &[]); // inactive
+                d.write(0xa000_9c43, &[0]);
+                action(26, 2, g, &[]); // deletion not ready
+                d.write(0xa000_9c43, &[1]); // stock_bt_del_ready at 0x2036b45c
+                action(26, 2, g, &[Delete(2)]);
+                action(27, 0, g, &[ClearMemory]);
+                for (address, blocked, normal) in [
+                    (MODE_BASE + 0x175, 0, 1),
+                    (STS_BASE0 + 0x1c9d2, 2, 0),
+                    (MODE_BASE + 0x174, 2, 0),
+                    (MODE_BASE + 0x482, 3, 0),
+                    (STS_BASE0 + 0x1cf99, 1, 0),
+                ] {
+                    d.write(address, &[blocked]);
+                    action(14, 2, g, &[]);
+                    d.write(address, &[normal]);
+                }
+
+                // A report alone must rotate the generation for a same-name
+                // replacement, before there has been any dispatch to invalidate it.
+                d.write(second + 0x0d, b"020000000003");
+                let replacement = generation();
+                assert_ne!(replacement, 0);
+                assert_ne!(replacement, g);
+                for (op, slot) in [(14, 2), (24, 2), (26, 2), (27, 0)] {
+                    action(op, slot, g, &[]);
+                }
+                action(24, 2, replacement, &[Connect(2, 0)]);
+                // Between reports, a queued delete must catch a replacement
+                // itself. Reverting the record cannot revive old consent.
+                d.write(second + 0x0d, b"020000000004");
+                action(26, 2, replacement, &[]);
+                d.write(second + 0x0d, b"020000000003");
+                action(27, 0, replacement, &[]);
+                let current = generation();
+                assert_ne!(current, 0);
+                assert_ne!(current, replacement);
+                d.write(MODE_BASE + 0x486, &[1]);
+                d.write(MODE_BASE + 0x4b5, &[2]);
+                action(24, 2, current, &[]); // audio connected while queued
+                d.write(STS_BASE0 + 0x1c9d2, &[1]);
+                d.write(MODE_BASE + 0x4b3, &[5]);
+                let active = generation();
+                assert_ne!(active, 0);
+                assert_ne!(active, current);
+                for slot in [2, 5] {
+                    action(24, slot, active, &[]);
+                    action(25, slot, active, &[Disconnect(slot, 255)]);
+                }
+                d.write(STS_BASE0 + 0x1c9d2, &[0]);
+                action(25, 5, active, &[]); // HFP went away
+                let audio = generation();
+                action(25, 2, audio, &[Disconnect(2, 255)]);
+                d.write(fifth + 4, &[0; 0x80]);
+                d.write(BT_LIST, &[1, 0]);
+                action(27, 0, audio, &[]); // another slot disappeared
+                let sparse = generation();
+                assert_ne!(sparse, audio);
+                action(25, 2, sparse, &[Disconnect(2, 255)]);
+                d.write(second + 0x0d, &[0; 12]);
+                action(25, 2, sparse, &[]);
+                assert_eq!(generation(), 0); // name alone cannot identify a phone
+            },
+        );
         action(8, 0, 0, &[Window(63, 110, 0, 0)]);
         assert_eq!(b.s(VISIBLE), 0);
         b.check_stack();
@@ -594,7 +791,7 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
             )
         },
     );
-    "Rear Out 67/68, Auto EQ 11/12, TA window 63, guarded Day/Night writes, no Sunlight persistence and Linux-gated DAP1 frames passed.".into()
+    "Rear Out 67/68, Auto EQ 11/12, source-bound signed SLA, registration-bound Bluetooth commands, TA window 63, guarded Day/Night writes, no Sunlight persistence and Linux-gated DAP1 frames passed.".into()
 }
 
 // A changed telemetry snapshot may repaint Display before the independent

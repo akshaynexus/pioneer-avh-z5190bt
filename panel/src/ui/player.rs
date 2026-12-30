@@ -9,12 +9,15 @@ use crate::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Transform};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const SEEK_LEFT: i32 = 436;
 pub(crate) const SEEK_WIDTH: i32 = 368;
 const PROGRESS_Y: i32 = 224;
 
 // Keep the cover and all three transport buttons on a shared baseline.
-// USB reserves a row below the artwork for folder navigation.
+// USB and Disc share slot 4 and reserve a row for folder navigation.
 pub(crate) fn sleeve(native: bool, src: u8) -> Area {
     match (native, src) {
         (false, _) => Area(136, 104, 248, 248),
@@ -330,16 +333,21 @@ impl Frame {
     pub(super) fn player(&mut self, m: &Panel) {
         let t = self.p.t;
         let src = m.settings.mixer.active_source();
+        // Slot 4 alone cannot tell us which device owns the report. During
+        // a switch, never offer the previous device's controls or metadata.
+        let disc_active = m.factory_home && src == 4 && m.disc_view;
+        let route_matches = match (m.factory_home, src, m.telemetry.as_ref()) {
+            // The last track can outlive the disc while ejecting, empty or off.
+            (true, 4, Some(tel)) if disc_active => {
+                tel.disc_active()
+            }
+            (true, 4, Some(tel)) => tel.front_source == 16,
+            _ => !disc_active,
+        };
         let live = m
             .now
             .as_ref()
-            .filter(|v| v.state != 0 && v.source == u32::from(src));
-        let disc_active = m.factory_home
-            && (m.disc_view
-                || (live.is_none()
-                    && m.telemetry
-                        .as_ref()
-                        .is_some_and(|tel| tel.front_source == 6)));
+            .filter(|v| route_matches && v.state != 0 && v.source == u32::from(src));
         let (heading, options, page) = if disc_active {
             ("Disc", "DVD settings", "dvd")
         } else {
@@ -393,7 +401,11 @@ impl Frame {
 
         let slot = (0..6).find(|&i| m.settings.mixer.source_at(i) as u8 == src);
         if disc_active {
-            self.native_disc(m);
+            if let Some(n) = live {
+                self.track(m, src, n);
+            } else {
+                self.disc_status(m);
+            }
         } else {
             match (src, live) {
                 (3, Some(n)) if m.factory_home && n.caps == 0 => self.native_tuner(n, slot),
@@ -462,7 +474,7 @@ impl Frame {
     }
 
     /// Folder navigation stays beneath the illustration, leaving transport
-    /// and playback modes in the same positions on Bluetooth and USB.
+    /// and playback modes in the same positions on USB and Disc.
     fn folder_browse_bar(&mut self, m: &Panel) {
         let t = self.p.t;
         let folder = m
@@ -650,9 +662,12 @@ impl Frame {
 
     fn track_identity(&mut self, m: &Panel, src: u8, n: &Now) {
         let t = self.p.t;
-        let state = match n.state {
-            media::PLAYING => "Playing",
-            media::PAUSED => "Paused",
+        let disc = m.telemetry.as_ref().filter(|_| src == 4 && m.disc_view);
+        let state = match (n.state, disc) {
+            (media::PLAYING, Some(tel)) if tel.disc_state == 13 => tel.disc_state_label(),
+            (media::PLAYING, _) => "Playing",
+            (media::PAUSED, _) => "Paused",
+            (_, Some(tel)) => tel.disc_state_label(),
             _ => "Ready",
         };
         // Anchor the type to the sleeve, even before an image arrives.
@@ -661,13 +676,15 @@ impl Frame {
             cover.draw(&mut self.p, sleeve, m.motion.cover_radius);
         } else {
             self.record_in(
-                src,
+                if disc.is_some() { 6 } else { src },
                 (n.state == media::PLAYING).then_some(n.position_ms / 250),
                 sleeve,
             );
         }
         let title = if n.title().is_empty() {
-            if src == 2 {
+            if let Some(tel) = disc {
+                tel.disc_form_label()
+            } else if src == 2 {
                 "Bluetooth audio"
             } else {
                 "USB audio"
@@ -695,10 +712,22 @@ impl Frame {
             false,
             false,
         );
-        if src == 2 && !m.bt_album.is_empty() && !n.title().is_empty() {
+        let detail = if let Some(tel) = disc {
+            match (n.title().is_empty(), n.artist().is_empty()) {
+                (false, false) => format!("{} · {state}", tel.disc_form_label()),
+                (false, true) => tel.disc_form_label().into(),
+                (true, false) => state.into(),
+                (true, true) => String::new(),
+            }
+        } else if src == 2 && !n.title().is_empty() {
+            short(&m.bt_album, 36)
+        } else {
+            String::new()
+        };
+        if !detail.is_empty() {
             self.p.text(
                 Area(SEEK_LEFT, y + 68, SEEK_WIDTH, 26),
-                &short(&m.bt_album, 36),
+                &detail,
                 17,
                 t.hint,
                 false,
@@ -736,7 +765,7 @@ impl Frame {
         self.p.note(Area(SEEK_LEFT, 363, SEEK_WIDTH, 40), note, 18);
     }
 
-    fn native_disc(&mut self, m: &Panel) {
+    fn disc_status(&mut self, m: &Panel) {
         let t = self.p.t;
         let (title, state) = m
             .telemetry
@@ -748,24 +777,15 @@ impl Frame {
         self.p.left(Area(380, 122, 424, 52), title, 36, t.text);
         self.p
             .text(Area(380, 174, 424, 38), state, 24, t.key, false, false);
-        if let Some(tel) = &m.telemetry {
-            if tel.disc_avail != 0 && tel.front_source != 6 {
-                let r = Area(380, 260, 196, 80);
-                self.p.block(Area(r.0, r.cy() - 32, r.2, 64), 32, t.key);
-                self.p.label(r, "Play disc", 19, t.on_key);
-                self.add(r, Act::DiscOpen);
-            } else if tel.front_source == 6 {
-                let repeat = repeat_label(tel.media_repeat);
-                let modes = match (repeat.is_empty(), tel.media_shuffle == 2) {
-                    (true, false) => String::new(),
-                    (true, true) => "Shuffle".into(),
-                    (false, false) => repeat.into(),
-                    (false, true) => format!("{repeat}  ·  Shuffle"),
-                };
-                self.p.note(Area(380, 222, 424, 32), &modes, 18);
-            }
+        if m.telemetry
+            .as_ref()
+            .is_some_and(|tel| tel.disc_avail != 0 && tel.front_source != 6)
+        {
+            let r = Area(380, 260, 196, 80);
+            self.p.block(Area(r.0, r.cy() - 32, r.2, 64), 32, t.key);
+            self.p.label(r, "Play disc", 19, t.on_key);
+            self.add(r, Act::DiscOpen);
         }
-        self.folder_browse_bar(m);
     }
 
     fn native_tuner(&mut self, n: &Now, slot: Option<usize>) {

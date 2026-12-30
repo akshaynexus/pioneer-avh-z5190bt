@@ -602,10 +602,10 @@ fn deferred_projection_and_playback_mid_press(image: &[u8], state: u32) {
         assert!(h.take().is_empty());
 
         // Live eligibility check: disconnect CarPlay again -> tapping "Open USB session"
-        // (246, 420) must fail closed with 0 handoffs.
+        // at the center of the right-hand action must fail closed with 0 handoffs.
         h.b.d.write(STSMNG_COMMON + 0x8d5, &[0, 0]);
-        h.b.touch(4500, 0, 246, 420);
-        h.b.touch(4560, 1, 246, 420);
+        h.b.touch(4500, 0, 690, 418);
+        h.b.touch(4560, 1, 690, 418);
         assert!(
             h.take().is_empty(),
             "stale Open USB session tap bypassed live CarPlay eligibility"
@@ -620,8 +620,8 @@ fn deferred_projection_and_playback_mid_press(image: &[u8], state: u32) {
         assert_eq!(h.b.s(DIRTY), 1);
         h.b.present(0, true);
         h.sync_win.set(Some(20));
-        h.b.touch(5100, 0, 246, 420);
-        h.b.touch(5160, 1, 246, 420);
+        h.b.touch(5100, 0, 690, 418);
+        h.b.touch(5160, 1, 690, 418);
         h.sync_win.set(None);
         assert_eq!(
             h.take(),

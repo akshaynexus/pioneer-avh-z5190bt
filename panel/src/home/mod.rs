@@ -3,10 +3,8 @@
 //! touch filtering and the settings profile. It needs no Linux process.
 use crate::{
     bridge::{
-        ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUTOANSWER,
-        AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_AUDIO_EN, AVH_ACT_BT_CLEAR_MEM, AVH_ACT_BT_CONNECT,
-        AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_SELECT_DEV,
-        AVH_ACT_BT_VISIBILITY, AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
+        ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUDIO_EN,
+        AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
         AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
         AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST, AVH_ACT_MUTE_TOGGLE,
         AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST, AVH_ACT_REAR_OUT,
@@ -331,6 +329,10 @@ pub struct Home {
     dirty_rect: [u16; 4],
     motion_patch: crate::draw::MotionPatch,
     session: u32,
+    // Last confirmed stock input for this grant. Some(0) means a tile was
+    // tapped before the first poll, so the first sample is a baseline only.
+    front_baseline: Option<u8>,
+    readback_due: bool,
     command: (u32, u32),
 }
 impl Home {
@@ -375,6 +377,8 @@ impl Home {
             dirty_rect: [0, 0, 840, 480],
             motion_patch: crate::draw::MotionPatch::default(),
             session: 0,
+            front_baseline: None,
+            readback_due: false,
             command: (0, 0),
         };
         result.environment();
@@ -541,17 +545,18 @@ impl Home {
         self.panel.thermal_limit = None;
         self.panel.refresh_millihz = None;
         self.panel.connection = None;
-        self.session = 0;
-        self.command = (0, 0);
+        self.front_baseline = None;
+        self.readback_due = false;
+        if matches!(self.panel.menu.current(), Some(View::ForgetPhone(_))) {
+            self.panel.menu_action(Command::Back, 0);
+        }
         // A call or pairing prompt can interrupt an active player. Keep its
         // destination but throw away transport handles and stale track data.
         let resume_player = self.panel.page == Page::Player
             && self.panel.now.is_some_and(|v| {
                 v.state != 0 && v.source == u32::from(self.panel.settings.mixer.active_source())
             });
-        self.panel.now = None;
-        self.panel.bt_album.clear();
-        self.panel.cover = None;
+        self.end_session();
         if self.panel.factory_home
             && !resume_player
             && matches!(self.panel.page, Page::Player | Page::Phone(_))
@@ -580,17 +585,93 @@ impl Home {
         self.cancel();
         Ok(0)
     }
-    fn new_session(&mut self) -> i32 {
+    // Hardware, steering and Pioneer controls can change the source while any
+    // Material page is open. Follow confirmed changes without selecting it again.
+    fn follow_front(&mut self, snap: &crate::bridge::NativeTelemetry) -> i32 {
+        // CarPlay reports 3 on boot and 2 during teardown, even with a live tuner.
+        if snap.ext_mode != 0
+            || snap.carplay_raw > 3
+            || snap.aap_connected > 1
+            || (snap.carplay_raw == 1 && snap.aap_connected == 1)
+        {
+            return 0;
+        }
+        let front = snap.front_source;
+        let source = match front {
+            1 => None, // Source OFF
+            22 => Some(2),
+            2 => Some(3),
+            6 | 16 => Some(4), // Disc and USB have distinct sessions.
+            14 => Some(5),
+            _ => return 0, // Unknown, unsupported or a telephone interrupt.
+        };
+        let previous = self.front_baseline.replace(front);
+        let selected = self.panel.settings.mixer.active_source();
+        // Task 31 samples the receiver after touch-up but before dispatching
+        // the select request. An intermediate OFF report (or the old input)
+        // is only a baseline until the first playback reply, even when that
+        // reply says the requested input is unavailable.
+        if self.panel.page == Page::Player && self.session != 0
+            && self.panel.now.is_none() && source != Some(selected)
+        {
+            return 0;
+        }
+        if source == Some(selected) && !self.panel.source_enabled(selected) {
+            if self.session != 0 {
+                self.end_session();
+                return FRAME;
+            }
+            return 0;
+        }
+        // A rejected input-disable request restores the live setting on the
+        // next poll. Rebind that input even though its hardware ID didn't change.
+        let restore = source == Some(selected) && self.session == 0
+            && (front == 6) == self.panel.disc_view;
+        if previous == Some(0) || (previous == Some(front) && !restore) {
+            return 0;
+        }
+        if source.is_some_and(|id| !self.panel.source_enabled(id)) {
+            self.front_baseline = previous;
+            return 0;
+        }
+        let Some(id) = source else {
+            self.end_session();
+            self.panel.disc_view = false;
+            if self.panel.page == Page::Player {
+                self.panel.page = Page::Home;
+            }
+            if self.panel.source_settings == Some(Page::Player) {
+                self.panel.source_settings = None;
+            }
+            return FRAME;
+        };
+        let disc = front == 6;
+        if self.panel.settings.mixer.active_source() == id
+            && self.panel.disc_view == disc
+            && self.session != 0
+            && !matches!((previous, front), (Some(6), 16) | (Some(16), 6))
+        {
+            return 0;
+        }
+        self.panel.settings.mixer.choose_source(usize::from(id));
+        self.panel.disc_view = disc;
+        FRAME | self.new_session()
+    }
+
+    fn end_session(&mut self) {
+        self.session = 0;
         self.panel.now = None;
         self.panel.bt_album.clear();
         self.panel.cover = None;
         self.command = (0, 0);
+    }
+    fn new_session(&mut self) -> i32 {
+        self.end_session();
         let source = self.panel.settings.mixer.active_source();
         if source >= 2 && self.panel.source_enabled(source) && self.focus != 0 {
             self.session = token();
             QUERY
         } else {
-            self.session = 0;
             0
         }
     }
@@ -639,8 +720,16 @@ impl Home {
         if retire_cover {
             self.panel.cover = None;
         }
+        let wheel = self.panel.factory_home
+            && self.panel.page == Page::Settings
+            && matches!(
+                self.panel.menu.current(),
+                Some(View::Leaf("wheel" | "wheel_learn"))
+            )
+            // This view has no elapsed time or album line.
+            && (!stable || self.panel.now.as_ref().is_some_and(|old| old.title != report.title));
         self.panel.now = Some(report);
-        if self.panel.page == Page::Player {
+        if self.panel.page == Page::Player || wheel {
             if !stable {
                 self.cancel();
             } else if self.panel.motion.cover_radius != 0 {
@@ -920,8 +1009,10 @@ impl Home {
                     self.queue_native_action(AVH_ACT_VOL_UP, 0, 0);
                     return self.paint();
                 }
-                Act::MasterMute => {
-                    self.queue_native_action(AVH_ACT_MUTE_TOGGLE, 0, 0);
+                Act::MasterMute(expected) => {
+                    if expected == self.panel.mute_mode && (1..=3).contains(&expected) {
+                        self.queue_native_action(AVH_ACT_MUTE_TOGGLE, i32::from(expected), 0);
+                    }
                     return self.paint();
                 }
                 Act::OpenPioneerSource => {
@@ -937,24 +1028,20 @@ impl Home {
                     self.queue_native_action(AVH_ACT_DISPLAY_OFF, 0, 0);
                     return self.paint();
                 }
-                Act::BtSelectDevice(slot) if (1..=5).contains(&slot) => {
-                    self.queue_native_action(AVH_ACT_BT_SELECT_DEV, i32::from(slot), 0);
-                    return self.paint();
-                }
-                Act::BtConnect(slot) if (1..=5).contains(&slot) => {
-                    self.queue_native_action(AVH_ACT_BT_CONNECT, i32::from(slot), 0);
-                    return self.paint();
-                }
-                Act::BtDisconnect(slot) if (1..=5).contains(&slot) => {
-                    self.queue_native_action(AVH_ACT_BT_DISCONNECT, i32::from(slot), 0);
-                    return self.paint();
-                }
-                Act::BtDelete(slot) if (1..=5).contains(&slot) => {
-                    self.queue_native_action(AVH_ACT_BT_DELETE, i32::from(slot), 0);
-                    return self.paint();
-                }
-                Act::BtClearMem | Act::Menu(Command::Tap("bt_purge")) => {
-                    self.queue_native_action(AVH_ACT_BT_CLEAR_MEM, 0, 0);
+                Act::BtSelectDevice(_)
+                | Act::BtConnect(_)
+                | Act::BtDisconnect(_)
+                | Act::BtDelete(_)
+                | Act::BtClearMem
+                | Act::Menu(Command::Tap("auto_connect" | "visible" | "answer")) => {
+                    if let Some((op, arg)) = self.panel.native_bt_request(act) {
+                        let generation = if matches!(act, Act::Menu(_)) {
+                            0
+                        } else {
+                            self.panel.telemetry.as_ref().map_or(0, |t| i32::from(t.bt_generation))
+                        };
+                        self.queue_native_action(op, arg, generation);
+                    }
                     return self.paint();
                 }
                 Act::SmartphoneMode(mode) if (2..=4).contains(&mode) => {
@@ -962,8 +1049,17 @@ impl Home {
                     self.queue_native_action(AVH_ACT_SMARTPHONE_MODE, i32::from(mode), 0);
                     return self.paint();
                 }
-                Act::FolderStep(dir) if dir == -1 || dir == 1 => {
-                    self.queue_native_action(AVH_ACT_FOLDER_STEP, i32::from(dir), 0);
+                Act::FolderStep(-1 | 1) | Act::MediaList => {
+                    let expected = if self.panel.disc_view { 6 } else { 16 };
+                    if self.panel.telemetry.is_some_and(|t| t.front_source == expected)
+                        && self.panel.now.is_some_and(|n| n.source == 4 && n.state != 0)
+                    {
+                        let (op, arg) = match act {
+                            Act::FolderStep(dir) => (AVH_ACT_FOLDER_STEP, i32::from(dir)),
+                            _ => (AVH_ACT_MEDIA_LIST, 0),
+                        };
+                        self.queue_native_action(op, arg, i32::from(expected));
+                    }
                     return self.paint();
                 }
                 Act::DiscOpen => {
@@ -976,15 +1072,19 @@ impl Home {
                     if tel.disc_avail != 0 && tel.front_source != 6 {
                         self.queue_native_action(AVH_ACT_DISC_OPEN, 0, 0);
                     }
+                    self.panel.settings.mixer.choose_source(4);
+                    let query = if tel.front_source == 6 {
+                        self.new_session()
+                    } else {
+                        // Don't give the disc page control over the old USB track.
+                        self.end_session();
+                        0
+                    };
                     self.panel.disc_view = true;
                     self.panel.page = Page::Player;
                     self.panel.source_settings = None;
                     self.panel.menu = Default::default();
-                    return self.paint();
-                }
-                Act::MediaList => {
-                    self.queue_native_action(AVH_ACT_MEDIA_LIST, 0, 0);
-                    return self.paint();
+                    return self.paint() | query;
                 }
                 Act::SourceOff => {
                     self.queue_native_action(AVH_ACT_SOURCE_OFF, 0, 0);
@@ -1040,6 +1140,12 @@ impl Home {
             }
         }
         let was_sun = self.panel.sunlight;
+        // A live playback reply can be newer than the cached source report.
+        // Keep its session (and album theme) when opening another page.
+        let leaving_unconfirmed_player = self.panel.factory_home
+            && matches!(self.panel.page, Page::Player | Page::Phone(_))
+            && self.panel.now.as_ref().is_none_or(|n| n.state == 0)
+            && matches!(act, Act::Show(_));
         let before = self.panel.settings.clone();
         let select = match act {
             Act::Source(_) => !self.panel.arranging,
@@ -1239,7 +1345,7 @@ impl Home {
                 }
                 self.queue_dap_sync();
             }
-            self.emit_native_setting_actions(&before);
+            self.emit_native_setting_actions(&before, act);
             if is_restore_space && before.value("seat") == 0 {
                 self.queue_native_action(AVH_ACT_LISTEN_POS, 0, 0);
             }
@@ -1283,15 +1389,29 @@ impl Home {
         }
         let active = self.panel.settings.mixer.active_source();
         if select && matches!(self.panel.page, Page::Player | Page::Phone(_)) {
+            if self.panel.factory_home {
+                self.front_baseline.get_or_insert(0);
+            }
             let query = self.new_session();
             flags |= SOURCE;
             if self.panel.factory_home {
                 flags |= query | QUERY;
             }
         } else if active != before.mixer.active_source()
-            || (active >= 2 && (self.session != 0) != self.panel.source_enabled(active))
+            || (active >= 2 && self.session != 0 && !self.panel.source_enabled(active))
+            || (active == 2 && before.value("bt_audio") == 0 && self.panel.source_enabled(2))
+            || (active == 5 && before.value("aux") == 0 && self.panel.source_enabled(5))
         {
             flags |= self.new_session();
+        }
+        if leaving_unconfirmed_player && !matches!(self.panel.page, Page::Player | Page::Phone(_)) {
+            // Keep the retry page while it is open. Once dismissed, restore the
+            // actual source even if a rejected selection left it unchanged.
+            self.front_baseline = None;
+            self.readback_due = true;
+            if let Some(tel) = self.panel.telemetry {
+                flags |= self.follow_front(&tel);
+            }
         }
         if let Some((mode, allow)) = change {
             if !self.panel.factory_home {
@@ -1319,16 +1439,16 @@ impl Home {
         // Coalesced Day/Night dimmer persistence on release/preset press — NEVER for Sunlight!
         let persist_dimmer = self.panel.factory_home
             && !self.panel.sunlight
-            && matches!(
-                act,
+            && match act {
                 Act::Max
-                    | Act::LightStep(_)
-                    | Act::Slide(crate::ui::Knob::Light)
-                    | Act::Adjust(crate::ui::Knob::Light, _)
-                    | Act::Menu(
-                        Command::Slide("picture_step") | Command::Delta("picture_step", _)
-                    )
-            );
+                | Act::LightStep(_)
+                | Act::Slide(crate::ui::Knob::Light)
+                | Act::Adjust(crate::ui::Knob::Light, _) => true,
+                Act::Menu(Command::Slide("picture_step") | Command::Delta("picture_step", _)) => {
+                    self.panel.settings.value("picture_source") == 0
+                }
+                _ => false,
+            };
         if persist_dimmer {
             let night = i32::from(self.panel.settings.mixer.night());
             let step = i32::from(self.panel.settings.step().clamp(1, 48));
@@ -1393,7 +1513,7 @@ impl Home {
         }
         flags | effects | self.paint()
     }
-    fn emit_native_setting_actions(&mut self, before: &Settings) {
+    fn emit_native_setting_actions(&mut self, before: &Settings, act: Act) {
         let new = &self.panel.settings;
         if new == before {
             return;
@@ -1405,10 +1525,15 @@ impl Home {
             }
             actions.push_back((op, arg0, arg1));
         };
+        let edit = match act {
+            Act::Menu(Command::Delta(id, _) | Command::Slide(id) | Command::Tap(id)
+                | Command::Choose(id, _)) => Some(id),
+            _ => None,
+        };
         for (ch, id) in ["gain0", "gain1", "gain2", "gain3"].into_iter().enumerate() {
             let old_v = before.value(id);
             let new_v = new.value(id);
-            if new_v != old_v {
+            if edit == Some(id) && new_v != old_v {
                 let diff = new_v - old_v;
                 let step = i32::from(diff.signum());
                 for _ in 0..diff.abs().min(34) {
@@ -1419,9 +1544,9 @@ impl Home {
         if new.value("seat") != before.value("seat") {
             push(AVH_ACT_LISTEN_POS, i32::from(new.value("seat")), 0);
         }
-        let hp_changed = new.value("front_hp") != before.value("front_hp")
-            || new.value("rear_hp") != before.value("rear_hp")
-            || new.value("hp_order") != before.value("hp_order");
+        let hp_changed = edit.is_some_and(|id| {
+            matches!(id, "front_hp" | "rear_hp" | "hp_order") && new.value(id) != before.value(id)
+        });
         if hp_changed {
             let slope = i32::from(new.value("hp_order").clamp(0, 1));
             let encode_hp = |v: i16| -> i32 {
@@ -1443,21 +1568,23 @@ impl Home {
             {
                 push(AVH_ACT_CROSSOVER_HP, 0, encode_hp(new.value("front_hp")));
             }
-            if new.value("rear_hp") != before.value("rear_hp")
-                || new.value("hp_order") != before.value("hp_order")
+            if self.panel.telemetry.is_some_and(|t| t.rear_out == 1)
+                && (new.value("rear_hp") != before.value("rear_hp")
+                    || new.value("hp_order") != before.value("hp_order"))
             {
                 push(AVH_ACT_CROSSOVER_HP, 1, encode_hp(new.value("rear_hp")));
             }
         }
-        for id in [
-            "src0", "src1", "src2", "src4", "src5", "src_am", "src_disc", "src_av", "src_app",
-        ] {
-            let v = new.value(id);
-            if v != before.value(id) {
-                push(AVH_ACT_SLA, i32::from(v), 0);
+        // SLA writes affect whichever input is live when the controller
+        // receives the command. Carry the expected input for a final check.
+        if let Some(tel) = self.panel.telemetry.as_ref() {
+            if let Some(id) = crate::menu::active_sla_row(tel) {
+                if edit == Some(id) && new.value(id) != before.value(id) {
+                    push(AVH_ACT_SLA, i32::from(new.value(id)), i32::from(tel.front_source));
+                }
             }
         }
-        if new.value("rear_output") != before.value("rear_output")
+        if edit == Some("rear_output") && new.value("rear_output") != before.value("rear_output")
             && self.panel.rear_output_allowed()
         {
             push(AVH_ACT_REAR_OUT, i32::from(new.value("rear_output")), 0);
@@ -1470,37 +1597,24 @@ impl Home {
             ("temp", 5),
         ] {
             let v = new.value(id);
-            if v != before.value(id) {
+            if edit == Some(id) && new.value("picture_source") == 0 && v != before.value(id) {
                 push(AVH_ACT_PIC_ADJUST, kind, i32::from(v));
             }
         }
-        if new.value("bt_audio") != before.value("bt_audio") {
+        if edit == Some("bt_audio") && new.value("bt_audio") != before.value("bt_audio") {
             push(AVH_ACT_BT_AUDIO_EN, i32::from(new.value("bt_audio")), 0);
         }
-        if new.value("auto_connect") != before.value("auto_connect") {
-            push(AVH_ACT_BT_AUTOCONN, i32::from(new.value("auto_connect")), 0);
-        }
-        if new.value("visible") != before.value("visible") {
-            push(AVH_ACT_BT_VISIBILITY, i32::from(new.value("visible")), 0);
-        }
-        if new.value("answer") != before.value("answer") {
-            push(
-                AVH_ACT_BT_AUTOANSWER,
-                i32::from(new.value("answer")),
-                0,
-            );
-        }
-        if new.value("usb_mtp") != before.value("usb_mtp") {
+        if edit == Some("usb_mtp") && new.value("usb_mtp") != before.value("usb_mtp") {
             push(
                 AVH_ACT_USB_MTP,
                 if new.value("usb_mtp") != 0 { 2 } else { 1 },
                 0,
             );
         }
-        if new.value("aux") != before.value("aux") {
+        if edit == Some("aux") && new.value("aux") != before.value("aux") {
             push(AVH_ACT_AUX_EN, i32::from(new.value("aux")), 0);
         }
-        if new.value("camera_input") != before.value("camera_input") {
+        if edit == Some("camera_input") && new.value("camera_input") != before.value("camera_input") {
             push(AVH_ACT_CAM_EN, i32::from(new.value("camera_input")), 0);
         }
     }
@@ -1529,6 +1643,9 @@ impl Home {
                 Act::Media(request)
             }
             21..=23 if session != 0 || item != 0 => return Err(INVALID),
+            21 if self.panel.factory_home => Act::MasterVol(-1),
+            22 if self.panel.factory_home => Act::MasterVol(1),
+            23 if self.panel.factory_home => Act::MasterMute(self.panel.mute_mode),
             21 => Act::Level(-1),
             22 => Act::Level(1),
             23 => Act::Menu(Command::Tap("monitor_mute")),
@@ -1585,6 +1702,10 @@ impl Home {
         self.touch.set_native(self.panel.factory_home);
         let last = self.touch.preview();
         let prev_pressed = self.panel.pressed_area;
+        // The 840-wide panel reports the outer gutter too. Extend the
+        // left rail to that edge without moving its visible 800-wide layout
+        // or shifting raw calibration samples.
+        let x = if self.panel.factory_home && !raw { x.max(20) } else { x };
         let commit = self.touch.point_at(
             x,
             y,

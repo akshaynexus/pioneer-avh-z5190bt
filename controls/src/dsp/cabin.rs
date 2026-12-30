@@ -43,16 +43,23 @@ impl Scene {
     pub const FLAT: Self = Self([
         0, 0, 0, 0, 100, 100, 100, 100, 100, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    pub fn delays_cm(self, bass: bool) -> [u16; 5] {
+    /// Geometric delay relative to the farthest enabled speaker. The native
+    /// distance calculator can preview this without enabling the mixer's TA.
+    pub fn alignment_cm(self, bass: bool) -> [u16; 5] {
         let mut out = [0; 5];
-        if self.0[9] == 1 {
-            let distances = &self.0[4..if bass { 9 } else { 8 }];
-            let max = distances.iter().copied().max().unwrap_or(0);
-            for (target, cm) in out.iter_mut().zip(distances) {
-                *target = max.saturating_sub(*cm) as u16;
-            }
+        let distances = &self.0[4..if bass { 9 } else { 8 }];
+        let max = distances.iter().copied().max().unwrap_or(0);
+        for (target, cm) in out.iter_mut().zip(distances) {
+            *target = max.saturating_sub(*cm) as u16;
         }
         out
+    }
+    pub fn delays_cm(self, bass: bool) -> [u16; 5] {
+        if self.0[9] == 1 {
+            self.alignment_cm(bass)
+        } else {
+            [0; 5]
+        }
     }
     fn valid(&self) -> bool {
         let min = [
@@ -312,6 +319,17 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn distance_preview_is_independent_of_playback_alignment() {
+        let mut scene = Scene::default();
+        scene.0[4..9].copy_from_slice(&[100, 150, 75, 250, 350]);
+        assert_eq!(scene.alignment_cm(false), [150, 100, 175, 0, 0]);
+        assert_eq!(scene.alignment_cm(true), [250, 200, 275, 100, 0]);
+        assert_eq!(scene.delays_cm(true), [0; 5]);
+        scene.0[9] = 1;
+        assert_eq!(scene.delays_cm(true), scene.alignment_cm(true));
+        assert_eq!(scene.delays_cm(false), scene.alignment_cm(false));
     }
     #[test]
     fn isolated_speaker_and_distance() {

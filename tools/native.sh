@@ -117,6 +117,9 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
     llvm-nm -gP --defined-only "$sealed" | awk '
         $1 == "material_native_start" { a = 1 }
         $1 == "material_native_pixels" { b = 1 }
+        $1 == "material_native_dirty" { dirty = 1 }
+        $1 == "material_native_anim" { anim = 1 }
+        $1 == "material_cover" { cover = 1 }
         $1 == "material_native_sound" { c = 1 }
         $1 == "material_native_seed" { d = 1 }
         $1 == "material_native_stage" { e = 1 }
@@ -128,12 +131,12 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_native_display_report" { display = 1 }
         $1 == "material_native_volume" { vol = 1 }
         $1 == "material_native_telemetry" { telem = 1 }
-        $1 == "material_native_log" { log = 1 }
+        $1 == "material_native_log" { has_log = 1 }
         $1 == "material_native_action_take" { act = 1 }
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && log && act) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && has_log && act && dirty && anim && cover) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"
@@ -436,10 +439,12 @@ Explicit limits and unverified areas:
   for user-initiated EQ, Stage (balance/fader) and subwoofer adjustments,
   including subwoofer level steps. Bass Boost, Loudness, Auto Level and
   Sound Retriever use the same stock UI services for explicit edits when
-  enabled. Preamp stays local. The bridge sends no master volume, mute or
-  other speaker-level changes. CPU checks cover dispatch and readback
-  (logs/sound-check.log). Physical DSP response, persistence and playback
-  remain unverified.
+  enabled. Preamp stays local. A separate controller action queue handles
+  master volume, mute, speaker level steps and active input trim. Steering
+  wheel changes use receiver feedback without replaying physical keys.
+  CPU checks cover dispatch and readback in logs/sound-check.log and
+  logs/native-check.log. Physical DSP response, button assignments,
+  persistence and playback remain unverified.
 - The examined stock 8.11 phone projection and Linux-to-DSP PCM paths carry
   at most two channels, ruling out native multichannel Apple Music Atmos
   projection on this firmware.

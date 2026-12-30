@@ -57,16 +57,7 @@ Pioneer AVH-Z5190BT (`CVJ2791-G /XNID`, India firmware 8.11).
     masked unavailable in `stock_source_masks`, BT Audio is disabled
     (`bt_audio_setting != 2`), USB is occupied by Android Auto, or the
     requested projection session is disconnected or disallowed.
-* **No unsolicited overlay teardown:** `avh_source_select()` never closes
-  CarPlay (`20`), Android Auto (`0`), Navigation (`5`), AppRadio (`4`), or
-  any priority window. When switching AV sources, or when an already-active
-  AV source has any overlay open, it submits only `stock_select_source()` so
-  Pioneer's own state machine handles CarPlay teardown IPC or busy/superseded
-  rejections (for example, Event 24 while a prior CarPlay transition is in
-  flight) without tearing down active windows behind stock's back. Only when
-  the exact requested AV source is already front, its stock window is open,
-  and all four overlays are verified absent does `avh_source_select()` close
-  Home (`stock_win_close(43, 0)`).
+* **Source changes in Material.** A normal AV tile requests a switch only when the input differs. Playback stays in Material. The explicit Pioneer shortcut can close Home for an already active source with a matching stock window and no overlays. Otherwise Pioneer mediates the transition. Existing projections and priority windows retain ownership. See [Material handoffs](MATERIAL-PARITY.md).
 * **Request submission is not on-device confirmation:**
   `AVH_SOURCE_DISPATCHED` (`1`) means only that eligibility checks passed and
   a stock UI request was submitted. It never affirms that the receiver
@@ -83,10 +74,10 @@ All ARM VMAs map from the leading CVJ2791-G application image by
 |---|---|---|---|---|
 | `MATERIAL_CARPLAY` (0) | Projection | 20 | `stock_win_open(20, 110, 0, 0)` (triggers CarPlay `RequestUI` or busy Event 22) | Unified initialized/priority/call/speech/IDL/projection-consistency guards clear, `carplay_active == 1`, `aap_connected == 0` |
 | `MATERIAL_ANDROID_AUTO` (1) | Projection | 0 | `stock_aap_show(0)` (stock creates/raises window 0, closes higher non-priority windows, requests AAP video focus) | Unified guards clear, `aap_connected == 1`, `carplay_active == 0`, `aap_allowed == 1` |
-| `MATERIAL_BLUETOOTH` (2) | `sys_src = 22` | 6 | `stock_select_source(15, 0)` (or `stock_win_close(43, 0)` only if already front, window 6 open, and 0 overlays open) | Unified guards clear, `22` in `source_list`, `bt_audio_setting == 2`, `(avail[2] >> 4) & 1` |
-| `MATERIAL_RADIO` (3) | `sys_src = 2` | 81 | `stock_select_source(5, 0)` (or `stock_win_close(43, 0)` only if already front, window 81 open, and 0 overlays open) | Unified guards clear, `2` in `source_list`, `(avail[0] >> 6) & 1` |
-| `MATERIAL_USB` (4) | `sys_src = 16` | 91 / 92 | `stock_select_source(11, 0)` (or `stock_win_close(43, 0)` only if already front, window 91/92 open, and 0 overlays open) | Unified guards clear, `16` in `source_list`, `usb_device_type <= 4`, not occupied by Android Auto, `(avail[1] >> 1) & 1` |
-| `MATERIAL_AUX` (5) | `sys_src = 14` | 3 | `stock_select_source(10, 0)` (or `stock_win_close(43, 0)` only if already front, window 3 open, and 0 overlays open) | Unified guards clear, `14` in `source_list`, `(avail[1] >> 3) & 1` |
+| `MATERIAL_BLUETOOTH` (2) | `sys_src = 22` | 6 | `stock_select_source(15, 0)` | Unified guards clear, `22` in `source_list`, `bt_audio_setting == 2`, `(avail[2] >> 4) & 1` |
+| `MATERIAL_RADIO` (3) | `sys_src = 2` | 81 | `stock_select_source(5, 0)` | Unified guards clear, `2` in `source_list`, `(avail[0] >> 6) & 1` |
+| `MATERIAL_USB` (4) | `sys_src = 16` | 91 / 92 | `stock_select_source(11, 0)` | Unified guards clear, `16` in `source_list`, `usb_device_type <= 4`, not occupied by Android Auto, `(avail[1] >> 1) & 1` |
+| `MATERIAL_AUX` (5) | `sys_src = 14` | 3 | `stock_select_source(10, 0)` | Unified guards clear, `14` in `source_list`, `(avail[1] >> 3) & 1` |
 
 Notes on regional/sibling sources:
 * **AUX vs. AV:** `sys_src = 14` (`req_code = 10`, `(avail[1] >> 3) & 1`) is
@@ -140,6 +131,8 @@ helpers for Material Home's `MATERIAL_QUERY` and unavailable-source paths:
     `aap_allowed == 0`) block launch.
 
 ### Transport and policy
+
+Material follows hardware volume, mute, source and playback changes from receiver feedback. The physical button is handled once by the Pioneer task. If a selection fails, leaving the retry page restores the confirmed source. Disc and USB use distinct playback sessions. A Bluetooth command must still match the active registration and audio slot when dispatched.
 
 * **`MATERIAL_TRANSPORT`** routes supported commands through
   `avh_source_transport`. Material uses the active source's capabilities
