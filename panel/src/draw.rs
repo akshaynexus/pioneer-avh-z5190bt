@@ -443,6 +443,12 @@ fn lookup(face: usize, size: i32, ch: char) -> Option<&'static Glyph> {
         .map(|i| &GLYPHS[i])
 }
 
+pub(crate) fn atlas_width(font_index: usize, pt: i32, label: &str) -> Option<f32> {
+    label.chars().try_fold(0.0, |sum, ch| {
+        lookup(font_index, pt, ch).map(|g| sum + f32::from_bits(g.2))
+    })
+}
+
 fn draw_mask(buf: &mut [u8], bx: i32, by: i32, w: usize, h: usize, alpha: &[u8], rgba: [u8; 3]) {
     for dy in 0..h {
         let py = by + dy as i32;
@@ -1030,9 +1036,7 @@ impl<P: Surface> Canvas<P> {
         let face = self.fonts[font_index];
         let scale = pt as f32 * face.height_unscaled() / face.units_per_em().unwrap_or(1000.);
         let mut font = face.as_scaled(scale);
-        let atlas_width = label.chars().try_fold(0.0, |sum, ch| {
-            lookup(font_index, pt, ch).map(|g| sum + f32::from_bits(g.2))
-        });
+        let atlas_width = atlas_width(font_index, pt, label);
         let rgba = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
         if let Some(width) = atlas_width.filter(|&w| w <= r.2 as f32) {
             let mut x = if center {

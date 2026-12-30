@@ -285,11 +285,11 @@ fn reject_unknown_transport_and_late_metadata_but_keep_live_dragging() {
         .unwrap()
         .center(Act::Media(Transport::Next))
         .is_none());
-    m.input(f, Input::Down(456, 201), 300).unwrap();
-    m.input(f, Input::Move(658, 201), 330).unwrap();
+    m.input(f, Input::Down(456, 224), 300).unwrap();
+    m.input(f, Input::Move(658, 224), 330).unwrap();
     track.position_ms = 2400;
     m.playback(f, track).unwrap();
-    assert_eq!(m.input(f, Input::Up(620, 201), 390), Ok(TRANSPORT | FRAME));
+    assert_eq!(m.input(f, Input::Up(620, 224), 390), Ok(TRANSPORT | FRAME));
     assert_eq!(m.command, (5, 90000));
     assert_eq!(m.panel.now.unwrap().position_ms, 2400);
     assert_eq!(m.snapshot().unwrap(), initial);
@@ -2705,15 +2705,15 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         assert_compact_frame_clean(f, "player-bt-playing-a");
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Previous)),
-            Some((476, 316))
+            Some((476, 334))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Pause)),
-            Some((620, 316))
+            Some((620, 334))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Next)),
-            Some((764, 316))
+            Some((764, 334))
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Shuffle)),
@@ -2725,8 +2725,25 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         );
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Seek)),
-            Some((620, 201))
+            Some((620, 224))
         );
+        // Align the title with the cover and preserve the full tap area around each chip.
+        let bg = f.p.pixels.pixel(420, 400).unwrap();
+        let title_top = (90..164u32)
+            .find(|&y| (436..804).any(|x| f.p.pixels.pixel(x, y) != Some(bg)))
+            .unwrap();
+        assert!(title_top.abs_diff(128) <= 2, "title starts at {title_top}");
+        for (x, control) in [
+            (522, crate::media::Transport::Shuffle),
+            (718, crate::media::Transport::Repeat),
+        ] {
+            assert_eq!(f.pick(x - 78, 404), Some(Act::Media(control)));
+            let pixel = |y| f.p.pixels.pixel(x as u32, y).unwrap();
+            assert_eq!(pixel(413), bg);
+            assert_ne!(pixel(414), bg);
+            assert_ne!(pixel(457), bg);
+            assert_eq!(pixel(458), bg);
+        }
         assert!(f.center(Act::MasterVol(-1)).is_none());
         assert!(f.center(Act::MasterMute).is_none());
         assert!(f.center(Act::MasterVol(1)).is_none());
@@ -2760,7 +2777,7 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
         assert_compact_frame_clean(f, "player-bt-paused-b");
         assert_eq!(
             f.center(Act::Media(crate::media::Transport::Play)),
-            Some((620, 316))
+            Some((620, 334))
         );
         (f.p.pixels.pixel(260, 270).unwrap(), f.p.t.key)
     };
