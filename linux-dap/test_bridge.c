@@ -144,6 +144,55 @@ static void test_2_valid_dap1_intercept(const char *cfg_path) {
     printf("  [PASS] (2) Valid 0xd4 DAP1 interception, atomic config writes, and seamless loop\n");
 }
 
+static void test_dap2_music(const char *cfg_path) {
+    uint8_t frame[24], rx[128], ordinary[] = { 1, 2, 3, 4 };
+    avh_dap_cfg_t cfg;
+    uint32_t gen;
+    mock_isc_reset();
+    unlink(cfg_path);
+    build_dap1_frame(frame, 0, 0, 0, 0, 0, 0, 0, 100, 0, 1);
+    frame[11] = '2';
+    uint32_t bits = 1 | 3 << 1 | 5 << 4 | 2 << 7 | 1 << 9 | 1 << 10 |
+        2 << 11 | 1 << 13 | 7 << 15 | 3 << 19;
+    frame[12] = bits;
+    frame[13] = bits >> 8;
+    frame[14] = bits >> 16;
+    frame[15] = 125;
+    frame[16] = 80;
+    frame[17] = 37;
+    frame[18] = 0;
+    frame[19] = 'X';
+    frame[20] = '2';
+    uint16_t crc = test_crc16_ccitt(frame + 8, 14);
+    frame[22] = crc;
+    frame[23] = crc >> 8;
+    mock_isc_push(frame, 24, 24, 0);
+    mock_isc_push(ordinary, 4, 4, 0);
+    CHECK(ISC_read(1, rx, sizeof rx) == 4 && memcmp(rx, ordinary, 4) == 0, "DAP2 forwarding failed");
+    CHECK(read_cfg_file(cfg_path, &cfg, &gen) && gen == 2 &&
+          cfg.music_hp == 7 && cfg.music_filter == 3 && cfg.delay_l == 80 && cfg.delay_r == 37 &&
+          cfg.enabled && cfg.profile == 3 && cfg.ieq == 5 && cfg.dialogue == 2 &&
+          cfg.bass_enhancer && cfg.volume_leveler && cfg.virtualizer == 2 &&
+          cfg.space == 1 && cfg.stereo_width == 125, "DAP2 decode mismatch");
+    const uint8_t bad[][2] = { {16,81}, {17,81}, {18,1}, {14,0x20}, {14,0x07}, {19,0} };
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        uint8_t copy[24];
+        memcpy(copy, frame, sizeof copy);
+        copy[bad[i][0]] = bad[i][1];
+        crc = test_crc16_ccitt(copy + 8, 14);
+        copy[22] = crc;
+        copy[23] = crc >> 8;
+        mock_isc_push(copy, 24, 24, 0);
+        CHECK(ISC_read(1, rx, sizeof rx) == 24 && !memcmp(rx, copy, sizeof copy), "bad DAP2 accepted");
+    }
+    build_dap1_frame(frame, 0, 0, 0, 0, 0, 0, 0, 100, 0, 2);
+    mock_isc_push(frame, 24, 24, 0);
+    mock_isc_push(ordinary, 4, 4, 0);
+    CHECK(ISC_read(1, rx, sizeof rx) == 4 && read_cfg_file(cfg_path, &cfg, &gen) &&
+          gen == 4 && avh_dap_cfg_is_bypass(&cfg), "legacy reset left DAP2 filters active");
+    printf("  [PASS] DAP2 music filters, delay validation and DAP1 reset\n");
+}
+
 /* (3) Bad CRC, wrong header/magic, ch != 1, short len, and EVERY out-of-range field rejected */
 static void test_3_reject_invalid_frames(const char *cfg_path) {
     avh_dap_cfg_t sentinel = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_MUSIC);
@@ -263,6 +312,7 @@ int main(void) {
     printf("=== avh_isc_bridge Verification Suite ===\n");
     test_1_preload_strip();
     test_2_valid_dap1_intercept(cfg_path);
+    test_dap2_music(cfg_path);
     test_3_reject_invalid_frames(cfg_path);
     test_4_errors_and_errno();
 

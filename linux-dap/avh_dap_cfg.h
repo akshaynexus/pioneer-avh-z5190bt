@@ -15,7 +15,10 @@
  *   22     virtualizer    = 0..2 (Off, Subtle, Wide)
  *   23     stereo_width   = 50..150 (default 100)
  *   24     space          = 0=Off, 1=Studio, 2=Wide cabin
- *   25..31 reserved[7]    = 0
+ *   25     music_hp       = 0=Off or 1..9 (see avh_dap_hp_hz)
+ *   26     music_filter   = 0=LR24, 1=BW24, 2=LR12, 3=BW12
+ *   27..28 delay_l/r      = 0..80 in tenths of a millisecond
+ *   29..31 reserved[3]    = 0
  *
  * Hot-path reading:
  *   When /run/avh-dap.bin is mmap'd read-only, the PCM write loop checks
@@ -74,7 +77,8 @@ typedef struct avh_dap_cfg_bin {
     uint8_t  virtualizer;
     uint8_t  stereo_width;
     uint8_t  space;
-    uint8_t  reserved[7];
+    uint8_t  music_hp, music_filter, delay_l, delay_r;
+    uint8_t  reserved[3];
 } avh_dap_cfg_bin_t;
 
 _Static_assert(sizeof(avh_dap_cfg_bin_t) == 32u, "avh_dap_cfg_bin_t must be exactly 32 bytes");
@@ -90,7 +94,18 @@ typedef struct avh_dap_cfg {
     uint8_t virtualizer;
     uint8_t stereo_width;
     uint8_t space;
+    uint8_t music_hp, music_filter, delay_l, delay_r;
 } avh_dap_cfg_t;
+
+static inline unsigned avh_dap_hp_hz(unsigned index) {
+    static const uint8_t hz[] = { 0, 25, 32, 35, 40, 50, 63, 80, 100, 125 };
+    return index < sizeof(hz) ? hz[index] : 0u;
+}
+
+static inline bool avh_dap_music_valid(const avh_dap_cfg_t *c) {
+    return c->music_hp <= 9 && c->music_filter <= 3 &&
+           (c->music_hp || !c->music_filter) && c->delay_l <= 80 && c->delay_r <= 80;
+}
 
 static inline uint32_t avh_dap_cfg_checksum(const avh_dap_cfg_bin_t *b) {
     const uint8_t *p = (const uint8_t *)b;
@@ -117,11 +132,12 @@ static inline void avh_dap_cfg_clamp(avh_dap_cfg_t *c) {
     if (c->stereo_width < 50u) c->stereo_width = 50u;
     if (c->stereo_width > 150u) c->stereo_width = 150u;
     if (c->space > AVH_DAP_SPACE_WIDE_CABIN) c->space = AVH_DAP_SPACE_OFF;
+    if (!avh_dap_music_valid(c)) c->music_hp = c->music_filter = c->delay_l = c->delay_r = 0;
 }
 
 /* Stereo processing presets. Bass Enhancer is off by default. */
 static inline avh_dap_cfg_t avh_dap_cfg_for_profile(uint8_t profile) {
-    avh_dap_cfg_t c;
+    avh_dap_cfg_t c = {0};
     c.enabled        = 0u;
     c.profile        = AVH_DAP_PROFILE_OFF;
     c.ieq            = AVH_DAP_IEQ_OFF;
@@ -180,7 +196,7 @@ static inline bool avh_dap_cfg_is_bypass(const avh_dap_cfg_t *c) {
     bool dolby_on = (c->enabled != 0u) && (c->profile != AVH_DAP_PROFILE_OFF);
     bool spatial_on = (c->stereo_width != 100u) || (c->space != AVH_DAP_SPACE_OFF) ||
                       (c->virtualizer != 0u);
-    return (!dolby_on) && (!spatial_on);
+    return !dolby_on && !spatial_on && !c->music_hp && !c->delay_l && !c->delay_r;
 }
 
 static inline bool avh_dap_cfg_equal(const avh_dap_cfg_t *a, const avh_dap_cfg_t *b) {
@@ -192,7 +208,9 @@ static inline bool avh_dap_cfg_equal(const avh_dap_cfg_t *a, const avh_dap_cfg_t
            a->volume_leveler == b->volume_leveler &&
            a->virtualizer == b->virtualizer &&
            a->stereo_width == b->stereo_width &&
-           a->space == b->space;
+           a->space == b->space &&
+           a->music_hp == b->music_hp && a->music_filter == b->music_filter &&
+           a->delay_l == b->delay_l && a->delay_r == b->delay_r;
 }
 
 static inline avh_dap_cfg_t avh_dap_cfg_from_env(void) {
@@ -240,6 +258,10 @@ static inline void avh_dap_cfg_pack(avh_dap_cfg_bin_t *dst, const avh_dap_cfg_t 
     dst->virtualizer    = clamped.virtualizer;
     dst->stereo_width   = clamped.stereo_width;
     dst->space          = clamped.space;
+    dst->music_hp       = clamped.music_hp;
+    dst->music_filter   = clamped.music_filter;
+    dst->delay_l        = clamped.delay_l;
+    dst->delay_r        = clamped.delay_r;
     dst->checksum       = avh_dap_cfg_checksum(dst);
 }
 
@@ -262,6 +284,11 @@ static inline bool avh_dap_cfg_unpack(const avh_dap_cfg_bin_t *src, avh_dap_cfg_
     dst->virtualizer    = src->virtualizer;
     dst->stereo_width   = src->stereo_width;
     dst->space          = src->space;
+    dst->music_hp       = src->music_hp;
+    dst->music_filter   = src->music_filter;
+    dst->delay_l        = src->delay_l;
+    dst->delay_r        = src->delay_r;
+    if (!avh_dap_music_valid(dst)) return false;
     avh_dap_cfg_clamp(dst);
     return true;
 }

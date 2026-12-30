@@ -536,6 +536,10 @@ fn build_dap_binaries(tmp: &str, workers: &str, spp_profiles: u8) -> Result<()> 
             fs::copy(path, source.join(entry.file_name()))?;
         }
     }
+    fs::write(
+        lib.join("ld-linux-armhf.so.3"),
+        inspect::squash(&["-cat", ROOTFS, "lib/ld-2.19-2014.04.so"])?,
+    )?;
     for (name, abi) in [("c", 6), ("dl", 2), ("m", 6), ("pthread", 0)] {
         let stock = format!("lib/lib{name}-2.19-2014.04.so");
         let bytes = inspect::squash(&["-cat", ROOTFS, &stock])?;
@@ -572,7 +576,13 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         "mediaplay",
         "funcmng",
     ];
-    let artifacts: [(&str, &str); 8] = [
+    let artifacts: [(&str, &str); 9] = [
+        // AVRCP volume works independently of wireless projection. With a zero
+        // SPP profile mask, the adapter leaves stock RFCOMM registrations alone.
+        (
+            "usr/lib/avh/libavh_bt_spp.so",
+            "linux-dap/build/arm/libavh_bt_spp.so",
+        ),
         (
             "usr/lib/avh/libavh_dap.so",
             "linux-dap/build/arm/libavh_dap.so",
@@ -650,11 +660,6 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             "lib/modules/3.14.19/extra/vhci-hcd.ko",
             "drivers/reference/vhci-hcd.ko",
             "644",
-        ),
-        (
-            "usr/lib/avh/libavh_bt_spp.so",
-            "linux-dap/build/arm/libavh_bt_spp.so",
-            "755",
         ),
         (
             "usr/lib/avh/libavh_aap_bus.so",

@@ -78,6 +78,7 @@ function formatted(r,v){
   if(r.kind==='choice')return r.options[v];
   if(r.unit==='code')return String(v).padStart(4,'0');
   if(r.unit==='clock')return timeText(v);
+  if(r.unit==='0.1ms')return (v/10).toFixed(1)+' ms';
   return (r.unit==='dB'?db(v):v)+(r.unit&&r.unit!=='%'?' ':'')+r.unit;
 }
 function delayCm(i){
@@ -88,6 +89,9 @@ function prefRow(r){
   const id=r.id,v=getPref(id),name=settingName(r),label='<span>'+name+'</span>';
   const blocked=['center_db','height_db','surround_db','joc_layout'].includes(id)&&getPref('atmos_mode')?'Local playback off':
     id==='height_db'&&getPref('joc_layout')?'Select 5.1.4':
+    ['pcm_left','pcm_right'].includes(id)&&getPref('time_align')?'Turn alignment off':
+    id==='pcm_hp'&&(c.sub()||getPref('front_hp')>=2||getPref('rear_hp')>=2)?'Use full range':
+    id.startsWith('pcm_')&&id!=='pcm_reset'&&getPref('speaker_mode')?'Standard mode only':
     ['rear_output','fader'].includes(id)&&getPref('speaker_mode')?'Standard mode only':'';
   if(blocked)return '<div class="pref-row">'+label+'<small>'+blocked+'</small></div>';
   if(r.kind==='toggle'||id==='contrast'){
@@ -111,7 +115,10 @@ function prefRow(r){
   if(id==='slot')value='AB'[c.slot()];
   if(id==='subwoofer')value=c.sub()?db(c.trim())+' dB':'Off';
   if(id==='carplay'||id==='android'||id==='wifi_status')value='Offline';
-  if(id.startsWith('lag'))value=(delayCm(+id[3])*10/343+('23'.includes(id[3])?getPref('rear_lag'):0)).toFixed(2)+' ms';
+  if(id.startsWith('lag')){
+    const i=+id[3],pcm=i<4&&!getPref('time_align')&&!getPref('speaker_mode')?getPref(i%2?'pcm_right':'pcm_left')/10:0;
+    value=(delayCm(i)*10/343+(i===2||i===3?getPref('rear_lag'):0)+pcm).toFixed(2)+' ms';
+  }
   if(r.kind==='read')return `<div class="pref-row">${label}<small>${value}</small></div>`;
   return mb('open '+id,label+'<small>'+value+'</small>'+icon('next'),'class="pref-row"'+disabled(id==='load_audio'&&!savedSound||id==='undo'&&!c.undo_ready()));
 }
@@ -213,6 +220,7 @@ function menuAction([cmd,id,num]){
   switch(id){
     case 'android':case 'carplay':c.choose_source(+(id==='android'));page='phone';break;
     case 'restore_space':c.set_width(100);for(const k of ['space','seat','rear_lag'])delete details[k];break;
+    case 'pcm_reset':for(const k of ['pcm_hp','pcm_shape','pcm_slope','pcm_left','pcm_right'])delete details[k];break;
     case 'display':page='display';break;
     case 'equalizer':page='sound';break;
     case 'subwoofer':page='bass';break;

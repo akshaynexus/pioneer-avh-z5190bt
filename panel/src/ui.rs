@@ -114,6 +114,7 @@ pub enum Act {
     DayColors(bool),
     ResetDayColors,
     MasterVol(i8),
+    PhoneVolume(i8, u32),
     MasterMute(u8),
     OpenPioneerSource,
     OpenCamera,
@@ -196,7 +197,7 @@ pub struct Panel {
     pub vol_hud_active: bool,
     /// Waiting for fresh call telemetry after a deliberate tap.
     pub call_pending: bool,
-    /// Live 400-byte hardware telemetry snapshot from Pioneer 8.11 controller.
+    /// Live 404-byte hardware telemetry snapshot from Pioneer 8.11 controller.
     pub telemetry: Option<crate::bridge::NativeTelemetry>,
     /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
     pub smartphone_mode: u8,
@@ -475,6 +476,7 @@ impl Panel {
             }
             MasterVol(_)
             | MasterMute(_)
+            | PhoneVolume(_, _)
             | OpenPioneerSource
             | OpenCamera
             | DisplayOff

@@ -1,6 +1,6 @@
 # Material 06 on ARM
 
-These are the **93 images returned by the compiled ARM application** through its board interface. Each capture is 840 × 480. The task handles taps, swipes, settings and rendering. An independent test caller supplies the clock, memory, display access and sample playback events. The actual receiver has yet to run this code.
+These are the **94 images returned by the compiled ARM application** through its board interface. Each capture is 840 × 480. The task handles taps, swipes, settings and rendering. An independent test caller supplies the clock, memory, display access and sample playback events. The actual receiver has yet to run this code.
 
 ## Before and after
 
@@ -43,7 +43,7 @@ The [main settings screen](settings.png) leads to nine groups. Tap the star on a
 | Group | Detailed pages |
 | --- | --- |
 | [Sound](settings/group-sound.png) | [Equalizer & presets](settings/eq.png) · [Fader & balance](settings/stage.png) · [Bass, loudness & tone](settings/tone.png) · [Source levels](settings/sources.png) · [Save & load sound](settings/profiles.png) · [More source levels](settings/other_levels.png) · [Playback volume](settings/volume.png) |
-| [Spatial audio](settings/group-spatial.png) | [Dolby Atmos](settings/atmos.png) · [JOC speaker render](settings/joc_render.png) · [Stereo soundstage](settings/stereo.png) · [Audio formats](settings/formats.png) |
+| [Spatial audio](settings/group-spatial.png) | [Dolby Atmos](settings/atmos.png) · [JOC speaker render](settings/joc_render.png) · [Stereo soundstage](settings/stereo.png) · [Audio formats](settings/formats.png) · [Crossover & delay](settings/music_filters.png) |
 | [Speaker setup](settings/group-tuning.png) | [Speaker levels](settings/speakers.png) · [Time alignment](settings/timing.png) · [Speaker distances](settings/distances.png) · [Calculated delays](settings/delayview.png) · [Auto EQ & time alignment](settings/measure.png) · [Crossover filters](settings/filters.png) · [Output & muting](settings/speaker_output.png) · [Auto EQ & measurement](settings/autoeq.png) · [Network crossover](settings/network.png) |
 | [Display & touch](settings/group-visual.png) | [Brightness & dimmer](settings/brightness.png) · [Picture adjustment](settings/picture.png) · [Picture by source](settings/source_picture.png) · [Theme & clock](settings/theme.png) · [Touch response](settings/touch.png) · [Screen format](settings/screen.png) · [Key illumination](settings/keys.png) · [Background & clock](settings/wallpaper.png) |
 | [Phone & Bluetooth](settings/group-phones.png) | [Phone projection](settings/projection.png) · [Bluetooth devices](settings/bluetooth.png) · [Phone calls](settings/calls.png) · [Device information](settings/device.png) · [Device connections](settings/paired.png) · [Pairing & PIN](settings/pairing.png) · [Bluetooth memory](settings/bt_clear.png) · [Phone & guidance audio](settings/guidance.png) |

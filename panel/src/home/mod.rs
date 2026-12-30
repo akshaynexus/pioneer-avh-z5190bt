@@ -422,7 +422,8 @@ impl Home {
             | (virt << 11)
             | (space << 13);
         self.native_actions.retain(|&(op, _, _)| op != AVH_ACT_DAP_SYNC);
-        self.queue_native_action(AVH_ACT_DAP_SYNC, packed as i32, width);
+        let (hp, delays) = self.panel.pcm_tuning();
+        self.queue_native_action(AVH_ACT_DAP_SYNC, (packed | hp) as i32, width | delays);
     }
     pub fn status(&self) -> StatusReport {
         let s = &self.panel.settings;
@@ -441,9 +442,7 @@ impl Home {
             night: u32::from(s.mixer.night()),
             sound_revision: self.sound_revision,
             detail: match (self.panel.page, self.panel.menu.current()) {
-                (Page::Settings, Some(View::Leaf(id))) => avh_state::catalog::pages()
-                    .position(|p| p.id == id)
-                    .map_or(0, |i| 1 + i as u32),
+                (Page::Settings, Some(View::Leaf(id))) => avh_state::catalog::detail_code(id),
                 _ => 0,
             },
             page: match self.panel.page {
@@ -1075,6 +1074,20 @@ impl Home {
                     }
                     return self.paint();
                 }
+                Act::PhoneVolume(step @ (-1 | 1), ticket) => {
+                    if self.focus != 0 && self.panel.page == Page::Player
+                        && self.panel.settings.mixer.active_source() == 2
+                        && self.panel.telemetry.as_ref().and_then(|t| t.phone_level())
+                            .is_some_and(|(key, level)| key == ticket &&
+                                if step > 0 { level < 127 } else { level > 0 })
+                    {
+                        let op = crate::bridge::AVH_ACT_PHONE_VOLUME;
+                        if !self.native_actions.iter().any(|a| a.0 == op) {
+                            self.queue_native_action(op, i32::from(step), ticket as i32);
+                        }
+                    }
+                    return 0;
+                }
                 Act::OpenPioneerSource => {
                     let src = i32::from(self.panel.settings.mixer.active_source());
                     self.queue_native_action(AVH_ACT_OPEN_PIONEER_SRC, src, 0);
@@ -1473,7 +1486,11 @@ impl Home {
             }
             // Bass Enhancer is PCM-only. A toggle still sends bit 9 of DAP1,
             // but must never recompose a user's edited EQ or send tone writes.
-            if dolby_changed || spatial_changed || bass_changed {
+            let pcm_changed = matches!(act, Act::Menu(Command::Tap("pcm_reset")))
+                || crate::menu::PCM_CONTROLS
+                    .iter()
+                    .any(|id| self.panel.settings.value(id) != before.value(id));
+            if dolby_changed || spatial_changed || bass_changed || pcm_changed {
                 self.queue_dap_sync();
             }
             self.emit_native_setting_actions(&before, act);

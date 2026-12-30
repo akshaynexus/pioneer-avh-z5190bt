@@ -737,6 +737,7 @@ pub struct DapProcessor {
     side_duck: f64,
     // (c) Bass Enhancer + Virtual Bass Harmonic Synthesizer
     bass_active: bool,
+    hp_active: bool,
     bass_shelf: [Biquad; 2],
     bass_hp: [[Biquad; 2]; 2],
     vb_src_lp: Biquad,
@@ -777,6 +778,14 @@ pub struct DapProcessor {
 
 impl DapProcessor {
     pub fn new(rate: u32, config: DolbyConfig) -> Option<Self> {
+        Self::with_music_hp(rate, config, None)
+    }
+
+    pub(super) fn with_music_hp(
+        rate: u32,
+        config: DolbyConfig,
+        music_hp: Option<(u8, bool, bool)>,
+    ) -> Option<Self> {
         if !(MIN_RATE..=MAX_RATE).contains(&rate) || !config.valid() {
             return None;
         }
@@ -809,6 +818,13 @@ impl DapProcessor {
         // (c) Fourth-order Butterworth high-pass on both channels before the
         // shelf and harmonic generator. Use the most damped pole pair first.
         let bass_active = active && config.bass_enhancer;
+        let (hz, butter, fourth) = music_hp.unwrap_or((VIRTUAL_BASS_SRC_LOW_HZ as u8, true, true));
+        let damping = match (butter, fourth) {
+            (true, true) => [cos(PI / 8.), cos(3. * PI / 8.)],
+            (false, true) => [FRAC_1_SQRT_2; 2],
+            (true, false) => [FRAC_1_SQRT_2, 0.],
+            (false, false) => [1., 0.],
+        };
         let shelf_db = match config.profile {
             DolbyProfile::Movie | DolbyProfile::Dynamic => 4.5,
             _ => 4.0,
@@ -840,9 +856,10 @@ impl DapProcessor {
             dialogue_eq,
             side_duck,
             bass_active,
+            hp_active: bass_active || music_hp.is_some(),
             bass_shelf: [shelf; 2],
-            bass_hp: [cos(PI / 8.0), cos(3.0 * PI / 8.0)].map(|damping| {
-                [Biquad::pass(fs, VIRTUAL_BASS_SRC_LOW_HZ, true, damping); 2]
+            bass_hp: damping.map(|d| {
+                [if d == 0. { Biquad::UNITY } else { Biquad::pass(fs, hz.into(), true, d) }; 2]
             }),
             vb_src_lp: Biquad::butterworth(fs, VIRTUAL_BASS_SRC_HIGH_HZ, false),
             vb_mix_hp: Biquad::butterworth(fs, VIRTUAL_BASS_MIX_LOW_HZ, true),
@@ -891,7 +908,7 @@ impl DapProcessor {
         let mut l = if left.is_finite() { left as f64 } else { 0.0 };
         let mut r = if right.is_finite() { right as f64 } else { 0.0 };
 
-        if !self.active {
+        if !self.active && !self.hp_active {
             return [l as f32, r as f32];
         }
 
@@ -914,11 +931,16 @@ impl DapProcessor {
         }
 
         // (c) Bass Enhancer + Virtual Bass Harmonic Synthesizer.
-        if self.bass_active {
+        if self.hp_active {
             for [left, right] in &mut self.bass_hp {
                 l = left.tick(l);
                 r = right.tick(r);
             }
+            if !self.active {
+                return [l as f32, r as f32];
+            }
+        }
+        if self.bass_active {
             let mono = (l + r) * 0.5;
             l = self.bass_shelf[0].tick(l);
             r = self.bass_shelf[1].tick(r);

@@ -12,6 +12,18 @@
 #endif
 #include "sources.h"
 #include "alignment.h"
+
+/* CVJ2791-G crossover screen, AVH 0x343904..0x343918. These read-only
+ * getters populate switch bytes +0xe and +0x1e. The screen disables the
+ * cutoff controls when the value is 1 (0x341844 and 0x3418b0). Unknown
+ * readings must never permit another high-pass ahead of the speaker DSP. */
+extern uint32_t stock_hp_front(void);
+extern uint32_t stock_hp_rear(void);
+static int music_full_range(void) {
+    return stock_speaker_mode() == AVH_MODE_STANDARD &&
+           stock_rear_out() == AVH_REAR_OUT_FULL && stock_sub_enabled() == 1 &&
+           stock_hp_front() == 1 && stock_hp_rear() == 1;
+}
 #ifdef AVH_VM_DISPLAY
 #include "vm_media.h"
 #define VM_MEDIA ((const struct vm_media *)VM_MEDIA_BASE)
@@ -217,6 +229,9 @@ static struct {
     uint8_t bt_generation, bt_occupied, bt_audio, bt_hands_free;
     uint8_t last_fb_bt_generation, transport_bt_generation;
     uint32_t call_route, call_serial, call_gap;
+    /* Last accepted DAP2 request. Task 31 may withdraw conflicting stages
+     * while stock owns the screen, never start one outside a Material grant. */
+    uint32_t music_bits, music_pair, music_checked;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -1273,6 +1288,8 @@ static uint32_t camera_signal(void) {
     return format >= 1 && format <= 6 && stock_cam_signal_saved() == format ? format : 0;
 }
 
+#include "phone_volume.h"
+
 static int camera_can_open(uint32_t input, uint32_t mode) {
     /* 0x20408250 is the outstanding one-shot request, not video lock. */
     return input == 2 && (mode == 0 || mode == 2) && !word(0xa0475398) &&
@@ -1287,6 +1304,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
      * Compare the cheap routing getters each drain. Keep the full snapshot
      * on its usual cadence unless the receiver actually changed routes. */
     uint32_t front = stock_front_source(), ext = stock_ext_mode();
+    phone_volume_poll(now, front, ext);
     if (state.telemetry_valid && front == state.telemetry_front && ext == state.telemetry_ext &&
         now - state.telemetry_ms < (ta_wait.field && now - ta_wait.since < TA_TIMEOUT_MS ?
                                      TA_REFRESH_MS : TELEMETRY_POLL_MS))
@@ -1349,6 +1367,10 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.listen_pos = pos < sizeof map ? map[pos] : 0xff;
     t.ta_mode = stock_ta_mode();
     ta_telemetry(&t, now);
+    if (word(0xa01b991cu) >= 822u) {
+        t.ta_mask |= 0x40;
+        if (music_full_range()) t.ta_mask |= 0x20;
+    }
     t.sla_db = read_source_level(front, ext);
     t.autoeq_en = stock_autoeq_enabled();
     t.autoeq_mic = stock_autoeq_mic();
@@ -1382,6 +1404,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     if (!grant_live(root) || owner_continuity(0) != root ||
         stock_front_source() != front || stock_ext_mode() != ext ||
         (front != AVH_SYS_TEL_INTERRUPT && avh_source_interrupt_blocked(front))) return;
+    if (t.bt_generation && t.bt_generation == pv.generation) t.phone_volume = pv.ticket;
     uint8_t bt = t.bt_active_slot | (t.bt_connected << 3) | (t.bt_play_state << 4);
     if (state.last_bt != bt)
         log_event(now, AVH_LOG_BT_EVENT, t.bt_active_slot, t.bt_connected, t.bt_play_state);
@@ -1608,6 +1631,17 @@ static int autoeq_idle(void) {
     return status == 1 || (status >= 5 && status <= 7);
 }
 
+static void gate_music(uint32_t *bits, uint32_t *pair) {
+    if (stock_speaker_mode() != AVH_MODE_STANDARD ||
+        !autoeq_idle() || stock_autoeq_enabled() != 1u) {
+        *bits &= 0x7fffu;
+        *pair &= 255u;
+        return;
+    }
+    if ((*bits >> 15) && !music_full_range()) *bits &= 0x7fffu;
+    if ((*pair >> 8) && stock_ta_mode() != 1u) *pair &= 255u;
+}
+
 /* Execute only explicit native requests. All arguments originate in the
  * shared ABI and are checked before narrowing to the stock command widths. */
 static int update_eligible(uint32_t front) {
@@ -1695,10 +1729,12 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
     case AVH_ACT_FOLDER_STEP: return avh_folder_step(a, (uint32_t)b);
     case AVH_ACT_DISC_OPEN: return avh_disc_open();
     case AVH_ACT_MEDIA_LIST: return avh_media_list((uint32_t)b);
+    case AVH_ACT_PHONE_VOLUME: return phone_volume_step(a, (uint32_t)b);
     case AVH_ACT_DAP_SYNC: {
         /* Normal Linux version from ISC startup (0x202ea040). Stock 820
          * must never receive the private SYSTEM opcode. */
-        if (word(0xa01b991cu) < 821u) return 0;
+        uint32_t linux_build = word(0xa01b991cu);
+        if (linux_build < 821u) return 0;
         uint8_t enabled = arg & 1u;
         uint8_t profile = (arg >> 1) & 7u;
         uint8_t ieq = (arg >> 4) & 7u;
@@ -1707,7 +1743,12 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         uint8_t leveler = (arg >> 10) & 1u;
         uint8_t virtualizer = (arg >> 11) & 3u;
         uint8_t space = (arg >> 13) & 3u;
-        uint32_t width = (uint32_t)b;
+        uint32_t width = (uint32_t)b & 255u;
+        uint32_t hp = (arg >> 15) & 15u, filter = (arg >> 19) & 3u;
+        uint32_t left = ((uint32_t)b >> 8) & 255u, right = ((uint32_t)b >> 16) & 255u;
+        if ((arg >> 21) || ((uint32_t)b >> 24) || hp > 9 || (!hp && filter) ||
+            left > 80 || right > 80) return 0;
+        if ((hp || left || right) && linux_build < 822u) return 0;
         if (profile > 5 || ieq > 5 || dialogue > 3 || virtualizer > 2 ||
             space > 2 || width < 50 || width > 150) return 0;
 
@@ -1716,11 +1757,34 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
             'D', 'A', 'P', '1', enabled, profile, ieq, dialogue, bass, leveler,
             virtualizer, (uint8_t)width, space, state.dap_seq++
         };
+        /* Recheck at the point of send. A legacy frame resets both extensions
+         * on a new bridge, including when a hardware gate closes mid-edit. */
+        uint32_t bits = arg, pair = (uint32_t)b;
+        if (hp || left || right) {
+            gate_music(&bits, &pair);
+            if ((bits >> 15) || (pair >> 8)) {
+                payload[3] = '2';
+                payload[4] = (uint8_t)bits;
+                payload[5] = (uint8_t)(bits >> 8);
+                payload[6] = (uint8_t)(bits >> 16);
+                payload[7] = (uint8_t)width;
+                payload[8] = (uint8_t)(pair >> 8);
+                payload[9] = (uint8_t)(pair >> 16);
+                payload[10] = 0;
+                payload[11] = 'X';
+                payload[12] = '2';
+            }
+        }
         uint16_t crc = dap_crc16(payload, 14);
         payload[14] = (uint8_t)crc;
         payload[15] = (uint8_t)(crc >> 8);
         *log_sys_action = 1;
-        return stock_isc_send(0, 0xd4, 16, payload, 0);
+        uint32_t rc = stock_isc_send(0, 0xd4, 16, payload, 0);
+        if (rc == 0) {
+            state.music_bits = bits;
+            state.music_pair = pair;
+        }
+        return rc;
     }
     case AVH_ACT_PIC_ADJUST: return avh_picture_once(arg, b);
     case AVH_ACT_BT_AUDIO_EN:
@@ -1917,6 +1981,21 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     leave();
 }
 
+/* Hidden Material does not poll telemetry. If the user changes the stock
+ * speaker filters or alignment, stop the overlapping Linux stage. Preserve
+ * other edits. A failed write keeps the previous request for the next poll. */
+static void check_hidden_music(uint32_t now) {
+    if (!((state.music_bits >> 15) || (state.music_pair >> 8)) ||
+        now - state.music_checked < TELEMETRY_POLL_MS) return;
+    state.music_checked = now;
+    uint32_t bits = state.music_bits, pair = state.music_pair;
+    gate_music(&bits, &pair);
+    if (bits != state.music_bits || pair != state.music_pair) {
+        int logged = 0;
+        perform_action(AVH_ACT_DAP_SYNC, (int32_t)bits, (int32_t)pair, &logged);
+    }
+}
+
 /* Called on task 31 after each ordinary message. The original event drain
  * still handles source, priority, popup, camera and update transitions. */
 uint32_t avh_drain(void) {
@@ -1938,6 +2017,7 @@ uint32_t avh_drain(void) {
     uint32_t osd, root = owner_continuity(&osd);
     uint32_t now = stock_tick();
     uint32_t focus = load(&state.focus);
+    if (!focus && !load(&state.bypass)) check_hidden_music(now);
     if (load(&state.bypass)) {
         abandon();
     } else if (state.pioneer_mode) {

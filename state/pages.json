@@ -585,6 +585,61 @@
             "caption": "Stereo path"
           }
         ]
+      },
+      {
+        "id": "music_filters",
+        "title": "Crossover & delay",
+        "icon": "e429",
+        "note": "Auto follows the speaker slopes. Stereo high-pass needs full-range outputs.",
+        "rows": [
+          {
+            "id": "pcm_hp",
+            "kind": "choice",
+            "label": "Stereo high-pass",
+            "options": ["Off", "25 Hz", "32 Hz", "35 Hz", "40 Hz", "50 Hz", "63 Hz", "80 Hz", "100 Hz", "125 Hz"],
+            "initial": 0
+          },
+          {
+            "id": "pcm_shape",
+            "kind": "choice",
+            "label": "Crossover curve",
+            "options": ["Linkwitz-Riley", "Butterworth"],
+            "initial": 0
+          },
+          {
+            "id": "pcm_slope",
+            "kind": "choice",
+            "label": "Slope",
+            "options": ["Auto", "12 dB/oct", "24 dB/oct"],
+            "initial": 0
+          },
+          {
+            "id": "pcm_left",
+            "kind": "range",
+            "label": "Left delay",
+            "min": 0,
+            "max": 80,
+            "step": 1,
+            "initial": 0,
+            "unit": "0.1ms"
+          },
+          {
+            "id": "pcm_right",
+            "kind": "range",
+            "label": "Right delay",
+            "min": 0,
+            "max": 80,
+            "step": 1,
+            "initial": 0,
+            "unit": "0.1ms"
+          },
+          {
+            "id": "pcm_reset",
+            "label": "Reset crossover & delay",
+            "kind": "action",
+            "caption": ""
+          }
+        ]
       }
     ]
   },

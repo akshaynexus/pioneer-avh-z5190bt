@@ -87,6 +87,7 @@ impl Row {
             Kind::Range => match self.unit.as_str() {
                 "code" => format!("{v:04}"),
                 "clock" => format!("{:02}:{:02}", v / 60, v % 60),
+                "0.1ms" => format!("{}.{} ms", v / 10, v % 10),
                 "dB" if v > 0 => format!("+{v} dB"),
                 "%" => format!("{v}%"),
                 "" => v.to_string(),
@@ -102,6 +103,17 @@ pub fn groups() -> &'static [Category] {
 }
 pub fn pages() -> impl Iterator<Item = &'static Page> {
     groups().iter().flat_map(|g| g.sections.iter())
+}
+/// Native detail codes follow the original catalog order. A section inserted
+/// into an existing group must not renumber downstream receiver pages.
+pub fn detail_code(id: &str) -> u32 {
+    if id == "music_filters" {
+        return 65;
+    }
+    pages()
+        .filter(|p| p.id != "music_filters")
+        .position(|p| p.id == id)
+        .map_or(0, |i| 1 + i as u32)
 }
 pub fn page(id: &str) -> Option<&'static Page> {
     pages().find(|p| p.id == id)
@@ -249,7 +261,12 @@ impl crate::Settings {
         }))
     }
     pub fn delay_ms(&self, i: usize) -> f32 {
-        f32::from(self.speaker_delay(i)) * 10. / 343.
+        let pcm = if i < 4 && self.value("time_align") == 0 && self.value("speaker_mode") == 0 {
+            f32::from(self.value(["pcm_left", "pcm_right"][i % 2])) / 10.
+        } else {
+            0.
+        };
+        pcm + f32::from(self.speaker_delay(i)) * 10. / 343.
             + if matches!(i, 2 | 3) {
                 f32::from(self.value("rear_lag"))
             } else {
@@ -289,7 +306,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 64);
+        assert_eq!(ids.len(), 65);
     }
     #[test]
     fn manual_coverage_and_navigation_guide_match_the_menu() {
@@ -317,7 +334,7 @@ mod tests {
             .iter()
             .filter(|r| r.kind == Kind::Choice || matches!(r.id.as_str(), "recipe" | "slot"))
             .count();
-        assert_eq!((seen.len(), lists), (64, 76));
+        assert_eq!((seen.len(), lists), (65, 79));
     }
     #[test]
     fn dark_palette_does_not_reduce_daylight_brightness() {

@@ -1,7 +1,7 @@
 /*
  * CVJ2791-G / Bluetooth build a405f1c28d67967859e0f5f45ca6f1b34efee187
  * libbt_stack.so 1d0d9ddc6007be85cf0148d4994ceb4940b3e63e (Thumb).
- * Only this daemon's GEN, CM and SPP callbacks are wrapped. The daemon must
+ * Only this daemon's GEN, CM, AV and SPP callbacks are wrapped. The daemon must
  * receive every stock event, but 0x1f23c increments its registration counter
  * even for an unrelated 0x8603. Never feed our own confirmations to it.
  */
@@ -409,12 +409,18 @@ static bool handle(uint16_t event, const uint8_t *p) {
     return true;
 }
 
+#include "avh_avrcp_volume.h"
+
 static void dispatch(unsigned slot, uint16_t event, void *p) {
+    /* BtCmServiceDisconInd, 0x752c4. The AV-specific disconnect event
+     * alone is insufficient on 8.11. Drop all cached levels on AV loss. */
+    if (slot == CM && event == 0x8140 && p && word((uint8_t *)p + 10) == 4) av_reset();
+    if (slot == GEN && (event == POWER_OFF || event == POWER_ON)) av_reset();
     int saved = errno;
     pthread_mutex_lock(&lock);
     bool off = access(AVH_SPP_BYPASS, F_OK) == 0;
     if (off) bt.disabled = true;
-    bool private_event = handle(event, p);
+    bool private_event = AVH_SPP_PROFILES && handle(event, p);
     if (off) bypass();
     callback cb = original[slot];
     pthread_mutex_unlock(&lock);
@@ -428,6 +434,9 @@ static void spp(uint16_t e, void *p) { dispatch(SPP, e, p); }
 __attribute__((constructor)) static void resolve(void) {
     avh_strip_ld_preload("libavh_bt_spp.so");
     register_cb = dlsym(RTLD_NEXT, "BtAppRegisterBthandlecbReq");
+    av_register = dlsym(RTLD_NEXT, "BtAvNotiRegisterReq");
+    av_set = dlsym(RTLD_NEXT, "BtAvSetAbsoluteVolReq");
+    av_write = dlsym(RTLD_DEFAULT, "ISC_write");
     activate = dlsym(RTLD_NEXT, "BtSppActiveServerReq");
     deactivate = dlsym(RTLD_NEXT, "BtSppDeactiveServerReq");
     disconnect_peer = dlsym(RTLD_NEXT, "BtCmSppExtendUuidDisconReq");
@@ -437,6 +446,16 @@ __attribute__((constructor)) static void resolve(void) {
 
 AVH_EXPORT int BtAppRegisterBthandlecbReq(uint16_t slot, callback cb) {
     if (!register_cb) return 1;
+    /* Only the AV observer and disconnect resets are needed without SPP. */
+    if (!AVH_SPP_PROFILES && slot == SPP) return register_cb(slot, cb);
+    if (slot == AV && cb && av_register && av_set && av_write && access(AVH_SPP_BYPASS, F_OK)) {
+        if (av.cb) return register_cb(slot, cb);
+        av.cb = cb;
+        int rc = register_cb(slot, av_event);
+        if (!rc) av_start();
+        else av.cb = NULL;
+        return rc;
+    }
     callback wrapper = slot == GEN ? gen : slot == CM ? cm : slot == SPP ? spp : NULL;
     if (!wrapper || !cb || !activate || !deactivate || !disconnect_peer || !transmit ||
         !security_flags || access(AVH_SPP_BYPASS, F_OK) == 0) return register_cb(slot, cb);

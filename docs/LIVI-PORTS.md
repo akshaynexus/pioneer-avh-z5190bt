@@ -39,6 +39,54 @@ speaker output was tested.
   thermal backlight limits stay under their existing controls. Reset colors
   before exporting a tuned settings file to an older, strict profile reader.
 
+## Phone volume, video and stereo tuning
+
+These changes share one application implementation across both branches.
+For the controller features use the matching Linux overlay with Part 1 version
+822 or newer. A version number alone cannot add the Linux services. A
+controller-only candidate leaves them unavailable.
+
+**Bluetooth audio** shows Phone −/+ and a percentage in the player header
+after a streaming peer advertises AVRCP event 13 and reports a level.
+Each tap asks the phone for one step of up to 8/127. A report from the
+phone updates the display without issuing a volume command. The steering
+wheel and the receiver's volume buttons still adjust the car's master gain.
+Calls and projection do not route through this control. LIVI's
+[vehicle volume service](https://github.com/f-io/LIVI/blob/7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d/native/crates/livi-cp/src/vehicle_state/volume.rs)
+uses a different interface from the one available here. We have no evidence
+of a matching bidirectional CarPlay or Android Auto mixer on this unit.
+
+The [controller](../panel/port/avh811/phone_volume.h) requests VOL1 snapshots
+over ISC while Bluetooth music owns the source. The [Linux adapter](../linux-dap/avh_avrcp_volume.h)
+preserves stock AV events and the notification mask, then accepts a step
+only against the same single-use stream revision. A level of zero is valid.
+Unknown levels remove the controls. The controller claims reply service 16
+only while vacant, checks sequence and CRC, and expires readings in 1.2 s.
+Peer credentials restrict the private socket to the daemon UID. Stock 8.11
+must be checked on a bench for daemon credentials, service ownership and
+remote notification support before relying on this path.
+
+**Crossover & delay** adds a stereo high-pass from 25 to 125 Hz with
+Linkwitz-Riley or Butterworth response, automatic or 12/24 dB per octave
+slopes, and independent left and right delays from 0 to 8 ms in 0.1 ms
+steps. Start with the defaults off. These affect music reaching the PCM
+processor. Pioneer retains individual speaker routing and protection.
+The controller checks the Standard speaker configuration, Auto EQ,
+full-range output and factory alignment before enabling the relevant controls.
+
+**Video** keeps the existing receiver-owned projection pipelines. Both
+already use the OpenMAX H.264 decoder. The [new input API](../receiver/platform/avh-video.h)
+accepts complete timed H.264 access units for an owner that has an exclusive
+video grant. It requires the real VPU and the appropriate GStreamer plug-ins.
+Transport fragments and data from a shared display cannot be fed to that
+decoder. The emulator verifies parsing and linking of a stopped pipeline.
+It cannot measure hardware decoding performance or establish a new display grant.
+
+Run `tools/phone-volume-check.sh`, `make -C linux-dap test`,
+`make -C linux-dap arm-test wireless-arm-test ARM_SYSROOT=/path/to/extracted-8.11` and
+`tools/video-h264-check.sh` for the controller, mock phone and stock plug-in
+tests. No phone, display or car is controlled by these tests.
+
 ## Buffered audio on Linux 3.14.19 and 6.18.71
 
 [The optional decoder](../audio/src/airplay.rs) starts where LIVI calls
@@ -82,7 +130,7 @@ tools/test-airplay-vm.sh target/armv7-unknown-linux-musleabihf/release/avh-audio
 ## Other candidates
 
 LIVI also supports phone screen mirroring, instrument-cluster directions,
-bidirectional volume, USB radio and a vehicle data API. Mirroring needs
+USB radio and a vehicle data API. Mirroring needs
 a real video decode and presentation path. Cluster and vehicle features
 need working vehicle data and display interfaces. DAB+ would require a
 compatible tuner. See [upstream capabilities](https://github.com/f-io/LIVI/blob/7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d/README.md).

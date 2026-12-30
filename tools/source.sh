@@ -16,7 +16,7 @@ done
 trees=(docs src controls state radio-check panel prototype audio receiver wireless viewer fixtures linux-dap
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
 files=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
-    tools/alignment-check.c tools/pairing-check.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
+    tools/alignment-check.c tools/pairing-check.c tools/phone-volume-check.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
 for path in "${trees[@]}"; do
     [[ -d $path && ! -L $path ]] || fail "Missing or linked source directory: $path"
 done
@@ -35,9 +35,9 @@ if [[ ! -L docs/native && ! -L docs/native/details && -d docs/native/details ]];
     ids=$(jq -ers '
         if length != 1 or (.[0] | type != "array") or any(.[0][]; .sections | type != "array")
         then error("invalid page catalog") else [.[0][].sections[].id] end
-        | if length == 64 and (unique | length == 64)
+        | if length == 65 and (unique | length == 65)
              and all(.[]; type == "string" and test("\\A[a-z][a-z0-9_]*\\z"))
-          then .[] else error("expected 64 unique, safe section IDs") end
+          then .[] else error("expected 65 unique, safe section IDs") end
     ' state/pages.json)
     while IFS= read -r id; do native_details["$id"]=1; done <<< "$ids"
     native_details[home-with-clock]=1
