@@ -116,6 +116,47 @@ static double measure_sine_gain_db(uint32_t rate, double freq_hz, float amp,
     return 10.0 * log10(out_e / in_e);
 }
 
+static void test_stereo_filter_delay(void) {
+    avh_dap_cfg_t c = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_OFF);
+    c.music_hp = 7; /* 80 Hz */
+    const unsigned rates[] = {32000, 48000, 192000};
+    for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; ++i) {
+        for (c.music_filter = 0; c.music_filter < 4; ++c.music_filter) {
+            double target = c.music_filter & 1 ? -3.0103 : -6.0206;
+            double corner = measure_sine_gain_db(rates[i], 80., 0.2f, true, &c);
+            CHECK(corner > target - .03 && corner < target + .03,
+                  "corner at %u curve %u = %.3f", rates[i], c.music_filter, corner);
+            double low = measure_sine_gain_db(rates[i], 40., 0.2f, false, &c);
+            CHECK(c.music_filter < 2 ? (low < -24 && low > -25) : (low < -12 && low > -15),
+                  "slope at %u curve %u = %.3f", rates[i], c.music_filter, low);
+        }
+    }
+    c.music_hp = c.music_filter = 0;
+    c.delay_l = 80;
+    c.delay_r = 15;
+    avh_dap_dsp_t dsp;
+    CHECK(avh_dap_dsp_init(&dsp, 192000u, &c), "max rate init failed");
+    int16_t s16[2 * 512] = { -32768, 32767 };
+    int32_t s24[2 * 512] = { 8388607, -8388608 };
+    for (unsigned bits = 16; bits <= 24; bits += 8) {
+        CHECK(avh_dap_dsp_init(&dsp, 192000u, &c), "delay init failed");
+        for (unsigned start = 0; start < 4096; start += 512) {
+            if (bits == 16) avh_dap_dsp_process_s16(&dsp, s16, s16, 512);
+            else avh_dap_dsp_process_s24_le(&dsp, s24, s24, 512);
+            for (unsigned i = 0; i < 512; ++i) {
+                int32_t l = bits == 16 ? s16[2*i] : s24[2*i];
+                int32_t r = bits == 16 ? s16[2*i+1] : s24[2*i+1];
+                CHECK(l == (start + i == 1536 ? (bits == 16 ? -32768 : 8388607) : 0) &&
+                      r == (start + i == 288 ? (bits == 16 ? 32767 : -8388608) : 0),
+                      "delay/level drift at %u bits %u", start + i, bits);
+            }
+            if (bits == 16) memset(s16, 0, sizeof s16);
+            else memset(s24, 0, sizeof s24);
+        }
+    }
+    printf("  [PASS] Stereo filters at 32/48/192 kHz, bit-exact S16/S24 taps and ring wrap\n");
+}
+
 static double measure_harmonic_amp(uint32_t rate, double src_hz, double probe_hz,
                                    float amp, const avh_dap_cfg_t *cfg) {
     avh_dap_dsp_t dsp;
@@ -199,6 +240,8 @@ static void test_b_non_music_passthrough(const char *cfg_path) {
     active.virtualizer = 2;
     active.stereo_width = 140;
     active.space = AVH_DAP_SPACE_WIDE_CABIN;
+    active.music_hp = 7;
+    active.delay_l = 80;
     CHECK(avh_dap_cfg_write_file(cfg_path, &active) == 0, "write active cfg failed");
 
     const size_t frames = 1024;
@@ -703,6 +746,10 @@ static void test_j_preload_self_strip(void) {
 /* (k) Exact DSP state non-advancement on -EAGAIN/-EPIPE and partial writes */
 static void test_k_partial_and_error_dsp_exact(const char *cfg_path) {
     avh_dap_cfg_t full = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_MOVIE);
+    full.music_hp = 7;
+    full.music_filter = 3;
+    full.delay_l = 80;
+    full.delay_r = 31;
     full.ieq            = AVH_DAP_IEQ_DETAILED;
     full.dialogue       = 3u;
     full.bass_enhancer  = 1u;
@@ -918,6 +965,9 @@ static void test_m_s24_le_and_rollback(const char *cfg_path) {
     active.virtualizer    = 2u;
     active.stereo_width   = 130u;
     active.space          = AVH_DAP_SPACE_STUDIO;
+    active.music_hp = 8;
+    active.delay_l = 15;
+    active.delay_r = 80;
     CHECK(avh_dap_cfg_write_file(cfg_path, &active) == 0, "write active cfg failed");
 
     snd_pcm_t *ref_pcm = NULL, *zpad_pcm = NULL;
@@ -1147,6 +1197,7 @@ int main(void) {
     test_c_music_endpoints_and_errors(cfg_path);
     test_d_dialogue_enhancer();
     test_e_virtualizer_and_spatial();
+    test_stereo_filter_delay();
     test_f_bass_and_warm_ieq();
     test_bass_music_routes(cfg_path);
     test_g_leveler_and_regulator();

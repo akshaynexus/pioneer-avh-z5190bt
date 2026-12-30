@@ -11,7 +11,7 @@ fn opened() -> Home {
     m.acquire().unwrap();
     m
 }
-fn hit(m: &mut Home, act: Act, ms: u32) -> i32 {
+pub(super) fn hit(m: &mut Home, act: Act, ms: u32) -> i32 {
     let (x, y) = m
         .frame
         .as_ref()
@@ -190,7 +190,14 @@ fn every_category_and_choice_uses_actual_touch_hitboxes() {
         for p in &cat.sections {
             hit(&mut m, Act::Menu(Command::Open(View::Leaf(&p.id))), 70);
             pages += 1;
-            assert_eq!(m.status().detail, pages);
+            let legacy_page = if p.id == "music_filters" {
+                65
+            } else if pages > 12 {
+                pages - 1
+            } else {
+                pages
+            };
+            assert_eq!(m.status().detail, legacy_page);
             for r in &p.rows {
                 if r.kind != catalog::Kind::Choice && !matches!(r.id.as_str(), "recipe" | "slot") {
                     continue;
@@ -209,7 +216,7 @@ fn every_category_and_choice_uses_actual_touch_hitboxes() {
             hit(&mut m, Act::Menu(Command::Back), 140);
         }
     }
-    assert_eq!((pages, choices), (64, 76));
+    assert_eq!((pages, choices), (65, 79));
 }
 #[test]
 fn bad_input_cancels_the_visible_preview_without_changing_eq() {
@@ -380,7 +387,7 @@ fn board_can_read_every_editable_catalog_value_with_one_revision() {
             assert_eq!(actual, Err(INVALID), "{}", row.id);
         }
     }
-    assert_eq!(seen.len(), 152);
+    assert_eq!(seen.len(), 157);
     assert_eq!(
         m.setting(rev, "time_year"),
         Ok(avh_state::clock::Date::from_minutes(NOW).unwrap().0[0])
@@ -789,7 +796,7 @@ fn native_compact_viewport_preserves_tap_centers_and_avoids_clipping_or_overlap(
 }
 
 #[test]
-fn native_all_61_settings_pages_keep_tile_centers_and_compact_bounds() {
+fn native_all_settings_pages_keep_tile_centers_and_compact_bounds() {
     let mut m = native_opened();
     let f_tok = m.focus;
     let mut visited = 0usize;
@@ -826,7 +833,7 @@ fn native_all_61_settings_pages_keep_tile_centers_and_compact_bounds() {
             ms += 30;
         }
     }
-    assert_eq!(visited, 64);
+    assert_eq!(visited, 65);
     // Favorites tile at its existing center
     tap_xy(&mut m, 44, 423, ms);
     ms += 30;

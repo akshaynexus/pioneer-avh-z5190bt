@@ -390,15 +390,13 @@ fn main() {
     t.key(11);
     t.tap(44, 423);
     t.capture("settings");
-    let mut ordinal = 0;
     for (group, g) in catalog::groups().iter().enumerate() {
         t.tile(group, catalog::groups().len() + 1);
         t.capture(&format!("settings/group-{}", g.id));
         for (i, p) in g.sections.iter().enumerate() {
-            ordinal += 1;
             t.tile(i, g.sections.len());
             assert_eq!(t.info[9], 4);
-            assert_eq!(t.info[10], ordinal, "{}", p.id);
+            assert_eq!(t.info[10], catalog::detail_code(&p.id), "{}", p.id);
             assert!(t.pages.insert(t.info[10]));
             if p.id == "atmos" {
                 t.tap(786, 39);
@@ -410,7 +408,7 @@ fn main() {
         t.tap(132, 39);
         println!("ARM  {} / {} detailed pages", g.title, g.sections.len());
     }
-    assert_eq!(t.pages.len(), 64);
+    assert_eq!(t.pages.len(), 65);
     t.tile(9, 10);
     t.capture("favorites");
     t.tile(0, 1);

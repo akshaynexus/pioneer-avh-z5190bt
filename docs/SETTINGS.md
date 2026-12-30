@@ -4,7 +4,7 @@ Material 07 (native India 8.11 controller link), Material 06 (portable ARM appli
 
 ## Material 07 · native controller behavior
 
-The [receiver audit](MATERIAL-PARITY.md) covers all 64 settings pages. It distinguishes receiver controls, session preferences, and actions that open a Pioneer screen.
+The [receiver audit](MATERIAL-PARITY.md) covers all 65 settings pages. It distinguishes receiver controls, session preferences, and actions that open a Pioneer screen.
 
 **Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Material keeps preferences, up to 12 starred **Favorites** and source tile order in memory for this boot only. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
 
@@ -54,6 +54,8 @@ Choose **Bluetooth**, **FM radio**, **USB**, **Disc** (when present) or **AUX** 
 
 On builds with the optional Linux stereo processor (Linux 821 or later), **Intelligent EQ** sends the selected preset to that processor. The menu order is **Off**, **Detailed**, **Balanced**, **Warm**. Their [processor IDs](../linux-dap/avh_dap_cfg.h) are 0, 5, 1 and 2 respectively. Stock Linux 820 skips this command.
 
+**Spatial audio → Crossover & delay** adjusts music on the Linux 822 stereo processor. Start with both delays at zero and the high-pass off. If full-range speakers rattle on low notes, try 40 Hz with Linkwitz-Riley and Auto. Compare at the same volume before increasing the cutoff. The stereo filter requires both Pioneer high-pass switches and the subwoofer off. For a separate subwoofer, use Pioneer’s speaker filters. Changing a delay moves that side of the stereo image later in 0.1 ms steps. Pioneer time alignment takes priority. [See the audio routing and lock conditions](NATIVE-AUDIO.md#stereo-processing-on-linux).
+
 ### Other settings by category
 
 See the [complete settings inventory](MATERIAL-PARITY.md#settings-inventory) for receiver support and limits by category. **Sound → Playback volume** follows receiver volume and mute. Source trim applies to the active input only.
@@ -76,7 +78,7 @@ See the [complete settings inventory](MATERIAL-PARITY.md#settings-inventory) for
 
 ## Cross-reference
 
-The [Pioneer India owner’s manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) uses printed page numbers. The table groups the shared settings pages. The catalog contains 287 rows including links, status and repeated controls. Favorites and the main rail shortcuts are separate. The rightmost column summarizes the shared catalog baseline; see **Material 07 · native controller behavior** above for which controls invoke Pioneer 8.11 stock services.
+The [Pioneer India owner’s manual](https://pioneer-india.in/media/download-center/z2190-5190-series-owner-manual.pdf) uses printed page numbers. The table groups the shared settings pages. The catalog contains 293 rows including links, status and repeated controls. Favorites and the main rail shortcuts are separate. See **Material 07 · native controller behavior** above for which controls invoke Pioneer 8.11 stock services.
 
 Preferences can be edited even when a source is disconnected, while receiver-only status rows stay read-only. Neither profiles nor browser exports store a Bluetooth PIN, Apple account, or DVD lock code.
 
@@ -87,7 +89,7 @@ Preferences can be edited even when a source is disconnected, while receiver-onl
 | 38 | Sound | Source levels · More source levels | Source offsets use FM as the reference. Physical source selection requires the receiver. |
 | 38 | Sound | Save & load sound | Save and recall one complete sound setup locally. Auto EQ results require microphone integration. |
 | 16, 44–46 | Sound | Playback volume | Media gain and mute affect local playback. Phone guidance depends on a connected receiver. |
-| Added | Spatial audio | Stereo effects · Listening presets · Stereo soundstage · Phone audio | Apply a stereo preset, adjust the soundstage and check phone input capabilities. |
+| Added | Spatial audio | Stereo effects · Listening presets · Stereo soundstage · Phone audio · Crossover & delay | Apply a stereo preset, adjust the soundstage, tune filters and check phone input capabilities. |
 | 38–40 | Speaker setup | Speaker levels · Time alignment · Speaker distances · Calculated delays · Crossover filters | Adjust levels, crossover and time alignment for local 4.1. The Subwoofer shortcut provides level, polarity, cutoff and bypass. |
 | 38–40 | Speaker setup | Auto EQ & time alignment · Auto EQ & measurement | Select measurement position or tune manually. No microphone run or Auto EQ result is simulated. |
 | 8, 33, 37–40 | Speaker setup | Output & muting · Network crossover | Store speaker mode, crossover targets and mute preferences. The local monitor uses the standard cabin mix. Network wiring and amplifier routing require the unit. |
@@ -111,4 +113,4 @@ Preferences can be edited even when a source is disconnected, while receiver-onl
 
 ## How coverage is checked
 
-All targets read `state/pages.json`. The Rust coverage test (`state/src/catalog.rs`) verifies every page against `state/coverage.json` and the table above, rejecting missing, duplicated, or renamed entries. Native tests exercise navigation and touch hitboxes, and offline browser tests check the same pages and lists at widths from 840 down to 360 pixels (339 choices, 36 switches, 53 sliders, and all 12 favorite slots). Those checks verify UI and catalog coverage only; physical hardware behavior still requires bench testing on a receiver.
+All targets read `state/pages.json`. The Rust coverage test (`state/src/catalog.rs`) verifies every page against `state/coverage.json`, rejecting missing, duplicated, or renamed entries. Native tests exercise navigation and touch hitboxes across 65 pages and 79 option lists. The browser checks cover widths from 840 down to 360 pixels. Physical hardware behavior still requires bench testing on a receiver.

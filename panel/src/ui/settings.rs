@@ -110,6 +110,30 @@ impl Panel {
 
     /// Check both when rendering and on release, including an already open list.
     pub(super) fn native_audio_blocked(&self, id: &str) -> Option<&'static str> {
+        if super::PCM_CONTROLS.contains(&id) {
+            let delay = matches!(id, "pcm_left" | "pcm_right");
+            if !self.factory_home {
+                let s = &self.settings;
+                if s.value("speaker_mode") != 0 {
+                    return Some("Standard mode only");
+                }
+                if delay && s.value("time_align") != 0 {
+                    return Some("Turn alignment off");
+                }
+                return (id == "pcm_hp"
+                    && (s.mixer.sub() || s.value("front_hp") >= 2 || s.value("rear_hp") >= 2))
+                    .then_some("Use full range");
+            }
+            return match self.telemetry.as_ref() {
+                None => Some("Waiting for unit"),
+                Some(t) if t.ta_mask & 0x40 == 0 => Some("Linux 822 required"),
+                Some(t) if t.speaker_mode != 1 => Some("Standard mode only"),
+                Some(t) if !t.autoeq_idle() || t.autoeq_en != 1 => Some("Turn Auto EQ off"),
+                Some(t) if delay && t.ta_mode != 1 => Some("Turn alignment off"),
+                Some(t) if !delay && t.ta_mask & 0x20 == 0 => Some("Use full range"),
+                _ => None,
+            };
+        }
         if !self.factory_home {
             return None;
         }

@@ -80,7 +80,11 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
     let next_disc = Some((snap.disc_avail != 0, snap.front_source == 6, snap.disc_active()));
     let disc_changed = prev_disc != next_disc;
     let wireless_changed = home.panel.wireless_report() != snap.wireless();
+    let music_before = home.panel.pcm_tuning();
     home.panel.telemetry = Some(snap);
+    if music_before != home.panel.pcm_tuning() {
+        home.queue_dap_sync();
+    }
     if !home.panel.bt_pin_ready() {
         home.panel.cancel_bt_pin();
     }
@@ -198,6 +202,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                         | View::UpdateReview
                 )
                 | Some(View::Choices("front_hp" | "rear_hp" | "hp_order" | "rear_output"))
+                | Some(View::Choices("pcm_hp" | "pcm_shape" | "pcm_slope"))
                 | Some(View::Choices("polarity" | "signal_camera"))
                 | Some(View::Leaf(
                     "diagnostics"
@@ -220,6 +225,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                         | "speakers"
                         | "timing"
                         | "stereo"
+                        | "music_filters"
                         | "distances"
                         | "delayview"
                         | "speaker_output"
@@ -283,10 +289,10 @@ pub extern "C" fn material_native_volume(
     with(|home| push_volume(home, focus, vol, mute_mode, show_hud))
 }
 
-/// Push live 400-byte hardware telemetry snapshot into Rust.
+/// Push live 404-byte hardware telemetry snapshot into Rust.
 ///
 /// # Safety
-/// `t` must point to a readable, aligned `NativeTelemetry` of 400 bytes.
+/// `t` must point to a readable, aligned `NativeTelemetry` of 404 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn material_native_telemetry(
     focus: u32,
@@ -573,6 +579,60 @@ mod tests {
     }
 
     #[test]
+    fn native_music_delay_and_crossover_respect_receiver_readback() {
+        use crate::bridge::AVH_ACT_DAP_SYNC;
+        use crate::home::tests::{assert_compact_frame_clean, native_opened};
+        let mut m = native_opened();
+        let f = m.focus;
+        m.apply(Act::Show(Page::Settings), 0, 0);
+        m.apply(Act::Menu(Command::Open(View::Leaf("music_filters"))), 0, 0);
+        let tel = NativeTelemetry {
+            speaker_mode: 1,
+            ta_mode: 1,
+            rear_out: 1,
+            autoeq_status: 1,
+            autoeq_en: 1,
+            ta_mask: 0x60,
+            ..Default::default()
+        };
+        let left = Act::Menu(Command::Delta("pcm_left", 1));
+        for (ta_mask, speaker_mode, autoeq_en, autoeq_status) in [
+            (0, 1, 1, 1), (0x60, 2, 1, 1), (0x60, 1, 2, 1), (0x60, 1, 1, 2),
+        ] {
+            push_telemetry(&mut m, f, NativeTelemetry {
+                ta_mask, speaker_mode, autoeq_en, autoeq_status, ..tel
+            }).unwrap();
+            m.apply(left, 0, 0);
+            assert_eq!(take_action(&mut m, f), Ok(None));
+            assert!(m.frame.as_ref().unwrap().center(left).is_none());
+        }
+        push_telemetry(&mut m, f, tel).unwrap();
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), "music-filters");
+        assert!(m.frame.as_ref().unwrap().center(left).is_some());
+        for (key, value) in [("pcm_hp", 7), ("pcm_shape", 1), ("pcm_slope", 1)] {
+            m.apply(Act::Menu(Command::Tap(key)), 0, 0);
+            m.apply(Act::Menu(Command::Choose(key, value)), 0, 0);
+        }
+        m.apply(left, 0, 0);
+        m.apply(Act::Menu(Command::Delta("pcm_right", 1)), 0, 0);
+        let hp = (7 << 15) | (3 << 19);
+        let width_delay = 100 | (1 << 8) | (1 << 16);
+        let sync = |a, b| Ok(Some((AVH_ACT_DAP_SYNC, a, b)));
+        assert_eq!(take_action(&mut m, f), sync(hp, width_delay));
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        // Onboard TA enabled, then onboard HP enabled, then both disabled.
+        push_telemetry(&mut m, f, NativeTelemetry { ta_mode: 2, ..tel }).unwrap();
+        assert_eq!(take_action(&mut m, f), sync(hp, 100));
+        push_telemetry(&mut m, f, NativeTelemetry { ta_mask: 0x40, ..tel }).unwrap();
+        assert_eq!(take_action(&mut m, f), sync(0, width_delay));
+        push_telemetry(&mut m, f, tel).unwrap();
+        assert_eq!(take_action(&mut m, f), sync(hp, width_delay));
+        m.apply(Act::Menu(Command::Tap("pcm_reset")), 0, 0);
+        assert_eq!(take_action(&mut m, f), sync(0, 100));
+        assert_eq!(take_action(&mut m, f), Ok(None));
+    }
+
+    #[test]
     fn time_alignment_waits_for_the_receiver_and_never_replays_profile_distances() {
         use crate::bridge::{AVH_ACT_TA_SET, AVH_ACT_TA_STEP};
         use crate::home::tests::{assert_compact_frame_clean, native_opened};
@@ -788,8 +848,8 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_layout_is_exact_400_bytes() {
-        assert_eq!(size_of::<NativeTelemetry>(), 400);
+    fn telemetry_layout_is_exact_404_bytes() {
+        assert_eq!(size_of::<NativeTelemetry>(), 404);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_main), 0);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_bt), 16);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_mecha), 32);
@@ -831,6 +891,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_allowed), 397);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_polarity), 398);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_signal), 399);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, phone_volume), 400);
     }
 
     #[test]
@@ -846,7 +907,7 @@ mod tests {
         assert_eq!(material_native_log(100, AVH_LOG_BOOT, 1, 0, 0), STATE);
         unsafe {
             assert_eq!(
-                material_native_telemetry(1, ptr::null(), 400),
+                material_native_telemetry(1, ptr::null(), 404),
                 INVALID
             );
             assert_eq!(
@@ -898,9 +959,10 @@ mod tests {
         tel.autoeq_en = 2;
         unsafe {
             assert_eq!(material_native_telemetry(focus, &tel, 384), INVALID);
-            assert_eq!(material_native_telemetry(focus + 1, &tel, 400), STALE);
-            assert_eq!(material_native_telemetry(focus, &tel, 400), FRAME);
-            assert_eq!(material_native_telemetry(focus, &tel, 400), 0);
+            assert_eq!(material_native_telemetry(focus, &tel, 400), INVALID);
+            assert_eq!(material_native_telemetry(focus + 1, &tel, 404), STALE);
+            assert_eq!(material_native_telemetry(focus, &tel, 404), FRAME);
+            assert_eq!(material_native_telemetry(focus, &tel, 404), 0);
         }
         {
             let guard = APP.lock();
@@ -936,7 +998,7 @@ mod tests {
             assert_eq!(material_native_volume(focus, 15, AVH_MUTE_CLEAR, 1), BUSY);
             assert_eq!(material_native_log(500, AVH_LOG_BOOT, 0, 0, 0), BUSY);
             unsafe {
-                assert_eq!(material_native_telemetry(focus, &tel, 400), BUSY);
+                assert_eq!(material_native_telemetry(focus, &tel, 404), BUSY);
                 assert_eq!(
                     material_native_action_take(focus, &mut op, &mut a0, &mut a1),
                     BUSY
@@ -1069,4 +1131,45 @@ fn phone_reports_update_without_enabling_a_wired_session() {
             assert_eq!(m.panel.page, Page::Phone(mode));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_phone_volume_is_separate_from_car_volume_and_guarded_on_change() {
+    use crate::bridge::{NativeTelemetry, AVH_ACT_PHONE_VOLUME};
+    use crate::home::tests::{hit, native_opened};
+    use crate::ui::Act;
+    let mut m = native_opened();
+    let f = m.focus;
+    hit(&mut m, Act::Source(2), 10);
+    let mut t = NativeTelemetry {
+        front_source: 22,
+        bt_generation: 7,
+        bt_active_slot: 1,
+        bt_connected: 1,
+        master_vol: 4,
+        ..Default::default()
+    };
+    push_telemetry(&mut m, f, t).unwrap();
+    let key = 0x8abc_de41;
+    let step = Act::PhoneVolume(1, key);
+    assert!(m.frame.as_ref().unwrap().center(step).is_none());
+    t.phone_volume = key;
+    push_telemetry(&mut m, f, t).unwrap();
+    assert_eq!(m.frame.as_ref().unwrap().center(step), Some((434, 39)));
+    hit(&mut m, step, 90);
+    hit(&mut m, step, 140);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_PHONE_VOLUME, 1, key as i32)));
+    assert!(m.native_actions.is_empty());
+    assert_eq!(m.panel.master_vol, Some(4));
+    t.phone_volume = 0x123480;
+    push_telemetry(&mut m, f, t).unwrap();
+    assert!(m.frame.as_ref().unwrap().center(Act::PhoneVolume(1, t.phone_volume)).is_none());
+    m.apply(step, 0, 0);
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, Act::PhoneVolume(-1, t.phone_volume), 220);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_PHONE_VOLUME, -1, 0x123480)));
+    t.bt_connected = 0;
+    push_telemetry(&mut m, f, t).unwrap();
+    assert!(m.frame.as_ref().unwrap().center(Act::PhoneVolume(-1, t.phone_volume)).is_none());
 }

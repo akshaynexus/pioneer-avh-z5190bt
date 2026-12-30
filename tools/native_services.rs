@@ -394,7 +394,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(STS_BASE0, &[2]); // tuner
     assert_eq!(sample(10840)[124], 127);
     b.check_stack();
-    "400-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
+    "404-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
 }
 
 const PERSIST_OK: u32 = 0x202e_44b8;
@@ -552,6 +552,27 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
                 let second = [b'D', b'A', b'P', b'1', 0, 0, 5, 0, 1, 0, 0, 50, 2, 1, 0x45, 0x7d];
                 let flags = (5 << 4) | (1 << 9) | (2 << 13);
                 action(40, flags, 50, &[Isc(0, 0xd4, 16, second.to_vec(), 0)]);
+                // Standard full-range stereo, both factory high-passes off,
+                // TA and Auto EQ off. Exercise the actual controller encoder.
+                d.write(STS_BASE0 + 0x1c498, &[1]);
+                d.write(STS_BASE0 + 0x1c4a7, &[1]);
+                d.write(STS_BASE0 + 0x1c4b0, &[1]);
+                d.write(STS_BASE0 + 0x1c4c3, &[1]);
+                d.write(STS_BASE0 + 0x1c52e, &[1, 1]);
+                let filters = [68,65,80,50,1,128,16,100,7,16,0,88,50,2,121,50];
+                action(40, 0x108001, 0x100764, &[Isc(0, 0xd4, 16, filters.to_vec(), 0)]);
+                // A late stock crossover edit withdraws just the high-pass.
+                d.write(STS_BASE0 + 0x1c52e, &[2]);
+                let delay = [68,65,80,50,1,0,0,100,7,16,0,88,50,3,94,160];
+                action(40, 0x108001, 0x100764, &[Isc(0, 0xd4, 16, delay.to_vec(), 0)]);
+                // Hardware TA removes the remaining software delay as well.
+                d.write(STS_BASE0 + 0x1c4b0, &[2]);
+                let blocked = [68,65,80,49,1,0,0,0,0,0,0,100,0,4,183,197];
+                action(40, 0x108001, 0x100764, &[Isc(0, 0xd4, 16, blocked.to_vec(), 0)]);
+                d.write(STS_BASE0 + 0x1c52e, &[1]);
+                d.write(STS_BASE0 + 0x1c4b0, &[1]);
+                let reset = [68,65,80,49,0,0,0,0,0,0,0,100,0,5,211,186];
+                action(40, 0, 100, &[Isc(0, 0xd4, 16, reset.to_vec(), 0)]);
             },
         );
 

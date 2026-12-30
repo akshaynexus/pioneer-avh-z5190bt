@@ -17,7 +17,8 @@ ARM_SYSROOT ?= /tmp/avh_arm_sysroot
 QEMU_ARM    ?= qemu-arm
 READELF     ?= readelf
 
-ARM_LIBC    = $(ARM_SYSROOT)/lib/libc.so.6
+# The stock dynamic loader exports __stack_chk_guard on ARM glibc 2.19.
+ARM_LIBC    = $(ARM_SYSROOT)/lib/libc.so.6 --as-needed $(ARM_SYSROOT)/lib/ld-linux-armhf.so.3
 ARM_LIBM    = $(ARM_SYSROOT)/lib/libm.so.6
 ARM_LIBDL   = $(ARM_SYSROOT)/lib/libdl.so.2
 
@@ -33,7 +34,7 @@ all: libavh_dap.so libavh_isc_bridge.so avh-dap-ctl
 libavh_dap.so: avh_dap_dsp.c avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	$(CC) $(CFLAGS) -fPIC -shared -Wl,-soname,libavh_dap.so -o $@ avh_dap_dsp.c avh_dap_alsa.c -lm -ldl $(LDFLAGS)
 
-libavh_isc_bridge.so: avh_isc_bridge.c avh_dap_cfg.h avh_dap_sys.h
+libavh_isc_bridge.so: avh_isc_bridge.c avh_dap_cfg.h avh_dap_sys.h avh_volume_socket.h avh_phone_volume.h
 	$(CC) $(CFLAGS) -fPIC -shared -Wl,-soname,libavh_isc_bridge.so -o $@ avh_isc_bridge.c -ldl $(LDFLAGS)
 
 avh-dap-ctl: avh_dap_ctl.c avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
@@ -120,7 +121,7 @@ build/arm/avh_dap_alsa.o: avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_s
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_alsa.c -o $@
 
-build/arm/avh_isc_bridge.o: avh_isc_bridge.c avh_dap_cfg.h avh_dap_sys.h
+build/arm/avh_isc_bridge.o: avh_isc_bridge.c avh_dap_cfg.h avh_dap_sys.h avh_volume_socket.h avh_phone_volume.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_isc_bridge.c -o $@
 
@@ -130,7 +131,7 @@ build/arm/avh_dap_ctl.o: avh_dap_ctl.c avh_dap_cfg.h avh_audio_status.h avh_dap_
 
 AVH_SPP_PROFILES ?= 2
 .PHONY: force-spp-profile
-build/arm/avh_bt_spp.o: avh_bt_spp.c avh_dap_sys.h force-spp-profile
+build/arm/avh_bt_spp.o: avh_bt_spp.c avh_dap_sys.h force-spp-profile avh_volume_socket.h avh_phone_volume.h avh_avrcp_volume.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -DAVH_SPP_PROFILES=$(AVH_SPP_PROFILES) -c avh_bt_spp.c -o $@
 

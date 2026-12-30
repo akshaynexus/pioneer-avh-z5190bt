@@ -77,12 +77,15 @@ static bool load_existing(const char *path, avh_dap_cfg_t *out, uint32_t *out_ge
     return true;
 }
 
+static const char *const FILTERS[] = { "lr24", "bw24", "lr12", "bw12" };
+
 static void print_cfg(const char *path, const avh_dap_cfg_t *c, uint32_t gen) {
     static const char *PROFILES[] = { "off", "dynamic", "movie", "music", "voice", "custom" };
     static const char *IEQS[]     = { "off", "balanced", "warm", "open", "focused", "detailed" };
     static const char *SPACES[]   = { "off", "studio", "wide" };
     printf("path=%s gen=%u enabled=%u profile=%u(%s) ieq=%u(%s) dialogue=%u "
-           "bass=%u leveler=%u virtualizer=%u width=%u space=%u(%s) bypass=%u\n",
+           "bass=%u leveler=%u virtualizer=%u width=%u space=%u(%s) bypass=%u "
+           "hp_hz=%u filter=%s delay_l=%u delay_r=%u\n",
            path, gen,
            c->enabled,
            c->profile, PROFILES[c->profile <= 5u ? c->profile : 0u],
@@ -93,7 +96,9 @@ static void print_cfg(const char *path, const avh_dap_cfg_t *c, uint32_t gen) {
            c->virtualizer,
            c->stereo_width,
            c->space, SPACES[c->space <= 2u ? c->space : 0u],
-           avh_dap_cfg_is_bypass(c) ? 1u : 0u);
+           avh_dap_cfg_is_bypass(c) ? 1u : 0u,
+           avh_dap_hp_hz(c->music_hp), c->music_hp ? FILTERS[c->music_filter] : "off",
+           c->delay_l, c->delay_r);
 }
 
 static const char *fmt_name(uint8_t fmt) {
@@ -144,7 +149,11 @@ static void usage(const char *argv0) {
             "  --leveler <0|1>       Volume Leveler\n"
             "  --virtualizer <0..2>  off|subtle|wide\n"
             "  --width <50..150>     Stereo width percentage (default 100)\n"
-            "  --space <0..2>        off|studio|wide\n",
+            "  --space <0..2>        off|studio|wide\n"
+            "  --hp-hz <Hz>          0 (off), 25, 32, 35, 40, 50, 63, 80, 100, 125\n"
+            "  --filter <curve>      lr24|bw24|lr12|bw12 with high-pass enabled\n"
+            "  --delay-l <0..80>     Left delay in tenths of a millisecond\n"
+            "  --delay-r <0..80>     Right delay in tenths of a millisecond\n",
             argv0);
 }
 
@@ -241,6 +250,28 @@ int main(int argc, char **argv) {
             if (parse_space(argv[++i], &v) != 0) return 2;
             cfg.space = v;
             has_updates = true;
+        } else if (strcmp(arg, "--hp-hz") == 0 && i + 1 < argc) {
+            uint8_t hz;
+            if (parse_u8(argv[++i], &hz) != 0) return 2;
+            uint8_t index = 0;
+            while (index < 10 && avh_dap_hp_hz(index) != hz) ++index;
+            if (index == 10) return 2;
+            cfg.music_hp = index;
+            if (!index) cfg.music_filter = 0;
+            has_updates = true;
+        } else if (strcmp(arg, "--filter") == 0 && i + 1 < argc) {
+            const char *filter = argv[++i];
+            uint8_t index = 0;
+            while (index < 4 && strcmp(filter, FILTERS[index]) != 0) ++index;
+            if (index == 4) return 2;
+            cfg.music_filter = index;
+            has_updates = true;
+        } else if ((strcmp(arg, "--delay-l") == 0 || strcmp(arg, "--delay-r") == 0) && i + 1 < argc) {
+            uint8_t v;
+            if (parse_u8(argv[++i], &v) != 0 || v > 80) return 2;
+            if (strcmp(arg, "--delay-l") == 0) cfg.delay_l = v;
+            else cfg.delay_r = v;
+            has_updates = true;
         } else {
             fprintf(stderr, "Unknown or incomplete argument: %s\n", arg);
             usage(argv[0]);
@@ -264,6 +295,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (!avh_dap_music_valid(&cfg)) return 2;
     avh_dap_cfg_clamp(&cfg);
     if (avh_dap_cfg_write_file(path, &cfg) != 0) {
         fprintf(stderr, "Failed to write %s\n", path);

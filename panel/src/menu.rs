@@ -162,7 +162,27 @@ fn options(id: Id) -> Vec<&'static str> {
             .collect(),
     }
 }
+pub(crate) const PCM_CONTROLS: [&str; 5] =
+    ["pcm_hp", "pcm_shape", "pcm_slope", "pcm_left", "pcm_right"];
+
 impl Panel {
+    /// Only send effective settings. A change in receiver mode can take a
+    /// stage out of circuit without discarding the user's preferred value.
+    pub(crate) fn pcm_tuning(&self) -> (u32, i32) {
+        let s = &self.settings;
+        let mut packed = 0;
+        if s.value("pcm_hp") > 0 && self.native_audio_blocked("pcm_hp").is_none() {
+            packed = ((s.value("pcm_hp") as u32) << 15)
+                | ((s.value("pcm_shape") as u32) << 19)
+                | (u32::from(s.value("pcm_slope") == 1) << 20);
+        }
+        let delays = if self.native_audio_blocked("pcm_left").is_none() {
+            (i32::from(s.value("pcm_left")) << 8) | (i32::from(s.value("pcm_right")) << 16)
+        } else {
+            0
+        };
+        (packed, delays)
+    }
     pub fn clock_visible(&self) -> bool {
         self.page == Page::Home
             && !self.arranging
@@ -434,6 +454,11 @@ impl Panel {
                     "subwoofer" => self.page = Page::Sub,
                     "undo" => s.mixer.undo(),
                     "copy" => s.mixer.copy_slot(),
+                    "pcm_reset" => {
+                        for id in PCM_CONTROLS {
+                            s.details.remove(id);
+                        }
+                    }
                     "restore_space" => {
                         for id in ["space", "seat", "rear_lag", "dolby_virtualizer"] {
                             s.details.remove(id);
@@ -652,6 +677,7 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "profiles" => "Save and load request Pioneer sound memory. Profile status is local.",
         "volume" => "One step per tap. Volume and mute follow receiver feedback.",
         "atmos" => "These effects adjust the stereo EQ and tone for all sources.",
+        "music_filters" => "Stereo music only. Auto uses 24 dB/oct. Delays pause during alignment.",
         "stereo" => {
             "Rear delay is local. Open time alignment to adjust receiver distances."
         }

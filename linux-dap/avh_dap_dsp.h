@@ -54,6 +54,9 @@ typedef struct avh_dap_bank {
     uint8_t      virt_use_lr2;
     uint8_t      haas_active;
     uint8_t      leveler_active;
+    uint8_t      hp_sections;
+    uint8_t      linear_only;
+    uint16_t     delay[2];
 
     /* (a) IEQ bank (only active bands 0..ieq_count-1 run) */
     avh_biquad_t ieq_l[AVH_DAP_IEQ_BANDS];
@@ -130,6 +133,9 @@ typedef struct avh_dap_dsp {
     float          haas_side_ring[AVH_DAP_HAAS_BUF_LEN];
     float          haas_mid_ring[AVH_DAP_HAAS_BUF_LEN];
     uint32_t       haas_pos;
+    /* Post-mix alignment shares the sample clock but never the ambience data. */
+    float          aligned[2][AVH_DAP_HAAS_BUF_LEN];
+    uint32_t       aligned_valid;
 } avh_dap_dsp_t;
 
 /* Initialize DSP instance for sample rate (32000..192000 Hz) and initial config.
@@ -168,6 +174,7 @@ typedef struct avh_dap_dsp_ckpt {
     uint32_t       xfade_rem;
     uint32_t       haas_pos;
     uint32_t       haas_saved_len;
+    uint32_t       aligned_valid;
     uint8_t        has_prev;
     float          haas_side_saved[AVH_DAP_CHUNK_FRAMES];
     float          haas_mid_saved[AVH_DAP_CHUNK_FRAMES];

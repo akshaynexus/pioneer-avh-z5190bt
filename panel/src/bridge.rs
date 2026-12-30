@@ -96,12 +96,13 @@ pub const AVH_ACT_DIMMER_PERSIST: u32 = 36;
 pub const AVH_ACT_FOLDER_STEP: u32 = 37;
 pub const AVH_ACT_DISC_OPEN: u32 = 38;
 pub const AVH_ACT_MEDIA_LIST: u32 = 39;
+pub const AVH_ACT_PHONE_VOLUME: u32 = 48;
 pub const AVH_ACT_DAP_SYNC: u32 = 40;
 
 pub const LOG_CAP: usize = 32;
 pub const ACTION_CAP: usize = 64;
 
-/// Exact 400-byte live hardware telemetry snapshot matching `struct avh_telemetry`
+/// Exact 404-byte live hardware telemetry snapshot matching `struct avh_telemetry`
 /// in `panel/port/avh811/bridge.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,9 +179,10 @@ pub struct NativeTelemetry {
     pub cam_allowed: u8,
     pub cam_polarity: u8,
     pub cam_signal: u8,
+    pub phone_volume: u32,
 }
 
-const _: () = assert!(size_of::<NativeTelemetry>() == 400);
+const _: () = assert!(size_of::<NativeTelemetry>() == 404);
 
 impl Default for NativeTelemetry {
     fn default() -> Self {
@@ -256,6 +258,7 @@ impl Default for NativeTelemetry {
             cam_allowed: 0,
             cam_polarity: 0,
             cam_signal: 0,
+            phone_volume: 0,
         }
     }
 }
@@ -269,6 +272,20 @@ pub fn cstr_clean(raw: &[u8]) -> &str {
 }
 
 impl NativeTelemetry {
+    /// An opaque single-use stream revision and a confirmed 7-bit AVRCP level.
+    pub(crate) fn phone_level(&self) -> Option<(u32, u8)> {
+        let ticket = self.phone_volume;
+        let level = ticket as u8;
+        (self.front_source == 22
+            && self.ext_mode == 0
+            && self.bt_connected == 1
+            && (1..=5).contains(&self.bt_active_slot)
+            && self.bt_generation != 0
+            && ticket >> 8 != 0
+            && (1..=128).contains(&level))
+            .then(|| (ticket, level - 1))
+    }
+
     /// Task 31 issues a token only for the current, unambiguous HFP target.
     /// Keep the displayed phase and phone slot part of touch identity too.
     pub(crate) fn call_key(&self) -> Option<(u32, u8, u8)> {

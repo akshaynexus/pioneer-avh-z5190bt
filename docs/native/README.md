@@ -1,8 +1,8 @@
 # Material 07 gallery · Pioneer AVH-Z5190BT
 
-[Before and after](#before-and-after) · [Sound](#sound-controls) · [Display and clock](#display-and-clock) · [Spatial audio](#spatial-audio) · [All 64 settings pages](#all-64-settings-pages) · [Capture methods](#how-the-screens-were-captured)
+[Before and after](#before-and-after) · [Sound](#sound-controls) · [Display and clock](#display-and-clock) · [Spatial audio](#spatial-audio) · [All 65 settings pages](#all-65-settings-pages) · [Capture methods](#how-the-screens-were-captured)
 
-These **72 Material screens** come from ARM emulation. Each image shows the full 840 × 480 drawing surface. The [compact display](../NATIVE-TOUCH.md) shows the middle 800 × 480, cropping 20 pixels from each side. Select an image to see it at full size.
+These **73 Material screens** come from ARM emulation. Each image shows the full 840 × 480 drawing surface. The [compact display](../NATIVE-TOUCH.md) shows the middle 800 × 480, cropping 20 pixels from each side. Select an image to see it at full size.
 
 > [!WARNING]
 > The [native build](../NATIVE.md) is an engineering candidate. Physical operation and recovery remain unverified. Keep it off USB and do not install it on a receiver.
@@ -50,14 +50,14 @@ The Display capture shows a 100% request with **No readback**. For separate exam
 
 The stock 8.11 USB phone audio path carries at most **two channels**. Native Atmos decoding is unavailable. The mix preview does not change playback. See [Audio formats](details/formats.png) for the in-app explanation.
 
-## All 64 settings pages
+## All 65 settings pages
 
 Choose a page below to open its capture. The [settings guide](../SETTINGS.md) explains which controls send commands, which last for this session and which require Pioneer.
 
 | Settings group | Pages |
 | --- | --- |
 | **Sound** | [Equalizer & presets](details/eq.png) · [Fader & balance](details/stage.png) · [Bass, loudness & tone](details/tone.png) · [Source levels](details/sources.png) · [Save & load sound](details/profiles.png) · [More source levels](details/other_levels.png) · [Playback volume](details/volume.png) |
-| **Spatial audio** | [Stereo effects](details/atmos.png) · [JOC speaker render](details/joc_render.png) · [Stereo soundstage](details/stereo.png) · [Audio formats](details/formats.png) |
+| **Spatial audio** | [Stereo effects](details/atmos.png) · [JOC speaker render](details/joc_render.png) · [Stereo soundstage](details/stereo.png) · [Audio formats](details/formats.png) · [Crossover & delay](details/music_filters.png) |
 | **Speaker setup** | [Speaker levels](details/speakers.png) · [Time alignment](details/timing.png) · [Speaker distances](details/distances.png) · [Calculated delays](details/delayview.png) · [Auto EQ & time alignment](details/measure.png) · [Crossover filters](details/filters.png) · [Output & muting](details/speaker_output.png) · [Auto EQ & measurement](details/autoeq.png) · [Network crossover](details/network.png) |
 | **Display & touch** | [Brightness & dimmer](details/brightness.png) · [Picture adjustment](details/picture.png) · [Picture by source](details/source_picture.png) · [Theme & clock](details/theme.png) · [Touch response](details/touch.png) · [Screen format](details/screen.png) · [Key illumination](details/keys.png) · [Background & clock](details/wallpaper.png) |
 | **Phone & Bluetooth** | [Phone projection](details/projection.png) · [Bluetooth devices](details/bluetooth.png) · [Phone calls](details/calls.png) · [Device information](details/device.png) · [Device connections](details/paired.png) · [Pairing & PIN](details/pairing.png) · [Bluetooth memory](details/bt_clear.png) · [Phone & guidance audio](details/guidance.png) |
@@ -69,4 +69,4 @@ Choose a page below to open its capture. The [settings guide](../SETTINGS.md) ex
 ## How the screens were captured
 
 * **Seven controller captures.** Home, Equalizer, Subwoofer, Display, Settings, Spatial audio and Dolby Atmos come from the assembled Material 07 controller running in [Unicorn ARM CPU tests](../../tools/native-check.rs).
-* **65 views in `details/`.** A [separate compact test caller](../../panel/tests/compact_harness.c) ran the compiled Rust ARM interface under QEMU for all 64 settings pages and Home with the clock enabled. The [gallery driver](../../panel/examples/compact_stress.rs) supplied a valid sample clock and neutral Pioneer audio values, with no phone connected.
+* **66 views in `details/`.** A [separate compact test caller](../../panel/tests/compact_harness.c) ran the compiled Rust ARM interface under QEMU for all 65 settings pages and Home with the clock enabled. The [gallery driver](../../panel/examples/compact_stress.rs) supplied a valid sample clock and neutral Pioneer audio values, with no phone connected.

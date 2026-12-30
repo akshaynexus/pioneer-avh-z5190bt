@@ -26,7 +26,7 @@ const COMPACT_ARENA: u32 = 0x1c_0000;
 const MIN_HEADROOM: u32 = 64 * 1024;
 const MAX_PEAK: u32 = COMPACT_ARENA - MIN_HEADROOM;
 const MAX_STACK: u32 = 40 * 1024;
-const REQUIRED_PAGES: usize = 64;
+const REQUIRED_PAGES: usize = 65;
 const TONE_FIELDS: [&str; 4] = ["boost", "loudness", "leveler", "retriever"];
 
 // Stage UI bitflags matching panel/src/menu.rs (STAGE_UI_*).
@@ -499,11 +499,11 @@ impl ArmRunner {
         assert_ne!(reply.rc & avh_panel::home::FRAME, 0, "no redraw for {id}");
     }
 
-    fn open_leaf(&mut self, id: &'static str, ordinal: usize) {
+    fn open_leaf(&mut self, id: &'static str) {
         let reply = self.tap_act(Act::Menu(MenuCmd::Open(View::Leaf(id))));
         assert_eq!(reply.info.page, 4);
         assert_eq!(
-            reply.info.detail as usize, ordinal,
+            reply.info.detail, catalog::detail_code(id),
             "wrong native page for {id}"
         );
     }
@@ -925,7 +925,7 @@ fn run_stress(elf: &Path) {
         r.tap_act(Act::Menu(MenuCmd::Open(View::Category(gi))));
         for p in &g.sections {
             visited_pages += 1;
-            r.open_leaf(&p.id, visited_pages);
+            r.open_leaf(&p.id);
             if p.id == "joc_render" {
                 // The native leaf itself is a six-choice stereo preset grid.
                 for index in [3, 4, 0] {
@@ -1491,7 +1491,7 @@ fn run_gallery(elf: &Path, dir: &Path) {
                 p.id
             );
             visited_pages += 1;
-            r.open_leaf(&p.id, visited_pages);
+            r.open_leaf(&p.id);
             r.capture_png(&dir.join(format!("{}.png", p.id)), &p.id, &mut seen_pixels);
             r.tap_act(Act::Menu(MenuCmd::Back));
         }
@@ -1525,7 +1525,7 @@ fn run_gallery(elf: &Path, dir: &Path) {
     );
 
     println!(
-        "ARM compact gallery: {} pages, {} PNGs (64 leaves + home-with-clock), {} renders, peak heap {} bytes (non-surface {} bytes, margin {} bytes), stack {} bytes",
+        "ARM compact gallery: {} pages, {} PNGs (65 leaves + home-with-clock), {} renders, peak heap {} bytes (non-surface {} bytes, margin {} bytes), stack {} bytes",
         visited_pages,
         captures,
         renders,
