@@ -1363,12 +1363,12 @@ fn native_menu_distinguishes_usb_sessions_from_unmeasured_status() {
     assert_eq!(read(&m.panel, "picture_source"), "Android Auto");
 
     for (status, carplay, android) in [
-        (None, "No USB session", "No USB session"),
-        (Some([1, 1, 1, 1, 3]), "USB connected", "No USB session"),
-        (Some([1, 1, 0, 1, 3]), "USB blocked", "No USB session"),
-        (Some([1, 2, 2, 2, 3]), "No USB session", "USB connected"),
-        (Some([1, 2, 0, 2, 3]), "No USB session", "USB blocked"),
-        (Some([1, 1, 1, 1, 4]), "No USB session", "No USB session"),
+        (None, "Wi-Fi unknown", "Wi-Fi unknown"),
+        (Some([1, 1, 1, 1, 3]), "Session ready", "Wi-Fi unknown"),
+        (Some([1, 1, 0, 1, 3]), "Session blocked", "Wi-Fi unknown"),
+        (Some([1, 2, 2, 2, 3]), "Wi-Fi unknown", "Session ready"),
+        (Some([1, 2, 0, 2, 3]), "Wi-Fi unknown", "Session blocked"),
+        (Some([1, 1, 1, 1, 4]), "Wi-Fi unknown", "Wi-Fi unknown"),
     ] {
         m.phone(status.map(|bytes| Status::decode(bytes).unwrap()));
         assert_eq!(read(&m.panel, "carplay"), carplay);
@@ -1381,9 +1381,94 @@ fn native_menu_distinguishes_usb_sessions_from_unmeasured_status() {
         }
     }
     assert_eq!(read(&m.panel, "version"), "Waiting for telemetry");
-    assert_eq!(read(&m.panel, "custom_ready"), "Not supported");
+    assert_eq!(read(&m.panel, "custom_ready"), "Waiting for receiver");
     assert_eq!(read(&m.panel, "bt_store"), "Waiting for BT");
     assert_eq!(read(&m.panel, "run_measure"), "Parked + Pioneer mic");
+}
+
+#[test]
+fn native_firmware_update_reviews_once_and_returns_to_status() {
+    use crate::bridge::{NativeTelemetry, AVH_ACT_SYSTEM_INFO};
+    let mut m = native_opened();
+    let review = Act::Menu(Command::Tap("updater"));
+    let open = Act::Menu(Command::Confirm("updater"));
+    let status = Some(View::Leaf("update"));
+    m.apply(Act::Show(Page::Settings), 0, 0);
+    m.apply(Act::Menu(Command::Open(View::Leaf("info"))), 0, 0);
+    hit(&mut m, Act::Menu(Command::Tap("update")), 10);
+    assert_eq!(m.panel.menu.current(), status);
+    assert!(m.frame.as_ref().unwrap().center(review).is_none());
+
+    let mut ready = NativeTelemetry {
+        top_window: 43,
+        cam_mode: 0,
+        parking_brake: 2,
+        front_source: 1,
+        ..Default::default()
+    };
+    ready.fw_main[..5].copy_from_slice(b"08.13");
+    m.panel.telemetry = Some(NativeTelemetry { front_source: 16, ..ready });
+    m.paint();
+    assert_eq!(m.panel.menu_readout(catalog::item("version").unwrap(), 0), "08.13");
+    assert!(m.frame.as_ref().unwrap().center(review).is_none());
+    m.apply(Act::SourceOff(6), 0, 0);
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, Act::SourceOff(16), 40);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_SOURCE_OFF, 16, 56)));
+    assert!(m.frame.as_ref().unwrap().center(review).is_none());
+    m.panel.telemetry = Some(ready);
+    m.paint();
+    m.apply(open, 0, 0);
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, review, 70);
+    assert_eq!(m.panel.menu.current(), Some(View::UpdateReview));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "update-review");
+    hit(&mut m, Act::Menu(Command::Back), 100);
+    assert_eq!(m.panel.menu.current(), status);
+    assert!(m.native_actions.is_empty());
+
+    for blocked in [
+        NativeTelemetry { parking_brake: 1, ..ready },
+        NativeTelemetry { parking_brake: 0, ..ready },
+        NativeTelemetry { front_source: 0, ..ready },
+        NativeTelemetry { front_source: 7, ..ready },
+        NativeTelemetry { front_source: 16, ..ready },
+        NativeTelemetry { top_window: 17, ..ready },
+        NativeTelemetry { cam_mode: 2, ..ready },
+        NativeTelemetry { vol_osd_active: 1, ..ready },
+        NativeTelemetry { bt_hfp_state: 2, ..ready },
+        NativeTelemetry { carplay_raw: 1, ..ready },
+        NativeTelemetry { aap_connected: 1, ..ready },
+        NativeTelemetry { ext_mode: 3, ..ready },
+    ] {
+        m.panel.telemetry = Some(ready);
+        m.apply(review, 0, 0);
+        assert_eq!(m.panel.menu.current(), Some(View::UpdateReview));
+        m.panel.telemetry = Some(blocked);
+        m.paint();
+        assert!(m.frame.as_ref().unwrap().center(open).is_none());
+        m.apply(open, 0, 0);
+        assert!(m.native_actions.is_empty());
+        assert_eq!(m.panel.menu.current(), status);
+    }
+    m.panel.telemetry = Some(ready);
+    m.paint();
+    hit(&mut m, review, 130);
+    m.release(m.focus).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.panel.menu.current(), status);
+    assert!(m.native_actions.is_empty());
+    m.panel.telemetry = Some(ready);
+    m.paint();
+    hit(&mut m, review, 160);
+    hit(&mut m, open, 190);
+    m.apply(open, 0, 0);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_SYSTEM_INFO, 0, 0)));
+    assert!(m.native_actions.is_empty());
+    m.release(m.focus).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.panel.menu.current(), status);
+    assert!(m.frame.as_ref().unwrap().center(review).is_none());
 }
 
 #[test]
@@ -1438,6 +1523,42 @@ fn native_subwoofer_shortcuts_show_the_quantity_for_each_page() {
         p.settings.mixer.set_sub(0);
         assert_eq!(p.menu_readout(row, 0), "Off");
     }
+}
+
+#[test]
+fn native_wireless_setup_opens_pairing_without_authorizing_or_opening_a_session() {
+    use avh_state::wireless::{ACTIVE, AP, INVALID_REPORT, LINK, PAIR, USB_ONLY};
+    let mut m = native_opened();
+    hit(&mut m, Act::Source(1), 20);
+    let pair = Act::OpenSourceSetting("bt_scan");
+    let open = Act::Menu(Command::Tap("android"));
+    assert_eq!(hit(&mut m, pair, 60) & (POLICY | SOURCE), 0);
+    assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
+    assert!(m.native_actions.is_empty());
+    m.apply(Act::Menu(Command::Back), 0, 0);
+    assert_eq!(m.panel.page, Page::Phone(Mode::Android));
+
+    for (state, configured, platform, can_pair) in [
+        (USB_ONLY, 0, 0, false),
+        (PAIR, 1, 0, false),
+        (PAIR, 2, 0, true),
+        (AP, 2, 2, false),
+        (LINK, 2, 2, false),
+        (ACTIVE, 2, 2, false),
+        (ACTIVE, 1, 2, false),
+    ] {
+        m.panel.telemetry = Some(crate::bridge::NativeTelemetry {
+            wifi_state: state,
+            wifi_configured: configured,
+            wifi_platform: platform,
+            ..Default::default()
+        });
+        let frame = m.panel.render();
+        assert_eq!(frame.center(pair).is_some(), can_pair);
+        assert!(frame.center(open).is_none());
+        assert_compact_frame_clean(&frame, "projection pairing");
+    }
+    assert_eq!(m.panel.wireless_report().state, INVALID_REPORT);
 }
 
 #[test]
@@ -2419,6 +2540,10 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     assert!(m.native_actions.is_empty());
 
     // 4. Camera view exposes Live view button (AVH_ACT_OPEN_CAMERA) + settings bridge actions.
+    let camera_status = m.panel.telemetry.as_mut().unwrap();
+    camera_status.cam_en = 2;
+    camera_status.cam_mode = 0;
+    camera_status.cam_allowed = 1;
     hit(&mut m, Act::Show(Page::Settings), 330);
     hit(&mut m, Act::Menu(Command::Open(View::Category(camera))), 350);
     hit(&mut m, Act::Menu(Command::Open(View::Leaf("camera_view"))), 370);
@@ -2438,7 +2563,6 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     m.apply(Act::Menu(Command::Delta("temp", 1)), 0, 0);
     m.apply(Act::Menu(Command::Tap("bt_audio")), 0, 0);
     m.apply(Act::Menu(Command::Tap("aux")), 0, 0);
-    m.apply(Act::Menu(Command::Tap("camera_input")), 0, 0);
 
     let drained: Vec<_> = m.native_actions.drain(..).collect();
     assert_eq!(
@@ -2453,7 +2577,6 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
             (AVH_ACT_PIC_ADJUST, 5, 1),
             (AVH_ACT_BT_AUDIO_EN, 0, 0),
             (AVH_ACT_AUX_EN, 0, 0),
-            (AVH_ACT_CAM_EN, 1, 0),
         ]
     );
 }
@@ -2494,6 +2617,7 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     tel.speaker_mode = 1; // Standard
     tel.front_source = 16; // USB active (NOT Source OFF)
     tel.autoeq_mic = 2; // Connected
+    tel.autoeq_status = 1; // Idle
     tel.autoeq_measured = 2; // Measured
     tel.autoeq_en = 1; // Off
     tel.parking_brake = 2; // Applied
@@ -2584,7 +2708,7 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
         assert_compact_frame_clean(f, "speaker-output-locked");
         assert!(f.center(Act::Menu(Command::Tap("speaker_mode"))).is_none());
         assert!(f.center(Act::Menu(Command::Tap("rear_output"))).is_none());
-        assert!(f.center(Act::SourceOff).is_some());
+        assert!(f.center(Act::SourceOff(16)).is_some());
     }
     // Programmatic attempt to change speaker_mode or rear_output while source != OFF must fail closed.
     m.apply(Act::Menu(Command::Choose("speaker_mode", 1)), 0, 0);
@@ -2614,6 +2738,11 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
         .is_some());
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "measure-ready");
     hit(&mut m, Act::Menu(Command::Tap("run_measure")), ms);
+    ms += 30;
+    assert_eq!(m.panel.menu.current(), Some(View::AutoEqReview));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "measure-review");
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, Act::AutoEqMeasure, ms);
     ms += 30;
     hit(&mut m, Act::Menu(Command::Tap("autoeq_load")), ms);
     ms += 30;
@@ -2681,6 +2810,9 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "usb-player-v2");
     hit(&mut m, Act::FolderStep(-1), ms);
     ms += 30;
+    hit(&mut m, Act::BrowseMedia(true), ms);
+    ms += 30;
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "usb-browser");
     hit(&mut m, Act::MediaList, ms);
     ms += 30;
     hit(&mut m, Act::FolderStep(1), ms);
@@ -3021,6 +3153,10 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
     // Native USB with ALL capabilities (PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT) + Folder/Browse.
     hit(&mut m, Act::Show(Page::Home), 30);
     hit(&mut m, Act::Source(4), 40);
+    m.panel.telemetry = Some(crate::bridge::NativeTelemetry {
+        front_source: 16,
+        ..Default::default()
+    });
     let mut usb_full = Now {
         session: m.status().session,
         source: 4,
@@ -3053,7 +3189,7 @@ fn material_you_now_playing_dynamic_album_art_and_clean_hitboxes_across_sources(
             .center(Act::Media(crate::media::Transport::Repeat))
             .is_some());
         assert!(f.center(Act::FolderStep(-1)).is_some());
-        assert!(f.center(Act::MediaList).is_some());
+        assert!(f.center(Act::BrowseMedia(true)).is_some());
         assert!(f.center(Act::FolderStep(1)).is_some());
         assert!(f.center(Act::MasterVol(-1)).is_none());
         assert!(!f.hits.iter().any(|(_, a)| matches!(a, Act::MasterMute(_))));
@@ -3328,4 +3464,125 @@ fn cover_focus_settles_and_theme_follows_the_current_item_off_player() {
     assert_ne!(m.frame.as_ref().unwrap().p.t.key, primary);
     assert_eq!(m.cover(f, now.session, 2, &[]), Ok(FRAME));
     assert_eq!(m.frame.as_ref().unwrap().p.t.key, original);
+}
+
+#[test]
+fn camera_actions_follow_pioneer_readback_and_expire_on_preemption() {
+    use crate::bridge::NativeTelemetry;
+    let mut m = native_opened();
+    let f = m.focus;
+    let input = Act::Menu(Command::Tap("camera_input"));
+    let guides = Act::Menu(Command::Tap("guides"));
+    let category = catalog::groups().iter().position(|g| g.id == "camera").unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(category))), 30);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("rear"))), 50);
+    for act in [input, guides, Act::OpenCamera] {
+        assert!(m.frame.as_ref().unwrap().center(act).is_none());
+        m.apply(act, 0, 0);
+    }
+    assert!(m.native_actions.is_empty());
+    let mut t = NativeTelemetry {
+        front_source: 1,
+        cam_en: 1,
+        cam_guides: 1,
+        cam_mode: 0,
+        parking_brake: 2,
+        ..NativeTelemetry::default()
+    };
+    m.panel.telemetry = Some(t);
+    m.paint();
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "rear-camera-off");
+    assert!(m.frame.as_ref().unwrap().center(Act::OpenCamera).is_none());
+    assert!(m.frame.as_ref().unwrap().center(guides).is_none());
+    hit(&mut m, input, 80);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_CAM_EN, 1, 0)));
+    assert_eq!(m.panel.camera_toggle("camera_input"), Ok(false));
+    assert!(m.frame.as_ref().unwrap().center(Act::OpenCamera).is_none());
+
+    t.cam_en = 2;
+    t.cam_allowed = 1;
+    m.panel.telemetry = Some(t);
+    m.paint();
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "rear-camera-on");
+    hit(&mut m, guides, 110);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_CAM_GUIDES, 1, 0)));
+    assert_eq!(m.panel.camera_toggle("guides"), Ok(false));
+    t.cam_guides = 2;
+    m.panel.telemetry = Some(t);
+    m.paint();
+    hit(&mut m, guides, 140);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_CAM_GUIDES, 0, 0)));
+    hit(&mut m, input, 170);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_CAM_EN, 0, 0)));
+
+    t.parking_brake = 1;
+    m.panel.telemetry = Some(t);
+    m.paint();
+    for act in [input, guides] {
+        assert!(m.frame.as_ref().unwrap().center(act).is_none());
+        m.apply(act, 0, 0);
+    }
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, Act::OpenCamera, 200);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_OPEN_CAMERA, 0, 0)));
+    for (enabled, mode, allowed) in [(0, 0, 1), (2, 1, 1), (2, 255, 1), (2, 0, 0)] {
+        t.cam_en = enabled;
+        t.cam_mode = mode;
+        t.cam_allowed = allowed;
+        m.panel.telemetry = Some(t);
+        m.apply(Act::OpenCamera, 0, 0);
+        assert!(m.frame.as_ref().unwrap().center(Act::OpenCamera).is_none());
+    }
+    assert!(m.native_actions.is_empty());
+
+    t.cam_allowed = 1;
+    m.panel.telemetry = Some(t);
+    m.paint();
+    let (x, y) = m.frame.as_ref().unwrap().center(Act::OpenCamera).unwrap();
+    m.input(f, Input::Down(x as u16, y as u16), 240).unwrap();
+    m.release(f).unwrap();
+    m.acquire().unwrap();
+    assert_eq!(m.input(f, Input::Up(x as u16, y as u16), 260), Err(STALE));
+    assert_eq!(m.panel.menu.current(), Some(View::Leaf("rear")));
+    assert!(m.frame.as_ref().unwrap().center(Act::OpenCamera).is_none());
+    assert!(m.native_actions.is_empty());
+}
+
+#[test]
+fn camera_choices_require_live_values_and_an_explicit_parked_selection() {
+    use crate::bridge::{NativeTelemetry, AVH_ACT_CAM_POLARITY, AVH_ACT_CAM_SIGNAL};
+    let mut m = native_opened();
+    m.panel.telemetry = Some(NativeTelemetry {
+        front_source: 1,
+        parking_brake: 2,
+        cam_en: 2,
+        cam_mode: 0,
+        cam_polarity: 1,
+        cam_signal: 2,
+        ..NativeTelemetry::default()
+    });
+    let category = catalog::groups().iter().position(|g| g.id == "camera").unwrap();
+    hit(&mut m, Act::Show(Page::Settings), 10);
+    hit(&mut m, Act::Menu(Command::Open(View::Category(category))), 30);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("rear"))), 50);
+    let choose = |id, i| Act::Menu(Command::Choose(id, i));
+    m.apply(choose("polarity", 1), 0, 0);
+    hit(&mut m, Act::Menu(Command::Tap("polarity")), 80);
+    hit(&mut m, choose("polarity", 0), 110);
+    assert!(m.native_actions.is_empty());
+    hit(&mut m, Act::Menu(Command::Tap("polarity")), 140);
+    hit(&mut m, choose("polarity", 1), 170);
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_CAM_POLARITY, 1, 0)));
+    assert_eq!(m.panel.camera_choice("polarity"), Ok(0));
+    hit(&mut m, Act::Menu(Command::Tap("signal_camera")), 200);
+    assert_eq!(m.panel.camera_choice("signal_camera"), Ok(2)); // NTSC
+    hit(&mut m, choose("signal_camera", 1), 230); // PAL
+    assert_eq!(m.native_actions.pop_front(), Some((AVH_ACT_CAM_SIGNAL, 3, 2)));
+    hit(&mut m, Act::Menu(Command::Tap("polarity")), 260);
+    m.panel.telemetry.as_mut().unwrap().parking_brake = 1;
+    m.apply(choose("polarity", 1), 0, 0);
+    m.paint();
+    assert!(m.frame.as_ref().unwrap().center(choose("polarity", 1)).is_none());
+    assert!(m.native_actions.is_empty());
 }

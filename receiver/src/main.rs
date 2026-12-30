@@ -197,7 +197,7 @@ impl Config {
             avh_receiver::onboard::local_bridge()?;
             println!(
                 "Android transport on local virtual bus {}",
-                aoa::bus_number()?
+                aoa::Port::available_bus(self.android_virtual_port.unwrap())?
             );
         }
         status.error = wireless::ERR_AP;
@@ -215,10 +215,15 @@ impl Config {
                 let phone = android::accept(&mut ap, &mut connection.stream)?;
                 status.error = wireless::ERR_BRIDGE;
                 let usb = aoa::Port::attach(self.android_virtual_port.unwrap())?;
-                gateway.set(Step::Transport);
-                status.publish(TransportConnected, None);
-                status.error = wireless::ERR_LINK;
-                let stats = usb.project_monitored(phone, || ap.healthy())?;
+                let stats = usb.project_with_handoff(
+                    phone,
+                    || ap.healthy(),
+                    || {
+                        gateway.set(Step::Transport);
+                        status.publish(TransportConnected, None);
+                        status.error = wireless::ERR_LINK;
+                    },
+                )?;
                 println!(
                     "Android transport closed after {} bytes received and {} sent",
                     stats.from_phone, stats.to_phone

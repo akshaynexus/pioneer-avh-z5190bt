@@ -44,11 +44,11 @@ Choose **Bluetooth**, **FM radio**, **USB**, **Disc** (when present) or **AUX** 
 
 **System → Steering wheel** shows receiver volume, mute and playback feedback. Press a wheel button and check whether the level, track, station or active source changes. The receiver handles the physical button once. Material follows the result. Button assignment and adapter learning still require Pioneer.
 
-**Phone & Bluetooth** shows saved devices, hands-free status, auto-answer and connection preferences. Start pairing on your phone. Pioneer handles approval and the call screen. Connect, disconnect, select, forget and clear require a current registration list. If a device or connection changes during confirmation, check the updated list and try again.
+**Phone & Bluetooth** lets you change the [Bluetooth PIN](NATIVE-PAIRING.md) while parked. Enter it twice and confirm. Start pairing on your phone and approve the matching request in Pioneer. Material shows **Answer**, **Decline** and **Hang up** for a single hands-free call when it owns the screen. If the phone or call changes, release and tap again. Pioneer retains priority for its own call windows.
 
 **Phone & Bluetooth → Phone projection** reports USB status. Tap **Apple CarPlay** or **Android Auto** here or on **Sources** to [open an existing, permitted wired session](SOURCE-ROUTING.md). If the connected status screen remains visible, tap **Open USB session** to retry.
 
-**Wi-Fi** opens receiver diagnostics. **USB** opens phone setup. A detected adapter still needs a working driver and network. **Available** means the receiver can begin pairing. **Phone connected** confirms a network link. The message changes from **Waiting for projection** to **Wireless projection active** only on a matching app confirmation. A missing status feed appears as **Status unknown**. The display controller on physical hardware still lacks a verified wireless status feed. See [wireless limits](NATIVE-WIRELESS.md).
+**Wi-Fi** opens receiver diagnostics. **USB** opens phone setup. The stock Linux 820 image reports **USB only**. A higher version alone leaves Wi-Fi status unknown. A detected adapter still needs a working driver and network. **Available** means the receiver can begin pairing. **Phone connected** confirms a network link. The message changes from **Waiting for projection** to **Wireless projection active** only on a matching app confirmation. A missing status feed appears as **Status unknown**. The display controller on physical hardware still lacks a verified wireless status feed. See [wireless limits](NATIVE-WIRELESS.md).
 
 **Spatial audio → Listening presets** applies stereo EQ and tone settings across sources. Choose **Off** to bypass the preset. **Phone audio** lists the supported formats for Apple CarPlay, Android Auto and Bluetooth. A phone’s Atmos badge cannot confirm Atmos decoding on the receiver.
 
@@ -56,7 +56,15 @@ On builds with the optional Linux stereo processor (Linux 821 or later), **Intel
 
 ### Other settings by category
 
-See the [complete settings inventory](MATERIAL-PARITY.md#settings-inventory) for receiver support and limits by category. **Sound → Playback volume** follows receiver volume and mute. Source trim applies to the active input only. Speaker distances calculate a preview. Time alignment, microphone measurement, live camera and display off still use Pioneer screens.
+See the [complete settings inventory](MATERIAL-PARITY.md#settings-inventory) for receiver support and limits by category. **Sound → Playback volume** follows receiver volume and mute. Source trim applies to the active input only.
+
+**USB or disc → Browse** shows the current folder or album and track. The arrows change what is playing. Use the Pioneer list to choose a specific file.
+
+**Speaker setup → Time alignment** lets you select a front seat and adjust [speaker distances](TIME-ALIGNMENT.md) in 2.5 cm steps. Wait for the reading to change. For Auto EQ, park, apply the brake, switch the source off and connect the measurement mic. Review the setup in Material. Confirm the seat and control the measurement in Pioneer.
+
+**Camera** controls the input, polarity, video format and guide visibility. Live video uses the factory camera screen. Reverse takes priority. The guide layout is an illustration.
+
+**System → System information → Firmware update** shows readiness and a review screen. **Open Pioneer menu** opens System Information after the brake and Source OFF checks pass. You can return without starting an update. The Pioneer updater owns USB validation and installation. Keep engineering candidates off USB.
 
 ## Material 06, browser preview, and earlier Linux workbench (05)
 

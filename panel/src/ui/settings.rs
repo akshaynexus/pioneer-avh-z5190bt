@@ -1,5 +1,5 @@
 //! Receiver-only settings. Portable builds keep the local playback monitor.
-use super::{Act, Area, Frame, Icon, Panel};
+use super::{Act, Area, Command, Frame, Icon, Panel};
 use crate::bridge::{NativeTelemetry, AVH_MUTE_ATT, AVH_MUTE_CLEAR, AVH_MUTE_MUTED};
 use alloc::{format, string::String};
 
@@ -22,7 +22,92 @@ pub(crate) fn active_sla_row(t: &NativeTelemetry) -> Option<&'static str> {
     }
 }
 
+// Live time alignment is deliberately separate from the portable integer-cm
+// calculator. Only AVH readback can provide half-centimetres and channel locks.
+pub(super) fn ta_channel(id: &str) -> Option<usize> {
+    ["dist0", "dist1", "dist2", "dist3", "dist4"]
+        .iter()
+        .position(|&row| row == id)
+}
+
+fn distance(t: &NativeTelemetry, ch: usize) -> Option<u8> {
+    let step = *t.ta_steps.get(ch)?;
+    (t.ta_mask & (1 << ch) != 0
+        && step <= 140
+        && matches!(t.speaker_mode, 1 | 2)
+        && matches!(t.listen_pos, 1 | 2)
+        && !(matches!(ch, 2 | 3) && t.speaker_mode == 1 && t.rear_out != 1))
+        .then_some(step)
+}
+
 impl Panel {
+    pub(crate) fn ta_request(&self, cmd: Command) -> Option<(u32, i32, i32)> {
+        use crate::bridge::{AVH_ACT_TA_SET, AVH_ACT_TA_STEP};
+        let t = self.telemetry.as_ref()?;
+        if !self.factory_home
+            || !t.autoeq_idle()
+            || t.ta_mask & 0x80 == 0
+            || t.ext_mode != 0
+            || !matches!(t.speaker_mode, 1 | 2)
+            || !matches!(t.listen_pos, 1 | 2)
+            || self.settings.value("seat") != i16::from(t.listen_pos)
+        {
+            return None;
+        }
+        let context = (i32::from(t.speaker_mode) << 16) | (i32::from(t.listen_pos) << 8);
+        match (self.menu.current(), cmd) {
+            (Some(super::View::Leaf("timing")), Command::Tap("time_align"))
+                if matches!(t.ta_mode, 1 | 2) =>
+            {
+                let mode = i32::from(t.ta_mode);
+                Some((AVH_ACT_TA_SET, 3 - mode, context | mode))
+            }
+            (Some(super::View::Leaf("distances")), Command::Delta(id, d @ (-1 | 1)))
+                if t.ta_mode == 2 =>
+            {
+                let ch = ta_channel(id)?;
+                let step = distance(t, ch)?;
+                if !(0..=140).contains(&(i16::from(step) + d)) {
+                    return None;
+                }
+                let code = 2 * ch as i32 + i32::from(d > 0);
+                Some((AVH_ACT_TA_STEP, code, context | i32::from(step)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn ta_note(&self) -> &'static str {
+        match self.telemetry.as_ref() {
+            Some(t) if matches!(t.autoeq_status, 2..=4) => {
+                "Auto EQ is measuring. Wait for Pioneer to finish."
+            }
+            Some(t) if t.ext_mode != 0 => "Exit external mode to adjust time alignment.",
+            Some(t) if !matches!(t.listen_pos, 1 | 2) => {
+                "Select Front left or Front right in Time alignment to adjust distances."
+            }
+            Some(t) if t.ta_mode == 1 && t.ta_mask & 0x80 != 0 => {
+                "Turn on time alignment to adjust speaker distances."
+            }
+            Some(t) if t.ta_mode == 2 && t.ta_mask & 0x80 != 0 => {
+                "Each tap requests 2.5 cm. Values follow the receiver."
+            }
+            _ => "Waiting for Pioneer time alignment controls.",
+        }
+    }
+
+    pub(super) fn ta_delay(&self, ch: usize) -> String {
+        let Some(t) = self.telemetry.as_ref().filter(|t| t.ta_mode == 2) else {
+            return "Unavailable".into();
+        };
+        let Some(step) = distance(t, ch) else {
+            return "Unavailable".into();
+        };
+        let far = (0..5).filter_map(|i| distance(t, i)).max().unwrap_or(step);
+        let ms = f32::from(far - step) * 25.0 / 343.0;
+        format!("{ms:.2} ms")
+    }
+
     /// Check both when rendering and on release, including an already open list.
     pub(super) fn native_audio_blocked(&self, id: &str) -> Option<&'static str> {
         if !self.factory_home {
@@ -81,6 +166,46 @@ impl Panel {
 }
 
 impl Frame {
+    pub(super) fn ta_distance_row(
+        &mut self,
+        m: &Panel,
+        b: Area,
+        id: &'static str,
+        label: &str,
+        ch: usize,
+    ) {
+        let t = self.p.t;
+        let y = b.cy();
+        self.p.left(Area(122, y - 25, 300, 50), label, 18, t.text);
+        let step = m
+            .telemetry
+            .as_ref()
+            .filter(|tel| tel.ta_mode == 2)
+            .and_then(|tel| distance(tel, ch));
+        let Some(step) = step else {
+            self.p
+                .label(Area(575, y - 25, 230, 50), "Unavailable", 16, t.hint);
+            return;
+        };
+        for (x, icon, delta) in [(474, Icon::Minus, -1), (766, Icon::Plus, 1)] {
+            let cmd = Command::Delta(id, delta);
+            let live = m.ta_request(cmd).is_some();
+            self.p.dot(x, y, 25., if live { t.shade } else { t.canvas });
+            self.p
+                .icon(icon, x, y, 28, if live { t.on_shade } else { t.edge });
+            if live {
+                self.cmd(Area(x - 38, y - 32, 76, 64), cmd);
+            }
+        }
+        let mm = u16::from(step) * 25;
+        self.p.label(
+            Area(522, y - 28, 196, 56),
+            &format!("{}.{} cm", mm / 10, mm % 10),
+            22,
+            t.key,
+        );
+    }
+
     pub(super) fn receiver_volume_row(&mut self, m: &Panel, b: Area) {
         let t = self.p.t;
         let y = b.cy();
@@ -309,16 +434,84 @@ mod tests {
     }
 
     #[test]
-    fn calculated_delays_preview_distances_with_receiver_alignment_off() {
+    fn receiver_delays_use_only_reported_active_channels_and_keep_half_steps() {
         let mut p = native_page("delayview");
         p.settings.set("dist0", 343);
-        p.settings.set("dist1", 0);
         p.settings.set("rear_lag", 3);
-        assert_eq!(p.menu_readout(item("lag1").unwrap(), 0), "10.00 ms");
-        assert_eq!(p.menu_readout(item("lag2").unwrap(), 0), "10.08 ms");
-        assert_eq!(p.menu_readout(item("lag4").unwrap(), 0), "Off");
-        assert_eq!(p.settings.value("time_align"), 0);
+        assert_eq!(p.ta_delay(1), "Unavailable");
+        p.telemetry = Some(NativeTelemetry {
+            speaker_mode: 1,
+            listen_pos: 1,
+            ta_mode: 2,
+            rear_out: 1,
+            ta_steps: [41, 40, 0, 0, 140],
+            ta_mask: 0x8f,
+            ..Default::default()
+        });
+        assert_eq!(p.menu_readout(item("lag1").unwrap(), 0), "0.07 ms");
+        assert_eq!(p.menu_readout(item("lag2").unwrap(), 0), "2.99 ms");
+        assert_eq!(p.menu_readout(item("lag4").unwrap(), 0), "Unavailable");
+        p.telemetry.as_mut().unwrap().ta_mode = 1;
+        assert_eq!(p.ta_delay(2), "Unavailable");
         p.factory_home = false;
         assert_eq!(p.menu_readout(item("lag1").unwrap(), 0), "0.00 ms");
+    }
+
+    #[test]
+    fn receiver_distances_require_live_channel_permission_and_direction() {
+        let mut p = native_page("distances");
+        p.settings.set("seat", 2);
+        let mut t = NativeTelemetry {
+            speaker_mode: 1,
+            listen_pos: 2,
+            ta_mode: 2,
+            rear_out: 2,
+            autoeq_status: 1,
+            ta_steps: [0, 140, 25, 141, 30],
+            ta_mask: 0x8f,
+            ..Default::default()
+        };
+        p.telemetry = Some(t);
+        let f = p.render();
+        for (id, down, up) in [
+            ("dist0", false, true),
+            ("dist1", true, false),
+            ("dist2", false, false),
+            ("dist3", false, false),
+            ("dist4", false, false),
+        ] {
+            assert!(f.center(Act::Menu(Command::Slide(id))).is_none());
+            for (delta, allowed) in [(-1, down), (1, up)] {
+                let cmd = Command::Delta(id, delta);
+                assert_eq!(f.center(Act::Menu(cmd)).is_some(), allowed);
+                assert_eq!(p.ta_request(cmd).is_some(), allowed);
+            }
+        }
+        t.speaker_mode = 2;
+        p.telemetry = Some(t);
+        assert_eq!(
+            p.ta_request(Command::Delta("dist2", -1)),
+            Some((crate::bridge::AVH_ACT_TA_STEP, 4, 0x020219))
+        );
+        assert!(p.ta_request(Command::Delta("dist2", 2)).is_none());
+        assert!(p.ta_request(Command::Delta("dist3", -1)).is_none());
+        for blocked in [
+            NativeTelemetry {
+                speaker_mode: 0,
+                ..t
+            },
+            NativeTelemetry { ta_mode: 1, ..t },
+            NativeTelemetry { ta_mask: 0x1f, ..t },
+            NativeTelemetry {
+                autoeq_status: 3,
+                ..t
+            },
+            NativeTelemetry { listen_pos: 1, ..t },
+            NativeTelemetry { listen_pos: 3, ..t },
+            NativeTelemetry { ext_mode: 1, ..t },
+        ] {
+            p.telemetry = Some(blocked);
+            assert!(p.ta_request(Command::Delta("dist0", 1)).is_none());
+        }
     }
 }

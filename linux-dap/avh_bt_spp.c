@@ -54,6 +54,13 @@ extern int eventfd(unsigned, int);
 #ifndef AVH_SPP_BYPASS
 #define AVH_SPP_BYPASS "/tmp/avh-bypass"
 #endif
+/* Registration precedes USB enumeration. Use the immutable overlay profile,
+ * never a writable runtime flag, to decide which private UUIDs to request.
+ * The receiver still checks the profile and authorization on every link. */
+#ifndef AVH_SPP_PROFILES
+#define AVH_SPP_PROFILES 2
+#endif
+_Static_assert(AVH_SPP_PROFILES >= 0 && AVH_SPP_PROFILES <= 3, "invalid SPP profile mask");
 
 enum { GEN = 0, CM = 1, SPP = 6, INSTANCES = 6 };
 enum { POWER_ON = 0x8001, POWER_OFF = 0x8002, LOCAL_ADDR = 0x8026,
@@ -182,6 +189,7 @@ static void register_next(void) {
         unsigned i = bt.next++;
         if (bt.claimed[i]) continue;
         const struct service *s = &services[i];
+        if (!(AVH_SPP_PROFILES & (s->selector == 8 ? 2 : 1))) continue;
         /* 44c60 accepts (0,NULL). 45d92 and 46b0c then select callbacks
          * instead of opening a SPPCOM<n> PTY. */
         if (!activate(16, s->uuid, (uint16_t)strlen(s->name), s->name, 0, NULL)) {
@@ -434,7 +442,11 @@ AVH_EXPORT int BtAppRegisterBthandlecbReq(uint16_t slot, callback cb) {
         !security_flags || access(AVH_SPP_BYPASS, F_OK) == 0) return register_cb(slot, cb);
     pthread_mutex_lock(&lock);
     int result = register_cb(slot, wrapper);
-    if (!result) original[slot] = cb;
+    if (!result) {
+        original[slot] = cb;
+        /* LOCAL_ADDR can precede the last callback registration. */
+        register_next();
+    }
     pthread_mutex_unlock(&lock);
     return result;
 }

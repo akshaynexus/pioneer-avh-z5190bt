@@ -18,7 +18,7 @@ LOCAL := tools/bin/unsquashfs tools/bin/mksquashfs tools/bin/binwalk tools/lib/l
 .PHONY: receiver receiver-native receiver-image home-arm home-host unicorn \
   native-package-tests native-light-check native-sound-check native-sources-check \
   native-compact-stress-bin native-compact-stress
-NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_services.rs tools/native_sources.rs tools/native_touch.rs tools/native_clock.rs tools/native_crop.rs tools/build.mk
+NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_services.rs tools/native_ports.rs tools/native_sources.rs tools/native_touch.rs tools/native_clock.rs tools/native_crop.rs tools/build.mk
 # Cross-compile the freestanding display task and the independent host tools.
 # No Linux image, driver build or system VM is needed.
 # Serialize the two Cargo builds for the desktop controller emulator.

@@ -33,11 +33,14 @@ exercise() {
     fi
 }
 compile -shared "$src/mock_bt_stack.c" -o libmock_bt_stack.so
-compile -shared -DAVH_BT_TEST -DAVH_SPP_SOCKET='"./spp"' -DAVH_SPP_BYPASS='"./bypass"' \
+compile -shared -DAVH_BT_TEST -DAVH_SPP_PROFILES=3 -DAVH_SPP_SOCKET='"./spp"' -DAVH_SPP_BYPASS='"./bypass"' \
     "$src/avh_bt_spp.c" -o libavh_bt_spp.so
 compile "$src/test_bt_spp.c" -lmock_bt_stack -o test_bt
 exercise ./libavh_bt_spp.so ./test_bt
 exercise ./libavh_bt_spp.so ./test_bt bypass
+compile -shared -DAVH_BT_TEST -DAVH_SPP_SOCKET='"./spp"' -DAVH_SPP_BYPASS='"./bypass"' \
+    "$src/avh_bt_spp.c" -o libavh_android.so
+exercise ./libavh_android.so ./test_bt android
 
 compile -shared -DAVH_BUILD_MOCK_LIBUSB "$src/test_aap_bus.c" -o libmock_usb.so
 compile -shared -DAVH_AAP_BYPASS_PATH='"./bypass"' "$src/avh_aap_bus.c" -o libavh_aap_bus.so

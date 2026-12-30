@@ -38,7 +38,8 @@ enum avh_wifi_probe_state {
     AVH_WIFI_ABSENT = 5, AVH_WIFI_DRIVER = 6, AVH_WIFI_CALIBRATION = 7,
     AVH_WIFI_PAIR = 8, AVH_WIFI_JOIN = 9, AVH_WIFI_ACTIVE = 10,
     AVH_WIFI_ENDED = 11, AVH_WIFI_DETECTED = 12, AVH_WIFI_SERVICE = 13,
-    AVH_WIFI_INVALID_REPORT = 14
+    AVH_WIFI_INVALID_REPORT = 14,
+    AVH_WIFI_USB_ONLY = 15       /* Verified stock Linux 820 lacks wireless projection */
 };
 
 /* Projection audio/video/call focus bitmask (avh_telemetry.proj_audio_focus). */
@@ -85,6 +86,8 @@ enum avh_native_action {
     AVH_ACT_SPK_LEVEL = 5,        /* arg0=ch(0..3), arg1=delta(-1/+1) */
     AVH_ACT_LISTEN_POS = 6,       /* arg0=pos(0..4) -> stock_audio_cmd(49+pos, 0) */
     AVH_ACT_SLA = 7,              /* arg0=db(-4..+4), arg1=expected stock front source */
+    AVH_ACT_TA_SET = 80,          /* arg0=1 Off/2 On, arg1=mode:seat:previous (8 bits each) */
+    AVH_ACT_TA_STEP = 81,         /* arg0=2*channel + increment flag, same arg1 with live step */
     AVH_ACT_TA_MODE = 8,          /* Opens Pioneer TA window 63 (stock_win_open(63,110,0,0)) */
     AVH_ACT_CROSSOVER_HP = 9,     /* arg0=ch(0=Front,1=Rear), arg1=encoded(on<<8|slope<<5|cut) */
     AVH_ACT_REAR_OUT = 10,        /* arg0=0(Rear:67)/1(Sub:68), guarded Standard+SrcOFF+ext0 */
@@ -92,14 +95,21 @@ enum avh_native_action {
     AVH_ACT_PIC_ADJUST = 12,      /* arg0=kind(0..5), arg1=value -> stock_picture_adjust */
     AVH_ACT_BT_AUDIO_EN = 13,     /* arg0=0(Off)/1(On) -> key 89 + bt_audio_server */
     AVH_ACT_BT_SELECT_DEV = 14,   /* arg0=slot(1..5) -> stock_bt_select_device(slot, 1) */
+    AVH_ACT_BT_ANSWER = 60,       /* arg0=ringing (2), arg1=one-shot bt_call_token */
+    AVH_ACT_BT_HANGUP = 61,       /* arg0=decline (2) or end (3/4), same token */
+    AVH_ACT_BT_PIN_SET = 62,      /* one-shot ASCII digits across a,b LE. Never log. */
     AVH_ACT_BT_OPEN_MENU = 15,    /* arg0=1(Paired win8), 2(Search win7), 3(Phone) */
     AVH_ACT_AUX_EN = 16,          /* arg0=0(Off)/1(On) -> key 90 */
-    AVH_ACT_CAM_EN = 17,          /* arg0=0(Off)/1(On) -> key 88 */
-    AVH_ACT_OPEN_CAMERA = 18,     /* stock_win_open(17, 110, 0, 0) */
+    AVH_ACT_CAM_EN = 17,          /* arg0=0(Off)/1(On) -> camera command 45/44 */
+    AVH_ACT_OPEN_CAMERA = 18,     /* one-shot Camera View via Pioneer's UI manager */
+    AVH_ACT_CAM_GUIDES = 50,      /* arg0=0(Off)/1(On) -> guide display 1/2 */
+    AVH_ACT_CAM_POLARITY = 51,    /* arg0=0(Battery)/1(Ground) -> command 46/47 */
+    AVH_ACT_CAM_SIGNAL = 52,      /* arg0=new, arg1=expected stock format 1..6 */
     AVH_ACT_DISPLAY_OFF = 19,     /* stock_win_open(28, 110, 0, 0) */
     AVH_ACT_OPEN_PIONEER_SRC = 20,/* arg0=material_source -> dismiss Home / open stock win */
     AVH_ACT_EXPORT_LOGS = 21,     /* ISC SYSTEM 0xd1 log export request */
-    AVH_ACT_SOURCE_OFF = 22,      /* stock_select_source(1, 0) */
+    AVH_ACT_SYSTEM_INFO = 56,     /* (0,0) opens Settings > System Information only */
+    AVH_ACT_SOURCE_OFF = 22,      /* expected front, 0 or AVH_ACT_SYSTEM_INFO */
     AVH_ACT_EQ_PRESET = 23,       /* arg0=stock_audio_cmd ID for factory EQ preset */
     /* v2 actions (Items 2, 3, 6, 8, 10) */
     AVH_ACT_BT_CONNECT = 24,      /* arg0=slot(1..5) -> guarded stock_bt_connect(slot, 0) */
@@ -111,7 +121,7 @@ enum avh_native_action {
     AVH_ACT_BT_AUTOANSWER = 30,   /* arg0=0(Off)/1(On) -> guarded stock_bt_cmd(19/18, 0) */
     AVH_ACT_SMARTPHONE_MODE = 31, /* arg0=2(iPhone)/3(Android)/4(Other) -> 0x203734bc */
     AVH_ACT_USB_MTP = 32,         /* arg0=1(Off)/2(On) -> 0x2038bee4 */
-    AVH_ACT_AUTOEQ_MEASURE = 33,  /* guarded stock_win_open(45,110,0,0) (parked+SrcOFF+mic) */
+    AVH_ACT_AUTOEQ_MEASURE = 33,  /* (0,0) opens guarded window 45 setup. Start stays in Pioneer. */
     AVH_ACT_SAVE_SOUND = 34,      /* stock_audio_cmd(54, 0) Save Sound Settings */
     AVH_ACT_LOAD_SOUND = 35,      /* arg0=0(Saved:55)/1(AutoEQ&TA:56)/2(Initial:57) */
     AVH_ACT_DIMMER_PERSIST = 36,  /* arg0=0(Day:6)/1(Night:7), arg1=step(1..48) -> 0x203e79a4 */
@@ -121,7 +131,7 @@ enum avh_native_action {
     AVH_ACT_DAP_SYNC = 40         /* arg0=packed DAP flags, arg1=width(50..150) -> ISC SYSTEM 0xd4 when Linux>=821 */
 };
 
-/* Exact 384-byte live hardware telemetry snapshot (matches NativeTelemetry in
+/* Exact 400-byte live hardware telemetry snapshot (matches NativeTelemetry in
  * panel/src/home/native_bridge.rs). All strings are NUL-terminated ASCII/UTF-8. */
 struct avh_telemetry {
     uint8_t fw_main[16];      /* Main FW version (0x20399f7c + 0x12) */
@@ -178,7 +188,7 @@ struct avh_telemetry {
     uint8_t proj_audio_focus; /* enum avh_proj_focus_bits */
     uint8_t autoeq_mic;       /* 1=Disconnected, 2=Connected, 0=Unknown (0x203843e4) */
     uint8_t autoeq_measured;  /* 1=NotMeasured, 2=Measured, 0=Unknown (0x203843fc) */
-    uint8_t autoeq_status;    /* 0x20384414 */
+    uint8_t autoeq_status;    /* 0x20384414: 1 idle, 2..4 active, 5 complete, 6 error, 7 reset */
     uint8_t parking_brake;    /* 1=Released, 2=Applied, 0=Unknown (0x203744f4) */
     uint8_t disc_avail;       /* 0/1 from avail_mask[0] & 0x01 */
     uint8_t disc_form;        /* 0..18 from 0x203e370c */
@@ -187,8 +197,15 @@ struct avh_telemetry {
     uint8_t media_shuffle;    /* 1=Off, 2=On */
     uint8_t proj_phone_name[36]; /* Active CarPlay/AA phone or track label */
     uint8_t media_folder[40];    /* Active USB or Disc folder/album label */
+    /* v3 tail. Never transport PIN digits or a phone number in a snapshot. */
+    uint32_t bt_call_token;
+    uint8_t bt_pin_ready; /* 0 blocked, 1 editable, 2 pairing */
+    uint8_t ta_steps[5];  /* Front L/R, rear L/R, subwoofer */
+    uint8_t ta_mask;      /* Valid channels in bits 0..4, writable in bit 7 */
+    uint8_t cam_guides, cam_mode, cam_allowed;
+    uint8_t cam_polarity, cam_signal;
 };
-_Static_assert(sizeof(struct avh_telemetry) == 384, "384-byte native telemetry struct");
+_Static_assert(sizeof(struct avh_telemetry) == 400, "400-byte native telemetry struct");
 
 /* Push live Master Volume (0..40 or 0xff), mute state (0..3), and whether
  * Pioneer's Volume/Mute OSD is active (1 -> display Material Volume HUD).
@@ -196,7 +213,7 @@ _Static_assert(sizeof(struct avh_telemetry) == 384, "384-byte native telemetry s
 extern int32_t material_native_volume(uint32_t focus, uint8_t vol, uint8_t mute_mode,
                                       uint8_t show_hud);
 
-/* Push live hardware telemetry snapshot (384 bytes) into Rust.
+/* Push live hardware telemetry snapshot (400 bytes) into Rust.
  * Returns MATERIAL_FRAME (1) if a visible diagnostics/device/BT page changed. */
 extern int32_t material_native_telemetry(uint32_t focus, const struct avh_telemetry *t,
                                          size_t bytes);

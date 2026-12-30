@@ -21,7 +21,7 @@ All 69 Material images are emulated with demo inputs. Seven images come from the
 
 **Sources.** After two seconds on an uninterrupted Pioneer Home screen, Material takes over. Bluetooth audio, Radio, USB and AUX open Pioneer’s own screens when available. CarPlay and Android Auto require an existing, allowed **wired USB** session. Stock 8.11 has no enabled Wi-Fi or wireless projection. The physical Wi-Fi chipset is unknown. [Source routing](docs/SOURCE-ROUTING.md) · [Wireless limits](docs/NATIVE-WIRELESS.md)
 
-**Return to Pioneer.** Touch Pioneer Home during the wait or tap **Pioneer** on Sources or Settings to stay with factory Home for this boot. Use Pioneer for pairing, playback, volume, mute, calls, steering controls, microphone calibration and the installed firmware version.
+**Return to Pioneer.** Touch Pioneer Home during the wait or tap **Pioneer** on Sources or Settings to stay with factory Home for this boot. Pioneer handles pairing approval, priority screens, direct file selection, microphone calibration and installation. See [Material controls and handoffs](docs/MATERIAL-PARITY.md) for what works from the new interface.
 
 | 13-band equalizer | Subwoofer |
 | --- | --- |

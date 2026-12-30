@@ -128,9 +128,11 @@ build/arm/avh_dap_ctl.o: avh_dap_ctl.c avh_dap_cfg.h avh_audio_status.h avh_dap_
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_ctl.c -o $@
 
-build/arm/avh_bt_spp.o: avh_bt_spp.c avh_dap_sys.h
+AVH_SPP_PROFILES ?= 2
+.PHONY: force-spp-profile
+build/arm/avh_bt_spp.o: avh_bt_spp.c avh_dap_sys.h force-spp-profile
 	@mkdir -p build/arm
-	$(ARM_CC) $(ARM_CFLAGS) -c avh_bt_spp.c -o $@
+	$(ARM_CC) $(ARM_CFLAGS) -DAVH_SPP_PROFILES=$(AVH_SPP_PROFILES) -c avh_bt_spp.c -o $@
 
 build/arm/avh_aap_bus.o: avh_aap_bus.c avh_dap_sys.h
 	@mkdir -p build/arm

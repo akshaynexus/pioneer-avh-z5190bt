@@ -4,7 +4,7 @@
 use crate::{
     bridge::{
         ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUDIO_EN,
-        AVH_ACT_CAM_EN, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
+        AVH_ACT_CAM_EN, AVH_ACT_CAM_GUIDES, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
         AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
         AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST, AVH_ACT_MUTE_TOGGLE,
         AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST, AVH_ACT_REAR_OUT,
@@ -547,7 +547,11 @@ impl Home {
         self.panel.connection = None;
         self.front_baseline = None;
         self.readback_due = false;
-        if matches!(self.panel.menu.current(), Some(View::ForgetPhone(_))) {
+        self.panel.cancel_bt_pin();
+        if matches!(
+            self.panel.menu.current(),
+            Some(View::ForgetPhone(_) | View::AutoEqReview | View::UpdateReview)
+        ) {
             self.panel.menu_action(Command::Back, 0);
         }
         // A call or pairing prompt can interrupt an active player. Keep its
@@ -573,6 +577,7 @@ impl Home {
         self.panel.master_vol = None;
         self.panel.mute_mode = 0;
         self.panel.vol_hud_active = false;
+        self.panel.call_pending = false;
         self.panel.telemetry = None;
         self.panel.smartphone_mode = 0;
         self.panel.autoeq_en = 0;
@@ -588,6 +593,9 @@ impl Home {
     // Hardware, steering and Pioneer controls can change the source while any
     // Material page is open. Follow confirmed changes without selecting it again.
     fn follow_front(&mut self, snap: &crate::bridge::NativeTelemetry) -> i32 {
+        if !self.panel.can_browse_media() {
+            self.close_media_browser();
+        }
         // CarPlay reports 3 on boot and 2 during teardown, even with a live tuner.
         if snap.ext_mode != 0
             || snap.carplay_raw > 3
@@ -658,7 +666,16 @@ impl Home {
         FRAME | self.new_session()
     }
 
+    fn close_media_browser(&mut self) {
+        self.panel.media_browser = false;
+        // A request can wait behind other actions until the same drive is
+        // selected again. Its front ID alone would match the new session.
+        self.native_actions
+            .retain(|a| !matches!(a.0, AVH_ACT_FOLDER_STEP | AVH_ACT_MEDIA_LIST));
+    }
+
     fn end_session(&mut self) {
+        self.close_media_browser();
         self.session = 0;
         self.panel.now = None;
         self.panel.bt_album.clear();
@@ -729,6 +746,9 @@ impl Home {
             // This view has no elapsed time or album line.
             && (!stable || self.panel.now.as_ref().is_some_and(|old| old.title != report.title));
         self.panel.now = Some(report);
+        if report.source == 4 && !self.panel.can_browse_media() {
+            self.close_media_browser();
+        }
         if self.panel.page == Page::Player || wheel {
             if !stable {
                 self.cancel();
@@ -959,6 +979,7 @@ impl Home {
     }
     fn back(&self) -> Act {
         match self.panel.page {
+            Page::Player if self.panel.media_browser => Act::BrowseMedia(false),
             Page::Settings if self.panel.menu.current().is_some() => Act::Menu(Command::Back),
             Page::Eq if self.panel.expanded_eq => Act::ExpandEq(false),
             Page::Eq if self.panel.fine => Act::Detail(false),
@@ -974,6 +995,28 @@ impl Home {
         self.apply_at(act, x, y, None)
     }
     fn apply_at(&mut self, act: Act, x: i32, y: i32, at: Option<u32>) -> i32 {
+        if self.panel.factory_home {
+            let call = self.panel.telemetry.as_ref().and_then(|t| t.call_key());
+            if let Some((token, phase, _)) = call {
+                // No navigation or underlying control can act through the call screen.
+                let op = match act {
+                    Act::BtAnswer(id) if id == token && phase == 2 => {
+                        crate::bridge::AVH_ACT_BT_ANSWER
+                    }
+                    Act::BtHangUp(id) if id == token => crate::bridge::AVH_ACT_BT_HANGUP,
+                    _ => return 0,
+                };
+                if self.focus == 0 || self.panel.call_pending {
+                    return 0;
+                }
+                self.panel.call_pending = true;
+                self.queue_native_action(op, i32::from(phase), token as i32);
+                return self.paint();
+            }
+        }
+        if matches!(act, Act::BtAnswer(_) | Act::BtHangUp(_)) {
+            return 0;
+        }
         let entering = at.filter(|_| {
             self.panel.factory_home && self.anim_enabled && self.panel.page == Page::Settings
                 && !self.panel.menu.calibrating()
@@ -995,6 +1038,18 @@ impl Home {
             } else {
                 0
             };
+        }
+        if self.panel.factory_home {
+            if matches!(act, Act::BtPinDigit(_) | Act::BtPinErase | Act::BtPinNext | Act::BtPinSet) {
+                self.panel.edit_bt_pin(act);
+                return self.paint();
+            }
+            if self.panel.menu.current() == Some(View::BluetoothPin) {
+                self.panel.cancel_bt_pin();
+                if act == Act::Menu(Command::Back) {
+                    return self.paint();
+                }
+            }
         }
         if act == Act::Pioneer && self.panel.factory_home {
             return FACTORY;
@@ -1020,8 +1075,41 @@ impl Home {
                     self.queue_native_action(AVH_ACT_OPEN_PIONEER_SRC, src, 0);
                     return self.paint();
                 }
-                Act::OpenCamera => {
-                    self.queue_native_action(AVH_ACT_OPEN_CAMERA, 0, 0);
+                Act::Menu(Command::Choose(id @ ("polarity" | "signal_camera"), index)) => {
+                    use crate::bridge::{AVH_ACT_CAM_POLARITY, AVH_ACT_CAM_SIGNAL, CAMERA_FORMATS};
+                    if self.focus == 0 || self.panel.page != Page::Settings
+                        || previous_view != Some(View::Choices(id))
+                    {
+                        return 0;
+                    }
+                    let Ok(current) = self.panel.camera_choice(id) else { return 0 };
+                    if current != index {
+                        if id == "polarity" && matches!(index, 0 | 1) {
+                            self.queue_native_action(AVH_ACT_CAM_POLARITY, i32::from(index), 0);
+                        } else if id == "signal_camera" {
+                            let Some(&target) = CAMERA_FORMATS.get(index as usize) else { return 0 };
+                            let expected = CAMERA_FORMATS[current as usize];
+                            self.queue_native_action(AVH_ACT_CAM_SIGNAL, target.into(), expected.into());
+                        } else {
+                            return 0;
+                        }
+                    }
+                    self.panel.menu_action(Command::Back, 0);
+                    return self.paint();
+                }
+                Act::OpenCamera | Act::Menu(Command::Tap("camera_input" | "guides")) => {
+                    if self.focus == 0 || self.panel.page != Page::Settings ||
+                        !matches!(previous_view, Some(View::Leaf("camera_view" | "rear"))) {
+                        return 0;
+                    }
+                    if let Act::Menu(Command::Tap(id)) = act {
+                        if let Ok(on) = self.panel.camera_toggle(id) {
+                            let op = if id == "guides" { AVH_ACT_CAM_GUIDES } else { AVH_ACT_CAM_EN };
+                            self.queue_native_action(op, i32::from(!on), 0);
+                        }
+                    } else if self.panel.camera_can_open() {
+                        self.queue_native_action(AVH_ACT_OPEN_CAMERA, 0, 0);
+                    }
                     return self.paint();
                 }
                 Act::DisplayOff => {
@@ -1050,15 +1138,19 @@ impl Home {
                     return self.paint();
                 }
                 Act::FolderStep(-1 | 1) | Act::MediaList => {
-                    let expected = if self.panel.disc_view { 6 } else { 16 };
-                    if self.panel.telemetry.is_some_and(|t| t.front_source == expected)
-                        && self.panel.now.is_some_and(|n| n.source == 4 && n.state != 0)
+                    if self.panel.can_browse_media()
+                        && self.panel.now.as_ref().is_some_and(|n| n.session == self.session)
                     {
-                        let (op, arg) = match act {
-                            Act::FolderStep(dir) => (AVH_ACT_FOLDER_STEP, i32::from(dir)),
-                            _ => (AVH_ACT_MEDIA_LIST, 0),
-                        };
-                        self.queue_native_action(op, arg, i32::from(expected));
+                        let expected = if self.panel.disc_view { 6 } else { 16 };
+                        match act {
+                            Act::FolderStep(dir) if self.panel.media_has_folders() => {
+                                self.queue_native_action(AVH_ACT_FOLDER_STEP, i32::from(dir), expected);
+                            }
+                            Act::MediaList if self.panel.media_browser => {
+                                self.queue_native_action(AVH_ACT_MEDIA_LIST, 0, expected);
+                            }
+                            _ => (),
+                        }
                     }
                     return self.paint();
                 }
@@ -1086,13 +1178,41 @@ impl Home {
                     self.panel.menu = Default::default();
                     return self.paint() | query;
                 }
-                Act::SourceOff => {
-                    self.queue_native_action(AVH_ACT_SOURCE_OFF, 0, 0);
+                Act::SourceOff(front) => {
+                    if !(2..=34).contains(&front) || front == 7
+                        || !self.panel.telemetry.as_ref().is_some_and(|t| t.front_source == front)
+                    {
+                        return 0;
+                    }
+                    let context = match previous_view {
+                        Some(View::Leaf("update")) if self.panel.update_source() == Ok(front) => {
+                            crate::bridge::AVH_ACT_SYSTEM_INFO as i32
+                        }
+                        Some(View::Leaf("speaker_output" | "measure")) => 0,
+                        _ => return 0,
+                    };
+                    self.queue_native_action(AVH_ACT_SOURCE_OFF, front.into(), context);
                     return self.paint();
                 }
-                Act::Menu(Command::Tap("time_align")) => {
-                    // Open Pioneer TA setup window 63; NEVER emit a bogus 55/56 toggle.
-                    self.queue_native_action(AVH_ACT_TA_MODE, 0, 0);
+                Act::Menu(cmd @ Command::Tap("time_align"))
+                | Act::Menu(cmd @ Command::Delta("dist0" | "dist1" | "dist2" | "dist3" | "dist4", _)) => {
+                    if self.blocked_sound_edits & BLOCK_STAGE != 0 {
+                        return self.paint();
+                    }
+                    // The Stereo shortcut explicitly requests the stock screen. Also
+                    // retain that fallback for an unknown receiver TA protocol state.
+                    if cmd == Command::Tap("time_align")
+                        && (previous_view == Some(View::Leaf("stereo"))
+                            || self.panel.telemetry.as_ref().is_none_or(|t| !matches!(t.ta_mode, 1 | 2)))
+                    {
+                        self.queue_native_action(AVH_ACT_TA_MODE, 0, 0);
+                    } else if let Some((op, arg, expected)) = self.panel.ta_request(cmd) {
+                        self.queue_native_action(op, arg, expected);
+                        // Keep the last reported value visible without predicting success.
+                        if let Some(t) = &mut self.panel.telemetry {
+                            t.ta_mask &= !0x80;
+                        }
+                    }
                     return self.paint();
                 }
                 Act::AutoEqToggle | Act::Menu(Command::Tap("automatic")) => {
@@ -1100,32 +1220,65 @@ impl Home {
                         return 0;
                     }
                     let next_on = !self.panel.autoeq_is_on();
-                    self.panel.autoeq_en = if next_on { 2 } else { 1 };
                     self.queue_native_action(AVH_ACT_AUTOEQ, i32::from(next_on), 0);
                     return self.paint();
                 }
-                Act::AutoEqMeasure | Act::Menu(Command::Tap("run_measure")) => {
-                    if !self.panel.autoeq_measure_allowed() {
+                Act::Menu(Command::Tap("run_measure")) => {
+                    if self.panel.page != Page::Settings
+                        || previous_view != Some(View::Leaf("measure"))
+                        || self.panel.autoeq_setup_blocked().is_some()
+                    {
                         return 0;
                     }
+                    self.panel.menu_action(Command::Open(View::AutoEqReview), 0);
+                    return self.paint();
+                }
+                Act::AutoEqMeasure => {
+                    if self.panel.page != Page::Settings
+                        || previous_view != Some(View::AutoEqReview)
+                        || self.panel.autoeq_setup_blocked().is_some()
+                    {
+                        return 0;
+                    }
+                    // Consume the review once, even if Task 31 rejects a stale request.
+                    self.panel.menu_action(Command::Back, 0);
                     self.queue_native_action(AVH_ACT_AUTOEQ_MEASURE, 0, 0);
                     return self.paint();
                 }
                 Act::Menu(Command::Tap("autoeq_load")) => {
-                    if !self
-                        .panel
-                        .telemetry
-                        .as_ref()
-                        .is_some_and(|t| t.autoeq_measured == 2)
-                    {
+                    if !self.panel.autoeq_load_allowed() {
                         return 0;
                     }
                     self.queue_native_action(AVH_ACT_LOAD_SOUND, 1, 0);
                     return self.paint();
                 }
+                Act::Menu(Command::Tap("updater")) => {
+                    if self.panel.page != Page::Settings
+                        || previous_view != Some(View::Leaf("update"))
+                        || self.panel.update_blocked().is_some()
+                    {
+                        return 0;
+                    }
+                    self.panel.menu_action(Command::Open(View::UpdateReview), 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Confirm("updater")) => {
+                    if self.panel.page != Page::Settings || previous_view != Some(View::UpdateReview) {
+                        return 0;
+                    }
+                    self.panel.menu_action(Command::Back, 0);
+                    if self.panel.update_blocked().is_none() {
+                        self.queue_native_action(crate::bridge::AVH_ACT_SYSTEM_INFO, 0, 0);
+                    }
+                    return self.paint();
+                }
                 Act::Menu(Command::Tap("export_logs")) => {
                     self.panel.export_requested = true;
                     self.queue_native_action(AVH_ACT_EXPORT_LOGS, 0, 0);
+                    return self.paint();
+                }
+                Act::Menu(Command::Tap("bt_pin")) if self.panel.bt_pin_ready() => {
+                    self.panel.menu_action(Command::Open(View::BluetoothPin), 0);
                     return self.paint();
                 }
                 Act::Menu(Command::Tap("bt_scan" | "bt_pin" | "ssp")) => {
@@ -1614,9 +1767,6 @@ impl Home {
         if edit == Some("aux") && new.value("aux") != before.value("aux") {
             push(AVH_ACT_AUX_EN, i32::from(new.value("aux")), 0);
         }
-        if edit == Some("camera_input") && new.value("camera_input") != before.value("camera_input") {
-            push(AVH_ACT_CAM_EN, i32::from(new.value("camera_input")), 0);
-        }
     }
     /// Logical media keys routed by the owner (front panel or steering).
     /// Keep tuning active even while another app page has the user's focus.
@@ -1697,7 +1847,8 @@ impl Home {
         } else {
             Some(ms)
         };
-        let raw = self.panel.page == Page::Settings && self.panel.menu.calibrating();
+        let raw = self.panel.page == Page::Settings && self.panel.menu.calibrating()
+            && self.panel.telemetry.as_ref().and_then(|t| t.call_key()).is_none();
         self.touch.configure(&self.panel.settings, raw);
         self.touch.set_native(self.panel.factory_home);
         let last = self.touch.preview();

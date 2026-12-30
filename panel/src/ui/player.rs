@@ -9,6 +9,7 @@ use crate::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Transform};
 
+mod browser;
 #[cfg(test)]
 mod tests;
 
@@ -336,18 +337,17 @@ impl Frame {
         // Slot 4 alone cannot tell us which device owns the report. During
         // a switch, never offer the previous device's controls or metadata.
         let disc_active = m.factory_home && src == 4 && m.disc_view;
-        let route_matches = match (m.factory_home, src, m.telemetry.as_ref()) {
-            // The last track can outlive the disc while ejecting, empty or off.
-            (true, 4, Some(tel)) if disc_active => {
-                tel.disc_active()
-            }
-            (true, 4, Some(tel)) => tel.front_source == 16,
-            _ => !disc_active,
-        };
+        let route_matches = !m.factory_home || src != 4 || m.media_front().is_some();
         let live = m
             .now
             .as_ref()
             .filter(|v| route_matches && v.state != 0 && v.source == u32::from(src));
+        if m.media_browser && m.can_browse_media() {
+            if let (Some(n), Some(tel)) = (live, m.telemetry.as_ref()) {
+                self.media_browser(m, n, tel);
+                return;
+            }
+        }
         let (heading, options, page) = if disc_active {
             ("Disc", "DVD settings", "dvd")
         } else {
@@ -476,12 +476,20 @@ impl Frame {
     /// Folder navigation stays beneath the illustration, leaving transport
     /// and playback modes in the same positions on USB and Disc.
     fn folder_browse_bar(&mut self, m: &Panel) {
+        if !m.can_browse_media() {
+            return;
+        }
         let t = self.p.t;
         let folder = m
             .telemetry
             .as_ref()
             .map_or("", |tel| tel.media_folder_str());
-        let caption = if folder.is_empty() { "Folders" } else { folder };
+        let folders = m.media_has_folders();
+        let caption = match (folder, folders) {
+            ("", true) => "Folders",
+            ("", false) => "Tracks",
+            _ => folder,
+        };
         self.p.text(
             Area(128, 368, 264, 32),
             &short(caption, 22),
@@ -490,19 +498,25 @@ impl Frame {
             false,
             true,
         );
-        for (r, icon, step) in [
-            (Area(120, 392, 64, 76), Icon::Previous, -1),
-            (Area(336, 392, 64, 76), Icon::Next, 1),
-        ] {
-            self.p.dot(r.cx(), r.cy(), 28., t.rail);
-            self.p.icon(icon, r.cx(), r.cy(), 28, t.text);
-            self.add(r, Act::FolderStep(step));
+        if folders {
+            for (r, icon, step) in [
+                (Area(120, 392, 64, 76), Icon::Previous, -1),
+                (Area(336, 392, 64, 76), Icon::Next, 1),
+            ] {
+                self.p.dot(r.cx(), r.cy(), 28., t.rail);
+                self.p.icon(icon, r.cx(), r.cy(), 28, t.text);
+                self.add(r, Act::FolderStep(step));
+            }
         }
-        let browse = Area(196, 392, 128, 76);
+        let browse = if folders {
+            Area(196, 392, 128, 76)
+        } else {
+            Area(128, 392, 264, 76)
+        };
         self.p
             .block(Area(browse.0, browse.cy() - 28, browse.2, 56), 28, t.rail);
         self.p.label(browse, "Browse", 17, t.text);
-        self.add(browse, Act::MediaList);
+        self.add(browse, Act::BrowseMedia(true));
     }
 
     fn draw_progress(&mut self, n: &Now, ambient: bool) {
@@ -754,9 +768,6 @@ impl Frame {
     fn native_track(&mut self, m: &Panel, src: u8, n: &Now, slot: Option<usize>) {
         self.track_identity(m, src, n);
         self.retry_source(slot);
-        if src == 4 && m.telemetry.is_some() {
-            self.folder_browse_bar(m);
-        }
         let note = if src == 2 {
             "Control playback on the connected device."
         } else {

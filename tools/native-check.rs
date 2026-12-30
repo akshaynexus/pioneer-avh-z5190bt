@@ -43,7 +43,7 @@ const HEAP_BRK: u32 = 0xa064_81c8;
 const STOCK_MORECORE: u32 = 0x05eb74;
 const STOCK_FREE: u32 = 0x55521c;
 const STOCK_MALLOC: u32 = 0x555230;
-const TELEMETRY_BYTES: usize = 384;
+const TELEMETRY_BYTES: usize = 400;
 const MSG: u32 = OUT + 0x100;
 const PIXELS: usize = 840 * 480 * 4;
 const FRAMES: [u32; 2] = [0xa9a2_52e0, 0xa9ba_eee0];
@@ -277,7 +277,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 157, "stock ABI changed");
+    assert_eq!(expected.len(), 183, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -286,6 +286,26 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("bt_album", 0x203e_1438),
         ("listen_pos", 0x2038_439c),
         ("ta_mode", 0x2038_43b4),
+        ("ta_fl", 0x2038_4384),
+        ("ta_fr", 0x2038_436c),
+        ("ta_rl", 0x2038_4354),
+        ("ta_rr", 0x2038_433c),
+        ("ta_sub", 0x2038_4324),
+        ("bt_answer", 0x2036_c600),
+        ("bt_hangup", 0x2036_c4ec),
+        ("bt_pin_set", 0x2036_bf68),
+        ("cam_setting", 0x2038_3790),
+        ("cam_polarity", 0x2038_379c),
+        ("cam_signal", 0x2042_6054),
+        ("cam_signal_set", 0x2042_6618),
+        ("cam_signal_saved", 0x2038_ba24),
+        ("cam_cmd", 0x2038_3838),
+        ("cam_guides_set", 0x2037_2a54),
+        ("cam_start", 0x2042_6a7c),
+        ("cam_manual", 0x2040_8270),
+        ("settings_depth_set", 0x204d_9154),
+        ("settings_page_set", 0x2044_c5f0),
+        ("settings_push", 0x204d_add0),
         ("autoeq_enabled", 0x2038_43cc),
         ("autoeq_mic", 0x2038_43e4),
         ("autoeq_measured", 0x2038_43fc),
@@ -3276,6 +3296,10 @@ fn main() {
         (
             "native-actions",
             Box::new(|img, st, _, m| native_services::native_actions(img, st, m.avh_call)),
+        ),
+        (
+            "material-ports",
+            Box::new(|img, st, _, m| native_services::ports::verify(img, st, m.avh_call)),
         ),
         (
             "source-handoffs",

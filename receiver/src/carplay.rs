@@ -171,6 +171,24 @@ fn has_socket(table: &str, port: u16, address: Ipv6Addr, established: bool) -> b
     })
 }
 
+fn owned_socket(
+    table: &str,
+    port: u16,
+    address: Ipv6Addr,
+    established: bool,
+    owns: impl Fn(u64) -> Result<bool>,
+) -> Result<bool> {
+    for row in table.lines().filter(|row| has_socket(row, port, address, established)) {
+        let inode = row.split_ascii_whitespace().nth(9).and_then(|v| v.parse::<u64>().ok());
+        if let Some(id) = inode.filter(|&id| id != 0) {
+            if owns(id)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -324,6 +342,10 @@ pub fn run<B: Read + Write + AsRawFd>(
     let addr = wifi::link_local(ap.interface())?;
     let port = device.handoff.port();
     let existing = socket_state(port, addr, false)?;
+    require(
+        !socket_state(port, addr, true)?,
+        "A CarPlay connection is already open on this interface",
+    )?;
     match device.handoff {
         Handoff::Invitation(_) => require(existing, "Start the authorized AirPlay receiver first")?,
         Handoff::PioneerBonjour { .. } => require(
@@ -332,6 +354,8 @@ pub fn run<B: Read + Write + AsRawFd>(
         )?,
     }
     let mut controller = None;
+    let mut pending_network = None;
+    let mut listening = false;
     // Platform powers and reserves the physical chip. Never change GPIO lines.
     let mut hardware = I2cCoprocessor::open(bus, -1)?;
     let mut link = LinkEngine::new(LinkConfig {
@@ -366,6 +390,13 @@ pub fn run<B: Read + Write + AsRawFd>(
                                         controller =
                                             Some(PioneerServer::launch_on(peer, ap.interface())?);
                                     }
+                                    // A successful spawn does not establish that the stock
+                                    // runtime could bind the AP. Continue servicing iAP2 ACKs
+                                    // while withholding settings until it owns the listener.
+                                    if phase == Phase::Invited && !listening {
+                                        pending_network = Some(response);
+                                        continue;
+                                    }
                                 }
                                 link.send(CONTROL_SESSION_ID, response, ticks());
                             }
@@ -383,7 +414,7 @@ pub fn run<B: Read + Write + AsRawFd>(
             }
         }
         require(
-            bt_open || phase == Phase::Invited,
+            bt_open || (phase == Phase::Invited && pending_network.is_none()),
             "iAP2 disconnected before handoff",
         )?;
         let t = ticks();
@@ -391,22 +422,19 @@ pub fn run<B: Read + Write + AsRawFd>(
             ap.healthy()?;
             let live = if let Some(server) = controller.as_mut() {
                 server.healthy()?;
-                let mut live = false;
-                for row in fs::read_to_string("/proc/net/tcp6")?.lines() {
-                    if has_socket(row, port, addr, true) {
-                        if let Some(id) = row
-                            .split_ascii_whitespace()
-                            .nth(9)
-                            .and_then(|v| v.parse::<u64>().ok())
-                        {
-                            if id != 0 && server.owns(id)? {
-                                live = true;
-                                break;
-                            }
-                        }
+                let table = fs::read_to_string("/proc/net/tcp6")?;
+                if let Some(response) = pending_network.take() {
+                    listening = owned_socket(&table, port, addr, false, |id| server.owns(id))?;
+                    if listening {
+                        link.send(CONTROL_SESSION_ID, response, ticks());
+                        bt.write_all(&link.take_output())?;
+                    } else {
+                        pending_network = Some(response);
                     }
+                    false
+                } else {
+                    listening && owned_socket(&table, port, addr, true, |id| server.owns(id))?
                 }
-                live
             } else {
                 phase == Phase::Invited && socket_state(port, addr, true)?
             };
@@ -528,5 +556,13 @@ mod tests {
         assert!(has_socket(&table, 7000, addr, true));
         assert!(!has_socket(&table, 7001, addr, true));
         assert!(!has_socket(&table, 7000, "fe80::2".parse().unwrap(), true));
+        let sockets = format!(
+            "0: {:032X}:1B58 peer 0A q timer rt uid t 17\n1: {network}:1B58 peer 01 q timer rt uid t 23\n",
+            0
+        );
+        assert!(owned_socket(&sockets, 7000, addr, false, |id| Ok(id == 17)).unwrap());
+        assert!(!owned_socket(&sockets, 7000, addr, true, |id| Ok(id == 17)).unwrap());
+        assert!(owned_socket(&sockets, 7000, addr, true, |id| Ok(id == 23)).unwrap());
+        assert!(!owned_socket(&sockets, 7000, addr, false, |id| Ok(id == 23)).unwrap());
     }
 }

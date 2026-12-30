@@ -118,13 +118,20 @@ pub enum Act {
     BtDisconnect(u8),
     BtDelete(u8),
     BtClearMem,
+    BtAnswer(u32),
+    BtHangUp(u32),
+    BtPinDigit(u8),
+    BtPinErase,
+    BtPinNext,
+    BtPinSet,
     SmartphoneMode(u8),
+    BrowseMedia(bool),
     FolderStep(i8),
     DiscOpen,
     MediaList,
     AutoEqToggle,
     AutoEqMeasure,
-    SourceOff,
+    SourceOff(u8),
     LogScroll(i16),
     Palette,
     Sunlight,
@@ -181,7 +188,9 @@ pub struct Panel {
     pub master_vol: Option<u8>,
     pub mute_mode: u8,
     pub vol_hud_active: bool,
-    /// Live 384-byte hardware telemetry snapshot from Pioneer 8.11 controller.
+    /// Waiting for fresh call telemetry after a deliberate tap.
+    pub call_pending: bool,
+    /// Live 400-byte hardware telemetry snapshot from Pioneer 8.11 controller.
     pub telemetry: Option<crate::bridge::NativeTelemetry>,
     /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
     pub smartphone_mode: u8,
@@ -189,6 +198,8 @@ pub struct Panel {
     pub autoeq_en: u8,
     /// True when the user explicitly opened Disc Now Playing in Player view.
     pub disc_view: bool,
+    /// A live player subview. Never restore it across receiver sessions.
+    pub media_browser: bool,
     /// Ring-buffer debug log (up to 32 timestamped lines) + viewer scroll offset.
     pub debug_log: VecDeque<String>,
     pub log_scroll: usize,
@@ -214,6 +225,34 @@ impl Panel {
             t.speaker_mode == 1 && t.front_source == 1 && t.ext_mode == 0
         })
     }
+    pub(crate) fn update_source(&self) -> Result<u8, &'static str> {
+        let Some(t) = self.telemetry.as_ref().filter(|_| self.factory_home) else {
+            return Err("Waiting for receiver");
+        };
+        if t.top_window != 43 || t.vol_osd_active != 0 || t.cam_mode != 0 {
+            Err("Receiver busy")
+        } else if t.front_source == 7
+            || t.bt_hfp_state >= 2
+            || t.proj_audio_focus & crate::bridge::AVH_PROJ_AA_CALL != 0
+        {
+            Err("Call in progress")
+        } else if t.parking_brake != 2 {
+            Err("Apply parking brake")
+        } else if t.ext_mode != 0 || !matches!(t.carplay_raw, 0 | 3) || t.aap_connected != 0 {
+            Err("Disconnect phone")
+        } else if !(1..=34).contains(&t.front_source) {
+            Err("Waiting for source")
+        } else {
+            Ok(t.front_source)
+        }
+    }
+    pub(crate) fn update_blocked(&self) -> Option<&'static str> {
+        match self.update_source() {
+            Err(reason) => Some(reason),
+            Ok(1) => None,
+            Ok(_) => Some("Turn Source OFF"),
+        }
+    }
     pub(crate) fn autoeq_is_on(&self) -> bool {
         if self.autoeq_en == 2 {
             true
@@ -226,14 +265,24 @@ impl Panel {
     pub(crate) fn autoeq_toggle_allowed(&self) -> bool {
         self.factory_home
             && self.telemetry.as_ref().is_some_and(|t| {
-                t.autoeq_measured == 2 || t.autoeq_en == 2 || self.autoeq_en == 2
+                t.autoeq_idle() && (t.autoeq_en == 2 || (t.autoeq_en == 1 && t.autoeq_measured == 2))
             })
     }
-    pub(crate) fn autoeq_measure_allowed(&self) -> bool {
+    pub(crate) fn autoeq_load_allowed(&self) -> bool {
         self.factory_home
-            && self.telemetry.as_ref().is_some_and(|t| {
-                t.parking_brake == 2 && t.front_source == 1 && t.autoeq_mic == 2
-            })
+            && self.telemetry.as_ref().is_some_and(|t| t.autoeq_idle() && t.autoeq_measured == 2)
+    }
+    pub(crate) fn autoeq_setup_blocked(&self) -> Option<&'static str> {
+        match &self.telemetry {
+            None => Some("Parked + Pioneer mic"),
+            Some(t) if matches!(t.autoeq_status, 2..=4) => Some("Measurement active"),
+            Some(t) if !t.autoeq_idle() => Some("Waiting for DSP"),
+            Some(t) if t.parking_brake != 2 => Some("Apply parking brake"),
+            Some(t) if t.ext_mode != 0 => Some("Exit external mode"),
+            Some(t) if t.front_source != 1 => Some("Turn Source OFF"),
+            Some(t) if t.autoeq_mic != 2 => Some("Connect Pioneer mic"),
+            Some(_) => None,
+        }
     }
     /// Input from the owner of the vehicle illumination signal. Remember
     /// the observed state even in manual mode, without overwriting a choice.
@@ -298,6 +347,9 @@ impl Panel {
                 _ => (),
             }
         }
+        if matches!(act, Show(_) | Source(_) | OpenSourceSetting(_) | Return) {
+            self.media_browser = false;
+        }
         let c = &mut self.settings.mixer;
         match act {
             Menu(cmd) => {
@@ -317,11 +369,18 @@ impl Panel {
                 self.source_settings = matches!(self.page, Page::Player | Page::Phone(_)).then_some(self.page);
                 self.page = Page::Settings;
                 self.menu = Default::default();
-                self.menu_action(crate::menu::Command::Open(crate::menu::View::Leaf(id)), x);
+                let view = match id {
+                    "bt_scan" if self.factory_home => crate::menu::View::PairPhone,
+                    _ => crate::menu::View::Leaf(id),
+                };
+                self.menu_action(crate::menu::Command::Open(view), x);
             }
             Level(delta) => {
                 let db = self.settings.value("monitor_db");
                 self.settings.set("monitor_db", (db + delta).clamp(-60, 0));
+            }
+            BrowseMedia(open) => {
+                self.media_browser = open && self.can_browse_media();
             }
             Media(_) => (), // Only the board can confirm a playback change.
             Return => {
@@ -414,13 +473,19 @@ impl Panel {
             | BtDisconnect(_)
             | BtDelete(_)
             | BtClearMem
+            | BtAnswer(_)
+            | BtHangUp(_)
+            | BtPinDigit(_)
+            | BtPinErase
+            | BtPinNext
+            | BtPinSet
             | SmartphoneMode(_)
             | FolderStep(_)
             | DiscOpen
             | MediaList
             | AutoEqToggle
             | AutoEqMeasure
-            | SourceOff => return None,
+            | SourceOff(_) => return None,
             LogScroll(delta) => {
                 let max_off = self.debug_log.len().saturating_sub(1);
                 let next = (self.log_scroll as i32 + i32::from(delta)).clamp(0, max_off as i32);
@@ -497,6 +562,16 @@ impl Panel {
             switches: Vec::new(),
             motion: self.motion,
         };
+        if let Some(tel) = self
+            .telemetry
+            .as_ref()
+            .filter(|t| self.factory_home && t.call_key().is_some())
+        {
+            f.expanded_eq = false;
+            f.hfp_screen(tel, self.call_pending);
+            f.feedback(self);
+            return f;
+        }
         let image = match self.page {
             Page::Home => self.settings.value("home_background") == 3,
             Page::Phone(_) | Page::Player => self.settings.value("av_background") == 3,
@@ -542,13 +617,7 @@ impl Panel {
         if !f.expanded_eq {
             f.nav(self);
         }
-        f.draw_ripple(self.factory_home);
-        if let Some(area) = self.pressed_area {
-            f.pressed_ring(area);
-        }
-        if self.vol_hud_active {
-            f.volume_hud(self);
-        }
+        f.feedback(self);
         f
     }
     /// Moving the thumb previews the curve and label. Committing on release
@@ -620,6 +689,16 @@ pub struct Frame {
     pub motion: crate::motion::Motion,
 }
 impl Frame {
+    fn feedback(&mut self, panel: &Panel) {
+        self.draw_ripple(panel.factory_home);
+        if let Some(area) = panel.pressed_area {
+            self.pressed_ring(area);
+        }
+        if panel.vol_hud_active {
+            self.volume_hud(panel);
+        }
+    }
+
     pub fn pick(&self, x: i32, y: i32) -> Option<Act> {
         self.hits
             .iter()
@@ -1068,9 +1147,9 @@ impl Frame {
                     .filter(|s| s.active == Some(mode) && s.step == Step::Transport)
                 {
                     let (note, ink) = if s.allowed(mode) {
-                        ("USB connected", t.key)
+                        ("Session ready", t.key)
                     } else {
-                        ("USB blocked", t.hint)
+                        ("Session blocked", t.hint)
                     };
                     self.p.label(Area(r.0, y + 76, r.2, 24), note, 15, ink);
                 } else if !m.arranging {
@@ -1794,21 +1873,31 @@ impl Frame {
             self.text_action(Area(662, 10, 150, 64), "Pioneer", Act::Pioneer, false);
         }
 
-        // On the display controller the projection snapshot only describes USB.
-        // A Linux service admission policy is never evidence of a wired phone.
-        let usb = m
+        // The stock sink also sees a wireless AOA bridge as a USB device.
+        // Only the controller's own permission can open the stock session.
+        let session = m
             .connection
             .filter(|s| m.factory_home && s.active == Some(mode) && s.step == Step::Transport);
-        let open_usb = usb.is_some_and(|s| s.allowed(mode));
-        let (title, advice) = if open_usb && !view.failed && !report.session_in_progress() {
+        let can_open = session.is_some_and(|s| s.allowed(mode));
+        let pair = m.factory_home
+            && m.connection.is_none_or(|s| s.active.is_none())
+            && ((report == avh_state::wireless::Report::default() && mode == Mode::Android)
+                || (report.state == avh_state::wireless::PAIR
+                    && report.configured & mode.mask() != 0));
+        let (title, advice) = if can_open {
             (
-                "Connected by USB",
+                "Session ready",
                 "Open the session to continue on the receiver.",
             )
-        } else if usb.is_some() && !open_usb && !view.failed && !report.session_in_progress() {
+        } else if session.is_some() {
             (
-                "USB connection blocked",
-                "Check phone setup and allow access on your phone.",
+                "Session blocked",
+                "Finish any call or prompt, then check phone setup.",
+            )
+        } else if pair && report.state == avh_state::wireless::UNKNOWN {
+            (
+                "Connect your phone",
+                "Use USB, or pair with wireless firmware and a Wi-Fi adapter.",
             )
         } else {
             (view.title, view.advice)
@@ -1816,7 +1905,8 @@ impl Frame {
 
         // Apply the accent to the message, leaving the two independent readings
         // legible even when a wireless error occurs during a wired session.
-        let accent = if view.failed { warning } else { t.key };
+        let failed = !can_open && (session.is_some() || view.failed);
+        let accent = if failed { warning } else { t.key };
         let source = if mode == Mode::Apple { 0 } else { 1 };
         self.p
             .block(Area(116, 92, 696, 116), 28, tint(accent, t.rail, 6));
@@ -1825,7 +1915,7 @@ impl Frame {
             Area(210, 108, 584, 44),
             title,
             24,
-            if view.failed { warning } else { t.text },
+            if failed { warning } else { t.text },
         );
         self.p.note(Area(210, 151, 580, 36), advice, 17);
 
@@ -1833,12 +1923,12 @@ impl Frame {
         let (label, status, icon) = if m.factory_home {
             let status = match m.connection {
                 // The stock Android Auto "phone name" can be a media title.
-                _ if open_usb => "Connected",
-                _ if usb.is_some() => "Blocked",
+                _ if can_open => "Ready",
+                _ if session.is_some() => "Blocked",
                 Some(s) if s.active.is_some() && s.active != Some(mode) => "In use",
                 _ => "No active session",
             };
-            ("USB", status, Icon::Source(4))
+            ("Projection", status, Icon::Display)
         } else {
             let status = match m.connection {
                 None => "Offline",
@@ -1866,7 +1956,7 @@ impl Frame {
                 icon,
                 label,
                 status,
-                if open_usb { t.key } else { t.hint },
+                if can_open { t.key } else { t.hint },
                 "projection",
             ),
         ]
@@ -1886,13 +1976,15 @@ impl Frame {
         self.p.block(Area(190, 293, 606, 1), 0, t.edge);
 
         if m.factory_home {
-            let (caption, act) = if open_usb {
+            let (caption, act) = if can_open {
                 let id = if mode == Mode::Apple {
                     "carplay"
                 } else {
                     "android"
                 };
-                ("Open USB session", Act::Menu(crate::menu::Command::Tap(id)))
+                ("Open session", Act::Menu(crate::menu::Command::Tap(id)))
+            } else if pair {
+                ("Pair phone", Act::OpenSourceSetting("bt_scan"))
             } else {
                 ("Bluetooth", Act::OpenSourceSetting("bluetooth"))
             };
@@ -1906,7 +1998,7 @@ impl Frame {
                 Act::OpenSourceSetting("projection"),
                 false,
             );
-            if open_usb {
+            if can_open || pair {
                 self.text_action(
                     Area(122, 382, 188, 72),
                     "Bluetooth",

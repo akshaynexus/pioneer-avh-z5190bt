@@ -54,9 +54,18 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
     }
     home.require(focus)?;
 
-    // Task 31 polls again after release. Never bind a held hit target to
-    // a different source or cache a report that wasn't applied.
-    if home.pressed.is_some() || home.touch.preview().is_some() {
+    let old_call = home.panel.telemetry.as_ref().and_then(NativeTelemetry::call_key);
+    let call_changed = old_call != snap.call_key();
+    if call_changed {
+        use crate::bridge::{AVH_ACT_BT_ANSWER, AVH_ACT_BT_HANGUP};
+        // A held Answer must never turn into Hang up, even if the hands-free
+        // device changes or another call arrives before the next dequeue.
+        home.cancel();
+        home.panel.call_pending = false;
+        home.native_actions
+            .retain(|&(op, _, _)| !matches!(op, AVH_ACT_BT_ANSWER | AVH_ACT_BT_HANGUP));
+    } else if home.pressed.is_some() || home.touch.preview().is_some() {
+        // Task 31 polls again after release for ordinary telemetry.
         return Ok(0);
     }
     if !home.readback_due && home.panel.telemetry == Some(snap) {
@@ -72,6 +81,9 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
     let disc_changed = prev_disc != next_disc;
     let wireless_changed = home.panel.wireless_report() != snap.wireless();
     home.panel.telemetry = Some(snap);
+    if !home.panel.bt_pin_ready() {
+        home.panel.cancel_bt_pin();
+    }
 
     if snap.master_vol <= 40 && home.panel.master_vol.is_none() {
         home.panel.master_vol = Some(snap.master_vol);
@@ -114,9 +126,8 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         if snap.listen_pos <= 4 {
             s.set("seat", i16::from(snap.listen_pos));
         }
-        if snap.ta_mode <= 1 {
-            s.set("time_align", i16::from(snap.ta_mode));
-        }
+        // TA uses the raw receiver mode and 2.5 cm steps directly. Do not
+        // overwrite the portable profile or turn its integer cm into edits.
         if snap.rear_out == 1 || snap.rear_out == 2 {
             s.set("rear_output", i16::from(snap.rear_out - 1));
         }
@@ -140,6 +151,15 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         }
         if snap.cam_en == 1 || snap.cam_en == 2 {
             s.set("camera_input", i16::from(snap.cam_en - 1));
+        }
+        if matches!(snap.cam_guides, 1 | 2) {
+            s.set("guides", i16::from(snap.cam_guides - 1));
+        }
+        if matches!(snap.cam_polarity, 1 | 2) {
+            s.set("polarity", i16::from(snap.cam_polarity - 1));
+        }
+        if let Some(i) = crate::bridge::CAMERA_FORMATS.iter().position(|&v| v == snap.cam_signal) {
+            s.set("signal_camera", i as i16);
         }
         if let Some(id) = crate::menu::active_sla_row(&snap) {
             s.set(id, i16::from(snap.sla_db));
@@ -169,8 +189,16 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         || (home.panel.page == Page::Settings
             && matches!(
                 home.panel.menu.current(),
-                Some(View::PairPhone | View::HandsFree | View::ForgetPhone(_))
+                Some(
+                    View::BluetoothPin
+                        | View::PairPhone
+                        | View::HandsFree
+                        | View::ForgetPhone(_)
+                        | View::AutoEqReview
+                        | View::UpdateReview
+                )
                 | Some(View::Choices("front_hp" | "rear_hp" | "hp_order" | "rear_output"))
+                | Some(View::Choices("polarity" | "signal_camera"))
                 | Some(View::Leaf(
                     "diagnostics"
                         | "filters"
@@ -191,6 +219,9 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                         | "formats"
                         | "speakers"
                         | "timing"
+                        | "stereo"
+                        | "distances"
+                        | "delayview"
                         | "speaker_output"
                         | "autoeq"
                         | "measure"
@@ -198,13 +229,14 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                         | "input"
                         | "rear"
                         | "camera_view"
+                        | "signal"
                         | "picture"
                         | "brightness"
                         | "source_picture"
                 ))
             ));
 
-    if visible || settings_changed || panel_changed || source_flags != 0 {
+    if call_changed || visible || settings_changed || panel_changed || source_flags != 0 {
         Ok(home.paint() | source_flags)
     } else {
         Ok(0)
@@ -251,10 +283,10 @@ pub extern "C" fn material_native_volume(
     with(|home| push_volume(home, focus, vol, mute_mode, show_hud))
 }
 
-/// Push live 384-byte hardware telemetry snapshot into Rust.
+/// Push live 400-byte hardware telemetry snapshot into Rust.
 ///
 /// # Safety
-/// `t` must point to a readable, aligned `NativeTelemetry` of 384 bytes.
+/// `t` must point to a readable, aligned `NativeTelemetry` of 400 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn material_native_telemetry(
     focus: u32,
@@ -297,6 +329,20 @@ pub unsafe extern "C" fn material_native_action_take(
         return INVALID;
     }
     with(|home| {
+        // A PIN never enters the VecDeque or a diagnostic action tuple.
+        // Copy once to the controller stack while this focus still owns it.
+        home.require(focus)?;
+        if home.panel.take_bt_pin(|bytes| {
+            // SAFETY: the ABI requires two writable i32 outputs and one u32.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), arg0_out.cast::<u8>(), 4);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(4), arg1_out.cast::<u8>(), 4);
+                op_out.write(crate::bridge::AVH_ACT_BT_PIN_SET);
+            }
+        }) {
+            home.readback_due = true;
+            return Ok(1);
+        }
         let popped = take_action(home, focus)?;
         if let Some((op, arg0, arg1)) = popped {
             // SAFETY: caller supplies aligned writable outputs.
@@ -319,6 +365,10 @@ pub unsafe extern "C" fn material_native_action_take(
 }
 
 #[cfg(test)]
+#[path = "native_pairing_tests.rs"]
+mod native_pairing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -337,11 +387,251 @@ mod tests {
 
     const NOW: u32 = 29_974_208;
 
+    fn hfp_report(phase: u8, token: u32) -> NativeTelemetry {
+        let mut t = NativeTelemetry {
+            bt_hfp_state: phase,
+            bt_hfp_slot: 2,
+            bt_call_token: token,
+            front_source: 7,
+            top_window: 43,
+            cam_mode: 0,
+            ..Default::default()
+        };
+        t.bt_names[1][..5].copy_from_slice(b"Pixel");
+        t
+    }
+
+    #[test]
+    fn hfp_controls_are_modal_explicit_and_wait_for_readback() {
+        use crate::bridge::{AVH_ACT_BT_ANSWER, AVH_ACT_BT_HANGUP};
+        use crate::home::tests::{assert_compact_frame_clean, native_opened};
+        use crate::home::Input;
+
+        let mut m = native_opened();
+        let f = m.focus;
+        m.input(f, Input::Eq, 1).unwrap();
+        let idle = hfp_report(1, 0);
+        push_telemetry(&mut m, f, idle).unwrap();
+        let before = m.frame.as_ref().unwrap().hits.clone();
+        let mut ms = 100;
+        for (phase, x, op) in [
+            (2, 664, AVH_ACT_BT_ANSWER),
+            (3, 420, AVH_ACT_BT_HANGUP),
+            (4, 420, AVH_ACT_BT_HANGUP),
+            (2, 176, AVH_ACT_BT_HANGUP),
+        ] {
+            let token = 0x8000_0000 + ms;
+            let report = hfp_report(phase, token);
+            assert_eq!(push_telemetry(&mut m, f, report), Ok(FRAME));
+            let frame = m.frame.as_ref().unwrap();
+            assert_compact_frame_clean(frame, "hands-free call");
+            assert_eq!(frame.hits.len(), if phase == 2 { 2 } else { 1 });
+            assert_eq!(frame.center(Act::BtAnswer(token)).is_some(), phase == 2);
+            if phase != 2 {
+                assert_eq!(frame.pick(664, 364), None);
+                m.apply(Act::BtAnswer(token), 0, 0);
+            }
+            m.apply(Act::BtHangUp(token - 1), 0, 0);
+            m.input(f, Input::Home, ms).unwrap();
+            assert_eq!(m.panel.page, Page::Eq);
+            m.input(f, Input::Down(x, 364), ms + 10).unwrap();
+            assert_eq!(take_action(&mut m, f), Ok(None));
+            m.input(f, Input::Up(x, 364), ms + 40).unwrap();
+            assert_eq!(take_action(&mut m, f), Ok(Some((op, phase.into(), token as i32))));
+            assert_eq!(m.panel.telemetry, Some(report));
+            assert!(m.frame.as_ref().unwrap().hits.is_empty());
+            m.apply(Act::BtHangUp(token), 0, 0);
+            assert_eq!(take_action(&mut m, f), Ok(None));
+            ms += 200;
+        }
+        assert_eq!(push_telemetry(&mut m, f, idle), Ok(FRAME));
+        assert_eq!(m.frame.as_ref().unwrap().hits, before);
+    }
+
+    #[test]
+    fn hfp_priority_and_phone_changes_revoke_held_and_queued_taps() {
+        use crate::home::{tests::native_opened, Input};
+        let mut m = native_opened();
+        let f = m.focus;
+        let ring = hfp_report(2, 7);
+        for blocked in [
+            hfp_report(2, 0),
+            hfp_report(5, 7),
+            hfp_report(6, 7),
+            hfp_report(7, 7),
+            NativeTelemetry { bt_hfp_slot: 0, ..ring },
+            NativeTelemetry { bt_hfp_slot: 6, ..ring },
+            NativeTelemetry { cam_mode: 1, ..ring },
+            NativeTelemetry { top_window: 16, ..ring },
+            NativeTelemetry { ext_mode: 3, ..ring },
+            NativeTelemetry { carplay_raw: 1, ..ring },
+            NativeTelemetry { aap_connected: 1, ..ring },
+            NativeTelemetry { proj_audio_focus: crate::bridge::AVH_PROJ_AA_CALL, ..ring },
+        ] {
+            assert!(blocked.call_key().is_none());
+        }
+        push_telemetry(&mut m, f, ring).unwrap();
+        m.input(f, Input::Down(664, 364), 20).unwrap();
+        let next = NativeTelemetry { bt_hfp_slot: 3, bt_call_token: 8, ..ring };
+        assert_eq!(push_telemetry(&mut m, f, next), Ok(FRAME));
+        assert!(m.pressed.is_none());
+        m.apply(Act::BtAnswer(7), 0, 0);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        m.apply(Act::BtAnswer(8), 0, 0);
+        assert!(m.panel.call_pending);
+        push_telemetry(&mut m, f, hfp_report(3, 9)).unwrap();
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        m.apply(Act::BtHangUp(9), 0, 0);
+        m.release(f).unwrap();
+        assert!(!m.panel.call_pending);
+        assert!(m.native_actions.is_empty());
+        assert!(m.panel.telemetry.is_none());
+    }
+
     struct ClearApp;
     impl Drop for ClearApp {
         fn drop(&mut self) {
             *APP.lock() = None;
         }
+    }
+
+    #[test]
+    fn autoeq_requires_a_live_review_and_never_infers_a_stored_result() {
+        use crate::bridge::AVH_ACT_AUTOEQ_MEASURE;
+        use crate::home::tests::{assert_compact_frame_clean, native_opened};
+
+        let mut m = native_opened();
+        let f = m.focus;
+        let review = Act::Menu(Command::Tap("run_measure"));
+        let load = Act::Menu(Command::Tap("autoeq_load"));
+        let ready = NativeTelemetry {
+            front_source: 1,
+            parking_brake: 2,
+            autoeq_mic: 2,
+            autoeq_status: 1,
+            autoeq_measured: 1,
+            autoeq_en: 1,
+            ..Default::default()
+        };
+        m.apply(Act::Show(Page::Settings), 0, 0);
+        m.apply(Act::Menu(Command::Open(View::Leaf("measure"))), 0, 0);
+        push_telemetry(&mut m, f, ready).unwrap();
+        m.apply(Act::AutoEqMeasure, 0, 0);
+        m.apply(review, 0, 0);
+        m.apply(Act::Menu(Command::Back), 0, 0);
+        assert_eq!(m.panel.menu.current(), Some(View::Leaf("measure")));
+        assert_eq!(take_action(&mut m, f), Ok(None));
+
+        m.panel.settings.set("measure_seat", 1);
+        m.apply(review, 0, 0);
+        for (brake, mic, ext, status) in [
+            (1, 2, 0, 1),
+            (2, 1, 0, 1),
+            (2, 2, 1, 1),
+            (2, 2, 0, 0),
+            (2, 2, 0, 2),
+            (2, 2, 0, 3),
+            (2, 2, 0, 4),
+            (2, 2, 0, 8),
+        ] {
+            let tel = NativeTelemetry {
+                parking_brake: brake,
+                autoeq_mic: mic,
+                ext_mode: ext,
+                autoeq_status: status,
+                autoeq_measured: 2,
+                ..ready
+            };
+            assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME));
+            let frame = m.frame.as_ref().unwrap();
+            assert_compact_frame_clean(frame, "autoeq-blocked");
+            assert!(frame.center(Act::AutoEqMeasure).is_none());
+            m.apply(Act::AutoEqMeasure, 0, 0);
+            if status != 1 {
+                m.apply(load, 0, 0);
+                m.apply(Act::AutoEqToggle, 0, 0);
+            }
+            assert_eq!(take_action(&mut m, f), Ok(None));
+        }
+        for status in [5, 6, 7] {
+            let tel = NativeTelemetry { autoeq_status: status, ..ready };
+            assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME));
+            assert!(m.frame.as_ref().unwrap().center(Act::AutoEqMeasure).is_some());
+            m.apply(load, 0, 0);
+            m.apply(Act::AutoEqToggle, 0, 0);
+            assert_eq!(take_action(&mut m, f), Ok(None));
+        }
+        m.apply(Act::AutoEqMeasure, 0, 0);
+        m.apply(Act::AutoEqMeasure, 0, 0);
+        assert_eq!(take_action(&mut m, f), Ok(Some((AVH_ACT_AUTOEQ_MEASURE, 0, 0))));
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        m.apply(review, 0, 0);
+        m.release(f).unwrap();
+        m.acquire().unwrap();
+        assert_eq!(m.panel.menu.current(), Some(View::Leaf("measure")));
+        assert!(m.frame.as_ref().unwrap().center(review).is_none());
+    }
+
+    #[test]
+    fn time_alignment_waits_for_the_receiver_and_never_replays_profile_distances() {
+        use crate::bridge::{AVH_ACT_TA_SET, AVH_ACT_TA_STEP};
+        use crate::home::tests::{assert_compact_frame_clean, native_opened};
+        use crate::home::Input;
+        let mut m = native_opened();
+        let f = m.focus;
+        m.apply(Act::Show(Page::Settings), 0, 0);
+        m.apply(Act::Menu(Command::Open(View::Leaf("timing"))), 0, 0);
+        let mut tel = NativeTelemetry {
+            speaker_mode: 1,
+            listen_pos: 1,
+            ta_mode: 1,
+            rear_out: 1,
+            autoeq_status: 1,
+            ta_mask: 0x9f,
+            ta_steps: [41, 42, 45, 44, 50],
+            ..Default::default()
+        };
+        let tap = |m: &mut Home, cmd, ms| {
+            let frame = m.frame.as_ref().unwrap();
+            assert_compact_frame_clean(frame, "time-alignment");
+            let (x, y) = frame.center(Act::Menu(cmd)).unwrap();
+            m.input(f, Input::Down(x as u16, y as u16), ms).unwrap();
+            m.input(f, Input::Up(x as u16, y as u16), ms + 30).unwrap();
+        };
+        push_telemetry(&mut m, f, tel).unwrap();
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        tap(&mut m, Command::Tap("time_align"), 10);
+        assert_eq!(
+            take_action(&mut m, f),
+            Ok(Some((AVH_ACT_TA_SET, 2, 0x010101)))
+        );
+        assert_eq!(m.panel.telemetry.unwrap().ta_mode, 1);
+        tel.ta_mode = 2;
+        push_telemetry(&mut m, f, tel).unwrap();
+        tap(&mut m, Command::Tap("distances"), 100);
+        let before = m.panel.settings.value("dist0");
+        tap(&mut m, Command::Delta("dist0", 1), 200);
+        assert_eq!(
+            take_action(&mut m, f),
+            Ok(Some((AVH_ACT_TA_STEP, 1, 0x010129)))
+        );
+        m.apply(Act::Menu(Command::Delta("dist0", 1)), 0, 0);
+        m.apply(Act::Menu(Command::Slide("dist0")), 672, 0);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        assert_eq!(m.panel.telemetry.unwrap().ta_steps[0], 41);
+        assert_eq!(m.panel.settings.value("dist0"), before);
+        tel.ta_steps[0] = 42;
+        assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME));
+        tap(&mut m, Command::Delta("dist0", -1), 300);
+        assert_eq!(
+            take_action(&mut m, f),
+            Ok(Some((AVH_ACT_TA_STEP, 0, 0x01012a)))
+        );
+        m.release(f).unwrap();
+        m.acquire().unwrap();
+        assert!(m.panel.telemetry.is_none());
+        assert_eq!(m.panel.menu.current(), Some(View::Leaf("distances")));
+        assert!(m.panel.ta_request(Command::Delta("dist0", -1)).is_none());
     }
 
     #[test]
@@ -498,8 +788,8 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_layout_is_exact_384_bytes() {
-        assert_eq!(size_of::<NativeTelemetry>(), 384);
+    fn telemetry_layout_is_exact_400_bytes() {
+        assert_eq!(size_of::<NativeTelemetry>(), 400);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_main), 0);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_bt), 16);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_mecha), 32);
@@ -532,6 +822,15 @@ mod tests {
         assert_eq!(core::mem::offset_of!(NativeTelemetry, media_shuffle), 307);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, proj_phone_name), 308);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, media_folder), 344);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, bt_call_token), 384);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, bt_pin_ready), 388);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, ta_steps), 389);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, ta_mask), 394);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_guides), 395);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_mode), 396);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_allowed), 397);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_polarity), 398);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, cam_signal), 399);
     }
 
     #[test]
@@ -547,7 +846,7 @@ mod tests {
         assert_eq!(material_native_log(100, AVH_LOG_BOOT, 1, 0, 0), STATE);
         unsafe {
             assert_eq!(
-                material_native_telemetry(1, ptr::null(), 384),
+                material_native_telemetry(1, ptr::null(), 400),
                 INVALID
             );
             assert_eq!(
@@ -598,10 +897,10 @@ mod tests {
         tel.usb_mtp_mode = 1;
         tel.autoeq_en = 2;
         unsafe {
-            assert_eq!(material_native_telemetry(focus, &tel, 383), INVALID);
-            assert_eq!(material_native_telemetry(focus + 1, &tel, 384), STALE);
-            assert_eq!(material_native_telemetry(focus, &tel, 384), FRAME);
-            assert_eq!(material_native_telemetry(focus, &tel, 384), 0);
+            assert_eq!(material_native_telemetry(focus, &tel, 384), INVALID);
+            assert_eq!(material_native_telemetry(focus + 1, &tel, 400), STALE);
+            assert_eq!(material_native_telemetry(focus, &tel, 400), FRAME);
+            assert_eq!(material_native_telemetry(focus, &tel, 400), 0);
         }
         {
             let guard = APP.lock();
@@ -612,7 +911,7 @@ mod tests {
             assert_eq!(s.value("gain2"), -4);
             assert_eq!(s.value("gain3"), 3);
             assert_eq!(s.value("seat"), 3);
-            assert_eq!(s.value("time_align"), 1);
+            assert_eq!(s.value("time_align"), 0);
             assert_eq!(s.value("rear_output"), 1);
             assert_eq!(s.value("bt_audio"), 1);
             assert_eq!(s.value("auto_connect"), 0);
@@ -637,7 +936,7 @@ mod tests {
             assert_eq!(material_native_volume(focus, 15, AVH_MUTE_CLEAR, 1), BUSY);
             assert_eq!(material_native_log(500, AVH_LOG_BOOT, 0, 0, 0), BUSY);
             unsafe {
-                assert_eq!(material_native_telemetry(focus, &tel, 384), BUSY);
+                assert_eq!(material_native_telemetry(focus, &tel, 400), BUSY);
                 assert_eq!(
                     material_native_action_take(focus, &mut op, &mut a0, &mut a1),
                     BUSY

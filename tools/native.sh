@@ -39,6 +39,10 @@ if [[ $# == 0 ]]; then
         fail "Missing panel/port/avh811/light.h."
     [[ -f panel/port/avh811/sound.h ]] ||
         fail "Missing panel/port/avh811/sound.h."
+    [[ -f panel/port/avh811/alignment.h ]] ||
+        fail "Missing panel/port/avh811/alignment.h."
+    [[ -f panel/port/avh811/pairing.h ]] ||
+        fail "Missing panel/port/avh811/pairing.h."
     [[ -f panel/port/avh811/sources.h ]] ||
         fail "Missing panel/port/avh811/sources.h."
     [[ -x target/release/pioneer ]] ||
@@ -241,6 +245,17 @@ if ! use_prebuilt_log sources-check; then
         fail "Stock firmware input changed during sources-check."
 fi
 
+# Compare the distance controls with the stock editor and run the guard
+# tables against the same headers as the packaged controller.
+(
+    clang -std=c11 -Wall -Wextra -Werror -O2 tools/pairing-check.c -o "$scratch/pairing-check"
+    "$scratch/pairing-check"
+    clang -std=c11 -Wall -Wextra -Werror -Wno-unused-function -O2 tools/alignment-check.c -o "$scratch/alignment-check"
+    "$scratch/alignment-check"
+    rustc --edition=2021 -O -D warnings -L tools/lib tools/alignment-stock.rs -o "$scratch/alignment-stock"
+    LD_LIBRARY_PATH=tools/lib "$scratch/alignment-stock"
+) | tee "$scratch/logs/controls-check.log"
+
 # Always build and verify strict alignment of the freestanding ARM compact harness
 # (reused by both the normal stress gate if not stamped and --gallery below).
 clang --target=armv7a-none-eabi -std=c11 -marm -mfloat-abi=soft \
@@ -330,7 +345,7 @@ for screen in "${expected_screens[@]}"; do
 done
 
 cp "$scratch/controller.su" "$pkg/logs/controller.su"
-for log in native-assemble.log light-check.log sources-check.log compact-stress.log compact-gallery.log encode-native.log; do
+for log in native-assemble.log light-check.log sources-check.log controls-check.log compact-stress.log compact-gallery.log encode-native.log; do
     sed -E "s|$pkg/||g; s|$scratch/||g; s|out/native/\.compact\.[^/]+/||g; s/; finished in [0-9.]+s//g" "$scratch/logs/$log" > "$pkg/logs/$log"
     if grep -aFq -e "$PWD/" -e "$HOME/" "$pkg/logs/$log"; then
         fail "Host path leaked into packaged log $log."
@@ -410,6 +425,7 @@ What this private folder contains:
                             service check (light-check.log), isolated stock
                             EQ/subwoofer/Stage/tone check (sound-check.log),
                             isolated six-source routing check (sources-check.log),
+                            PIN and time alignment checks (controls-check.log),
                             native ARM budget stress and gallery checks
                             (compact-stress.log, compact-gallery.log),
                             emulation, encoding, section size, and package

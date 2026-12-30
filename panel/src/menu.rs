@@ -19,11 +19,14 @@ use avh_state::{
 
 #[path = "ui/phone.rs"]
 mod phone;
+#[path = "ui/pairing.rs"]
+mod pairing;
 #[path = "ui/settings.rs"]
 mod settings;
 #[path = "ui/steering.rs"]
 mod steering;
 pub(crate) use settings::active_sla_row;
+use settings::ta_channel;
 
 type Id = &'static str;
 // Row order matches the native valid and editable mask bits.
@@ -37,7 +40,10 @@ pub enum View {
     Choices(Id),
     Reset(Id),
     Calibrate,
+    AutoEqReview,
+    UpdateReview,
     PairPhone,
+    BluetoothPin,
     HandsFree,
     ForgetPhone(Option<u8>),
     Code(Id),
@@ -85,6 +91,7 @@ pub struct Menu {
     points: Vec<(i16, i16)>,
     fine_cal: bool,
     digits: String,
+    pin_editor: pairing::PinEditor,
     forget_names: Option<alloc::boxed::Box<[[u8; 24]; 5]>>,
     forget_generation: u8,
 }
@@ -193,6 +200,50 @@ impl Panel {
         }
         self.apply(a, x)
     }
+    pub(crate) fn camera_can_open(&self) -> bool {
+        self.telemetry.as_ref().is_some_and(|t| {
+            t.cam_en == 2 && t.cam_allowed == 1 && matches!(t.cam_mode, 0 | 2)
+                && t.front_source != 7
+        })
+    }
+
+    // Use the same receiver snapshot for hit testing and release. A saved
+    // preference or an illustrated guide never authorizes a receiver edit.
+    pub(crate) fn camera_toggle(&self, id: &str) -> Result<bool, &'static str> {
+        let t = self.telemetry.as_ref().ok_or("Waiting for Pioneer")?;
+        let value = match id {
+            "camera_input" => t.cam_en,
+            "guides" if t.cam_en == 2 => t.cam_guides,
+            "guides" if t.cam_en == 1 => return Err("Camera off"),
+            _ => return Err("Unavailable"),
+        };
+        if !matches!(value, 1 | 2) {
+            return Err("Unavailable");
+        }
+        if t.cam_mode != 0 || t.front_source == 7 || t.parking_brake != 2 {
+            return Err(if value == 2 { "On · Locked" } else { "Off · Locked" });
+        }
+        Ok(value == 2)
+    }
+
+    pub(crate) fn camera_choice(&self, id: &str) -> Result<i16, &'static str> {
+        let t = self.telemetry.as_ref().ok_or("Waiting for Pioneer")?;
+        if t.cam_en != 2 {
+            return Err(if t.cam_en == 1 { "Camera off" } else { "Unavailable" });
+        }
+        if t.cam_mode != 0 || t.front_source == 7 || t.parking_brake != 2 {
+            return Err("Locked by Pioneer");
+        }
+        match id {
+            "polarity" if matches!(t.cam_polarity, 1 | 2) => Ok(i16::from(t.cam_polarity - 1)),
+            "signal_camera" => crate::bridge::CAMERA_FORMATS.iter()
+                .position(|&format| format == t.cam_signal)
+                .map(|index| index as i16)
+                .ok_or("Unavailable"),
+            _ => Err("Unavailable"),
+        }
+    }
+
     fn tone_blocked(&self, id: &str) -> Option<&'static str> {
         if !self.factory_home {
             return None;
@@ -227,12 +278,25 @@ impl Panel {
         | Open(View::Choices(id))
         | AcceptCode(id) = cmd
         {
-            if self.tone_blocked(id).is_some() || self.native_audio_blocked(id).is_some() {
+            if self.factory_home && matches!(id, "camera_input" | "guides") {
+                return;
+            }
+            if self.factory_home && matches!(id, "polarity" | "signal_camera")
+                && (!matches!(cmd, Tap(_) | Open(View::Choices(_))) || self.camera_choice(id).is_err())
+            {
+                return;
+            }
+            if (self.factory_home && (ta_channel(id).is_some() || id == "time_align"))
+                || self.tone_blocked(id).is_some()
+                || self.native_audio_blocked(id).is_some()
+            {
                 return;
             }
         }
         if self.factory_home {
             match cmd {
+                Open(View::BluetoothPin) if !self.bt_pin_ready() => return,
+                Back if self.menu.current() == Some(View::BluetoothPin) => return self.cancel_bt_pin(),
                 Open(View::ForgetPhone(slot)) => return self.confirm_forget(slot),
                 Tap("bt_purge") => return self.confirm_forget(None),
                 Tap("bt_audio") if self.bt_blocked("bt_audio").is_some() => return,
@@ -486,9 +550,9 @@ impl Panel {
                     "reset_picture" => s.clear_picture(),
                     "reset_all" => {
                         // An unchanged receiver snapshot may not be sent again.
-                        const INPUTS: [Id; 7] = [
+                        const INPUTS: [Id; 10] = [
                             "bt_audio", "visible", "auto_connect", "answer",
-                            "aux", "camera_input", "usb_mtp",
+                            "aux", "camera_input", "guides", "polarity", "signal_camera", "usb_mtp",
                         ];
                         let inputs = self.factory_home.then(|| {
                             (s.mixer.active_source(), INPUTS.map(|key| s.value(key)))
@@ -589,25 +653,27 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "volume" => "One step per tap. Volume and mute follow receiver feedback.",
         "atmos" => "These effects adjust the stereo EQ and tone for all sources.",
         "stereo" => {
-            "Rear delay is a local preview. Use Pioneer TA for speaker timing."
+            "Rear delay is local. Open time alignment to adjust receiver distances."
         }
         "speakers" => "Speaker level edits go to Pioneer DSP. Use Subwoofer for live sub level.",
-        "timing" => "Listening position sends to Pioneer DSP. Tap Time alignment for Pioneer TA setup.",
-        "distances" => "Local distances (cm) only. Not sent to Pioneer DSP.",
-        "delayview" => "Calculated from local distances. Not sent to Pioneer DSP.",
-        "measure" => match &m.telemetry {
-            Some(t) => {
-                if t.parking_brake != 2 {
-                    "Parking brake released. Park, turn Source OFF, and connect mic to measure."
-                } else if t.front_source != 1 {
-                    "Parked. Turn Source OFF and connect Pioneer mic to start Auto EQ."
-                } else if t.autoeq_mic != 2 {
-                    "Parked & Source OFF. Connect the Pioneer measurement microphone."
-                } else {
-                    "Parked with source off and mic connected. Tap Start measurement."
-                }
+        "timing" | "distances" => m.ta_note(),
+        "delayview" => "Estimated from receiver distances at 343 m/s. Excludes extra delays.",
+        "measure" | "autoeq" => match m.telemetry.as_ref().map(|t| t.autoeq_status) {
+            Some(2..=4) => "Auto EQ active. Use Stop on the Pioneer measurement screen to cancel.",
+            Some(5) if m.autoeq_load_allowed() => {
+                "Pioneer reports Auto EQ complete. A calibration is stored."
             }
-            None => "Park, turn Source OFF and connect Pioneer mic to start Auto EQ measurement.",
+            Some(5) => "Pioneer reports Auto EQ complete. No stored result confirmed.",
+            Some(6) => "Auto EQ error. Check the mic, speakers and cabin noise before retrying.",
+            Some(7) => "Pioneer returned to setup. Check the stored calibration before loading.",
+            Some(1) if id == "measure" => {
+                "Park, turn Source OFF and connect the Pioneer mic to the rear AUX input."
+            }
+            Some(1) if m.autoeq_load_allowed() => {
+                "Auto EQ calibration stored. Open measurement to load or replace it."
+            }
+            Some(1) => "Park with Source OFF and connect a Pioneer measurement microphone.",
+            _ => "Waiting for Pioneer Auto EQ status.",
         },
         "filters" if !m.settings.mixer.sub() => {
             "High-pass requires Standard mode. Turn the sub on to adjust cutoff and slope."
@@ -616,18 +682,6 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "speaker_output" => {
             "Change speaker mode only via Pioneer Restore Settings. Mute, mix and beep are local."
         }
-        "autoeq" => match &m.telemetry {
-            Some(t) => {
-                if t.autoeq_measured == 2 {
-                    "Auto EQ measurement stored. Toggle Auto EQ On/Off or re-measure while parked."
-                } else if t.parking_brake == 2 && t.autoeq_mic == 2 {
-                    "Parked with mic connected. Open Measure EQ & time alignment with Source OFF."
-                } else {
-                    "No measurement stored. Park with Pioneer mic and Source OFF to measure."
-                }
-            }
-            None => "Auto EQ status reflects Pioneer telemetry. Park with Pioneer mic to measure.",
-        },
         "network" => "Preview only. Never drives individual tweeters without hardware.",
         "brightness" if m.time_unset => {
             "Day and Night edits request a save. Schedule needs a valid clock."
@@ -661,21 +715,22 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "flash" => "Local preference only. Flash effects use Pioneer.",
         "interrupt" => "Local preference only. Interrupts use Pioneer.",
         "stations" => "Tap Radio on Home for live presets, seek, step and band switching.",
-        "rear" => "Only the camera input switch updates Pioneer. Other settings are previews.",
-        "camera_view" => "Live view opens the receiver camera. Guide edits affect the illustration only.",
+        "rear" | "camera_view" => match &m.telemetry {
+            Some(t) if t.cam_mode == 2 => "Camera View is on standby. Pioneer controls automatic return.",
+            Some(t) if t.parking_brake != 2 => "Apply the parking brake to change camera settings.",
+            Some(t) if t.cam_en == 1 => "Turn on rear camera input to use Live view and parking guides.",
+            Some(t) if t.cam_en == 2 => "Pioneer displays the video. Guide layout edits only change the preview.",
+            _ => "Waiting for Pioneer camera settings.",
+        },
         "guide" | "parent" | "licence" => return None,
-        "signal" => "Local preference only. Video signals use Pioneer.",
+        "signal" => "Rear camera format follows Pioneer. AV and AUX are local previews.",
         "dvd" => "Local preference only. Disc playback uses Pioneer.",
         "languages" => "Local preference only. Disc languages use Pioneer.",
         "photos" => "Local preference only. Photo playback uses Pioneer.",
         "codes" => "Local four-digit codes only. Disc player uses Pioneer.",
         "general" => "Local preference only. System options use Pioneer.",
-        "info" => {
-            "Live firmware versions from Pioneer 8.11 telemetry. Material runs for this session."
-        }
-        "update" => {
-            "Live receiver version telemetry. Use Pioneer for official USB firmware updates."
-        }
+        "info" => "Firmware update shows the running receiver version and USB update requirements.",
+        "update" => "Park safely and turn Source OFF. You confirm installation in Pioneer after its USB check.",
         "diagnostics" => match m.source_settings {
             Some(Page::Phone(mode)) => {
                 let report = m.wireless_report();
@@ -784,6 +839,7 @@ impl Frame {
             entries.pop();
         }
         let selected = match id {
+            "polarity" | "signal_camera" if m.factory_home => m.camera_choice(id).unwrap_or(-1),
             "recipe" => -1,
             "dolby_profile" if m.settings.value("dolby_enable") == 0 => 0,
             "lp_order" if m.factory_home && !m.native_slope_known => -1,
@@ -796,7 +852,11 @@ impl Frame {
         } else {
             (388 / entries.len().div_ceil(2) as i32).min(93)
         };
-        let audio_block = m.tone_blocked(id).or_else(|| m.native_audio_blocked(id));
+        let choice_block = if m.factory_home && matches!(id, "polarity" | "signal_camera") {
+            m.camera_choice(id).err()
+        } else {
+            m.tone_blocked(id).or_else(|| m.native_audio_blocked(id))
+        };
         let time_choices_disabled =
             m.factory_home && m.time_unset && matches!(id, "clock" | "date_order" | "clock_style");
         for (i, name) in entries.iter().enumerate() {
@@ -804,7 +864,7 @@ impl Frame {
             let (opacity, lift) = self.motion.settings_reveal(1 + i / 2);
             let t = self.p.t.reveal(opacity);
             let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
-            let disabled = audio_block.is_some()
+            let disabled = choice_block.is_some()
                 || time_choices_disabled
                 || (m.factory_home && m.time_unset && id == "trigger" && i == 1);
             let on = selected == i as i16 && !disabled;
@@ -865,8 +925,14 @@ impl Frame {
                 },
                 15,
             );
-        } else if let Some(reason) = audio_block {
+        } else if let Some(reason) = choice_block {
             self.p.note(Area(116, 428, 696, 39), reason, 15);
+        } else if m.factory_home && id == "polarity" {
+            self.p.note(
+                Area(116, 428, 696, 39),
+                "Match the reverse wire. Battery is positive and Ground is negative.",
+                15,
+            );
         } else if m.factory_home && id == "hp_order" {
             self.p.note(
                 Area(116, 428, 696, 39),
@@ -892,7 +958,11 @@ impl Frame {
                 _ => (),
             }
         }
-        let v = s.value(id);
+        let v = if m.factory_home && matches!(id, "polarity" | "signal_camera") {
+            m.camera_choice(id).unwrap_or(0)
+        } else {
+            s.value(id)
+        };
         let y = b.cy();
         let label = match id {
             "balance" if m.factory_home => "Balance (Pioneer)",
@@ -905,8 +975,18 @@ impl Frame {
                 "Center balance"
             }
             "preamp" if m.factory_home => "Preamp (local)",
-            "measure_seat" if m.factory_home => "Mic position (local)",
+            "measure_seat" if m.factory_home => "Mic placement guide",
+            "run_measure" if m.factory_home => "Auto EQ measurement",
             "rear_lag" if m.factory_home => "Rear delay (local)",
+            "subwoofer" if m.factory_home && m.menu.current() == Some(View::Leaf("timing")) => {
+                "Extra sub delay (local)"
+            }
+            "guides" if m.factory_home => "Show guides in reverse",
+            "guide" if m.factory_home => "Preview guide layout",
+            "guide_default" if m.factory_home => "Reset guide preview",
+            "source_picture" if m.factory_home && m.menu.current() == Some(View::Leaf("camera_view")) => {
+                "Camera picture (preview)"
+            }
             "seat" if m.factory_home => "Listening position",
             "space" if m.factory_home => "Stereo ambience",
             "subwoofer" if m.factory_home && m.menu.current() == Some(View::Leaf("filters")) => {
@@ -915,6 +995,9 @@ impl Frame {
             "frame_rate" if m.factory_home => "CarPlay frame rate",
             "resolution" if m.factory_home => "CarPlay resolution",
             "firmware" if m.factory_home => "Reference firmware (India)",
+            "custom_ready" if m.factory_home => "Receiver status",
+            "updater" if m.factory_home => "Pioneer System Information",
+            "bt_pin" if m.bt_pin_ready() => "Change Bluetooth PIN",
             "bt_pin" if m.factory_home => "Pair with a PIN",
             "ssp" if m.factory_home => "Confirm matching codes",
             "bt_name" if m.factory_home => "Receiver model",
@@ -932,7 +1015,28 @@ impl Frame {
             },
             _ => r.label.as_str(),
         };
+        if m.factory_home {
+            if let Some(ch) = ta_channel(id) {
+                return self.ta_distance_row(m, b, id, label, ch);
+            }
+            if id == "time_align" && m.ta_request(Command::Tap(id)).is_some() {
+                self.p.left(Area(122, y - 25, 365, 50), label, 18, t.text);
+                self.switch(778, y, m.telemetry.as_ref().is_some_and(|tel| tel.ta_mode == 2));
+                self.cmd(b, Command::Tap(id));
+                return;
+            }
+        }
         let blocked = match id {
+            "polarity" | "signal_camera" if m.factory_home => m.camera_choice(id).err(),
+            "camera_input" | "guides" if m.factory_home => match m.camera_toggle(id) {
+                Ok(on) => {
+                    self.p.left(Area(122, y - 25, 365, 50), label, 18, t.text);
+                    self.switch(778, y, on);
+                    self.cmd(b, Command::Tap(id));
+                    return;
+                }
+                Err(reason) => Some(reason),
+            },
             "time_year" | "time_month" | "time_day" | "time_hour" | "time_min" | "sync_clock"
                 if m.time_unset =>
             {
@@ -996,6 +1100,11 @@ impl Frame {
             }
             "auto_connect" | "visible" | "answer" | "bt_purge" | "bt_audio"
                 if m.factory_home => m.bt_blocked(id),
+            "time_align" if m.factory_home => match m.telemetry.as_ref().map(|t| t.ta_mode) {
+                Some(1) => Some("Off · Locked"),
+                Some(2) => Some("On · Locked"),
+                _ => None,
+            },
             "speaker_mode" if m.factory_home => Some(match &m.telemetry {
                 Some(tel) if tel.speaker_mode == 2 => "Network · Read-only",
                 Some(tel) if tel.speaker_mode == 1 => "Standard · Read-only",
@@ -1085,12 +1194,10 @@ impl Frame {
             && matches!(id, "bt_scan" | "bt_connect" | "bt_remove" | "bt_purge" | "bt_pin" | "ssp");
         let native_ta_action = m.factory_home && id == "time_align";
         let native_autoeq_action = m.factory_home
-            && ((id == "run_measure" && m.autoeq_measure_allowed())
-                || (id == "autoeq_load"
-                    && m.telemetry
-                        .as_ref()
-                        .is_some_and(|tel| tel.autoeq_measured == 2)));
+            && ((id == "run_measure" && m.autoeq_setup_blocked().is_none())
+                || (id == "autoeq_load" && m.autoeq_load_allowed()));
         let active = (r.kind != Kind::Read
+            || (id == "updater" && m.update_blocked().is_none())
             || native_bt_action
             || native_ta_action
             || native_autoeq_action)
@@ -1161,27 +1268,26 @@ impl Panel {
             "bt_scan" if self.factory_home => "Pair phone".into(),
             "bt_connect" | "bt_remove" if self.factory_home => "Open BT devices".into(),
             "bt_purge" if self.factory_home => "Clear memory".into(),
+            "bt_pin" if self.bt_pin_ready() => "1–8 digits".into(),
             "bt_pin" | "ssp" if self.factory_home => "Instructions".into(),
-            "time_align" if self.factory_home => match &self.telemetry {
-                Some(t) => match t.ta_mode {
-                    0 => "Off · Pioneer TA".into(),
-                    1 => "Initial · Pioneer TA".into(),
-                    2 => "Auto TA · Pioneer TA".into(),
-                    3 => "Custom · Pioneer TA".into(),
-                    _ => "Open Pioneer TA".into(),
-                },
-                None => "Open Pioneer TA".into(),
+            "time_align" if self.factory_home => match self.telemetry.as_ref().map(|t| t.ta_mode) {
+                Some(1) => "Off".into(),
+                Some(2) => "On".into(),
+                _ => "Open Pioneer TA".into(),
             },
+            "distances" if self.factory_home => "Receiver distances".into(),
+            "delayview" if self.factory_home => "Estimate".into(),
             "automatic" if self.factory_home => match &self.telemetry {
-                Some(_) if self.autoeq_is_on() => "On".into(),
-                Some(t) if t.autoeq_measured == 2 => "Off · Measured".into(),
-                Some(_) => "Not measured".into(),
-                None => "Waiting for DSP".into(),
+                Some(t) if t.autoeq_en == 2 => "On".into(),
+                Some(t) if t.autoeq_en == 1 && t.autoeq_measured == 2 => "Off · Measured".into(),
+                Some(t) if t.autoeq_measured == 1 => "Not measured".into(),
+                _ => "Waiting for DSP".into(),
             },
             "autoeq_load" if self.factory_home => match &self.telemetry {
-                Some(t) if t.autoeq_measured == 2 => "Measured · Load".into(),
-                Some(_) => "Not measured".into(),
-                None => "Waiting for DSP".into(),
+                Some(_) if self.autoeq_load_allowed() => "Stored · Load".into(),
+                Some(t) if t.autoeq_measured == 2 => "Stored".into(),
+                Some(t) if t.autoeq_measured == 1 => "Not measured".into(),
+                _ => "Waiting for DSP".into(),
             },
             "mic_check" | "measurement" if self.factory_home => match &self.telemetry {
                 Some(t) if t.autoeq_mic == 2 => "Connected".into(),
@@ -1189,15 +1295,12 @@ impl Panel {
                 Some(_) => "Unknown".into(),
                 None => "Requires Pioneer mic".into(),
             },
-            "run_measure" if self.factory_home => match &self.telemetry {
-                Some(_) if self.autoeq_measure_allowed() => "Start measurement".into(),
-                Some(t) if t.parking_brake != 2 => "Apply parking brake".into(),
-                Some(t) if t.front_source != 1 => "Turn Source OFF".into(),
-                Some(_) => "Connect Pioneer mic".into(),
-                None => "Parked + Pioneer mic".into(),
-            },
+            "run_measure" if self.factory_home => {
+                self.autoeq_setup_blocked().unwrap_or("Review setup").into()
+            }
             "bsm" if self.factory_home => "Scan unavailable".into(),
-            "updater" if self.factory_home => "USB update only".into(),
+            "updater" if self.factory_home && self.update_blocked().is_some() => "Locked".into(),
+            "updater" if self.factory_home => "Review setup".into(),
             "diag_fw" => match &self.telemetry {
                 Some(t) => {
                     let main = if t.fw_main_str().is_empty() { "--" } else { t.fw_main_str() };
@@ -1295,9 +1398,11 @@ impl Panel {
             }
             "update" if self.factory_home => match &self.telemetry {
                 Some(t) if !t.fw_main_str().is_empty() => t.fw_main_str().into(),
-                _ => "Information only".into(),
+                _ => "Check requirements".into(),
             },
-            "custom_ready" if self.factory_home => "Not supported".into(),
+            "custom_ready" if self.factory_home => {
+                self.update_blocked().unwrap_or("Brake set · Source OFF").into()
+            }
             "firmware" if self.receiver_build => "8.11 reference".into(),
             "raw_joc" if self.receiver_build => "Decoded PCM".into(),
             "cabin_route" if self.receiver_build => "4.1 or stereo".into(),
@@ -1378,9 +1483,9 @@ impl Panel {
                 match self.connection.filter(|conn| {
                     conn.active == Some(mode) && conn.step == avh_state::connection::Step::Transport
                 }) {
-                    Some(conn) if conn.allowed(mode) => "USB connected".into(),
-                    Some(_) => "USB blocked".into(),
-                    None => "No USB session".into(),
+                    Some(conn) if conn.allowed(mode) => "Session ready".into(),
+                    Some(_) => "Session blocked".into(),
+                    None => self.wireless_report().for_mode(mode).into(),
                 }
             }
             "carplay" | "android" | "wifi_status" => {
@@ -1407,17 +1512,13 @@ impl Panel {
                     "Offline".into()
                 }
             }
-            "lag4" if self.factory_home && !s.mixer.sub() => "Off".into(),
             k if k.starts_with("lag") => {
                 let i = k[3..].parse::<usize>().unwrap();
-                let ms = if self.factory_home {
-                    let cm = s.scene().alignment_cm(s.mixer.sub())[i];
-                    let rear = if matches!(i, 2 | 3) { s.value("rear_lag") } else { 0 };
-                    f32::from(cm) * 10. / 343. + f32::from(rear)
+                if self.factory_home {
+                    self.ta_delay(i)
                 } else {
-                    s.delay_ms(i)
-                };
-                format!("{ms:.2} ms")
+                    format!("{:.2} ms", s.delay_ms(i))
+                }
             }
             _ => r.formatted(v),
         }
@@ -1444,6 +1545,63 @@ impl Frame {
                 3.,
                 c,
             );
+        }
+    }
+    fn autoeq_review(&mut self, m: &Panel) {
+        self.header("Auto EQ setup", true, m.factory_home);
+        let t = self.p.t;
+        let (position, select) = if m.settings.value("measure_seat") == 1 {
+            ("Front right headrest", "Choose Front Right on the Pioneer screen.")
+        } else {
+            ("Front left headrest", "Choose Front Left on the Pioneer screen.")
+        };
+        let steps = [
+            (position, "Center the mic on the headrest, facing forward.", select),
+            (
+                "Quiet cabin",
+                "Disconnect your phone. Turn off the fan and close all windows.",
+                "Check speaker wiring and amplifier levels before starting.",
+            ),
+            (
+                "Loud test tones",
+                "Start replaces prior Auto EQ settings and centers balance and fader.",
+                "Exit and close the doors within 10 seconds of Start. Tap Stop to cancel.",
+            ),
+        ];
+        for (i, (heading, line, detail)) in steps.into_iter().enumerate() {
+            let y = 78 + i as i32 * 99;
+            self.group_item(Area(106, y, 706, 95), i == 0, i == 2, t.rail);
+            self.p.left(Area(128, y + 4, 664, 31), heading, 20, t.key);
+            self.p.left(Area(128, y + 35, 664, 27), line, 17, t.text);
+            self.p.left(Area(128, y + 62, 664, 27), detail, 17, t.text);
+        }
+        self.text_action(Area(110, 388, 206, 72), "Cancel", Act::Menu(Command::Back), false);
+        let next = Area(334, 388, 478, 72);
+        if let Some(reason) = m.autoeq_setup_blocked() {
+            self.p.label(next, reason, 18, t.hint);
+        } else {
+            self.text_action(next, "Open Pioneer setup", Act::AutoEqMeasure, true);
+        }
+    }
+    fn update_review(&mut self, m: &Panel) {
+        self.header("Firmware update", true, m.factory_home);
+        let t = self.p.t;
+        self.p.label(Area(114, 95, 694, 46), "Open Pioneer System Information?", 25, t.text);
+        for (i, line) in [
+            "Disconnect phones. Use only the official file for your model and region.",
+            "Place it alone at the root of a FAT32 USB drive. Updates reset settings.",
+            "Choose Firmware Update in Pioneer. Check model and version before Start.",
+            "During the update, leave power and USB connected and avoid touching the screen.",
+            "To cancel before Start, close Pioneer settings to return here.",
+        ].into_iter().enumerate() {
+            self.p.left(Area(126, 160 + i as i32 * 39, 676, 36), line, 17, t.text);
+        }
+        self.text_action(Area(110, 388, 206, 72), "Cancel", Act::Menu(Command::Back), false);
+        let open = Area(334, 388, 478, 72);
+        if let Some(reason) = m.update_blocked() {
+            self.p.label(open, reason, 18, t.hint);
+        } else {
+            self.text_action(open, "Open Pioneer menu", Act::Menu(Command::Confirm("updater")), true);
         }
     }
     fn detail(&mut self, m: &Panel, id: Id) {
@@ -1489,11 +1647,18 @@ impl Frame {
                 ("Pair phone", View::PairPhone)
             };
             self.text_action(Area(574, 10, 166, 60), name, Act::Menu(Command::Open(view)), true);
-        } else if m.factory_home && id == "camera_view" {
+        } else if m.factory_home && matches!(id, "camera_view" | "rear") {
             let r = Area(596, 10, 146, 60);
-            self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
-            self.p.label(r, "Live view", 17, t.on_shade);
-            self.add(r, Act::OpenCamera);
+            if m.camera_can_open() {
+                self.text_action(r, "Live view", Act::OpenCamera, true);
+            } else {
+                let status = match m.telemetry.as_ref().map(|t| t.cam_en) {
+                    Some(1) => "Camera off",
+                    Some(2) => "View locked",
+                    _ => "Unavailable",
+                };
+                self.p.label(r, status, 16, t.hint);
+            }
         } else if m.factory_home && id == "input" {
             if let Some(tel) = &m.telemetry {
                 if tel.disc_avail != 0 || tel.front_source == 6 {
@@ -1512,19 +1677,32 @@ impl Frame {
                     self.add(r, Act::DiscOpen);
                 }
             }
+        } else if m.factory_home
+            && (matches!(id, "distances" | "delayview")
+                || (id == "stereo" && m.telemetry.as_ref().is_some_and(|t| matches!(t.ta_mode, 1 | 2))))
+        {
+            self.text_action(
+                Area(574, 10, 166, 60),
+                "Time alignment",
+                Act::Menu(Command::Open(View::Leaf("timing"))),
+                true,
+            );
         } else if m.factory_home && id == "stereo" {
             let r = Area(574, 10, 166, 60);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
             self.p.label(r, "Pioneer TA", 17, t.on_shade);
             self.cmd(r, Command::Tap("time_align"));
         } else if m.factory_home
-            && matches!(id, "speaker_output" | "measure")
-            && m.telemetry.as_ref().is_some_and(|tel| tel.front_source != 1)
+            && ((matches!(id, "speaker_output" | "measure")
+                && m.telemetry.as_ref().is_some_and(|tel| tel.front_source != 1))
+                || (id == "update" && m.update_source().is_ok_and(|source| source != 1)))
         {
             let r = Area(574, 10, 166, 60);
             self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.rail);
             self.p.label(r, "Source OFF", 16, t.key);
-            self.add(r, Act::SourceOff);
+            if let Some(tel) = &m.telemetry {
+                self.add(r, Act::SourceOff(tel.front_source));
+            }
         }
         if id == "debug_log" {
             self.debug_log_view(m, full);
@@ -1598,7 +1776,7 @@ impl Frame {
         }
         self.p.note(
             Area(116, 428, 696, 39),
-            if full {
+            if full && !(m.factory_home && matches!(id, "measure" | "autoeq" | "update")) {
                 if m.factory_home {
                     "12 session favorites pinned. Unpin one to add another."
                 } else {
@@ -1667,8 +1845,10 @@ impl Frame {
         let radio = m.telemetry.as_ref();
         let visible = radio.map(|v| v.bt_visibility);
         let full = radio.is_some_and(|v| v.bt_paired_count >= 5);
+        let pairing = radio.is_some_and(|t| t.bt_pin_ready == 2);
         let busy = radio.is_some_and(phone::busy);
         let status = match visible {
+            _ if pairing => "Pairing in progress",
             _ if busy => "Phone busy",
             _ if full => "Five saved phones",
             Some(1) => "Visible to nearby phones",
@@ -1689,11 +1869,16 @@ impl Frame {
             16,
             t.on_shade,
         );
-        if matches!(visible, Some(0 | 1)) && !busy && !full {
+        if matches!(visible, Some(0 | 1)) && !busy && !full && !pairing {
             self.switch(751, 134, visible == Some(1));
             self.cmd(Area(112, 82, 700, 104), Command::Tap("visible"));
         }
-        let steps = if busy {
+        let steps = if pairing {
+            [
+                "Compare the digits on your phone and Pioneer’s pairing prompt.",
+                "Accept only if they match and you started this pairing.",
+            ]
+        } else if busy {
             [
                 "Wait for the current phone activity to finish.",
                 "Then turn on visibility and search from your phone.",
@@ -1722,10 +1907,22 @@ impl Frame {
         }
         self.p.note(
             Area(116, 321, 692, 50),
-            "If your phone asks for a PIN, enter the receiver’s PIN on the phone.",
+            if radio.is_some_and(|t| t.parking_brake == 1) {
+                "Park and apply the parking brake to change the Bluetooth PIN."
+            } else {
+                "If your phone asks for a PIN, enter the receiver’s PIN on the phone."
+            },
             16,
         );
-        let r = Area(112, 388, 700, 70);
+        let r = if m.bt_pin_ready() {
+            let edit = Area(470, 388, 342, 70);
+            self.p.block(edit, 35, t.shade);
+            self.p.label(edit, "Change PIN", 19, t.on_shade);
+            self.cmd(edit, Command::Open(View::BluetoothPin));
+            Area(112, 388, 342, 70)
+        } else {
+            Area(112, 388, 700, 70)
+        };
         self.p.block(r, 35, t.key);
         self.p.label(
             r,
@@ -1947,7 +2144,7 @@ impl Frame {
             (Area(116, 78, 340, 62), "Apple CarPlay", cp_status, "carplay"),
             (Area(472, 78, 340, 62), "Android Auto", aa_status, "android"),
         ] {
-            let connected = status == "USB connected";
+            let connected = status == "Session ready";
             self.p
                 .block(Area(r.0, r.1 + 2, r.2, r.3 - 4), 16, if connected { t.shade } else { t.rail });
             self.p.left(
@@ -1993,7 +2190,7 @@ impl Frame {
                 (p, f, w, h)
             }
             None => (
-                "Waiting for USB telemetry".into(),
+                "Waiting for phone status".into(),
                 "Idle".into(),
                 m.wireless_report().label().into(),
                 "Unknown".into(),
@@ -2174,11 +2371,14 @@ impl Frame {
                 }
             }
             Some(View::PairPhone) => self.pair_phone(m),
+            Some(View::BluetoothPin) => self.bluetooth_pin(m),
             Some(View::HandsFree) => {
                 self.header("Phone", true, true);
                 self.hands_free(m);
             }
             Some(View::ForgetPhone(slot)) => self.forget_phone(m, slot),
+            Some(View::AutoEqReview) => self.autoeq_review(m),
+            Some(View::UpdateReview) => self.update_review(m),
             Some(View::Leaf(id)) => self.detail(m, id),
             Some(View::Choices(id)) => self.choices(m, id),
             Some(View::Reset(id)) => {

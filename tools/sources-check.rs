@@ -12,7 +12,7 @@
 //!    boundaries intercepted in guest memory (never modifying the image).
 //! 4. [UNVERIFIED] Explicitly marks live receiver and vehicle behavior untested.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -23,7 +23,8 @@ include!("arm_cpu.rs");
 const XIP_BASE: u32 = 0x20e0_0000;
 const RAM_BASE: u32 = 0xa11b_0f00;
 // The stock radio preset reader alone needs a 0x16b4-byte workspace.
-const TEST_STACK: u32 = OUT + 0x7000;
+// Leave an aligned caller argument slot for the five-argument list probe.
+const TEST_STACK: u32 = OUT + 0x7000 - 8;
 const NOW_BUF: u32 = 0xe0_0100;
 const PROJ_BUF: u32 = 0xe0_0280;
 const LDR_PC_PC_MINUS_4: u32 = 0xe51f_f004;
@@ -172,7 +173,7 @@ fn load_elf_segments(cpu: &Cpu, elf: &Path) {
     let phoff = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
     let phentsize = u16::from_le_bytes(bytes[42..44].try_into().unwrap()) as usize;
     let phnum = u16::from_le_bytes(bytes[44..46].try_into().unwrap()) as usize;
-    let mut mapped = BTreeSet::new();
+    let mut pages = BTreeMap::new();
     let mut segs = Vec::new();
     for i in 0..phnum {
         let o = phoff + i * phentsize;
@@ -192,12 +193,15 @@ fn load_elf_segments(cpu: &Cpu, elf: &Path) {
         let last = (p_vaddr + p_memsz as u32 + 4095) & !4095;
         let mut pg = first;
         while pg < last {
-            if mapped.insert(pg) {
-                cpu.map(pg, 4096, perms);
-            }
+            // Depending on LLD, .ARM.exidx and .text can share a
+            // page in either order. Honor every segment occupying it.
+            *pages.entry(pg).or_insert(0) |= perms;
             pg += 4096;
         }
         segs.push((p_vaddr, p_offset, p_filesz));
+    }
+    for (pg, perms) in pages {
+        cpu.map(pg, 4096, perms);
     }
     for (p_vaddr, p_offset, p_filesz) in segs {
         if p_filesz > 0 {
@@ -951,6 +955,8 @@ SECTIONS {{
     }
     reset_env();
     cpu.write_u32(env_addr + O_BT_CONN, 1);
+    cpu.write_u32(env_addr + O_USB_MTYPE, 1);
+    cpu.write_u32(env_addr + O_USB_ST, 4);
     for &(src, cmd, arg, op) in TRANSPORT {
         cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
         assert_eq!(cpu.call(fn_transport, &[src, cmd, arg, FRONT[src as usize].into()]), 1);
@@ -1128,7 +1134,7 @@ SECTIONS {{
         let fallback = playback();
         assert_eq!((fallback.title(), fallback.artist()), ("Track.mp3", "Album"));
         assert_ne!(fallback.item, n.item);
-        cpu.write(NOW_BUF, &[0; 384]);
+        cpu.write(NOW_BUF, &[0; 400]);
         cpu.write(NOW_BUF + 116, &[1]);
         cpu.call(media, &[NOW_BUF]);
         assert_eq!(cpu.read_bytes(NOW_BUF + 303, 5), [1, 3, 6, repeat, 2]);
@@ -1152,14 +1158,57 @@ SECTIONS {{
         assert_eq!(cpu.call(folder, &[u32::MAX, front]), 1);
         assert_eq!(read_log(), [(tag, next, 0, 0), (tag, next + 1, 0, 0)]);
         cpu.write_u32(env_addr + O_LOG_CNT, 0);
+        // A route can remain selected through projection or device removal.
+        // None of the visible browser controls may leak through in that gap.
+        let blocked = || {
+            assert_eq!(cpu.call(fn_transport, &[4, 4, 0, front]), 0);
+            assert_eq!(cpu.call(folder, &[1, front]), 0);
+            assert_eq!(cpu.call(list, &[front]), 0);
+            assert!(read_log().is_empty());
+        };
+        cpu.write_u32(env_addr + O_EXT_MODE, 4);
+        blocked();
+        cpu.write_u32(env_addr + O_EXT_MODE, 0);
+        set_win(20, 1);
+        assert_eq!(cpu.call(list, &[front]), 0);
+        assert!(read_log().is_empty());
+        set_win(20, 0);
         if front == 16 {
+            for (offset, bad, restore) in [
+                (O_USB_DEV, 5, 0),
+                (O_USB_MTYPE, 0, 1),
+                (O_USB_MTYPE, 4, 1),
+                (O_USB_ST, 0, 4),
+                (O_USB_ST, 22, 4),
+            ] {
+                cpu.write_u32(env_addr + offset, bad);
+                blocked();
+                assert_eq!(playback().state, 0);
+                cpu.write_u32(env_addr + offset, restore);
+            }
             assert_eq!(cpu.call(list, &[front]), 1);
             assert_eq!(read_log(), [(8, 0, 0, 0)]);
             continue;
         }
-        set_win(20, 1);
-        assert_eq!(cpu.call(list, &[front]), 0);
-        set_win(20, 0);
+        for state in [0, 2, 10, 13] {
+            cpu.write_u32(env_addr + O_DISC_STATE, state);
+            blocked();
+            let idle = playback();
+            assert_eq!((idle.state, idle.caps, idle.item), (0, 0, 0));
+            for &(cmd, arg, _) in DISC_TRANSPORT {
+                assert_eq!(cpu.call(fn_transport, &[4, cmd, arg, front]), 0);
+            }
+            assert!(read_log().is_empty());
+        }
+        cpu.write_u32(env_addr + O_DISC_STATE, 6);
+        for form in [2, 14] {
+            cpu.write_u32(env_addr + O_DISC_FORM, form);
+            assert_eq!(cpu.call(folder, &[1, front]), 0, "CD has no folders");
+            cpu.write(NOW_BUF, &[0; 400]);
+            cpu.call(media, &[NOW_BUF]);
+            assert_eq!(cpu.read_bytes(NOW_BUF + 344, 6), b"Album\0");
+        }
+        cpu.write_u32(env_addr + O_DISC_FORM, 3);
         assert_eq!(cpu.call(list, &[front]), 1);
         assert_eq!(read_log(), [(3, 43, 0, 0)]);
         cpu.write_u32(env_addr + O_LOG_CNT, 0);
@@ -1260,7 +1309,13 @@ static uint32_t log_trap(uint32_t tag, uint32_t a0, uint32_t a1, uint32_t a2, ui
 }
 
 uint32_t trap_av_command(const uint8_t *msg) {
-    return log_trap(12, msg[0] | (msg[1] << 8), msg[2], msg[3], msg[12]);
+    uint32_t detail = msg[12];
+    if (msg[2] == 71 && msg[3] == 6 && msg[4] == 4) {
+        const uint8_t *payload;
+        __builtin_memcpy(&payload, msg + 8, sizeof payload);
+        __builtin_memcpy(&detail, payload, sizeof detail);
+    }
+    return log_trap(12, msg[0] | (msg[1] << 8), msg[2], msg[3], detail);
 }
 uint32_t trap_ui_event(uint32_t a0, uint32_t a1, uint32_t a2) {
     return log_trap(1u, a0, a1, a2, 0u);
@@ -1603,9 +1658,28 @@ void live_projection(uint8_t *out4) {
 
     let folder = sym_addr(&live_elf, "entry_folder");
     let list = sym_addr(&live_elf, "entry_list");
+    let media = sym_addr(&live_elf, "entry_media");
     for (front, mask, class, next) in [(16, 1024, 21, 10), (6, 32768, 6, 8)] {
         cpu.write(disp, &[front]);
         clear_traps();
+        // The 0x257c-byte list snapshot at 0x203e4b5c (stock list UI,
+        // e.g. 0x20487418) is shared. With the previous tuner bank still
+        // marked ready it returns tuner rows even on both media fronts.
+        // A successful copy and a matching front cannot authorize a row tap.
+        let snapshot = OUT + 0x1000;
+        assert_eq!(cpu.call(0x203e_4b5c, &[snapshot]), 1);
+        assert_eq!(cpu.read_bytes(snapshot + 0x2578, 1), [2]);
+        assert_eq!(cpu.read_bytes(snapshot + 0x438 + 8, 6), [15, 15, 9, 4, 5, 0]);
+        // Actual 8.11 getters share the current-item bank. USB returns
+        // fixed offsets, and Disc selects +4 + 74*field for a data disc.
+        cpu.write(text + 300, b"\x02\x09\x00Road mix\0");
+        cpu.write(NOW_BUF, &[0; 400]);
+        cpu.call(media, &[NOW_BUF]);
+        assert_eq!(cpu.read_bytes(NOW_BUF + 344, 9), b"Road mix\0");
+        cpu.write(text + 300, &[1]); // text invalidated, old bytes remain
+        cpu.write(NOW_BUF, &[0; 400]);
+        cpu.call(media, &[NOW_BUF]);
+        assert_eq!(cpu.read_bytes(NOW_BUF + 344, 1), [0]);
         let other = if front == 16 { 6 } else { 16 };
         assert_eq!(cpu.call(fn_transport, &[4, 1, 0, other]), 0);
         assert_eq!(cpu.call(folder, &[1, other]), 0);
@@ -1622,6 +1696,28 @@ void live_projection(uint8_t *out4) {
     cpu.write(disp, &[16]);
     assert_eq!(cpu.call(list, &[16]), 1);
     assert_eq!(read_traps(), [(12, 1024, 71, 16)]);
+    // Probe only in the emulator. The list UI at 0x2048b594..0x2048b5bc
+    // converts a row ID to packed decimal and sends it with a separate row
+    // type and a fifth argument of zero. This is not a page-relative index:
+    // even with the tuner bank still present the USB sender accepts the ID.
+    clear_traps();
+    cpu.call(0x2039_1f18, &[123456, NOW_BUF, NOW_BUF + 1, NOW_BUF + 2]);
+    assert_eq!(cpu.read_bytes(NOW_BUF, 3), [0x12, 0x34, 0x56]);
+    cpu.write_u32(TEST_STACK, 0);
+    let row = [3, 0x12, 0x34, 0x56];
+    assert_eq!(cpu.call(0x2038_acf0, &row), 1);
+    assert_eq!(read_traps(), [(12, 1024, 71, 6)]);
+    assert_eq!(cpu.get(traps_addr + 20).to_le_bytes(), [4, 0x12, 0x34, 0x56]);
+    clear_traps();
+    cpu.write(disp, &[6]);
+    assert_eq!(cpu.call(0x2038_acf0, &row), 0);
+    assert!(read_traps().is_empty());
+    cpu.write(disp, &[16]);
+    cpu.write(disp + 0x1f6fc, &[0]); // USB just disappeared, front still reports 16
+    assert_eq!(cpu.call(folder, &[1, 16]), 0);
+    assert_eq!(cpu.call(list, &[16]), 0);
+    assert_eq!(cpu.call(fn_transport, &[4, 4, 0, 16]), 0);
+    assert!(read_traps().is_empty());
 
     // Uninitialized stsmng_disp bank (0xa0415160 == 0 -> front_source == 0) fails closed.
     reset_live_state();

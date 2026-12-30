@@ -265,7 +265,21 @@ static void boot(int count, int first) {
 }
 
 int main(int argc, char **argv) {
-    (void)argv;
+    if (argc == 2 && !strcmp(argv[1], "android")) {
+        CHECK(!BtAppRegisterBthandlecbReq(0, stock));
+        CHECK(!BtAppRegisterBthandlecbReq(1, stock));
+        boot(0, 0);
+        CHECK(!requests);
+        CHECK(!BtAppRegisterBthandlecbReq(6, stock));
+        CHECK(requests == 1 && !memcmp(requested[0], ids[0], 16));
+        confirm(1, 0, 0, 0);
+        CHECK(requests == 1);
+        event(0, 0x8002, power, 1);
+        boot(1, 0);
+        CHECK(!requests);
+        printf("PASS Android-only registration, late SPP callback and stock UUID ownership\n");
+        return 0;
+    }
     if (argc > 1) enable_bypass();
     for (int i = 0; i <= 6; ++i) CHECK(!BtAppRegisterBthandlecbReq(i, stock));
     CHECK(BtAppRegisterBthandlecbReq(6, NULL) == 1);

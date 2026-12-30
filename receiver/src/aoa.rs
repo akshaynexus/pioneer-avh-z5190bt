@@ -197,6 +197,27 @@ pub fn bus_number() -> Result<u8> {
     pioneer_bus(&locate()?)
 }
 
+fn free_port(status: &str, index: u8) -> bool {
+    // Stock 3.14 starts rows with a zero-based port number. Newer VHCI
+    // drivers prefix high-speed rows with "hs" and also list "ss" ports.
+    let mut matching = status.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let first = fields.next()?;
+        let port = if first == "hs" { fields.next()? } else { first };
+        (port.parse::<u8>().ok()? == index).then(|| fields.next()?.parse::<u8>().ok())
+    });
+    matching.next() == Some(Some(4)) && matching.next().is_none()
+}
+
+fn available_port(number: u8) -> Result<(PathBuf, u8)> {
+    require((1..=2).contains(&number), "Select virtual port 1 or 2")?;
+    let controller = locate()?;
+    let bus = pioneer_bus(&controller)?;
+    let status = fs::read_to_string(controller.join("status"))?;
+    require(free_port(&status, number - 1), "Virtual root port is busy")?;
+    Ok((controller, bus))
+}
+
 /// The virtual root port (one-based) is local to the controller. A private
 /// socket pair leaves no reachable USB/IP port, even on the access point.
 pub struct Port {
@@ -205,18 +226,15 @@ pub struct Port {
     number: u8,
 }
 impl Port {
+    /// Check before offering network details. Recheck at attach because
+    /// another client could have taken the port during phone negotiation.
+    pub fn available_bus(number: u8) -> Result<u8> {
+        Ok(available_port(number)?.1)
+    }
+
     pub fn attach(number: u8) -> Result<Self> {
-        require((1..=2).contains(&number), "Select virtual port 1 or 2")?;
-        let controller = locate()?;
-        pioneer_bus(&controller)?;
+        let (controller, _) = available_port(number)?;
         let index = number - 1;
-        let status = fs::read_to_string(controller.join("status"))?;
-        let free = status.lines().any(|line| {
-            let mut words = line.split_ascii_whitespace().skip_while(|f| *f == "hs");
-            words.next().and_then(|v| v.parse::<u8>().ok()) == Some(index)
-                && words.next().and_then(|v| v.parse::<u8>().ok()) == Some(4)
-        });
-        require(free, "Virtual root port is busy")?;
         let (local, kernel) = UnixStream::pair()?;
         kernel.set_read_timeout(Some(Duration::from_secs(8)))?;
         kernel.set_write_timeout(Some(Duration::from_secs(8)))?;
@@ -235,11 +253,20 @@ impl Port {
         self.project_monitored(phone, || Ok(()))
     }
     pub fn project_monitored(
-        mut self,
+        self,
         phone: TcpStream,
         health: impl FnMut() -> Result<()>,
     ) -> Result<Counts> {
-        let res = relay(&mut self.kernel, phone, health);
+        self.project_with_handoff(phone, health, || {})
+    }
+
+    pub fn project_with_handoff(
+        mut self,
+        phone: TcpStream,
+        health: impl FnMut() -> Result<()>,
+        connected: impl FnOnce(),
+    ) -> Result<Counts> {
+        let res = relay(&mut self.kernel, phone, health, connected);
         // The final IN completion can still be queued in the kernel when
         // the remote closes its write half. Let the host controller consume
         // it before teardown. Closing the read half immediately loses it.
@@ -269,6 +296,7 @@ fn relay(
     kernel: &mut UnixStream,
     mut phone: TcpStream,
     mut health: impl FnMut() -> Result<()>,
+    connected: impl FnOnce(),
 ) -> Result<Counts> {
     phone.set_nodelay(true)?;
     phone.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -280,6 +308,8 @@ fn relay(
     let mut draining = false;
     let mut last_event = Instant::now();
     let mut next_check = last_event;
+    let started = last_event;
+    let mut handoff = Some(connected);
     loop {
         let notify = if incoming.is_empty() {
             if draining {
@@ -296,6 +326,10 @@ fn relay(
         ];
         if Instant::now() >= next_check {
             health()?;
+            require(
+                handoff.is_none() || started.elapsed() < Duration::from_secs(45),
+                "Android Auto sink did not exchange data with the phone",
+            )?;
             next_check = Instant::now() + Duration::from_millis(500);
         }
         if !wait(&mut fds, 500)? {
@@ -370,6 +404,13 @@ fn relay(
                 draining = false;
             }
         }
+        // Neither a TCP accept nor USB descriptor traffic demonstrates that
+        // the stock sink is exchanging AAP data. This confirms transport only.
+        if stats.to_phone != 0 && stats.from_phone != 0 {
+            if let Some(notify) = handoff.take() {
+                notify();
+            }
+        }
         if fds[1].revents & libc::POLLRDHUP != 0 {
             if phone.peek(&mut data[..1])? == 0 {
                 break;
@@ -383,6 +424,7 @@ fn relay(
             break;
         }
     }
+    require(handoff.is_none(), "Android Auto closed before sink handoff")?;
     Ok(stats)
 }
 
@@ -390,6 +432,14 @@ fn relay(
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+    #[test]
+    fn only_an_unambiguous_free_high_speed_port_is_eligible() {
+        assert!(free_port("port sta spd\n000 004 000\n001 006 003", 0));
+        assert!(free_port("hs 001 004 000\nss 001 006 004", 1));
+        for status in ["", "ss 000 004", "000 006", "001 004", "000 004\n000 006"] {
+            assert!(!free_port(status, 0));
+        }
+    }
     #[test]
     fn only_a_live_aap_process_with_the_adapter_can_use_high_buses() {
         let root = std::env::temp_dir().join(format!("avh-aap-{}", std::process::id()));
@@ -465,13 +515,34 @@ mod tests {
         let _remote = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_host, mut kernel) = UnixStream::pair().unwrap();
         let mut checks = 0;
-        let result = relay(&mut kernel, listener.accept().unwrap().0, || {
-            checks += 1;
-            require(checks < 2, "DHCP stopped")?;
-            Ok(())
-        });
+        let result = relay(
+            &mut kernel,
+            listener.accept().unwrap().0,
+            || {
+                checks += 1;
+                require(checks < 2, "DHCP stopped")?;
+                Ok(())
+            },
+            || panic!("Idle relay claimed a connection"),
+        );
         assert_eq!(result.unwrap_err().to_string(), "DHCP stopped");
     }
+    #[test]
+    fn closing_before_bulk_exchange_never_confirms_handoff() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let remote = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (host, mut kernel) = UnixStream::pair().unwrap();
+        drop(host);
+        let result = relay(
+            &mut kernel,
+            listener.accept().unwrap().0,
+            || Ok(()),
+            || panic!("Closed relay claimed a connection"),
+        );
+        assert!(result.is_err());
+        drop(remote);
+    }
+
     #[test]
     fn endpoints_flow_both_ways_and_cancel() {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -481,8 +552,15 @@ mod tests {
         phone
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
-            relay(&mut local, server.accept().unwrap().0, || Ok(())).unwrap()
+            relay(
+                &mut local,
+                server.accept().unwrap().0,
+                || Ok(()),
+                || tx.send(()).unwrap(),
+            )
+            .unwrap()
         });
         submit(&mut host, 1, 0, 1, 18, &[0x80, 6, 0, 1, 0, 0, 18, 0], &[]);
         reply(&mut host, 1, 18);
@@ -506,11 +584,13 @@ mod tests {
         let mut from = [0u8; 10];
         phone.read_exact(&mut from).unwrap();
         assert_eq!(from, version);
+        assert!(rx.try_recv().is_err());
         submit(&mut host, 6, 1, 1, 200, &[], &[]);
         phone.write_all(&version).unwrap();
         reply(&mut host, 6, 10);
         host.read_exact(&mut from).unwrap();
         assert_eq!(from, version);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
         submit(&mut host, 7, 1, 1, 12, &[], &[]);
         phone.shutdown(Shutdown::Both).unwrap();
         assert_eq!(

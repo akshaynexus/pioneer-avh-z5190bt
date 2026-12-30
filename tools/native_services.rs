@@ -250,6 +250,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     init_ready_light_fixture(&b, TIERED_CAPS, 2, 25, 46, 46);
     let d = &b.d;
     d.write(0xa045_8a54, &[0x10]); // firmware version bank zero
+    d.put(LINUX_VERSION, 820);
     d.write(0xa046_1824 + 0x12, b"08.11");
     d.write(0xa046_1824 + 0x59, b"BT1.2\0");
     d.write(MODE_BASE + 0x486, &[1]);
@@ -294,6 +295,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     assert_eq!(&t[286..289], &[1, 1, 2]);
     assert_eq!(&t[290..296], &[2, 0, 0xc0, 0, 0, 0]);
     assert_eq!(&t[299..302], &[1, 2, 4], "Auto EQ mic, measured, status");
+    assert_eq!(t[126], 15, "unmodified Linux 820 lacks the wireless service");
     assert_eq!(
         super::read_u32(&t, 128),
         super::HEAP_LIMIT + 1 - d.get(super::HEAP_BRK)
@@ -309,7 +311,9 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     navigate(3500, 284, 424, 0); // System
     let diag = navigate(3700, 284, 430, 63);
     d.write(MODE_BASE + 0x8d5, &[2]);
+    d.put(LINUX_VERSION, 821);
     let changed = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, 4200);
+    assert_eq!(changed[126], 0, "a new version alone does not prove Wi-Fi");
     assert_eq!(changed[102], 2);
     assert_eq!(changed[BT_GENERATION], t[BT_GENERATION]);
     assert_eq!(b.s(DIRTY), 1);
@@ -377,18 +381,20 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(STS_BASE0 + 393, &[65]);
     d.write(STS_BASE0 + 0x1f6fc, &[6, 0, 0, 1, 5]);
     d.write(super::STSMNG_TEXT_BASE0, &[2]);
-    d.write(super::STSMNG_TEXT_BASE0 + 300, &[0]); // no Disc folder, use album
+    d.write(super::STSMNG_TEXT_BASE0 + 300, &[0]); // data discs must not leak a stale USB folder
     d.write(super::STSMNG_TEXT_BASE0 + 4, b"\x02\x09\x00Disc album\0");
     let disc = sample(9700);
     assert_eq!(&disc[303..308], &[1, 3, 6, 5, 1]);
-    assert!(disc[344..].starts_with(b"Disc album\0"));
+    assert_eq!(disc[344], 0, "absent folder must clear");
+    d.write(super::STSMNG_TEXT_BASE0 + 300, b"\x02\x09\x00Disc folder\0");
+    assert!(sample(10800)[344..384].starts_with(b"Disc folder\0"));
     assert_eq!(disc[124] as i8, -4);
     d.write(STS_BASE0, &[16, 0, 0, 8]); // media type 3
-    assert_eq!(sample(9720)[124], 127);
+    assert_eq!(sample(10820)[124], 127);
     d.write(STS_BASE0, &[2]); // tuner
-    assert_eq!(sample(9740)[124], 127);
+    assert_eq!(sample(10840)[124], 127);
     b.check_stack();
-    "384-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
+    "400-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
 }
 
 const PERSIST_OK: u32 = 0x202e_44b8;
@@ -397,6 +403,9 @@ const DIMMER_PERSIST: u32 = 0x203e_79a4;
 const WIN_OPEN: u32 = 0x2042_4fbc;
 const ISC_SEND: u32 = 0x2013_eddc;
 const LINUX_VERSION: u32 = 0xa01b_991c;
+
+#[path = "native_ports.rs"]
+pub(super) mod ports;
 
 // Replace an external boundary only in this board's volatile guest image.
 fn return_byte(d: &Cpu, vma: u32, value: u8) {
@@ -484,12 +493,18 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
             action(10, 1, 0, &[]);
             d.write(addr, &[normal]);
         }
+        d.write(STS_BASE0 + 0x1c4a5, &[1]); // measurement idle
         d.write(STS_BASE0 + 0x1c4a9, &[1]);
         action(11, 1, 0, &[]); // unmeasured
         d.write(STS_BASE0 + 0x1c4a9, &[2]);
         action(11, 1, 0, &[Audio(11, 0)]);
         action(11, 0, 0, &[Audio(12, 0)]);
         action(11, 2, 0, &[]);
+        for phase in [2, 3, 4] {
+            d.write(STS_BASE0 + 0x1c4a5, &[phase]);
+            action(11, 1, 0, &[]);
+        }
+        d.write(STS_BASE0 + 0x1c4a5, &[1]);
 
         action(36, 0, -1, &[Persist(0, 6, 1)]);
         return_byte(d, DIMMER_PROFILE, 13);

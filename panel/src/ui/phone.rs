@@ -9,8 +9,9 @@ use crate::bridge::{
 use alloc::{boxed::Box, format};
 
 pub(super) fn busy(t: &NativeTelemetry) -> bool {
-    // Mirror the stock HFP guard. It doesn't distinguish ringing from talking.
+    // All call phases block changes to paired phones and connection settings.
     t.bt_hfp_state >= 2 || t.front_source == 7 || t.proj_audio_focus & AVH_PROJ_AA_CALL != 0
+        || t.bt_pin_ready == 2
 }
 
 pub(super) fn hands_free_name(t: &NativeTelemetry) -> &str {
@@ -130,6 +131,56 @@ impl Panel {
 }
 
 impl Frame {
+    /// Draw into an empty frame. No rail or player hit targets survive a call.
+    pub(crate) fn hfp_screen(&mut self, tel: &NativeTelemetry, pending: bool) {
+        use crate::icons::Icon;
+        let t = self.p.t;
+        let token = tel.bt_call_token;
+        let ringing = tel.bt_hfp_state == 2;
+        // This is the paired hands-free device, never the caller's identity.
+        let name = hands_free_name(tel);
+        let line = if name.is_empty() {
+            "Bluetooth hands-free".into()
+        } else {
+            format!("Bluetooth  ·  {name}")
+        };
+        if ringing {
+            self.p.dot(420, 131, 64., t.rail);
+        }
+        self.p.dot(420, 131, 51., t.shade);
+        self.p.icon(Icon::Symbol('\u{e0cd}'), 420, 131, 54, t.on_shade);
+        self.p.label(
+            Area(64, 201, 712, 60),
+            if ringing { "Incoming call" } else { "Phone call" },
+            38,
+            t.text,
+        );
+        self.p.text(Area(64, 261, 712, 38), &line, 21, t.hint, false, true);
+        if pending {
+            self.p.label(Area(64, 320, 712, 88), "Waiting for phone…", 23, t.hint);
+            return;
+        }
+        let end = if ringing { 176 } else { 420 };
+        let r = Area(end - 116, 320, 232, 88);
+        self.p.block(r, 44, 0xb3261e);
+        self.p.icon(Icon::Symbol('\u{e14c}'), end - 70, r.cy(), 32, 0xffffff);
+        self.p.label(
+            Area(r.0 + 62, r.1, 148, r.3),
+            if ringing { "Decline" } else { "Hang up" },
+            25,
+            0xffffff,
+        );
+        self.add(r, Act::BtHangUp(token));
+        if ringing {
+            // Keep Answer disjoint from Hang up even across a rapid second tap.
+            let r = Area(548, 320, 232, 88);
+            self.p.block(r, 44, 0x146c43);
+            self.p.icon(Icon::Symbol('\u{e0b0}'), 594, r.cy(), 32, 0xffffff);
+            self.p.label(Area(r.0 + 62, r.1, 148, r.3), "Answer", 25, 0xffffff);
+            self.add(r, Act::BtAnswer(token));
+        }
+    }
+
     pub(super) fn forget_phone(&mut self, m: &Panel, slot: Option<u8>) {
         self.header("Bluetooth memory", true, true);
         let t = self.p.t;

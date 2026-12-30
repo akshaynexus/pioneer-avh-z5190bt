@@ -38,6 +38,7 @@ enum avh_stock_ids {
     AVH_WIN_BTAUDIO = 6,
     AVH_WIN_SYS_PRIORITY = 16,
     AVH_WIN_CAMERA = 17,
+    AVH_WIN_CAM_VIEW = 18,
     AVH_WIN_CARPLAY = 20,
     AVH_WIN_POWER_OFF = 32,
     AVH_WIN_FLAP = 42,
@@ -198,12 +199,12 @@ static inline int avh_source_initialized(uint32_t *front_out, uint8_t avail[4], 
  * motorized flap, power-off, or system-priority dialog) is present or reports
  * an out-of-domain existence code. */
 static inline int avh_source_priority_blocked(void) {
-    static const uint32_t priority_wins[8] = {
-        AVH_WIN_SYS_PRIORITY, AVH_WIN_CAMERA,     AVH_WIN_POWER_OFF,
+    static const uint32_t priority_wins[] = {
+        AVH_WIN_SYS_PRIORITY, AVH_WIN_CAMERA, AVH_WIN_CAM_VIEW, AVH_WIN_POWER_OFF,
         AVH_WIN_FLAP,         AVH_WIN_ALERT,      AVH_WIN_PROHIBITION,
         AVH_WIN_PROHIBITION_SUB, AVH_WIN_PROHIBITION_WARN
     };
-    for (unsigned i = 0; i < 8u; ++i) {
+    for (unsigned i = 0; i < sizeof priority_wins / sizeof priority_wins[0]; ++i) {
         if (stock_win_exists(priority_wins[i]) != 0u)
             return 1;
     }
@@ -449,16 +450,50 @@ static inline int avh_disc_active(uint32_t form, uint32_t state) {
     return form && form <= 18 && state < 19 && state != 8 && state != 9;
 }
 
+/* A USB front can persist while the drive is unplugged. Recheck the
+ * same media type and state domains as playback at command dispatch. */
+static inline uint32_t avh_usb_state(uint32_t type) {
+    if (!type || type > 3 || stock_usb_device_type() > AVH_USB_DEV_MAX) return 0;
+    uint32_t state = stock_usb_play_state(type);
+    return state <= 21 ? state : 0;
+}
+
+static inline int avh_disc_folders(uint32_t form) {
+    return (form >= 3 && form <= 6) || form == 13;
+}
+
+/* Audio CDs (2, 14) have tracks only. While loading (2, 10) or in
+ * the disc menu (13) the old item's labels can still be present. */
+static inline int avh_disc_transition(uint32_t state) {
+    return !state || state == 2 || state == 10 || state == 13;
+}
+
+static inline int avh_disc_browsable(int folders_only) {
+    uint32_t form = stock_disc_form(), state = stock_disc_state();
+    if (!avh_disc_active(form, state) || avh_disc_transition(state))
+        return 0;
+    return avh_disc_folders(form) || (!folders_only && (form == 2 || form == 14));
+}
+
 /* Never retarget a delayed media action to another stock input. USB and
  * Disc share a Material source, but use different command dispatchers. */
 static inline int avh_media_route_live(uint32_t front) {
+    if (stock_front_source() != front) return 0;
+    if (front == AVH_SYS_USB || front == AVH_SYS_DISC) {
+        if (stock_ext_mode() != 0) return 0;
+        if (front == AVH_SYS_USB && !avh_usb_state(stock_usb_media_type())) return 0;
+        if (front == AVH_SYS_DISC) {
+            uint32_t form = stock_disc_form(), state = stock_disc_state();
+            if (!avh_disc_active(form, state) || avh_disc_transition(state)) return 0;
+        }
+    }
     return stock_window() == AVH_WIN_HOME && !avh_source_interrupt_blocked(front) &&
-           (front != AVH_SYS_DISC || avh_disc_active(stock_disc_form(), stock_disc_state())) &&
            stock_front_source() == front;
 }
 
 static inline uint32_t avh_folder_step(int32_t step, uint32_t front) {
-    if ((step != 1 && step != -1) || !avh_media_route_live(front)) return 0;
+    if ((step != 1 && step != -1) ||
+        (front == AVH_SYS_DISC && !avh_disc_browsable(1)) || !avh_media_route_live(front)) return 0;
     switch (front) {
     case AVH_SYS_USB: return stock_usb_cmd(step > 0 ? 10 : 11, 0);
     case AVH_SYS_DISC: return stock_disc_cmd(step > 0 ? 8 : 9, 0);
@@ -466,11 +501,16 @@ static inline uint32_t avh_folder_step(int32_t step, uint32_t front) {
     }
 }
 
+/* 8.11 0x2038aa3c sends a zero-length class 71/op 16 request on USB
+ * (0x2038aa60..0x2038aad8). The return is dispatch status, not rows.
+ * Disc 0x203e3888 indexes fields of the current track, never list entries.
+ * Keep full selection in Pioneer and only hand off on an explicit tap. */
 static inline uint32_t avh_media_list(uint32_t front) {
+    if (avh_overlay_state() != 0 || (front == AVH_SYS_DISC && !avh_disc_browsable(0)) ||
+        !avh_media_route_live(front)) return 0;
     switch (front) {
-    case AVH_SYS_USB: return avh_media_route_live(front) ? stock_usb_list_req() : 0;
+    case AVH_SYS_USB: return stock_usb_list_req();
     case AVH_SYS_DISC:
-        if (avh_overlay_state() != 0 || !avh_media_route_live(front)) return 0;
         stock_win_close(AVH_WIN_HOME, 0);
         return AVH_SOURCE_DISPATCHED;
     default: return 0;
@@ -688,18 +728,17 @@ static inline void avh_media_telemetry(struct avh_telemetry *t) {
     t->disc_state = stock_disc_state();
     if (t->front_source == AVH_SYS_USB) {
         uint32_t type = stock_usb_media_type();
-        if (!type || type > 3) return;
+        if (!avh_usb_state(type)) return;
         t->media_repeat = stock_usb_repeat(type);
         t->media_shuffle = stock_usb_shuffle(type);
         avh_copy_media_text(t->media_folder, sizeof t->media_folder, stock_usb_folder());
-    } else if (t->front_source == AVH_SYS_DISC) {
+    } else if (t->front_source == AVH_SYS_DISC && avh_disc_active(t->disc_form, t->disc_state) &&
+               !avh_disc_transition(t->disc_state)) {
         t->media_repeat = stock_disc_repeat();
         t->media_shuffle = stock_disc_shuffle();
+        uint32_t row = avh_disc_folders(t->disc_form) ? AVH_DISC_FOLDER : AVH_DISC_ALBUM;
         avh_copy_media_text(t->media_folder, sizeof t->media_folder,
-                            stock_disc_text(t->disc_form, AVH_DISC_FOLDER));
-        if (!t->media_folder[0])
-            avh_copy_media_text(t->media_folder, sizeof t->media_folder,
-                                stock_disc_text(t->disc_form, AVH_DISC_ALBUM));
+                            stock_disc_text(t->disc_form, row));
     }
 }
 
@@ -871,10 +910,10 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
 
     if (source == MATERIAL_USB && cur == AVH_SYS_DISC) {
         uint32_t form = stock_disc_form(), st = stock_disc_state();
-        if (!avh_disc_active(form, st)) return 1;
+        if (!avh_disc_active(form, st) || avh_disc_transition(st)) return 1;
         /* Stock play/pause handlers 0x204931f4 and 0x20595be4 send Pause
          * in states 3, 6 and 13, Resume in the other states. */
-        out->state = st == 3 || st == 6 || st == 13 ? MATERIAL_PLAYING :
+        out->state = st == 3 || st == 6 ? MATERIAL_PLAYING :
                      st == 7 ? MATERIAL_PAUSED : MATERIAL_READY;
         avh_copy_media_text(out->title, sizeof out->title, stock_disc_text(form, AVH_DISC_TITLE));
         if (!out->title[0])
@@ -898,10 +937,8 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
         if (cur != AVH_SYS_USB)
             return 1;
         uint32_t mtype = stock_usb_media_type();
-        if (mtype == 0u || mtype > 3u)
-            return 1;
-        uint32_t st = stock_usb_play_state(mtype);
-        if (st == 0u || st > 21u)
+        uint32_t st = avh_usb_state(mtype);
+        if (!st)
             return 1;
         if (st == 3u)
             out->state = MATERIAL_PAUSED;

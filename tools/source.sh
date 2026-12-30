@@ -16,7 +16,7 @@ done
 trees=(docs src controls state radio-check panel prototype audio receiver wireless viewer fixtures linux-dap
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
 files=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
-    drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
+    tools/alignment-check.c tools/pairing-check.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
 for path in "${trees[@]}"; do
     [[ -d $path && ! -L $path ]] || fail "Missing or linked source directory: $path"
 done

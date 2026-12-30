@@ -26,6 +26,7 @@ pub const ENDED: u8 = 11;
 pub const DETECTED: u8 = 12;
 pub const SERVICE: u8 = 13;
 pub const INVALID_REPORT: u8 = 14;
+pub const USB_ONLY: u8 = 15;
 
 pub const ERR_RADIO: u8 = 1;
 pub const ERR_BT: u8 = 2;
@@ -53,6 +54,19 @@ pub struct ConnectionView {
 }
 
 impl Report {
+    /// Apply the same validity rules to the display ABI and the Linux snapshot.
+    pub fn validated(self) -> Option<Self> {
+        (self.state <= USB_ONLY
+            && self.configured <= 3
+            && self.platform <= 2
+            && self.error <= ERR_LINK
+            && self.platform & !self.configured == 0
+            && (self.state != ACTIVE || self.platform != 0)
+            && (!self.session_in_progress() || self.error == 0)
+            && (self.state != USB_ONLY || (self.configured == 0 && self.error == 0)))
+            .then_some(self)
+    }
+
     pub fn session_in_progress(self) -> bool {
         matches!(self.state, AP | JOIN | LINK | ACTIVE)
     }
@@ -68,15 +82,15 @@ impl Report {
     pub fn view(self, mode: Mode) -> ConnectionView {
         use Signal::*;
         let (wifi, signal) = match self.state {
+            USB_ONLY => ("USB only", Unknown),
             ABSENT => ("No adapter detected", Failed),
             DRIVER => ("Driver unavailable", Failed),
             CALIBRATION => ("Calibration needed", Failed),
             SERVICE => ("Service offline", Failed),
             INVALID_REPORT => ("Status unavailable", Failed),
             SDIO | USB | DETECTED if self.error == 0 => ("Adapter detected", Waiting),
-            PAIR if self.unconfigured(mode) => ("Available · Setup needed", Ready),
-            PAIR => ("Available", Ready),
-            AP => ("5 GHz available", Ready),
+            PAIR => ("Waiting for Bluetooth", Waiting),
+            AP => ("5 GHz network ready", Ready),
             JOIN => ("Connecting", Waiting),
             LINK | ACTIVE if self.error == 0 => ("Phone connected", Ready),
             _ if self.error == ERR_AP => ("Setup failed", Failed),
@@ -86,17 +100,20 @@ impl Report {
             _ => ("Status unknown", Unknown),
         };
         let failed = signal == Failed || (self.error != 0 && !self.other(mode));
-        let title = if signal == Failed {
+        let title = if self.state == USB_ONLY {
+            "Connect by USB"
+        } else if signal == Failed {
             match self.state {
                 SERVICE | INVALID_REPORT => "Can’t check Wi-Fi",
                 _ if self.error == ERR_LINK => "Connection lost",
                 _ => "Wi-Fi unavailable",
             }
         } else if self.unconfigured(mode) {
-            "Wireless setup required"
+            "Wireless profile unavailable"
         } else if self.other(mode) {
             match self.platform {
                 _ if !self.session_in_progress() => "Connect your phone",
+                _ if self.state != ACTIVE => "Wi-Fi in use",
                 1 => "CarPlay in use",
                 _ => "Android Auto in use",
             }
@@ -128,15 +145,17 @@ impl Report {
     /// Short, source-specific readout for the Home tiles.
     pub fn for_mode(self, mode: Mode) -> &'static str {
         match self.state {
+            USB_ONLY => "Connect by USB",
             ABSENT => "No Wi-Fi adapter",
             DRIVER | CALIBRATION => "Wi-Fi unavailable",
             SERVICE => "Wi-Fi service offline",
             INVALID_REPORT => "Wi-Fi status error",
-            _ if self.unconfigured(mode) => "Wi-Fi setup required",
+            _ if self.unconfigured(mode) => "Use USB",
             _ if self.other(mode) && !self.session_in_progress() => "Wi-Fi idle",
             _ if self.other(mode) => "Wi-Fi in use",
             _ if self.error != 0 => "Wireless failed",
-            PAIR | AP => "Wi-Fi available",
+            PAIR => "Pair via Bluetooth",
+            AP => "5 GHz network ready",
             JOIN => "Wi-Fi connecting",
             LINK => "Wi-Fi connected",
             ACTIVE if self.platform == mode.mask() => "Wireless active",
@@ -148,6 +167,7 @@ impl Report {
 
     pub fn label(self) -> &'static str {
         match self.state {
+            USB_ONLY => "USB projection only",
             SDIO => "SDIO Wi-Fi detected",
             USB => "USB Wi-Fi detected",
             AP => "5 GHz AP ready",
@@ -156,7 +176,7 @@ impl Report {
             DRIVER => "Wi-Fi driver unavailable",
             CALIBRATION => "Wi-Fi calibration required",
             PAIR if self.error == ERR_BT => "Bluetooth pairing failed",
-            PAIR => "Wi-Fi available",
+            PAIR => "Waiting for Bluetooth",
             JOIN => "Wi-Fi connecting",
             ACTIVE => "Wireless projection active",
             ENDED if self.error != 0 => "Wireless session failed",
@@ -171,6 +191,7 @@ impl Report {
 
     pub fn detail(self, mode: Mode) -> &'static str {
         match self.state {
+            USB_ONLY => return "This receiver software requires a USB cable.",
             ABSENT => return "Check the 5 GHz adapter or use a USB cable.",
             DRIVER => return "Check the adapter driver or use USB.",
             CALIBRATION => return "Check the adapter calibration or use USB.",
@@ -185,8 +206,8 @@ impl Report {
         }
         if self.unconfigured(mode) {
             return match mode {
-                Mode::Apple => "Set up CarPlay on the receiver or use USB.",
-                Mode::Android => "Set up the Android Auto bridge or use USB.",
+                Mode::Apple => "Wireless CarPlay is not configured. Use a USB cable.",
+                Mode::Android => "Wireless Android Auto is not configured. Use a USB cable.",
             };
         }
         if self.other(mode) {
@@ -255,18 +276,6 @@ impl Report {
             owner_pid: Option<i32>,
         }
         let s: Snapshot<'_> = serde_json::from_slice(bytes).ok()?;
-        if s.configured > 3
-            || s.platform > 2
-            || s.error > ERR_LINK
-            || (s.platform != 0 && s.platform & s.configured == 0)
-            || (s.state == ProjectionActive && s.platform == 0)
-            || (matches!(
-                s.state,
-                ProjectionActive | TransportConnected | ApReady | Connecting
-            ) && s.error != 0)
-        {
-            return None;
-        }
         if let Some(pid) = s.owner_pid {
             // Signal zero checks liveness without sending a signal. Never
             // keep reporting a live network after the owning service died.
@@ -296,12 +305,13 @@ impl Report {
             Disconnected => ENDED,
             ServiceUnavailable => SERVICE,
         };
-        Some(Self {
+        Self {
             state,
             configured: s.configured,
             platform: s.platform,
             error: s.error,
-        })
+        }
+        .validated()
     }
 
     pub fn read() -> Self {
@@ -358,8 +368,8 @@ mod tests {
                 (UNKNOWN, "Status unknown", "Connect your phone"),
                 (ABSENT, "No adapter detected", "Wi-Fi unavailable"),
                 (USB, "Adapter detected", "Checking Wi-Fi"),
-                (PAIR, "Available", "Pair your phone"),
-                (AP, "5 GHz available", "Connecting your phone"),
+                (PAIR, "Waiting for Bluetooth", "Pair your phone"),
+                (AP, "5 GHz network ready", "Connecting your phone"),
                 (JOIN, "Connecting", "Connecting your phone"),
                 (LINK, "Phone connected", "Waiting for projection"),
                 (ACTIVE, "Phone connected", "Wireless projection active"),
@@ -376,9 +386,30 @@ mod tests {
             assert_eq!(r.view(mode).wifi, "Connection lost");
             r.state = PAIR;
             r.error = ERR_BT;
-            assert_eq!(r.view(mode).wifi, "Available");
+            assert_eq!(r.view(mode).wifi, "Waiting for Bluetooth");
             assert_eq!(r.view(mode).title, "Bluetooth pairing failed");
         }
+    }
+
+    #[test]
+    fn stock_capability_and_other_profile_progress_are_distinct() {
+        let mut report = Report {
+            state: USB_ONLY,
+            ..Default::default()
+        };
+        assert_eq!(report.validated(), Some(report));
+        assert_eq!(report.view(Mode::Apple).title, "Connect by USB");
+        report.configured = 3;
+        assert!(report.validated().is_none());
+        report.platform = Mode::Apple.mask();
+        for state in [AP, JOIN, LINK] {
+            report.state = state;
+            assert_eq!(report.view(Mode::Android).title, "Wi-Fi in use");
+        }
+        report.state = ACTIVE;
+        assert_eq!(report.view(Mode::Android).title, "CarPlay in use");
+        report.error = ERR_LINK;
+        assert!(report.validated().is_none());
     }
 
     #[test]
@@ -403,7 +434,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.label(), "Wi-Fi connected");
-        assert_eq!(a.for_mode(Mode::Apple), "Wi-Fi setup required");
+        assert_eq!(a.for_mode(Mode::Apple), "Use USB");
         assert!(a.detail(Mode::Apple).contains("CarPlay"));
         assert!(!a.detail(Mode::Android).contains("Secret"));
         assert!(Report::decode(br#"{"state":"ProjectionActive"}"#).is_none());

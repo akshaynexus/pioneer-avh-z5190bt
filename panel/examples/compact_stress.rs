@@ -879,6 +879,7 @@ fn run_stress(elf: &Path) {
     // Exercise unseeded stage (defaults unavailable), then seed live balance/fader stage.
     let mut visited_pages = 0;
     let mut visited_choices = 0usize;
+    let mut camera_locks = Vec::new();
     let mut pinned = 0usize;
 
     r.key(10);
@@ -975,6 +976,13 @@ fn run_stress(elf: &Path) {
                     continue;
                 }
                 if row.kind == Kind::Choice || matches!(id, "recipe" | "slot") {
+                    // This runner does not seed a parked camera. Both paths
+                    // to the video standard and the trigger must stay locked.
+                    if matches!(id, "polarity" | "signal_camera") {
+                        assert!(r.shadow_frame().center(Act::Menu(MenuCmd::Tap(id))).is_none());
+                        camera_locks.push((p.id.as_str(), id));
+                        continue;
+                    }
                     if r.shadow_frame()
                         .center(Act::Menu(MenuCmd::Tap(id)))
                         .is_none()
@@ -1416,11 +1424,15 @@ fn run_stress(elf: &Path) {
     r.check_frame();
     let (peak, stack, renders, frame_checks) = r.finish();
     // The factory receiver replaces the local JOC page with presets, keeps speaker_mode
-    // read-only for speaker safety, opens Pioneer TA window 63 for time_align,
+    // read-only for speaker safety, gates TA on receiver feedback,
     // and replaces the generic projection choice list with native_projection_view.
     // Three high-pass choices require live hardware. The two steering pages
     // show live controls, and the phone view replaces two local call choices.
-    assert_eq!(visited_choices, 65, "missing native choice lists");
+    assert_eq!(
+        camera_locks,
+        [("rear", "polarity"), ("rear", "signal_camera"), ("signal", "signal_camera")]
+    );
+    assert_eq!(visited_choices + camera_locks.len(), 65, "missing native choice lists");
     assert_eq!(pinned, catalog::MAX_PINS);
     assert!(frame_checks >= 12, "missing frame verification checks");
     assert!(

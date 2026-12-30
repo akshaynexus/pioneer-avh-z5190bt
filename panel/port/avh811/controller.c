@@ -11,6 +11,7 @@
 #error "panel/port/avh811/sound.h must define AVH_SOUND_SEED_API == 1"
 #endif
 #include "sources.h"
+#include "alignment.h"
 #ifdef AVH_VM_DISPLAY
 #include "vm_media.h"
 #define VM_MEDIA ((const struct vm_media *)VM_MEDIA_BASE)
@@ -68,6 +69,9 @@ struct event {
 extern uint32_t stock_master_vol(void);
 extern uint32_t stock_main_mute(void);
 extern const uint8_t *stock_fw_version_buf(void);
+extern void stock_settings_depth_set(uint32_t depth);
+extern void stock_settings_page_set(uint32_t page);
+extern void stock_settings_push(uint32_t page);
 extern const uint8_t *stock_mecha_version(void);
 extern void stock_bt_paired_list(uint8_t *list);
 extern uint32_t stock_bt_active_slot(void);
@@ -77,6 +81,11 @@ extern uint32_t stock_bt_visibility(void);
 extern uint32_t stock_bt_autoanswer(void);
 extern uint32_t stock_bt_hfp_slot(void);
 extern uint32_t stock_bt_hfp_state(void);
+extern uint32_t stock_bt_call_slot(void);
+extern uint32_t stock_bt_other_call(void);
+extern uint32_t stock_bt_other_hfp(void);
+extern int stock_bt_answer(void);
+extern int stock_bt_hangup(void);
 extern uint32_t stock_bt_ready(void);
 extern uint32_t stock_bt_busy1(void);
 extern uint32_t stock_bt_busy2(void);
@@ -105,8 +114,19 @@ extern void stock_bt_open_menu(uint32_t menu);
 extern void stock_phone_open(uint32_t mode, uint32_t param);
 extern uint32_t stock_aux_setting(void);
 extern uint32_t stock_cam_setting(void);
+extern uint32_t stock_cam_polarity(void);
+extern uint32_t stock_cam_signal(void);
+extern uint32_t stock_cam_signal_saved(void);
+extern void stock_cam_signal_set(uint32_t format);
 extern void stock_aux_set(uint32_t mode);
-extern void stock_cam_set(uint32_t mode);
+extern uint32_t stock_cam_cmd(uint32_t cmd, uint32_t arg);
+extern uint32_t stock_cam_guides(void);
+extern void stock_cam_guides_set(uint32_t mode);
+extern uint32_t stock_cam_mode(void);
+extern uint32_t stock_cam_allowed(void);
+extern void stock_cam_prepare(void);
+extern void stock_cam_manual(void);
+extern void stock_cam_start(void);
 extern uint32_t stock_isc_send(uint32_t service, uint32_t op, uint32_t length,
                                const uint8_t *data, uint32_t callback);
 extern void stock_constructor(void);
@@ -196,6 +216,7 @@ static struct {
     uint64_t bt_fingerprint;
     uint8_t bt_generation, bt_occupied, bt_audio, bt_hands_free;
     uint8_t last_fb_bt_generation, transport_bt_generation;
+    uint32_t call_route, call_serial, call_gap;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -251,11 +272,19 @@ void avh_construct(void) {
     store(&state.cookie, COOKIE);
 }
 
+/* Task 30 must not call status services. Read the fixed bytes used by
+ * 0x20392ee4 (screen.back_camera), 0x20392e70 (screen.rear_view) and
+ * 0x20425fa4 (Camera View). Each reports ON as 1.
+ * Pioneer's own 0x2051510c checks ON before window 16 even exists. */
+static int camera_priority(void) {
+    return byte(0xa0403ade) == 1 || byte(0xa0403adf) == 1 || byte(0xa0515ef6) == 1;
+}
+
 /* Both the logical stack (including sub-windows per 0x325f14) and the actual
  * top-level window must say Home. Service mode, inhibited redraw, a different
  * root or any popup/sub-window yields. */
 static uint32_t owner(void) {
-    if (stock_window() != HOME_ID || word(0xa018b194))
+    if (stock_window() != HOME_ID || word(0xa018b194) || camera_priority())
         return 0;
     for (int cat = 21; cat >= 0; --cat) {
         uint8_t n = byte(0xa0515910 + (uintptr_t)cat);
@@ -294,7 +323,7 @@ static uint32_t owner_continuity(uint32_t *osd_out) {
         word(0xa018b194) || word(0xa0530834) != root)
         return 0;
     uint32_t osd = avh_vol_osd_flags();
-    if (!osd) return 0;
+    if (!osd || camera_priority()) return 0;
     uint32_t top = stock_window();
     if (top != HOME_ID && !(top == 31 && (osd & 1)) && !(top == 24 && (osd & 2)))
         return 0;
@@ -364,6 +393,7 @@ static void deactivate_services(void) {
     state.volume_key = 0;
     state.osd_active = 0;
     state.telemetry_valid = 0;
+    state.call_route = 0;
     state.want_query = 0;
     state.proj_packed = 0;
     state.source_sampled = 0;
@@ -403,7 +433,21 @@ static void mark_dirty_all(void) {
     }
 }
 
+/* A contact can encode a keypad digit. Wipe both consumed and discarded
+ * events while Task 31 still owns the queue. */
+static void clear_contacts(void) {
+    if (!state.queued) return;
+    for (unsigned i = 0; i < CONTACTS; ++i) {
+        volatile struct event *m = &state.contacts[i].message;
+        m->kind = m->target = 0;
+        m->x = m->y = 0;
+        state.contacts[i].ms = 0;
+    }
+    state.queued = 0;
+}
+
 static void abandon(void) {
+    clear_contacts();
     uint32_t defer_inval = load(&state.tainted) && word(0xa018b194);
     store(&state.disabled, 1);
     store(&state.visible, 0);
@@ -930,6 +974,14 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
     if (sess != 0u && src >= MATERIAL_BLUETOOTH && src <= MATERIAL_AUX) {
         struct material_now_with_album track;
         uint32_t front = stock_front_source();
+        /* A USB/Disc switch after the telemetry poll is invisible in the
+         * shared source ID. Wait for the new front and its session before
+         * publishing playback or changing the displayed transport target. */
+        if (src == MATERIAL_USB && (front == AVH_SYS_USB || front == AVH_SYS_DISC) &&
+            (!state.telemetry_valid || state.telemetry_front != front)) {
+            state.want_query = 1;
+            return;
+        }
         if (avh_source_playback(sess, src, &track)) {
             /* A switch can land during a multi-getter track snapshot. Retry
              * on the next pass instead of caching a mixed-source item. */
@@ -1085,6 +1137,66 @@ static uint32_t read_bt_devices(struct avh_telemetry *t) {
     return occupied;
 }
 
+#include "pairing.h"
+
+/* Single-phone hook at 0x204775b0. TEL (7) is a valid front here only.
+ * 0x2036c600 and 0x2036c4ec target the current call slot implicitly.
+ * Reject a second phone, supplementary calls and the extra command 33
+ * issued at 0x2036c674. No caller ID or registration data in the token. */
+static uint32_t single_call_route(void) {
+    uint32_t hfp = stock_bt_hfp_state();
+    if (hfp < 2 || hfp > 4) return 0;
+    uint32_t front = stock_front_source();
+    if (front < AVH_SYS_MIN || front > AVH_SYS_MAX || stock_ext_mode() ||
+        stock_carplay_active() || stock_carplay_interrupt() || stock_aap_connected() ||
+        stock_aap_call_active() || stock_aap_interrupt() || stock_cam_mode() ||
+        avh_source_idl_locked() || avh_source_priority_blocked() ||
+        stock_window() != HOME_ID || stock_bt_ready() != 1) return 0;
+    const uint8_t *bank = stock_bt_control_bank();
+    if (!bank || bank[1270] || stock_bt_other_call() || stock_bt_other_hfp()) return 0;
+    uint32_t slot = stock_bt_call_slot();
+    if (!slot || slot > 5 || stock_bt_hfp_slot() != slot || stock_bt_hfp_state() != hfp)
+        return 0;
+    return (front << 16) | (slot << 8) | hfp;
+}
+
+static void next_call_serial(void) {
+    if (++state.call_serial == 0) ++state.call_serial;
+}
+
+/* Sample before processing even a held contact. Cancel the gesture on a
+ * route change and force fresh telemetry instead of waiting for the poll. */
+static int call_changed(uint32_t now) {
+    uint32_t route = single_call_route();
+    uint32_t gap = __atomic_exchange_n(&state.call_gap, 0, __ATOMIC_ACQ_REL);
+    if (route == state.call_route && !(gap && route)) return 0;
+    state.call_route = route;
+    next_call_serial();
+    state.telemetry_ms = now - TELEMETRY_POLL_MS;
+    return 1;
+}
+
+static void read_phone(struct avh_telemetry *t) {
+    uint32_t route = ((uint32_t)t->front_source << 16) |
+                     ((uint32_t)t->bt_hfp_slot << 8) | t->bt_hfp_state;
+    if (route && route == state.call_route && route == single_call_route())
+        t->bt_call_token = state.call_serial;
+}
+
+static void perform_call(const struct native_action *action, uint32_t root, uint32_t focus) {
+    uint32_t route = state.call_route;
+    if (!route || load(&state.call_gap) || !action->b || (uint32_t)action->b != state.call_serial) return;
+    /* Consume even on a late rejection, so a new report can re-arm the UI.
+     * Stock return 1 means submitted only. Never retry without a fresh tap. */
+    next_call_serial();
+    if ((uint32_t)action->a != (route & 255u) ||
+        (action->op == AVH_ACT_BT_ANSWER && action->a != 2) ||
+        single_call_route() != route || !grant_live(root) ||
+        load(&state.focus) != focus || owner() != root) return;
+    if (action->op == AVH_ACT_BT_ANSWER) (void)stock_bt_answer();
+    else if (action->op == AVH_ACT_BT_HANGUP) (void)stock_bt_hangup();
+}
+
 static void read_bt_mac(uint8_t mac[18]) {
     const uint8_t *bank = stock_bt_info_bank();
     if (!bank) return;
@@ -1146,6 +1258,27 @@ static int32_t read_source_level(uint32_t front, uint32_t ext) {
     return db >= -4 && db <= 4 ? db : INT8_MAX;
 }
 
+/* 0x20383790 -> 0x2038c038 dereferences the status bank without a null
+ * check. This is the input switch (+0x132), distinct from multi-valued
+ * AV input key 88, which can also enable a second camera. */
+static uint32_t camera_input(void) {
+    uint32_t bank = word(0xa0403750);
+    if (bank < 0xa0005000 || bank > 0xa0d923a8 - 0x134 || (bank & 3)) return 0;
+    uint32_t input = stock_cam_setting();
+    return input == 1 || input == 2 ? input : 0;
+}
+
+static uint32_t camera_signal(void) {
+    uint32_t format = stock_cam_signal();
+    return format >= 1 && format <= 6 && stock_cam_signal_saved() == format ? format : 0;
+}
+
+static int camera_can_open(uint32_t input, uint32_t mode) {
+    /* 0x20408250 is the outstanding one-shot request, not video lock. */
+    return input == 2 && (mode == 0 || mode == 2) && !word(0xa0475398) &&
+           !phone_busy() && stock_cam_allowed() == 1;
+}
+
 __attribute__((noinline))
 static void sync_telemetry(uint32_t now, uint32_t root) {
     if (load(&state.pressed))
@@ -1155,10 +1288,11 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
      * on its usual cadence unless the receiver actually changed routes. */
     uint32_t front = stock_front_source(), ext = stock_ext_mode();
     if (state.telemetry_valid && front == state.telemetry_front && ext == state.telemetry_ext &&
-        now - state.telemetry_ms < TELEMETRY_POLL_MS)
+        now - state.telemetry_ms < (ta_wait.field && now - ta_wait.since < TA_TIMEOUT_MS ?
+                                     TA_REFRESH_MS : TELEMETRY_POLL_MS))
         return;
-    /* TEL is diagnostic only and never creates a playback session. Keep it
-     * visible while Home owns the display, but defer other interrupted routes. */
+    /* TEL can supply the call screen but never creates a playback session.
+     * Defer other interrupted routes while Home owns the display. */
     if (front != AVH_SYS_TEL_INTERRUPT && avh_source_interrupt_blocked(front))
         return;
     struct avh_telemetry t;
@@ -1173,6 +1307,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.bt_play_state = stock_bt_play_state();
     read_bt_devices(&t);
     read_bt_mac(t.bt_local_mac);
+    read_pairing(&t);
     uint32_t autoconn = stock_bt_autoconn(), visibility = stock_bt_visibility();
     t.bt_autoconn = autoconn <= 1 ? autoconn : 0xff;
     t.bt_visibility = visibility <= 1 ? visibility : 0xff;
@@ -1202,12 +1337,18 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
         avh_zero_bytes(t.avail_mask, sizeof t.avail_mask);
     avh_media_telemetry(&t);
     t.aux_en = stock_aux_setting();
-    t.cam_en = stock_cam_setting();
+    t.cam_en = camera_input();
+    t.cam_polarity = t.cam_en ? stock_cam_polarity() : 0;
+    t.cam_signal = camera_signal();
+    t.cam_guides = stock_cam_guides();
+    t.cam_mode = stock_cam_mode();
+    t.cam_allowed = front != AVH_SYS_TEL_INTERRUPT && camera_can_open(t.cam_en, t.cam_mode);
     /* STSMNG + 0x1c4b1: Off, FL, FR, All, Front. Material orders Front before All. */
     static const uint8_t map[6] = {0xff, 0, 1, 2, 4, 3};
     uint32_t pos = stock_listen_pos();
     t.listen_pos = pos < sizeof map ? map[pos] : 0xff;
     t.ta_mode = stock_ta_mode();
+    ta_telemetry(&t, now);
     t.sla_db = read_source_level(front, ext);
     t.autoeq_en = stock_autoeq_enabled();
     t.autoeq_mic = stock_autoeq_mic();
@@ -1219,6 +1360,11 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.wifi_configured = VM_MEDIA->wireless[1];
     t.wifi_platform = VM_MEDIA->wireless[2];
     t.wifi_error = VM_MEDIA->wireless[3];
+#else
+    /* The ISC startup word identifies stock Linux. A higher version alone
+     * proves neither the adapter overlay nor a running wireless service. */
+    if (word(0xa01b991cu) == 820u)
+        t.wifi_state = AVH_WIFI_USB_ONLY;
 #endif
     /* The production display has no validated reverse ISC feed yet.
      * A zeroed report means unknown, even if a wired session is active. */
@@ -1231,6 +1377,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.spk_levels[2] = stock_spk_level_rl();
     t.spk_levels[3] = stock_spk_level_rr();
     avh_picture_values(t.pic_vals);
+    read_phone(&t);
     /* Never bind settings or a playback session to a mixed source report. */
     if (!grant_live(root) || owner_continuity(0) != root ||
         stock_front_source() != front || stock_ext_mode() != ext ||
@@ -1356,6 +1503,8 @@ static void sync_services(uint32_t now) {
 
 static uint32_t perform_bt_action(uint32_t op, uint32_t arg, uint32_t generation) {
     if (stock_bt_ready() != 1 || stock_bt_hfp_state() >= 2) return 0;
+    const uint8_t *bank = stock_bt_control_bank();
+    if (!bank || bank[0x480] == 3) return 0; /* Pairing started after the last poll. */
     uint32_t busy1 = stock_bt_busy1(), busy2 = stock_bt_busy2();
     if (busy1 == 1 || busy1 == 2 || busy2 == 1 || busy2 == 3) return 0;
     switch (op) {
@@ -1393,6 +1542,54 @@ static uint32_t perform_bt_action(uint32_t op, uint32_t arg, uint32_t generation
     }
 }
 
+static int camera_granted(void) {
+    uint32_t root = load(&state.root);
+    return !phone_busy() && !avh_source_interrupt_blocked(stock_front_source()) &&
+           grant_live(root) && owner() == root;
+}
+
+static uint32_t camera_action(uint32_t op, uint32_t arg, int32_t b) {
+    if (op != AVH_ACT_CAM_SIGNAL && (arg > 1 || b != 0)) return 0;
+    uint32_t input = camera_input(), mode = stock_cam_mode();
+    if (op == AVH_ACT_OPEN_CAMERA) {
+        if (arg || !camera_can_open(input, mode) || !camera_granted()) return 0;
+        /* Stock AV source button 0x20431924, 0x2043199c..a0. The one-shot
+         * flag lets the stock event handler open 18 without closing Home
+         * (0x204055ac..610). Never synthesize a reverse event or window. */
+        stock_cam_prepare();
+        if (camera_input() != 2 || stock_cam_mode() != mode || !camera_granted()) return 0;
+        stock_cam_manual();
+        stock_cam_start();
+        return AVH_SOURCE_DISPATCHED;
+    }
+    if (!input || mode || word(0xa0475398) || stock_parking_brake() != 2) return 0;
+    if (op == AVH_ACT_CAM_EN) {
+        /* 0x203837dc and 0x203b3114: boolean input commands, not NVRAM keys. */
+        if (input != 2 - arg || !camera_granted()) return 0;
+        return stock_cam_cmd(arg ? 44 : 45, 0);
+    }
+    if (input != 2) return 0;
+    if (op == AVH_ACT_CAM_POLARITY) {
+        /* 0x204db7b0 selects command 46/47 from 0x20cc4900. */
+        if (stock_cam_polarity() != 2 - arg || !camera_granted()) return 0;
+        return stock_cam_cmd(46 + arg, 0);
+    }
+    if (op == AVH_ACT_CAM_SIGNAL) {
+        /* Camera row 0x20db8810 -> 0x20508d3c. Require the cached format
+         * and its saved value to agree with the snapshot the user edited. */
+        if (!arg || arg > 6 || b < 1 || b > 6 || arg == (uint32_t)b ||
+            camera_signal() != (uint32_t)b || !camera_granted()) return 0;
+        stock_cam_signal_set(arg);
+        return camera_signal() == arg;
+    }
+    /* 0x20507074 selects 1/2 from 0x20cc4940. Only change stock guide
+     * visibility. No coordinates from the Material illustration are used. */
+    if (op != AVH_ACT_CAM_GUIDES || stock_cam_guides() != 2 - arg ||
+        !camera_granted()) return 0;
+    stock_cam_guides_set(1 + arg);
+    return stock_cam_guides() == 1 + arg;
+}
+
 static uint16_t dap_crc16(const uint8_t *data, unsigned len) {
     uint16_t crc = 0xffffu;
     for (unsigned i = 0; i < len; ++i) {
@@ -1403,8 +1600,25 @@ static uint16_t dap_crc16(const uint8_t *data, unsigned len) {
     return crc;
 }
 
+/* Event 0x287 carries raw 0..6 (file 0x2bb074). The getter uses the
+ * decoded byte from 0x2d2c2c, table 0x5d3c34: raw + 1. Stock also blocks
+ * input for decoded 2..4 at 0x316b00. Reject unknown reports as well. */
+static int autoeq_idle(void) {
+    uint32_t status = stock_autoeq_status();
+    return status == 1 || (status >= 5 && status <= 7);
+}
+
 /* Execute only explicit native requests. All arguments originate in the
  * shared ABI and are checked before narrowing to the stock command widths. */
+static int update_eligible(uint32_t front) {
+    uint32_t cp = stock_carplay_active(), root = load(&state.root);
+    return (cp == 0 || cp == 3) && !stock_aap_connected() &&
+           !stock_ext_mode() && !stock_cam_mode() && !phone_busy() &&
+           !avh_source_interrupt_blocked(front) && stock_parking_brake() == 2 &&
+           grant_live(root) && owner() == root && !avh_vol_osd_flags() &&
+           stock_front_source() == front;
+}
+
 static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_action) {
     uint32_t arg = (uint32_t)a;
     switch (op) {
@@ -1434,6 +1648,9 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         uint8_t db = (uint8_t)a;
         return stock_audio_value(AVH_VAL_SLA, 1, &db, 0);
     }
+    case AVH_ACT_TA_SET:
+    case AVH_ACT_TA_STEP:
+        return ta_action(op, arg, (uint32_t)b, stock_tick());
     case AVH_ACT_TA_MODE:
         stock_win_open(63, AVH_WIN_EMPTY, 0, 0);
         break;
@@ -1443,15 +1660,20 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
             stock_speaker_mode() != AVH_MODE_STANDARD) return 0;
         return stock_audio_cmd(arg ? 68 : 67, 0);
     case AVH_ACT_AUTOEQ:
-        if (arg > 1 || (arg && stock_autoeq_measured() != 2)) return 0;
+        if (arg > 1 || b || !autoeq_idle() || (arg && stock_autoeq_measured() != 2)) return 0;
         return stock_audio_cmd(arg ? 11 : 12, 0);
     case AVH_ACT_AUTOEQ_MEASURE:
-        if (stock_parking_brake() != 2 || stock_front_source() != 1 ||
+        /* Only open setup. Window 45 owns mic monitoring (0x4174c8),
+         * seat, Start and Stop (0x4c5a18), and brake loss (0x416f44). */
+        if (arg || b || !autoeq_idle() || stock_ext_mode() != 0 ||
+            stock_parking_brake() != 2 || stock_front_source() != 1 ||
             stock_autoeq_mic() != 2) return 0;
         stock_win_open(45, AVH_WIN_EMPTY, 0, 0);
         break;
     case AVH_ACT_SAVE_SOUND: return stock_audio_cmd(54, 0);
-    case AVH_ACT_LOAD_SOUND: return arg <= 2 ? stock_audio_cmd(55 + arg, 0) : 0;
+    case AVH_ACT_LOAD_SOUND:
+        if (arg == 1 && (b || !autoeq_idle() || stock_autoeq_measured() != 2)) return 0;
+        return arg <= 2 ? stock_audio_cmd(55 + arg, 0) : 0;
     case AVH_ACT_DIMMER_PERSIST: return avh_dimmer_persist(arg, b);
     case AVH_ACT_SMARTPHONE_MODE:
         if (arg < 2 || arg > 4) return 0;
@@ -1515,12 +1737,11 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         stock_aux_set(1 + arg);
         break;
     case AVH_ACT_CAM_EN:
-        if (arg > 1) return 0;
-        stock_cam_set(1 + arg);
-        break;
+    case AVH_ACT_CAM_GUIDES:
+    case AVH_ACT_CAM_POLARITY:
+    case AVH_ACT_CAM_SIGNAL:
     case AVH_ACT_OPEN_CAMERA:
-        stock_win_open(AVH_WIN_CAMERA, AVH_WIN_EMPTY, 0, 0);
-        break;
+        return camera_action(op, arg, b);
     case AVH_ACT_DISPLAY_OFF:
         stock_win_open(28, AVH_WIN_EMPTY, 0, 0);
         break;
@@ -1532,6 +1753,18 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
                          arg == MATERIAL_USB ? AVH_SYS_USB : 0;
         if (!front || !avh_media_route_live(front)) return 0;
         return avh_source_open_pioneer(arg);
+    }
+    case AVH_ACT_SYSTEM_INFO: {
+        if (arg || b || !update_eligible(1)) return 0;
+        /* Window 44 reads its page separately at 0x20514880. Reset to
+         * System as in 0x2050ae14, then push System Information as in
+         * 0x205060cc (row 0x79b). Its renderer rechecks brake and source
+         * at 0x204dbc60. Only Pioneer may select Firmware Update (0x7f3). */
+        stock_settings_depth_set(0);
+        stock_settings_page_set(2);
+        stock_settings_push(5);
+        stock_win_open(44, AVH_WIN_EMPTY, 0, 0);
+        break;
     }
     case AVH_ACT_EXPORT_LOGS: {
         /* ISC SYSTEM request, no payload and no asynchronous callback.
@@ -1547,6 +1780,8 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         return rc;
     }
     case AVH_ACT_SOURCE_OFF:
+        if (arg <= 1 || arg > AVH_SYS_MAX || stock_front_source() != arg ||
+            (b != 0 && (b != AVH_ACT_SYSTEM_INFO || !update_eligible(arg)))) return 0;
         stock_select_source(1, 0);
         break;
     case AVH_ACT_EQ_PRESET:
@@ -1563,6 +1798,9 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
 __attribute__((noinline))
 static void dispatch_native_actions(uint32_t now, uint32_t root) {
     struct native_action action = {0};
+    _Static_assert(sizeof action == offsetof(struct native_action, a) + 8,
+                   "PIN transfer needs two adjacent little-endian words");
+    uint8_t *payload = (uint8_t *)&action + offsetof(struct native_action, a);
     if (load(&state.selecting) || !grant_live(root) || owner() != root) {
         leave();
         return;
@@ -1578,6 +1816,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     if (transport) source = state.source;
     if (!selecting && !transport &&
         (issue(TAKE_ACTION, now, 0, &action, 0, 0) < 0 || !action.op)) {
+        erase_pin(payload);
         leave();
         return;
     }
@@ -1585,11 +1824,22 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     store(&state.selecting, 1);
     leave();
 
+    /* Keep the PIN out of the ordinary action and diagnostic paths even
+     * when a priority window interrupts the request after dequeue. */
+    if (action.op == AVH_ACT_BT_PIN_SET) {
+        perform_pin_change(payload, root, focus);
+        store(&state.selecting, 0);
+        return;
+    }
+
     /* ISC reports success as zero. Log DAP only for actual send attempts
      * and keep a preempted export from appearing successful. */
     int log_sys_action = action.op != AVH_ACT_DAP_SYNC;
     uint32_t rc = action.op == AVH_ACT_EXPORT_LOGS ? 0xffu : 0u;
-    if (grant_live(root) && load(&state.focus) == focus && owner() == root && !phone_busy()) {
+    if (action.op == AVH_ACT_BT_ANSWER || action.op == AVH_ACT_BT_HANGUP) {
+        log_sys_action = 0;
+        perform_call(&action, root, focus);
+    } else if (grant_live(root) && load(&state.focus) == focus && owner() == root && !phone_busy()) {
         /* Mirroring previews the Mac's controls without routing commands to
          * either the Mac or the emulated Pioneer Bluetooth stack. */
 #ifdef AVH_VM_DISPLAY
@@ -1622,6 +1872,9 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         state.volume_ms = now - VOLUME_POLL_MS;
     } else if (action.op == AVH_ACT_EXPORT_LOGS) {
         log_event(now, AVH_LOG_ISC_LOG_EXPORT, rc == 0, rc, 0);
+    } else if (action.op == AVH_ACT_TA_SET || action.op == AVH_ACT_TA_STEP) {
+        log_event(now, AVH_LOG_SOUND_CMD, action.op, action.a, rc);
+        state.telemetry_ms = rc == 1 ? now : now - TELEMETRY_POLL_MS;
     } else if (action.op <= AVH_ACT_AUTOEQ || action.op == AVH_ACT_EQ_PRESET ||
                (action.op >= AVH_ACT_AUTOEQ_MEASURE && action.op <= AVH_ACT_LOAD_SOUND)) {
         log_event(now, AVH_LOG_SOUND_CMD, action.op, action.a, action.b);
@@ -1631,7 +1884,12 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     if (ready() && load(&state.focus) == focus) {
         int handoff = selecting || action.op == AVH_ACT_OPEN_PIONEER_SRC ||
                       action.op == AVH_ACT_MEDIA_LIST;
-        int dialog = action.op == AVH_ACT_AUTOEQ_MEASURE || action.op == AVH_ACT_TA_MODE;
+        int dialog = action.op == AVH_ACT_AUTOEQ_MEASURE || action.op == AVH_ACT_TA_MODE ||
+                     action.op == AVH_ACT_OPEN_CAMERA || action.op == AVH_ACT_SYSTEM_INFO;
+        if (action.op == AVH_ACT_CAM_EN || action.op == AVH_ACT_CAM_GUIDES ||
+            action.op == AVH_ACT_CAM_POLARITY || action.op == AVH_ACT_CAM_SIGNAL ||
+            action.op == AVH_ACT_OPEN_CAMERA || action.op == AVH_ACT_SYSTEM_INFO)
+            state.telemetry_ms = now - TELEMETRY_POLL_MS;
         if ((handoff || dialog) && rc == AVH_SOURCE_DISPATCHED) {
             /* Stock dialogs resume their settings page. Projection and source
              * handoffs return to Home after a shorter stable ownership check. */
@@ -1646,7 +1904,12 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
             }
         } else if (selecting || transport || action.op == AVH_ACT_SOURCE_OFF ||
                    action.op == AVH_ACT_FOLDER_STEP || action.op == AVH_ACT_DISC_OPEN) {
-            /* A Disc selection, like USB, keeps the Material player active. */
+            /* Folder labels use a slower poll than track titles. Refresh
+             * both on navigation, even when two files have identical tags. */
+            if (action.op == AVH_ACT_FOLDER_STEP ||
+                (transport && source == MATERIAL_USB &&
+                 (cmd == MATERIAL_NEXT || cmd == MATERIAL_PREVIOUS)))
+                state.telemetry_ms = now - TELEMETRY_POLL_MS;
             state.want_query = 1;
             sync_source_feedback(stock_tick(), root);
         }
@@ -1666,8 +1929,12 @@ uint32_t avh_drain(void) {
         }
         return result;
     }
-    if (!enter())
+    if (!enter()) {
+        /* A missed drain can hide hang-up followed by ringing on the same
+         * handset. Require a new touch and token after any such gap. */
+        store(&state.call_gap, 1);
         return result;
+    }
     uint32_t osd, root = owner_continuity(&osd);
     uint32_t now = stock_tick();
     uint32_t focus = load(&state.focus);
@@ -1753,11 +2020,14 @@ uint32_t avh_drain(void) {
             }
         }
     } else if (state.pending && now - state.since >= PRESENT_TIMEOUT_MS) {
+        /* HIDE drops the PIN editor. run_request checks the stack guard
+         * before entering Rust. A timeout alone need not leave secrets. */
+        release();
         abandon();
     } else {
-        if (osd || load(&state.cancel)) {
+        if (call_changed(now) || osd || load(&state.cancel)) {
             cancel_contact(now);
-            state.queued = 0;
+            clear_contacts();
         }
         if (!load(&state.disabled) && state.queued)
             dispatch_contacts(now);
@@ -1788,7 +2058,7 @@ uint32_t avh_drain(void) {
             release_interrupted();
         }
     }
-    state.queued = 0;
+    clear_contacts();
     dispatch_native_actions(now, root);
     return result;
 }

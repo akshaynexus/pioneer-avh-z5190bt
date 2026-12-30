@@ -488,7 +488,7 @@ fn pack(tmp: &str, lab: bool) -> Result<()> {
 
 /// Build in a private directory with the firmware's own hard-float libraries.
 /// Never let a previously built overlay supply stale wrappers or audio code.
-fn build_dap_binaries(tmp: &str, workers: &str) -> Result<()> {
+fn build_dap_binaries(tmp: &str, workers: &str, spp_profiles: u8) -> Result<()> {
     let source = Path::new(tmp).join("linux-dap");
     let lib = Path::new(tmp).join("sysroot/lib");
     fs::create_dir(&source)?;
@@ -515,6 +515,7 @@ fn build_dap_binaries(tmp: &str, workers: &str) -> Result<()> {
         "-j",
         workers,
         "ARM_SYSROOT=../sysroot",
+        &format!("AVH_SPP_PROFILES={spp_profiles}"),
         "arm",
     ]))?;
     Ok(())
@@ -716,11 +717,27 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             .filter(|v| *v > 0)
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .to_string();
-        build_dap_binaries(&tmp, &workers)?;
+        // The stock Bluetooth process may start before the USB watcher.
+        // Advertise only the integrations in this same, validated board file.
+        let profile = format!("{tmp}/avh-wireless.json");
+        let mut spp_profiles = 0;
+        if include_wifi {
+            fs::copy("drivers/aic8800/avh-wireless.json", &profile)?;
+            run(Command::new("qemu-arm").args([
+                "-cpu", "cortex-a9", "out/receiver-armv7", "validate", &profile,
+            ]))?;
+            let config: serde_json::Value = serde_json::from_slice(&fs::read(&profile)?)?;
+            spp_profiles = u8::from(config["carplay"].is_object())
+                | (u8::from(config["android_virtual_port"].is_u64()) << 1);
+            check(spp_profiles != 0, "No wireless projection profile")?;
+        }
+        build_dap_binaries(&tmp, &workers, spp_profiles)?;
         let artifacts = artifacts.map(|(dst, src)| (dst, format!("{tmp}/{src}")));
         let wifi_artifacts = wifi_artifacts.map(|(dst, src, mode)| {
             let input = if src.starts_with("linux-dap/") {
                 format!("{tmp}/{src}")
+            } else if dst == "etc/avh-wireless.json" {
+                profile.clone()
             } else {
                 src.to_owned()
             };

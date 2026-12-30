@@ -53,6 +53,8 @@ pub const AVH_ACT_SPK_LEVEL: u32 = 5;
 pub const AVH_ACT_LISTEN_POS: u32 = 6;
 pub const AVH_ACT_SLA: u32 = 7;
 pub const AVH_ACT_TA_MODE: u32 = 8;
+pub const AVH_ACT_TA_SET: u32 = 80;
+pub const AVH_ACT_TA_STEP: u32 = 81;
 pub const AVH_ACT_CROSSOVER_HP: u32 = 9;
 pub const AVH_ACT_REAR_OUT: u32 = 10;
 pub const AVH_ACT_AUTOEQ: u32 = 11;
@@ -60,12 +62,22 @@ pub const AVH_ACT_PIC_ADJUST: u32 = 12;
 pub const AVH_ACT_BT_AUDIO_EN: u32 = 13;
 pub const AVH_ACT_BT_SELECT_DEV: u32 = 14;
 pub const AVH_ACT_BT_OPEN_MENU: u32 = 15;
+pub const AVH_ACT_BT_ANSWER: u32 = 60;
+pub const AVH_ACT_BT_HANGUP: u32 = 61;
+pub const AVH_ACT_BT_PIN_SET: u32 = 62;
 pub const AVH_ACT_AUX_EN: u32 = 16;
 pub const AVH_ACT_CAM_EN: u32 = 17;
 pub const AVH_ACT_OPEN_CAMERA: u32 = 18;
+pub const AVH_ACT_CAM_GUIDES: u32 = 50;
+pub const AVH_ACT_CAM_POLARITY: u32 = 51;
+pub const AVH_ACT_CAM_SIGNAL: u32 = 52;
+
+// Auto, PAL, NTSC, PAL-M, PAL-N, SECAM (AVH811 menu table 0x20cd4650).
+pub(crate) const CAMERA_FORMATS: [u8; 6] = [1, 3, 2, 4, 5, 6];
 pub const AVH_ACT_DISPLAY_OFF: u32 = 19;
 pub const AVH_ACT_OPEN_PIONEER_SRC: u32 = 20;
 pub const AVH_ACT_EXPORT_LOGS: u32 = 21;
+pub const AVH_ACT_SYSTEM_INFO: u32 = 56;
 pub const AVH_ACT_SOURCE_OFF: u32 = 22;
 pub const AVH_ACT_EQ_PRESET: u32 = 23;
 pub const AVH_ACT_BT_CONNECT: u32 = 24;
@@ -89,7 +101,7 @@ pub const AVH_ACT_DAP_SYNC: u32 = 40;
 pub const LOG_CAP: usize = 32;
 pub const ACTION_CAP: usize = 64;
 
-/// Exact 384-byte live hardware telemetry snapshot matching `struct avh_telemetry`
+/// Exact 400-byte live hardware telemetry snapshot matching `struct avh_telemetry`
 /// in `panel/port/avh811/bridge.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,9 +169,18 @@ pub struct NativeTelemetry {
     pub media_shuffle: u8,
     pub proj_phone_name: [u8; 36],
     pub media_folder: [u8; 40],
+    pub bt_call_token: u32,
+    pub bt_pin_ready: u8,
+    pub ta_steps: [u8; 5],
+    pub ta_mask: u8,
+    pub cam_guides: u8,
+    pub cam_mode: u8,
+    pub cam_allowed: u8,
+    pub cam_polarity: u8,
+    pub cam_signal: u8,
 }
 
-const _: () = assert!(size_of::<NativeTelemetry>() == 384);
+const _: () = assert!(size_of::<NativeTelemetry>() == 400);
 
 impl Default for NativeTelemetry {
     fn default() -> Self {
@@ -226,6 +247,15 @@ impl Default for NativeTelemetry {
             media_shuffle: 0,
             proj_phone_name: [0; 36],
             media_folder: [0; 40],
+            bt_call_token: 0,
+            bt_pin_ready: 0,
+            ta_steps: [0; 5],
+            ta_mask: 0,
+            cam_guides: 0,
+            cam_mode: 0xff,
+            cam_allowed: 0,
+            cam_polarity: 0,
+            cam_signal: 0,
         }
     }
 }
@@ -239,6 +269,28 @@ pub fn cstr_clean(raw: &[u8]) -> &str {
 }
 
 impl NativeTelemetry {
+    /// Task 31 issues a token only for the current, unambiguous HFP target.
+    /// Keep the displayed phase and phone slot part of touch identity too.
+    pub(crate) fn call_key(&self) -> Option<(u32, u8, u8)> {
+        (self.bt_call_token != 0
+            && (2..=4).contains(&self.bt_hfp_state)
+            && (1..=5).contains(&self.bt_hfp_slot)
+            && (1..=34).contains(&self.front_source)
+            && self.top_window == 43
+            && self.cam_mode == 0
+            && self.ext_mode == 0
+            && self.carplay_raw == 0
+            && self.aap_connected == 0
+            && self.proj_audio_focus == 0)
+            .then_some((self.bt_call_token, self.bt_hfp_state, self.bt_hfp_slot))
+    }
+
+    // 0x20384414 returns the decoded byte, one higher than event 0x287.
+    // A terminal report alone does not prove a calibration is stored.
+    pub(crate) fn autoeq_idle(&self) -> bool {
+        matches!(self.autoeq_status, 1 | 5..=7)
+    }
+
     pub fn disc_active(&self) -> bool {
         self.front_source == 6
             && (1..=18).contains(&self.disc_form)
@@ -277,6 +329,11 @@ impl NativeTelemetry {
             platform: self.wifi_platform,
             error: self.wifi_error,
         }
+        .validated()
+        .unwrap_or(avh_state::wireless::Report {
+            state: avh_state::wireless::INVALID_REPORT,
+            ..Default::default()
+        })
     }
     pub fn wifi_label(&self) -> &'static str {
         self.wireless().label()
