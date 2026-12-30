@@ -355,23 +355,23 @@
     "id": "spatial",
     "title": "Spatial audio",
     "icon": "e429",
-    "summary": "Dolby Atmos and stereo",
+    "summary": "Stereo effects and speaker mix",
     "sections": [
       {
         "id": "atmos",
-        "title": "Dolby Atmos",
+        "title": "Stereo effects",
         "icon": "e01d",
-        "note": "Evolution X Dolby Atmos DSP. Drives real 13-band EQ, tone and PCM processing.",
+        "note": "Shape the stereo mix with EQ, voice, bass and volume controls.",
         "rows": [
           {
             "id": "dolby_enable",
-            "label": "Dolby Atmos DSP",
+            "label": "Stereo effects",
             "kind": "toggle",
             "initial": 0
           },
           {
             "id": "dolby_profile",
-            "label": "Atmos profile",
+            "label": "Listening preset",
             "kind": "choice",
             "options": [
               "Off",

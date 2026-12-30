@@ -318,7 +318,12 @@ impl Panel {
                         s.set(id, index);
                     }
                 }
-                self.menu.stack.pop();
+                // The native preset grid stays open for A/B listening.
+                if !(self.factory_home && id == "dolby_profile"
+                    && self.menu.current() == Some(View::Leaf("joc_render")))
+                {
+                    self.menu.stack.pop();
+                }
             }
             Tap(id) => {
                 if self.factory_home && id == "speaker_mode" {
@@ -499,6 +504,15 @@ impl Panel {
     }
 }
 
+// Retain the catalog IDs for existing favorites and persisted settings.
+fn section_title(m: &Panel, p: &'static catalog::Page) -> &'static str {
+    match (m.factory_home, p.id.as_str()) {
+        (true, "joc_render") => "Listening presets",
+        (true, "formats") => "Phone audio",
+        _ => &p.title,
+    }
+}
+
 fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
     Some(match id {
         "eq" => "EQ sends to Pioneer on edit. Presets are not saved by Material.",
@@ -528,12 +542,10 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "profiles" => "Save and load directly with Pioneer sound memory (cmds 54/55) + session copy.",
         "other_levels" => "Source trim edits go to Pioneer DSP when the selected source is active.",
         "volume" => "Use the Player bottom bar or steering keys for Pioneer amplifier master volume.",
-        "atmos" => "Evolution X Dolby Atmos DSP drives Pioneer 13-band GEQ, tone and PCM processing.",
-        "joc_render" => "Local JOC speaker render preview. Pioneer hardware receives 2-channel stereo.",
+        "atmos" => "These effects adjust the stereo EQ and tone for all sources.",
         "stereo" => {
             "All controls drive Pioneer DSP (GEQ air, Sound Retriever, rear blend & seat). Tap Pioneer TA for ms delay."
         }
-        "formats" => "USB phone audio is stereo. Dolby Atmos DSP shapes Pioneer 13-band EQ and tone.",
         "speakers" => "Speaker level edits go to Pioneer DSP. Use Subwoofer for live sub level.",
         "timing" => "Listening position sends to Pioneer DSP. Tap Time alignment for Pioneer TA setup.",
         "distances" => "Local distances (cm) only. Not sent to Pioneer DSP.",
@@ -619,7 +631,17 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "update" => {
             "Live receiver version telemetry. Use Pioneer for official USB firmware updates."
         }
-        "diagnostics" => "Live Pioneer 8.11 hardware telemetry, radio probes and USB log export.",
+        "diagnostics" => match m.source_settings {
+            Some(Page::Phone(mode)) => {
+                let report = m.wireless_report();
+                if report.state == avh_state::wireless::UNKNOWN && report.error == 0 {
+                    "No Wi-Fi data from the receiver. Bluetooth alone can’t confirm Wi-Fi."
+                } else {
+                    report.detail(mode)
+                }
+            }
+            _ => "Receiver status and USB log export.",
+        },
         "debug_log" => "Live controller event ring buffer (latest 32 events).",
         "reset" => "Resetting Material may change Pioneer brightness, EQ or subwoofer settings.",
         "date_time" if m.time_unset => "No valid receiver clock. Use Pioneer to check unit time.",
@@ -704,6 +726,9 @@ impl Frame {
     }
     fn choices(&mut self, m: &Panel, id: Id) {
         self.header(&item(id).unwrap().label, true, m.factory_home);
+        self.choice_grid(m, id);
+    }
+    fn choice_grid(&mut self, m: &Panel, id: Id) {
         let mut entries = if m.receiver_build && id == "atmos_mode" {
             vec!["Multichannel", "Stereo only"]
         } else {
@@ -718,11 +743,17 @@ impl Frame {
         }
         let selected = match id {
             "recipe" => -1,
+            "dolby_profile" if m.settings.value("dolby_enable") == 0 => 0,
             "lp_order" if m.factory_home && !m.native_slope_known => -1,
             "slot" => m.settings.mixer.slot() as i16,
             _ => m.settings.value(id),
         };
-        let h = (388 / entries.len().div_ceil(2) as i32).min(93);
+        let presets = id == "dolby_profile" && m.factory_home;
+        let h = if presets {
+            111
+        } else {
+            (388 / entries.len().div_ceil(2) as i32).min(93)
+        };
         let tone_block = m.tone_blocked(id);
         let time_choices_disabled =
             m.factory_home && m.time_unset && matches!(id, "clock" | "date_order" | "clock_style");
@@ -736,7 +767,8 @@ impl Frame {
                 || (m.factory_home && m.time_unset && id == "trigger" && i == 1);
             let on = selected == i as i16 && !disabled;
             let fill = if on { t.shade } else { t.rail };
-            self.p.block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18 + lift, fill);
+            self.p
+                .block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18 + lift, fill);
             if on {
                 self.p.icon(Icon::Check, r.0 + 300, r.cy(), 24, t.on_shade);
             }
@@ -747,10 +779,26 @@ impl Frame {
             } else {
                 name
             };
+            if presets {
+                let hint = [
+                    "Bypass preset effects",
+                    "Balanced with leveling",
+                    "Wide with clear speech",
+                    "Balanced stereo",
+                    "Emphasize voices",
+                    "Use your current settings",
+                ][i];
+                self.p.note(Area(r.0 + 20, r.cy() + 2, 278, 36), hint, 16);
+            }
             self.p.left(
-                Area(r.0 + 16, r.1, 268, r.3),
+                Area(
+                    r.0 + if presets { 20 } else { 16 },
+                    r.1 - if presets { 16 } else { 0 },
+                    268,
+                    r.3,
+                ),
                 text,
-                18,
+                if presets { 20 } else { 18 },
                 if disabled {
                     t.hint
                 } else if on {
@@ -813,11 +861,6 @@ impl Frame {
             "side" if m.factory_home => "Driver position (local)",
             "aa_launch" if m.factory_home => "Android Auto auto-launch (local)",
             "sync_clock" if m.factory_home => "Use receiver clock",
-            "atmos_mode" if m.factory_home => "Dolby Atmos",
-            "joc_layout" if m.factory_home => "Mix layout (local)",
-            "center_db" if m.factory_home => "Center mix",
-            "height_db" if m.factory_home => "Height mix",
-            "surround_db" if m.factory_home => "Surround mix",
             "atmos_mode" if m.receiver_build => "Decoded input",
             "raw_joc" if m.receiver_build => "Multichannel input",
             _ if s.value("speaker_mode") == 1 => match id {
@@ -830,7 +873,6 @@ impl Frame {
             _ => r.label.as_str(),
         };
         let blocked = match id {
-            "atmos_mode" if m.factory_home => Some("No Atmos decoder"),
             "time_year" | "time_month" | "time_day" | "time_hour" | "time_min" | "sync_clock"
                 if m.time_unset =>
             {
@@ -1225,9 +1267,7 @@ impl Panel {
             },
             "custom_ready" if self.factory_home => "Not supported".into(),
             "firmware" if self.receiver_build => "8.11 reference".into(),
-            "raw_joc" if self.factory_home => "No Atmos decoder".into(),
             "raw_joc" if self.receiver_build => "Decoded PCM".into(),
-            "cabin_route" | "height_route" if self.factory_home => "Settings only".into(),
             "cabin_route" if self.receiver_build => "4.1 or stereo".into(),
             "cp_fmt" | "aa_fmt" if self.factory_home => "Stereo only (2ch)".into(),
             "cp_fmt" | "aa_fmt" if self.receiver_build => "Unverified".into(),
@@ -1379,7 +1419,7 @@ impl Frame {
                 m.factory_home,
             )
         } else {
-            self.header(&p.title, true, m.factory_home)
+            self.header(section_title(m, p), true, m.factory_home)
         }
         let pinned = s.favorites.iter().any(|k| k == id);
         let full = s.favorites.len() >= catalog::MAX_PINS && !pinned;
@@ -1448,6 +1488,15 @@ impl Frame {
             self.native_projection_view(m, full);
             return;
         }
+        if m.factory_home && id == "joc_render" {
+            self.choice_grid(m, "dolby_profile");
+            self.p.note(Area(116, 424, 696, 40), "Presets change stereo EQ and tone across all sources.", 16);
+            return;
+        }
+        if m.factory_home && id == "formats" {
+            self.phone_audio(m);
+            return;
+        }
         let mut x = 116;
         let mut y = 78;
         if id == "guide" {
@@ -1505,13 +1554,54 @@ impl Frame {
                 "No board RTC time reported yet."
             } else if m.receiver_build && id == "info" {
                 "Display processor build. Installed firmware unknown."
-            } else if m.receiver_build && id == "atmos" {
-                "Evolution X Dolby Atmos DSP for local and hardware audio."
             } else {
                 &p.note
             },
             15,
         )
+    }
+    fn phone_audio(&mut self, m: &Panel) {
+        use crate::bridge::{AVH_PROJ_AA_MEDIA, AVH_PROJ_CP_AUDIO};
+        let t = self.p.t;
+        // Focus and BT pairing say nothing about the codec being played.
+        // Show receiver capabilities independently from live activity.
+        let tel = m.telemetry.as_ref();
+        let focus = tel.map_or(0, |v| v.proj_audio_focus);
+        for (i, (name, format, live)) in [
+            ("Apple CarPlay", "Stereo", focus & AVH_PROJ_CP_AUDIO != 0),
+            ("Android Auto", "Stereo PCM", focus & AVH_PROJ_AA_MEDIA != 0),
+            (
+                "Bluetooth",
+                "Stereo · SBC / AAC",
+                tel.is_some_and(|v| v.bt_connected != 0),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (alpha, lift) = self.motion.settings_reveal(i + 1);
+            let row = t.reveal(alpha);
+            let y = 123 + i as i32 * 80 + lift;
+            self.p.icon(Icon::Source(i as u8), 149, y, 28, row.key);
+            self.p.left(Area(182, y - 28, 192, 56), name, 20, row.text);
+            if live {
+                let state = if i == 2 { "Connected" } else { "Audio focus" };
+                self.p.label(Area(376, y - 24, 176, 48), state, 16, row.key);
+            }
+            self.p
+                .right(Area(560, y - 28, 224, 56), format, 18, row.hint);
+            if i < 2 {
+                self.p.block(Area(182, y + 40, 602, 1), 0, row.edge);
+            }
+        }
+        self.p.block(Area(116, 343, 692, 108), 24, t.rail);
+        self.p
+            .left(Area(140, 355, 640, 40), "Dolby Atmos", 20, t.text);
+        self.p.note(
+            Area(140, 395, 644, 38),
+            "These inputs deliver stereo. The receiver can’t decode Atmos from them.",
+            17,
+        );
     }
     fn pair_phone(&mut self, m: &Panel) {
         self.header("Pair a phone", true, true);
@@ -1822,16 +1912,20 @@ impl Frame {
             self.cmd(r, Command::Tap(id));
         }
 
-        // Row 2: Live connected phone / session name + audio/video/nav/call focus badges
+        // The stock label may contain a track title or device ID. Use the
+        // confirmed projection mode for the session name.
         self.p.block(Area(116, 148, 696, 58), 14, t.rail);
         let (phone_label, focus_label, wifi_label, hfp_label) = match &m.telemetry {
             Some(tel) => {
-                let p = if !tel.proj_phone_name_str().is_empty() {
-                    tel.proj_phone_name_str().to_string()
-                } else if tel.bt_connected != 0 && !tel.bt_device_str().is_empty() {
-                    format!("BT: {}", tel.bt_device_str())
-                } else {
-                    "No active phone session".into()
+                let active = m.connection
+                    .filter(|s| s.step == avh_state::connection::Step::Transport)
+                    .and_then(|s| s.active.filter(|mode| s.allowed(*mode)));
+                let p = match active {
+                    Some(Mode::Apple) => "Apple CarPlay".to_string(),
+                    Some(Mode::Android) => "Android Auto".to_string(),
+                    None if tel.bt_connected != 0 && !tel.bt_device_str().is_empty() =>
+                        format!("Bluetooth · {}", tel.bt_device_str()),
+                    None => "No active phone session".into(),
                 };
                 let f = tel.proj_focus_summary();
                 let w = tel.wifi_label().to_string();
@@ -1892,7 +1986,8 @@ impl Frame {
         self.rule(350);
 
         // Row 5: Wi-Fi & HFP status strip
-        self.p.note(Area(122, 360, 380, 46), &format!("Wi-Fi: {wifi_label}"), 15);
+        self.p.icon(Icon::Wireless, 140, 383, 22, t.hint);
+        self.p.note(Area(166, 360, 336, 46), &wifi_label, 16);
         self.p.label(
             Area(510, 360, 294, 46),
             &format!("HFP: {hfp_label}"),
@@ -1989,13 +2084,13 @@ impl Frame {
                 self.back_button(m.factory_home);
                 self.p.left(Area(178, 6, 624, 36), &g.title, 24, t.text);
                 let summary = match (m.factory_home, g.id.as_str()) {
-                    (true, "spatial") => "Dolby Atmos, mix and stereo",
+                    (true, "spatial") => "Presets, stereo effects and phone audio",
                     (true, "phones") => "Phone, pairing and calls",
                     _ => &g.summary,
                 };
                 self.p.note(Area(178, 41, 624, 30), summary, 16);
                 self.tiles(g.sections.iter().map(|p| {
-                    (p.title.as_str(), p.icon.as_str(), View::Leaf(&p.id))
+                    (section_title(m, p), p.icon.as_str(), View::Leaf(&p.id))
                 }))
             }
             Some(View::Favorites) => {
@@ -2018,7 +2113,7 @@ impl Frame {
                     )
                 } else {
                     self.tiles(m.settings.favorites.iter().filter_map(|k| page(k))
-                        .map(|p| (p.title.as_str(), p.icon.as_str(), View::Leaf(&p.id)))
+                        .map(|p| (section_title(m, p), p.icon.as_str(), View::Leaf(&p.id)))
                         .collect::<Vec<_>>().into_iter())
                 }
             }

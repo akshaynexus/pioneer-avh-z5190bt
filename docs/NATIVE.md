@@ -40,7 +40,7 @@ The [Dark and Sunlight comparison](LIGHT.md#dark-and-sunlight-under-the-same-sim
 * Favorites (up to 12), tile order and local preferences stay in RAM for this boot. Pioneer’s retention of changes across restarts is unverified.
 * Use Pioneer for transport, pairing, calls, steering controls, master volume and mute, Auto EQ measurement, receiver time and firmware information. Material sends no volume or mute commands.
 * [Stock 8.11 has no enabled Wi-Fi or wireless projection](NATIVE-WIRELESS.md). The physical Wi-Fi chipset is unknown. Projection preferences in Material are local.
-* Spatial and Atmos controls are preview settings only. Material has no active native mix path. The examined CarPlay, Android Auto and Linux-to-DSP ALSA paths carry one or two channels. Apple Music Dolby Atmos over projection is unsupported. Local E-AC-3 JOC decoding belongs to the separate offline tools.
+* Listening presets request stereo EQ and tone adjustments. Phone audio shows the capabilities of CarPlay, Android Auto and Bluetooth. These stock inputs do not deliver an Atmos stream to Material. See [audio limits](NATIVE-AUDIO.md).
 
 ## Controller changes and memory
 

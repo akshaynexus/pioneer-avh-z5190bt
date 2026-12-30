@@ -42,13 +42,17 @@ The label appears only after the dimmer has initialized and the brightness ramp 
 
 Tap **Bluetooth**, **FM radio**, **USB** or **AUX** on **Sources** to request Pioneer’s player or tuner. Pioneer handles playback and station selection. Press the hardware Home key and wait two seconds for Material to return.
 
-**Phone & Bluetooth → Phone projection** reports USB status. Tap **Apple CarPlay** or **Android Auto** here or on **Sources** to [open an existing, permitted wired session](SOURCE-ROUTING.md). If the connected status screen remains visible, tap **Open USB session** to retry. **USB blocked** and **No USB session** give status only. Driver position and auto-launch stay local. Use Pioneer for pairing and permissions. [Wireless projection](NATIVE-WIRELESS.md) is unavailable.
+**Phone & Bluetooth → Phone projection** reports USB status. Tap **Apple CarPlay** or **Android Auto** here or on **Sources** to [open an existing, permitted wired session](SOURCE-ROUTING.md). If the connected status screen remains visible, tap **Open USB session** to retry.
+
+**Wi-Fi** opens receiver diagnostics. **USB** opens phone setup. A detected adapter still needs a working driver and network. **Available** means the receiver can begin pairing. **Phone connected** confirms a network link. The message changes from **Waiting for projection** to **Wireless projection active** only on a matching app confirmation. A missing status feed appears as **Status unknown**. The display controller on physical hardware still lacks a verified wireless status feed. See [wireless limits](NATIVE-WIRELESS.md).
+
+**Spatial audio → Listening presets** applies stereo EQ and tone settings across sources. Choose **Off** to bypass the preset. **Phone audio** lists the supported formats for Apple CarPlay, Android Auto and Bluetooth. A phone’s Atmos badge cannot confirm Atmos decoding on the receiver.
 
 ### Other settings by category
 
 | Under Settings | Session only | Unavailable in Material 07 |
 | --- | --- | --- |
-| Sound · Spatial audio | Preamp, Source levels, More source levels, Playback volume, Dolby Atmos mix preview and Stereo soundstage | Master volume, mute and native Atmos decoding. Audio formats explains the two-channel projection limit. |
+| Sound · Spatial audio | Preamp and playback trim | Native Dolby Atmos decoding over CarPlay, Android Auto and Bluetooth. |
 | Speaker setup | Other speaker levels, Time alignment, Speaker distances, Calculated delays, high-pass filters, Output & muting and Network crossover | Speaker routing. Neither **Auto EQ & time alignment** nor **Auto EQ & measurement** can run a microphone test or load results. |
 | Display & touch | Background & clock, Touch response and calibration, Key illumination preview, Screen format and Picture adjustment | Image import, physical key colors and video processing |
 | Phone & Bluetooth | Bluetooth devices, Pairing & PIN preferences, Phone calls and Phone & guidance audio | Discovery, Device connections, PIN entry, clearing Bluetooth memory, calls and guidance mixing. Device information lacks hardware addresses. |
@@ -62,7 +66,7 @@ Tap **Bluetooth**, **FM radio**, **USB** or **AUX** on **Sources** to request Pi
 [Browse every settings page from the Material 06 ARM build](receiver/README.md#every-settings-page). In Material 06, the browser preview, and the earlier Linux workbench (05), preferences are saved in a portable JSON profile (or browser export) with no Pioneer controller service calls:
 
 * **Theme & Display**: New profiles start in Dark mode at full daytime request (`48` of `48`). Change palette under **Settings → Display & touch → Theme & clock → Appearance** or via the Home sun/moon toggle (which overrides Follow dimmer without changing brightness). Hardware duty and refresh appear only when a host/board caller reports them; **Sunlight** exits back to saved choices and never saves itself.
-* **Local sound & Atmos clips**: Under **Settings → Spatial audio → Dolby Atmos**, Material 06 accepts already decoded 5.1 or 5.1.4 PCM channels via its audio API, while the earlier Linux workbench (`avh-audio`) decodes local raw E-AC-3 JOC clips (`Auto · JOC` or `Off · stereo`, 5.1.4 or 5.1 before starting the next track, with live Center, Surrounds, and Height mix trims). **Stereo soundstage** adjusts width, ambience, rear delay, and seat locally (`Reset soundstage` restores defaults); a stereo mix has no Atmos objects to recover. The browser previews settings and auditions stereo only. See [INSTALL.md](INSTALL.md) and [ENGINEERING.md](ENGINEERING.md).
+* **Local sound & Atmos clips**: Under **Settings → Spatial audio → JOC speaker render**, Material 06 accepts already decoded 5.1 or 5.1.4 PCM channels via its audio API, while the earlier Linux workbench (`avh-audio`) decodes local raw E-AC-3 JOC clips (`Auto · JOC` or `Off · stereo`, 5.1.4 or 5.1 before starting the next track, with live Center, Surrounds, and Height mix trims). **Stereo soundstage** adjusts width, ambience, rear delay, and seat locally (`Reset soundstage` restores defaults); a stereo mix has no Atmos objects to recover. The browser previews settings and auditions stereo only. See [INSTALL.md](INSTALL.md) and [ENGINEERING.md](ENGINEERING.md).
 * **Shortcuts & organization**: Drag a band on the Material 06 EQ curve and release for one session undo step, compare or copy presets A and B under **Sound → Equalizer & presets**, star up to 12 pages into **Settings → Favorites**, and reorder Home source tiles with **Edit**.
 
 ## Cross-reference
@@ -78,7 +82,7 @@ Preferences can be edited even when a source is disconnected, while receiver-onl
 | 38 | Sound | Source levels · More source levels | Source offsets use FM as the reference. Physical source selection requires the receiver. |
 | 38 | Sound | Save & load sound | Save and recall one complete sound setup locally. Auto EQ results require microphone integration. |
 | 16, 44–46 | Sound | Playback volume | Media gain and mute affect local playback. Phone guidance depends on a connected receiver. |
-| Added | Spatial audio | Dolby Atmos · Stereo soundstage · Audio formats | Choose the speaker layout and adjust channel trims, stereo width, ambience and rear delay. Formats describes the signal path. |
+| Added | Spatial audio | Stereo effects · Listening presets · Stereo soundstage · Phone audio | Apply a stereo preset, adjust the soundstage and check phone input capabilities. |
 | 38–40 | Speaker setup | Speaker levels · Time alignment · Speaker distances · Calculated delays · Crossover filters | Adjust levels, crossover and time alignment for local 4.1. The Subwoofer shortcut provides level, polarity, cutoff and bypass. |
 | 38–40 | Speaker setup | Auto EQ & time alignment · Auto EQ & measurement | Select measurement position or tune manually. No microphone run or Auto EQ result is simulated. |
 | 8, 33, 37–40 | Speaker setup | Output & muting · Network crossover | Store speaker mode, crossover targets and mute preferences. The local monitor uses the standard cabin mix. Network wiring and amplifier routing require the unit. |

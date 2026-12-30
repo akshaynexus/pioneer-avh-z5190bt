@@ -220,7 +220,7 @@ const BLOCK_STAGE: u8 = 1 << 4;
 
 /// Compute a subtle, reversible spatial soundstage contour for Pioneer's 13-band GEQ
 /// (even dB steps in `-4..=+4` dB across `1.25k-12.5k Hz`).
-/// Pass `virt = 0` when Dolby Atmos is active (already handled by `compose_hardware_dsp`).
+/// Pass `virt = 0` when preset effects handle it in `compose_hardware_dsp`.
 fn spatial_stage_contour(virt: i16, space: i16, width: i16) -> [i8; 13] {
     let mut acc = [0.0f32; 13];
 
@@ -548,7 +548,7 @@ impl Home {
             && matches!(self.panel.page, Page::Player | Page::Phone(_))
         {
             self.panel.page = Page::Home;
-            self.panel.source_settings = false;
+            self.panel.source_settings = None;
         }
         self.panel.native_stage = 0;
         self.panel.native_slope_known = false;
@@ -946,7 +946,7 @@ impl Home {
                     }
                     self.panel.disc_view = true;
                     self.panel.page = Page::Player;
-                    self.panel.source_settings = false;
+                    self.panel.source_settings = None;
                     self.panel.menu = Default::default();
                     return self.paint();
                 }
@@ -1033,7 +1033,7 @@ impl Home {
         if matches!(act, Act::Menu(cmd) if self.panel.preserve_native_slope(cmd)) {
             intent.flags &= !INTENT_SUB_SLOPE;
         }
-        // Evolution X Dolby Atmos DSP + Stereo soundstage -> real Pioneer 13-band GEQ + tone registers.
+        // Stereo presets and soundstage map to Pioneer 13-band GEQ and tone registers.
         let mut dsp_tone_bits = 0u8;
         let mut dsp_applied_eq = false;
         if self.panel.factory_home {

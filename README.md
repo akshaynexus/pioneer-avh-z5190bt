@@ -28,10 +28,8 @@ All 69 Material images are emulated with demo inputs. Seven images come from the
 | ![Graphic equalizer with a selectable gain curve](docs/native/equalizer.png) | ![Subwoofer level, crossover and phase](docs/native/subwoofer.png) |
 | **Display** | **Home with a sample clock** |
 | ![Day and night brightness settings](docs/native/display.png) | ![Compact ARM test view of Home with the clock enabled](docs/native/details/home-with-clock.png) |
-| **Spatial audio** | **Dolby Atmos preferences** |
-| ![Local spatial audio preview settings](docs/native/spatial.png) | ![Local Atmos preview settings](docs/native/atmos.png) |
 
-**Sound.** The controller can request Custom1/Custom2 EQ, subwoofer, balance, fader, Bass boost, Loudness, Auto level control and Sound Retriever changes when Pioneer allows them. Opening Material sends no audio changes. Leaving it does not undo edits. Spatial and Atmos settings are local previews with no active mixer. The examined stock audio paths carry at most two channels. Apple Music Dolby Atmos over projection is unsupported. [Native sound controls](docs/NATIVE-AUDIO.md)
+**Sound.** The controller can request Custom1/Custom2 EQ, subwoofer, balance, fader, Bass boost, Loudness, Auto level control and Sound Retriever changes when Pioneer allows them. Opening Material sends no audio changes. Leaving it does not undo edits. Use **Settings → Spatial audio → Listening presets** for stereo tuning. **Phone audio** shows CarPlay, Android Auto and Bluetooth input support. The examined stock phone inputs carry at most two channels. Material has no live Atmos decoder for them. [Native sound controls](docs/NATIVE-AUDIO.md)
 
 **Display.** Sunlight temporarily increases contrast and requests Pioneer’s maximum daytime backlight. [Compare Dark and Sunlight](docs/LIGHT.md#dark-and-sunlight-under-the-same-simulated-limit) with the same simulated 60% limit on a 100% request. The reference caps are all 100%. Pioneer controls the actual limit. Physical brightness and refresh rate are unmeasured.
 

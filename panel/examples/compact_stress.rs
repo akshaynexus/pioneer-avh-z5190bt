@@ -244,7 +244,7 @@ impl ArmRunner {
         self.shadow.native_tone_editable = 0;
         if matches!(self.shadow.page, Page::Player | Page::Phone(_)) {
             self.shadow.page = Page::Home;
-            self.shadow.source_settings = false;
+            self.shadow.source_settings = None;
         }
         self.cached_frame = None;
     }
@@ -925,6 +925,14 @@ fn run_stress(elf: &Path) {
         for p in &g.sections {
             visited_pages += 1;
             r.open_leaf(&p.id, visited_pages);
+            if p.id == "joc_render" {
+                // The native leaf itself is a six-choice stereo preset grid.
+                for index in [3, 4, 0] {
+                    r.tap_act(Act::Menu(MenuCmd::Choose("dolby_profile", index)));
+                    assert_eq!(r.shadow.menu.current(), Some(View::Leaf("joc_render")));
+                }
+                visited_choices += 1;
+            }
             if p.id == "tone" {
                 // Prior Sound/Spatial pages drive Sound Retriever through the
                 // Dolby/Stereo hardware DSP bridge; re-seed neutral tone so the
@@ -1055,7 +1063,6 @@ fn run_stress(elf: &Path) {
 
     for (cat_idx, page_id, row_id) in [
         (2, "speaker_output", "speaker_mode"),
-        (1, "joc_render", "joc_layout"),
         (3, "touch", "debounce"),
         (3, "touch", "tolerance"),
     ] {
@@ -1408,7 +1415,7 @@ fn run_stress(elf: &Path) {
     r.tap_act(Act::Show(Page::Eq));
     r.check_frame();
     let (peak, stack, renders, frame_checks) = r.finish();
-    // The factory receiver disables atmos_mode (no decoder), keeps speaker_mode
+    // The factory receiver replaces the local JOC page with presets, keeps speaker_mode
     // read-only for speaker safety, opens Pioneer TA window 63 for time_align,
     // and replaces the generic projection choice list with native_projection_view.
     assert_eq!(visited_choices, 72, "missing native choice lists");

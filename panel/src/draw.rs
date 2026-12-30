@@ -1129,6 +1129,24 @@ impl<P: Surface> Canvas<P> {
     pub fn left(&mut self, r: Area, s: &str, size: i32, c: Ink) {
         self.text(r, s, size, c, true, false)
     }
+    pub fn right(&mut self, r: Area, s: &str, size: i32, c: Ink) {
+        let width = atlas_width(0, size, s).unwrap_or_else(|| {
+            let face = self.fonts[0];
+            let font = face.as_scaled(
+                size as f32 * face.height_unscaled() / face.units_per_em().unwrap_or(1000.),
+            );
+            s.chars().map(|ch| font.h_advance(font.glyph_id(ch))).sum()
+        });
+        let inset = (r.2 - libm::ceilf(width) as i32).max(0);
+        self.text(
+            Area(r.0 + inset, r.1, r.2 - inset, r.3),
+            s,
+            size,
+            c,
+            false,
+            false,
+        );
+    }
     pub fn note(&mut self, r: Area, s: &str, pt: i32) {
         self.text(r, s, pt, self.t.hint, false, false)
     }

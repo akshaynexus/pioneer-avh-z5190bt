@@ -25,6 +25,7 @@ pub const ACTIVE: u8 = 10;
 pub const ENDED: u8 = 11;
 pub const DETECTED: u8 = 12;
 pub const SERVICE: u8 = 13;
+pub const INVALID_REPORT: u8 = 14;
 
 pub const ERR_RADIO: u8 = 1;
 pub const ERR_BT: u8 = 2;
@@ -33,18 +34,116 @@ pub const ERR_BRIDGE: u8 = 4;
 pub const ERR_PHONE: u8 = 5;
 pub const ERR_LINK: u8 = 6;
 
+/// Keep the shared network status independent of the requested phone app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Unknown,
+    Waiting,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionView {
+    pub title: &'static str,
+    pub wifi: &'static str,
+    pub signal: Signal,
+    pub failed: bool,
+    pub advice: &'static str,
+}
+
 impl Report {
+    pub fn session_in_progress(self) -> bool {
+        matches!(self.state, AP | JOIN | LINK | ACTIVE)
+    }
+
+    fn other(self, mode: Mode) -> bool {
+        self.platform != 0 && self.platform != mode.mask()
+    }
+
+    fn unconfigured(self, mode: Mode) -> bool {
+        self.configured != 0 && self.configured & mode.mask() == 0
+    }
+
+    pub fn view(self, mode: Mode) -> ConnectionView {
+        use Signal::*;
+        let (wifi, signal) = match self.state {
+            ABSENT => ("No adapter detected", Failed),
+            DRIVER => ("Driver unavailable", Failed),
+            CALIBRATION => ("Calibration needed", Failed),
+            SERVICE => ("Service offline", Failed),
+            INVALID_REPORT => ("Status unavailable", Failed),
+            SDIO | USB | DETECTED if self.error == 0 => ("Adapter detected", Waiting),
+            PAIR if self.unconfigured(mode) => ("Available · Setup needed", Ready),
+            PAIR => ("Available", Ready),
+            AP => ("5 GHz available", Ready),
+            JOIN => ("Connecting", Waiting),
+            LINK | ACTIVE if self.error == 0 => ("Phone connected", Ready),
+            _ if self.error == ERR_AP => ("Setup failed", Failed),
+            _ if self.error == ERR_RADIO => ("Check failed", Failed),
+            _ if self.error == ERR_LINK => ("Connection lost", Failed),
+            ENDED => ("Disconnected", Unknown),
+            _ => ("Status unknown", Unknown),
+        };
+        let failed = signal == Failed || (self.error != 0 && !self.other(mode));
+        let title = if signal == Failed {
+            match self.state {
+                SERVICE | INVALID_REPORT => "Can’t check Wi-Fi",
+                _ if self.error == ERR_LINK => "Connection lost",
+                _ => "Wi-Fi unavailable",
+            }
+        } else if self.unconfigured(mode) {
+            "Wireless setup required"
+        } else if self.other(mode) {
+            match self.platform {
+                _ if !self.session_in_progress() => "Connect your phone",
+                1 => "CarPlay in use",
+                _ => "Android Auto in use",
+            }
+        } else if self.error != 0 {
+            match self.error {
+                ERR_BT => "Bluetooth pairing failed",
+                ERR_BRIDGE => "Android Auto couldn’t start",
+                _ => "Wireless connection failed",
+            }
+        } else {
+            match self.state {
+                ACTIVE if self.platform == mode.mask() => "Wireless projection active",
+                LINK | ACTIVE => "Waiting for projection",
+                AP | JOIN => "Connecting your phone",
+                PAIR => "Pair your phone",
+                USB | SDIO | DETECTED => "Checking Wi-Fi",
+                ENDED => "Phone disconnected",
+                _ => "Connect your phone",
+            }
+        };
+        ConnectionView {
+            title,
+            wifi,
+            signal,
+            failed,
+            advice: self.detail(mode),
+        }
+    }
+    /// Short, source-specific readout for the Home tiles.
     pub fn for_mode(self, mode: Mode) -> &'static str {
-        if self.configured != 0 && self.configured & mode.mask() == 0 {
-            return "Wireless profile unavailable";
+        match self.state {
+            ABSENT => "No Wi-Fi adapter",
+            DRIVER | CALIBRATION => "Wi-Fi unavailable",
+            SERVICE => "Wi-Fi service offline",
+            INVALID_REPORT => "Wi-Fi status error",
+            _ if self.unconfigured(mode) => "Wi-Fi setup required",
+            _ if self.other(mode) && !self.session_in_progress() => "Wi-Fi idle",
+            _ if self.other(mode) => "Wi-Fi in use",
+            _ if self.error != 0 => "Wireless failed",
+            PAIR | AP => "Wi-Fi available",
+            JOIN => "Wi-Fi connecting",
+            LINK => "Wi-Fi connected",
+            ACTIVE if self.platform == mode.mask() => "Wireless active",
+            ENDED => "Wi-Fi disconnected",
+            USB | SDIO | DETECTED => "Wi-Fi detected",
+            _ => "Wi-Fi unknown",
         }
-        if self.platform != 0 && self.platform != mode.mask() {
-            return match self.state {
-                ENDED => "Wi-Fi idle",
-                _ => "Wireless receiver busy",
-            };
-        }
-        self.label()
     }
 
     pub fn label(self) -> &'static str {
@@ -52,65 +151,69 @@ impl Report {
             SDIO => "SDIO Wi-Fi detected",
             USB => "USB Wi-Fi detected",
             AP => "5 GHz AP ready",
-            LINK => "Phone link open",
+            LINK => "Wi-Fi connected",
             ABSENT => "No Wi-Fi adapter detected",
             DRIVER => "Wi-Fi driver unavailable",
             CALIBRATION => "Wi-Fi calibration required",
-            PAIR if self.error == ERR_BT => "Bluetooth authorization failed",
-            PAIR => "Wi-Fi ready for pairing",
-            JOIN => "Waiting for phone",
-            ACTIVE => "Projection active",
+            PAIR if self.error == ERR_BT => "Bluetooth pairing failed",
+            PAIR => "Wi-Fi available",
+            JOIN => "Wi-Fi connecting",
+            ACTIVE => "Wireless projection active",
             ENDED if self.error != 0 => "Wireless session failed",
-            ENDED => "Wireless session ended",
+            ENDED => "Wi-Fi disconnected",
             DETECTED => "Wi-Fi detected",
-            SERVICE => "Receiver service unavailable",
+            SERVICE => "Wi-Fi service offline",
+            INVALID_REPORT => "Wi-Fi status error",
             _ if self.error != 0 => "Wi-Fi check failed",
-            _ => "No Wi-Fi report",
+            _ => "Wi-Fi status unknown",
         }
     }
 
     pub fn detail(self, mode: Mode) -> &'static str {
-        if self.configured != 0 && self.configured & mode.mask() == 0 {
-            return match mode {
-                Mode::Apple => "Wireless CarPlay needs a provisioned receiver profile.",
-                Mode::Android => "Wireless Android Auto needs a configured USB bridge.",
-            };
-        }
-        if self.platform != 0 && self.platform != mode.mask() {
-            return match (self.platform, self.state) {
-                (1, ENDED) => "Last session was CarPlay. Pair to use Android Auto.",
-                (2, ENDED) => "Last session was Android Auto. Pair to use CarPlay.",
-                (1, _) => "The receiver is handling CarPlay.",
-                (2, _) => "The receiver is handling Android Auto.",
-                _ => "Waiting for wireless status.",
-            };
-        }
         match self.state {
-            ABSENT => "Connect the supported 5 GHz Wi-Fi adapter.",
-            DRIVER => "Check the Wi-Fi module and adapter firmware.",
-            CALIBRATION => "This radio needs board-specific calibration.",
-            SERVICE => "Check the receiver configuration and startup log.",
-            _ => match self.error {
-                ERR_BT => "Bluetooth authorization failed. Pair again.",
-                ERR_AP => "Network setup failed. Check 5 GHz access point support.",
-                ERR_BRIDGE => "Android Auto USB bridge unavailable. Check VHCI.",
-                ERR_PHONE if mode == Mode::Apple => {
-                    "CarPlay negotiation failed. Check pairing and receiver setup."
-                }
-                ERR_PHONE => "Android Auto negotiation failed. Check the phone and retry.",
-                ERR_LINK => "Phone link lost. Check Wi-Fi and reconnect.",
-                ERR_RADIO => "Radio check failed. Check the adapter and driver.",
-                0 => match self.state {
-                    PAIR => "Pair your phone over Bluetooth to start wireless setup.",
-                    AP | JOIN => "Keep Wi-Fi and Bluetooth on and approve the phone prompt.",
-                    LINK => "Transport connected. Waiting for the projection engine.",
-                    ACTIVE => "The receiver confirmed wireless projection.",
-                    ENDED => "Reconnect your phone to start a new session.",
-                    SDIO | USB | DETECTED => "Checking the radio and receiver service.",
-                    _ => "Adapter status unknown. Check the receiver service.",
-                },
-                _ => "Check the wireless receiver log.",
+            ABSENT => return "Check the 5 GHz adapter or use a USB cable.",
+            DRIVER => return "Check the adapter driver or use USB.",
+            CALIBRATION => return "Check the adapter calibration or use USB.",
+            SERVICE => return "Restart the wireless service or use USB.",
+            INVALID_REPORT => return "Check the wireless service on the receiver.",
+            _ if self.error == ERR_AP => {
+                return "Check that the adapter can start a 5 GHz network."
+            }
+            _ if self.error == ERR_RADIO => return "Check the Wi-Fi adapter and driver.",
+            _ if self.error == ERR_LINK => return "Check Wi-Fi on your phone and reconnect.",
+            _ => {}
+        }
+        if self.unconfigured(mode) {
+            return match mode {
+                Mode::Apple => "Set up CarPlay on the receiver or use USB.",
+                Mode::Android => "Set up the Android Auto bridge or use USB.",
+            };
+        }
+        if self.other(mode) {
+            return if self.session_in_progress() {
+                "Disconnect the other phone to switch."
+            } else {
+                "Pair over Bluetooth or use a USB cable."
+            };
+        }
+        match self.error {
+            ERR_BT => "Try pairing again in Bluetooth settings.",
+            ERR_BRIDGE => "Check the Android Auto USB bridge and retry.",
+            ERR_PHONE if mode == Mode::Apple => {
+                "Confirm CarPlay is enabled on your iPhone and retry."
+            }
+            ERR_PHONE => "Check Android Auto permissions on your phone and retry.",
+            0 => match self.state {
+                PAIR => "Use Bluetooth to start a wireless connection.",
+                AP | JOIN => "Leave Wi-Fi on and follow the steps on your phone.",
+                LINK => "Check your phone for a prompt to continue.",
+                ACTIVE if self.platform == mode.mask() => "Your phone is connected over Wi-Fi.",
+                ACTIVE => "The receiver has not identified the active phone profile.",
+                ENDED => "Reconnect your phone to start a new session.",
+                SDIO | USB | DETECTED => "Checking the adapter driver and network support.",
+                _ => "The receiver hasn’t reported Wi-Fi status. Use a USB cable.",
             },
+            _ => "Check the wireless receiver log.",
         }
     }
 }
@@ -156,7 +259,11 @@ impl Report {
             || s.platform > 2
             || s.error > ERR_LINK
             || (s.platform != 0 && s.platform & s.configured == 0)
-            || (s.state == ProjectionActive && (s.platform == 0 || s.error != 0))
+            || (s.state == ProjectionActive && s.platform == 0)
+            || (matches!(
+                s.state,
+                ProjectionActive | TransportConnected | ApReady | Connecting
+            ) && s.error != 0)
         {
             return None;
         }
@@ -198,27 +305,40 @@ impl Report {
     }
 
     pub fn read() -> Self {
-        use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf};
+        use std::path::PathBuf;
         let path = std::env::var_os("AVH_WIRELESS_STATUS")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/run/avh-wireless.status"));
-        let load = || {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-                .ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
-            if bytes.len() > 4096 {
-                return None;
-            }
-            Self::decode(&bytes)
+        Self::read_path(&path)
+    }
+
+    fn read_path(path: &std::path::Path) -> Self {
+        use std::{
+            fs::OpenOptions,
+            io::{ErrorKind, Read},
+            os::unix::fs::OpenOptionsExt,
         };
-        load().unwrap_or_default()
+        let invalid = Self {
+            state: INVALID_REPORT,
+            ..Self::default()
+        };
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(_) => return invalid,
+        };
+        let mut bytes = Vec::new();
+        if !file.metadata().is_ok_and(|m| m.is_file())
+            || file.take(4097).read_to_end(&mut bytes).is_err()
+            || bytes.len() > 4096
+        {
+            return invalid;
+        }
+        Self::decode(&bytes).unwrap_or(invalid)
     }
 }
 
@@ -227,14 +347,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn availability_link_and_projection_are_independent() {
+        for mode in [Mode::Android, Mode::Apple] {
+            let mut r = Report {
+                configured: 3,
+                platform: mode.mask(),
+                ..Report::default()
+            };
+            for (state, wifi, title) in [
+                (UNKNOWN, "Status unknown", "Connect your phone"),
+                (ABSENT, "No adapter detected", "Wi-Fi unavailable"),
+                (USB, "Adapter detected", "Checking Wi-Fi"),
+                (PAIR, "Available", "Pair your phone"),
+                (AP, "5 GHz available", "Connecting your phone"),
+                (JOIN, "Connecting", "Connecting your phone"),
+                (LINK, "Phone connected", "Waiting for projection"),
+                (ACTIVE, "Phone connected", "Wireless projection active"),
+                (ENDED, "Disconnected", "Phone disconnected"),
+            ] {
+                r.state = state;
+                let v = r.view(mode);
+                assert_eq!((v.wifi, v.title), (wifi, title));
+                assert_eq!(v.failed, state == ABSENT);
+            }
+            r.error = ERR_PHONE;
+            assert!(r.view(mode).failed);
+            r.error = ERR_LINK;
+            assert_eq!(r.view(mode).wifi, "Connection lost");
+            r.state = PAIR;
+            r.error = ERR_BT;
+            assert_eq!(r.view(mode).wifi, "Available");
+            assert_eq!(r.view(mode).title, "Bluetooth pairing failed");
+        }
+    }
+
+    #[test]
+    fn unavailable_or_invalid_status_never_confirms_a_connection() {
+        let path = std::env::temp_dir().join(format!("avh-radio-{}.test", std::process::id()));
+        assert_eq!(Report::read_path(&path).state, UNKNOWN);
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(4097).unwrap();
+        assert_eq!(Report::read_path(&path).state, INVALID_REPORT);
+        std::fs::write(&path, b"bad snapshot").unwrap();
+        assert_eq!(Report::read_path(&path).state, INVALID_REPORT);
+        std::fs::write(&path, br#"{"state":"TransportConnected","owner_pid":0}"#).unwrap();
+        assert_eq!(Report::read_path(&path).state, SERVICE);
+        std::fs::remove_file(path).unwrap();
+        assert!(Report::decode(br#"{"state":"TransportConnected","error":5}"#).is_none());
+    }
+
+    #[test]
     fn wireless_state_is_mode_specific_and_transport_is_not_projection() {
         let a = Report::decode(
             br#"{"state":"TransportConnected","configured":2,"platform":2,"ssid":"Secret"}"#,
         )
         .unwrap();
-        assert_eq!(a.label(), "Phone link open");
-        assert_eq!(a.for_mode(Mode::Apple), "Wireless profile unavailable");
-        assert!(a.detail(Mode::Apple).contains("provisioned"));
+        assert_eq!(a.label(), "Wi-Fi connected");
+        assert_eq!(a.for_mode(Mode::Apple), "Wi-Fi setup required");
+        assert!(a.detail(Mode::Apple).contains("CarPlay"));
         assert!(!a.detail(Mode::Android).contains("Secret"));
         assert!(Report::decode(br#"{"state":"ProjectionActive"}"#).is_none());
         assert!(
@@ -242,7 +412,7 @@ mod tests {
                 .is_none()
         );
         assert!(Report::decode(b"{").is_none());
-        assert_eq!(Report::default().label(), "No Wi-Fi report");
+        assert_eq!(Report::default().label(), "Wi-Fi status unknown");
         assert_eq!(
             Report::decode(br#"{"state":"NoWifiDetected"}"#)
                 .unwrap()
@@ -250,7 +420,7 @@ mod tests {
             ABSENT
         );
         let e = Report::decode(br#"{"state":"Disconnected","configured":3,"platform":1,"error":5,"last_error":"Private"}"#).unwrap();
-        assert!(e.detail(Mode::Apple).contains("CarPlay negotiation failed"));
+        assert!(e.detail(Mode::Apple).contains("CarPlay"));
         assert!(!e.detail(Mode::Android).contains("failed"));
         assert!(!e.for_mode(Mode::Android).contains("failed"));
     }

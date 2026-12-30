@@ -61,6 +61,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         .map(|t| (t.disc_avail != 0, t.front_source == 6));
     let next_disc = Some((snap.disc_avail != 0, snap.front_source == 6));
     let disc_changed = prev_disc != next_disc;
+    let wireless_changed = home.panel.wireless_report() != snap.wireless();
     home.panel.telemetry = Some(snap);
 
     if snap.master_vol <= 40 && home.panel.master_vol.is_none() {
@@ -149,7 +150,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
     }
 
     let visible = matches!(home.panel.page, Page::Player | Page::Light | Page::Phone(_))
-        || (home.panel.page == Page::Home && disc_changed)
+        || (home.panel.page == Page::Home && (disc_changed || wireless_changed))
         || (home.panel.page == Page::Settings
             && matches!(
                 home.panel.menu.current(),
@@ -164,6 +165,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                         | "pairing"
                         | "calls"
                         | "projection"
+                        | "formats"
                         | "speakers"
                         | "timing"
                         | "speaker_output"
@@ -505,6 +507,34 @@ mod tests {
 }
 
 #[test]
+fn phone_audio_refreshes_live_connection_and_media_focus() {
+    use crate::bridge::{AVH_PROJ_AA_MEDIA, AVH_PROJ_CP_AUDIO};
+    use crate::home::{tests::native_opened, Act, Command, FRAME};
+    let mut m = native_opened();
+    let focus = m.focus;
+    m.apply(Act::Show(Page::Settings), 0, 0);
+    m.apply(Act::Menu(Command::Open(View::Leaf("formats"))), 0, 0);
+    let pixels = |m: &Home| m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    let idle = pixels(&m);
+    for (bt_connected, proj_audio_focus) in [(1, 0), (0, AVH_PROJ_AA_MEDIA), (0, AVH_PROJ_CP_AUDIO)]
+    {
+        let tel = NativeTelemetry {
+            bt_connected,
+            proj_audio_focus,
+            ..Default::default()
+        };
+        assert_eq!(push_telemetry(&mut m, focus, tel), Ok(FRAME));
+        assert!(pixels(&m) != idle);
+        assert_eq!(push_telemetry(&mut m, focus, tel), Ok(0));
+        assert_eq!(
+            push_telemetry(&mut m, focus, NativeTelemetry::default()),
+            Ok(FRAME)
+        );
+        assert!(pixels(&m) == idle);
+    }
+}
+
+#[test]
 fn phone_reports_update_without_enabling_a_wired_session() {
     use crate::home::{
         tests::{assert_compact_frame_clean, native_opened},
@@ -513,6 +543,11 @@ fn phone_reports_update_without_enabling_a_wired_session() {
     use avh_state::wireless::*;
     let mut m = native_opened();
     let f = m.focus;
+    let mut home = crate::bridge::NativeTelemetry::default();
+    push_telemetry(&mut m, f, home).unwrap();
+    home.wifi_state = PAIR;
+    assert_eq!(push_telemetry(&mut m, f, home), Ok(FRAME));
+    assert_eq!(push_telemetry(&mut m, f, home), Ok(0));
     for (i, mode) in [Mode::Apple, Mode::Android].into_iter().enumerate() {
         m.apply(Act::Show(Page::Phone(mode)), 0, 0);
         let mut tel = crate::bridge::NativeTelemetry {
@@ -520,7 +555,21 @@ fn phone_reports_update_without_enabling_a_wired_session() {
             wifi_platform: mode.mask(),
             ..Default::default()
         };
-        for state in [ABSENT, USB, DRIVER, CALIBRATION, PAIR, AP, JOIN, LINK, ENDED, UNKNOWN] {
+        for state in [
+            ABSENT,
+            USB,
+            DRIVER,
+            CALIBRATION,
+            PAIR,
+            AP,
+            JOIN,
+            LINK,
+            ACTIVE,
+            ENDED,
+            INVALID_REPORT,
+            SERVICE,
+            UNKNOWN,
+        ] {
             tel.wifi_state = state;
             tel.wifi_error = if state == ENDED { ERR_PHONE } else { 0 };
             assert_eq!(push_telemetry(&mut m, f, tel), Ok(FRAME));
@@ -530,6 +579,14 @@ fn phone_reports_update_without_enabling_a_wired_session() {
             assert!(frame.center(action).is_none());
             assert_eq!(m.panel.wireless_report().state, state);
             assert_eq!(push_telemetry(&mut m, f, tel), Ok(0));
+        }
+        for id in ["diagnostics", "projection", "bluetooth"] {
+            let act = Act::OpenSourceSetting(id);
+            assert!(m.frame.as_ref().unwrap().center(act).is_some());
+            m.apply(act, 0, 0);
+            assert_eq!(m.panel.menu.current(), Some(View::Leaf(id)));
+            m.apply(Act::Menu(Command::Back), 0, 0);
+            assert_eq!(m.panel.page, Page::Phone(mode));
         }
     }
 }

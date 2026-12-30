@@ -37,7 +37,8 @@ enum avh_wifi_probe_state {
     AVH_WIFI_CONNECTED = 4,      /* Transport open, projection unconfirmed */
     AVH_WIFI_ABSENT = 5, AVH_WIFI_DRIVER = 6, AVH_WIFI_CALIBRATION = 7,
     AVH_WIFI_PAIR = 8, AVH_WIFI_JOIN = 9, AVH_WIFI_ACTIVE = 10,
-    AVH_WIFI_ENDED = 11, AVH_WIFI_DETECTED = 12, AVH_WIFI_SERVICE = 13
+    AVH_WIFI_ENDED = 11, AVH_WIFI_DETECTED = 12, AVH_WIFI_SERVICE = 13,
+    AVH_WIFI_INVALID_REPORT = 14
 };
 
 /* Projection audio/video/call focus bitmask (avh_telemetry.proj_audio_focus). */

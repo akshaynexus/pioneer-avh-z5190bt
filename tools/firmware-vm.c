@@ -869,6 +869,18 @@ static unsigned text_pixels(int top) {
     }
   return count;
 }
+#ifdef AVH_VM_DISPLAY
+/* Compare the three independent readings without relying on font colour. */
+static unsigned phone_region(int x0, int y0, int x1, int y1) {
+  unsigned *pixels = frame(), result = 0;
+  if (!pixels)
+    verify(false, "Missing Material phone framebuffer");
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x)
+      result = 31u * result + pixels[y * WIDTH + x];
+  return result;
+}
+#endif
 static void exercise(void) {
   if (state) {
     tap(544, 43);
@@ -956,17 +968,33 @@ static void exercise(void) {
         const unsigned page = side ? MATERIAL_PAGE_ANDROID_AUTO : MATERIAL_PAGE_CARPLAY;
         tap(side ? 462 : 226, 168);
         verify(material() && word(state + 80) == page, "Material phone setup");
-        unsigned before = text_pixels(264);
-        media->wireless[0] = 11; /* Disconnected */
+        unsigned before = phone_region(210, 108, 790, 188);
+        unsigned wifi = phone_region(354, 232, 752, 280);
+        unsigned usb = phone_region(354, 306, 752, 354);
+        media->wireless[0] = 4;  /* Phone linked, projection unconfirmed */
         media->wireless[1] = 3;  /* both profiles */
         media->wireless[2] = side + 1;
+        advance(1400);
+        unsigned linked = phone_region(354, 232, 752, 280);
+        unsigned pending = phone_region(210, 108, 790, 188);
+        verify(linked != wifi && pending != before, "Phone link visible");
+        media->wireless[0] = 10; /* Projection confirmed */
+        advance(1400);
+        verify(phone_region(354, 232, 752, 280) == linked &&
+               phone_region(210, 108, 790, 188) != pending,
+               "Projection starts independently of Wi-Fi");
+        media->wireless[0] = 11; /* Disconnected */
         media->wireless[3] = 5;  /* phone handshake */
         advance(1400);
-        verify(material() && word(state + 80) == page && text_pixels(264) != before,
-               "Live wireless error on phone screen");
+        verify(material() && word(state + 80) == page &&
+               phone_region(210, 108, 790, 188) != before &&
+               phone_region(354, 232, 752, 280) != linked &&
+               phone_region(354, 306, 752, 354) == usb,
+               "Live wireless error leaves USB untouched");
         memset(media->wireless, 0, sizeof media->wireless);
         advance(1400);
-        verify(material() && text_pixels(264) == before, "Stale wireless status cleared");
+        verify(material() && phone_region(210, 108, 790, 188) == before &&
+               phone_region(354, 232, 752, 280) == wifi, "Stale wireless status cleared");
         tap(58, 48);
       }
     }

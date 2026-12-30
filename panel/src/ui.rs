@@ -151,7 +151,7 @@ pub struct Panel {
     pub refresh_millihz: Option<u32>,
     pub now: Option<Now>,
     pub cover: Option<crate::artwork::Cover>,
-    pub source_settings: bool,
+    pub source_settings: Option<Page>,
     pub menu: crate::menu::Menu,
     pub settings: Settings,
     pub page: Page,
@@ -300,19 +300,19 @@ impl Panel {
         match act {
             Menu(cmd) => {
                 self.menu_action(cmd, x);
-                if self.source_settings && self.menu.current().is_none() {
-                    self.source_settings = false;
-                    let source = self.settings.mixer.active_source();
-                    self.page = if source >= 2 && self.source_enabled(source) {
-                        Page::Player
-                    } else {
-                        Page::Home
-                    };
+                if self.menu.current().is_none() {
+                    if let Some(origin) = self.source_settings.take() {
+                        let source = self.settings.mixer.active_source();
+                        self.page = match origin {
+                            Page::Player if source < 2 || !self.source_enabled(source) => Page::Home,
+                            other => other,
+                        };
+                    }
                 }
             }
             OpenSourceSetting(id) => {
                 self.pressed_area = None;
-                self.source_settings = self.page == Page::Player;
+                self.source_settings = matches!(self.page, Page::Player | Page::Phone(_)).then_some(self.page);
                 self.page = Page::Settings;
                 self.menu = Default::default();
                 self.menu_action(crate::menu::Command::Open(crate::menu::View::Leaf(id)), x);
@@ -331,7 +331,7 @@ impl Panel {
             Show(page) => {
                 self.expanded_eq = false;
                 self.pressed_area = None;
-                self.source_settings = false;
+                self.source_settings = None;
                 self.disc_view = false;
                 self.menu = Default::default();
                 self.page = page;
@@ -1069,6 +1069,9 @@ impl Frame {
                         ("USB blocked", t.hint)
                     };
                     self.p.label(Area(r.0, y + 76, r.2, 24), note, 15, ink);
+                } else if !m.arranging {
+                    let report = m.wireless_report();
+                    self.p.label(Area(r.0, y + 76, r.2, 24), report.for_mode(mode), 15, t.hint);
                 }
             }
             self.add(r, Act::Source(i));
@@ -1750,23 +1753,29 @@ impl Frame {
             }
         }
     }
-    fn wireless_card(&mut self, report: avh_state::wireless::Report, mode: Mode) {
-        use avh_state::wireless::*;
-        let t = self.p.t;
-        let fault = report.error != 0 || matches!(report.state, ABSENT | DRIVER | CALIBRATION | SERVICE);
-        let icon = if fault || report.state == UNKNOWN { Icon::Offline } else { Icon::Wireless };
-        self.p.block(Area(112, 234, 700, 132), 26, t.rail);
-        self.p.dot(170, 300, 36., t.shade);
-        self.p.icon(icon, 170, 300, 36, t.on_shade);
-        self.p.left(Area(228, 244, 560, 26), "Wireless", 16, t.key);
-        self.p.left(Area(228, 271, 560, 38), report.for_mode(mode), 22, t.text);
-        self.p.note(Area(228, 312, 566, 36), report.detail(mode), 17);
-    }
     fn phone(&mut self, m: &Panel, mode: Mode) {
+        use avh_state::wireless::Signal;
+
         let t = self.p.t;
-        if m.factory_home {
-            self.p.dot(135, 42, 22., t.rail);
-        }
+        let name = if mode == Mode::Apple {
+            "Apple CarPlay"
+        } else {
+            "Android Auto"
+        };
+        let report = m.wireless_report();
+        let view = report.view(mode);
+        let warning = if t.contrast {
+            t.text
+        } else if t.night {
+            0xffb4ab
+        } else {
+            0x992c22
+        };
+        let ink = match view.signal {
+            Signal::Failed => warning,
+            Signal::Ready | Signal::Waiting => t.key,
+            Signal::Unknown => t.hint,
+        };
         self.p.icon(Icon::Back, 135, 42, 26, t.key);
         self.add(
             Area(104, 10, 64, 64),
@@ -1776,100 +1785,134 @@ impl Frame {
                 Act::Show(Page::Home)
             },
         );
-        let name = if mode == Mode::Apple {
-            "Apple CarPlay"
-        } else {
-            "Android Auto"
-        };
-        self.p
-            .text(Area(178, 10, 576, 64), name, 30, t.text, false, false);
+        self.p.left(Area(178, 10, 454, 64), name, 28, t.text);
         if m.factory_home {
-            self.text_action(Area(662, 10, 150, 64), "Pioneer", Act::Pioneer, true);
-            let usb_active = m
-                .connection
-                .filter(|s| s.active == Some(mode) && s.step == Step::Transport);
-            let usb_ready = usb_active.is_some_and(|s| s.allowed(mode));
-            let (status, caption) = match m.connection {
-                _ if usb_ready => ("USB connected", "Open the session to start projection."),
-                _ if usb_active.is_some() => ("USB blocked", "Check the phone and projection settings."),
-                Some(s) if s.active.is_some() && s.active != Some(mode) =>
-                    ("USB in use", "Disconnect the other phone to switch."),
-                None => ("No USB report", "Waiting for the receiver to report a USB session."),
-                _ => ("USB disconnected", "Connect your phone with a data cable."),
+            self.text_action(Area(662, 10, 150, 64), "Pioneer", Act::Pioneer, false);
+        }
+
+        // On the display controller the projection snapshot only describes USB.
+        // A Linux service admission policy is never evidence of a wired phone.
+        let usb = m
+            .connection
+            .filter(|s| m.factory_home && s.active == Some(mode) && s.step == Step::Transport);
+        let open_usb = usb.is_some_and(|s| s.allowed(mode));
+        let (title, advice) = if open_usb && !view.failed && !report.session_in_progress() {
+            (
+                "Connected by USB",
+                "Open the session to continue on the receiver.",
+            )
+        } else if usb.is_some() && !open_usb && !view.failed && !report.session_in_progress() {
+            (
+                "USB connection blocked",
+                "Check phone setup and allow access on your phone.",
+            )
+        } else {
+            (view.title, view.advice)
+        };
+
+        // Apply the accent to the message, leaving the two independent readings
+        // legible even when a wireless error occurs during a wired session.
+        let accent = if view.failed { warning } else { t.key };
+        let source = if mode == Mode::Apple { 0 } else { 1 };
+        self.p
+            .block(Area(116, 92, 696, 116), 28, tint(accent, t.rail, 6));
+        self.p.icon(Icon::Source(source), 166, 150, 40, accent);
+        self.p.left(
+            Area(210, 108, 584, 44),
+            title,
+            24,
+            if view.failed { warning } else { t.text },
+        );
+        self.p.note(Area(210, 151, 580, 36), advice, 17);
+
+        let service = m.connection.filter(|s| s.configured(mode));
+        let (label, status, icon) = if m.factory_home {
+            let status = match m.connection {
+                // The stock Android Auto "phone name" can be a media title.
+                _ if open_usb => "Connected",
+                _ if usb.is_some() => "Blocked",
+                Some(s) if s.active.is_some() && s.active != Some(mode) => "In use",
+                _ => "No active session",
             };
-            let src_id = if mode == Mode::Apple { 0 } else { 1 };
-            self.p.block(Area(112, 90, 700, 132), 26, t.rail);
-            self.p.dot(170, 156, 36., t.shade);
-            self.p.icon(Icon::Source(src_id), 170, 156, 36, t.on_shade);
-            self.p.left(Area(228, 104, 564, 36), status, 22, t.text);
-            self.p.note(Area(228, 140, 564, 32), caption, 17);
-            if let Some(tel) = &m.telemetry {
-                let name = tel.proj_phone_name_str();
-                if !name.is_empty() || tel.proj_audio_focus != 0 || tel.bt_hfp_state != 0 {
-                    let focus = tel.proj_focus_summary();
-                    let detail = if name.is_empty() {
-                        format!("Focus: {focus}")
-                    } else {
-                        format!("{name}  ·  Focus: {focus}")
-                    };
-                    self.p.left(Area(228, 172, 564, 32), &detail, 16, t.key);
+            ("USB", status, Icon::Source(4))
+        } else {
+            let status = match m.connection {
+                None => "Offline",
+                Some(s) if !s.configured(mode) => "Profile unavailable",
+                Some(s) if s.active == Some(mode) => match s.step {
+                    Step::Bluetooth => "Bluetooth authorized",
+                    Step::AccessPoint => "Waiting for phone",
+                    Step::Transport => "Phone link open",
+                    Step::Failed => "Connection failed",
+                    Step::Idle => "Idle",
+                },
+                Some(s) if !s.allowed(mode) => "Paused",
+                Some(s)
+                    if s.active.is_some() && s.active != Some(mode) && s.step != Step::Failed =>
+                {
+                    "In use"
                 }
+                Some(_) => "Accepting connections",
+            };
+            ("Receiver", status, Icon::Display)
+        };
+        for (i, (symbol, label, value, color, id)) in [
+            (Icon::Wireless, "Wi-Fi", view.wifi, ink, "diagnostics"),
+            (
+                icon,
+                label,
+                status,
+                if open_usb { t.key } else { t.hint },
+                "projection",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let area = Area(116, 219 + i as i32 * 74, 696, 74);
+            let y = area.cy();
+            self.p.icon(symbol, 155, y, 26, t.hint);
+            self.p.left(Area(190, y - 24, 164, 48), label, 20, t.text);
+            self.p.right(Area(354, y - 24, 398, 48), value, 18, color);
+            if m.factory_home {
+                self.p.icon(Icon::Next, 782, y, 24, t.hint);
+                self.add(area, Act::OpenSourceSetting(id));
             }
-            self.wireless_card(m.wireless_report(), mode);
-            if usb_ready {
-                let open_id = if mode == Mode::Apple {
+        }
+        self.p.block(Area(190, 293, 606, 1), 0, t.edge);
+
+        if m.factory_home {
+            let (caption, act) = if open_usb {
+                let id = if mode == Mode::Apple {
                     "carplay"
                 } else {
                     "android"
                 };
-                let r = Area(116, 386, 260, 68);
-                self.p.block(Area(r.0 + 4, r.cy() - 26, r.2 - 8, 52), 26, t.key);
-                self.p.label(r, "Open USB session", 18, t.on_key);
-                self.add(r, Act::Menu(crate::menu::Command::Tap(open_id)));
+                ("Open USB session", Act::Menu(crate::menu::Command::Tap(id)))
             } else {
-                self.text_action(Area(116, 386, 260, 68), "Phone setup", Act::OpenSourceSetting("projection"), true);
+                ("Bluetooth", Act::OpenSourceSetting("bluetooth"))
+            };
+            let primary = Area(576, 382, 228, 72);
+            self.p.block(Area(576, 390, 228, 56), 28, t.key);
+            self.p.label(primary, caption, 18, t.on_key);
+            self.add(primary, act);
+            self.text_action(
+                Area(372, 382, 184, 72),
+                "Phone setup",
+                Act::OpenSourceSetting("projection"),
+                false,
+            );
+            if open_usb {
+                self.text_action(
+                    Area(122, 382, 188, 72),
+                    "Bluetooth",
+                    Act::OpenSourceSetting("bluetooth"),
+                    false,
+                );
             }
-            self.text_action(Area(392, 386, 198, 68), "Bluetooth", Act::OpenSourceSetting("bluetooth"), true);
-            self.text_action(Area(606, 386, 198, 68), "Equalizer", Act::Show(Page::Eq), true);
-            return;
-        }
-        let (status, caption) = match m.connection {
-            None if m.wireless_report() != avh_state::wireless::Report::default() => (
-                "Receiver status",
-                "Viewing the wireless service without connection controls.",
-            ),
-            None => ("Waiting for receiver", "No wireless service report or control link."),
-            Some(s) if !s.configured(mode) => (
-                "Wireless service unavailable",
-                "This source needs a configured receiver.",
-            ),
-            Some(s) if s.active == Some(mode) => match s.step {
-                Step::Bluetooth => ("Bluetooth authorized", "Preparing the receiver network."),
-                Step::AccessPoint => ("Wi-Fi ready", "Waiting for your phone to join."),
-                Step::Transport => ("Phone link open", "Waiting for projection from your phone."),
-                Step::Failed => ("Connection ended", "Check your phone before retrying."),
-                _ => ("Ready for a phone", "Pair in Bluetooth settings."),
-            },
-            Some(s) if !s.allowed(mode) => (
-                "New connections paused",
-                "Allow incoming connections to use this source.",
-            ),
-            Some(s) if s.active.is_some() && s.step != Step::Failed => (
-                "Another source is in use",
-                "End the current session before connecting.",
-            ),
-            Some(_) => ("Ready for a phone", "Pair in Bluetooth settings."),
-        };
-        let service = m.connection.filter(|s| s.configured(mode));
-        self.p
-            .text(Area(130, 108, 668, 44), status, 24, t.text, false, true);
-        self.p
-            .text(Area(130, 156, 668, 48), caption, 18, t.hint, false, true);
-        self.wireless_card(m.wireless_report(), mode);
-        if let Some(s) = service {
-            self.rule(376);
+        } else if let Some(s) = service {
             self.p
-                .left(Area(116, 390, 324, 64), "New connections", 19, t.text);
+                .left(Area(134, 390, 324, 64), "New connections", 19, t.text);
             self.text_action(
                 Area(548, 390, 124, 64),
                 "Allow",
@@ -1881,20 +1924,7 @@ impl Frame {
                 "Pause",
                 Act::Allow(mode, false),
                 !s.allowed(mode),
-            )
-        } else {
-            self.text_action(
-                Area(304, 386, 150, 68),
-                "Equalizer",
-                Act::Show(Page::Eq),
-                true,
             );
-            self.text_action(
-                Area(474, 386, 150, 68),
-                "Display",
-                Act::Show(Page::Light),
-                true,
-            )
         }
     }
 }

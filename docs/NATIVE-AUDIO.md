@@ -116,7 +116,10 @@ The byte order in Rust `NativeTone` and C `struct avh_tone` is `boost, loudness,
 1. **8.11 CarPlay audio stack (`usr/lib/libAirPlay.so`):** `AirPlayAudioFormatToASBD` across all 64 format flags returns 13 mono and 16 stereo formats (max 2 channels, `lpcm`/`alac`/`aac `/`aace`/`opus`), with no Dolby MAT, E-AC-3 JOC, or multichannel spatial format flags.
 2. **8.11 Android Auto sink (`usr/lib/libaapsink.so`):** channel validation accepts only 1 or 2 channels (3–16 route to `"Invalid AAP_AUDIO_CHANNELS"`) and configures 48 kHz, 16-bit stereo LPCM.
 3. **8.11 Linux-to-DSP PCM driver (`lib/modules/3.14.19/extra/gerda_pcm.ko`):** both `snd_pcm_hardware` descriptors in `.rodata` cap `channels_min = 1, channels_max = 2` (verified directly from `firmware/CVJ2791-G.avh`).
-4. **8.11 controller CPU:** sends DSP control packets only and does not expose a live multichannel projection PCM stream.
+4. **8.11 Bluetooth music** uses A2DP. The stock `usr/lib/libbt_stack.so` contains SBC and AAC codec handlers (`BtSbcDecProcess` and `BtAacDecProcess`). We found no Atmos transport or object decoder for that input. A phone may render a spatial mix to stereo before transmission. Its Atmos badge cannot confirm what the receiver decoded.
+5. **8.11 controller CPU** sends DSP control packets only and does not expose a live multichannel projection PCM stream.
+
+Under **Settings → Spatial audio**, **Phone audio** shows the three input capabilities. The receiver reports audio focus and Bluetooth connection separately. Neither indication identifies a song’s codec. **Listening presets** changes stereo EQ and tone through the same controls as **Stereo effects**. These settings apply across sources. The controller keeps the existing page IDs for saved favorites.
 
 Local E-AC-3 JOC decoding (`avh-audio --features joc`) remains an offline/host tool and does not add Atmos/Spatial Audio transport to 8.11 CarPlay or Android Auto.
 

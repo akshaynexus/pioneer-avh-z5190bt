@@ -50,10 +50,14 @@ Release to apply it once. Moving into another lane cancels the gesture.
 The desktop raster VM reads the local receiver's private status file every
 500 ms. Run `AVH_WIRELESS_STATUS=/path/to/avh-wireless.status ./build.sh vm`
 to select another file. Open **Sources → Apple CarPlay** or **Android Auto**.
-The two cards show USB and wireless independently. **Phone setup** and
-**Diagnostics** also show the radio state. A missing report means the
-adapter state is unknown. A network or phone link alone cannot confirm
-that projection started.
+The **Wi-Fi** row opens diagnostics and **USB** opens phone setup. Back
+returns to the same phone screen. The VM reads receiver status independently
+of the Mac’s own network. With no report it shows **Status unknown**.
+An unreadable report, a stopped service and a missing adapter have separate
+messages. **Available** means the radio is ready to pair. **Phone connected**
+confirms a network link. Only a separate confirmation for the selected app
+can show **Wireless projection active**. The current receiver service reports
+the transport connection and has no media confirmation yet.
 
 The VM maps four status bytes into its read-only mailbox. This interface is
 absent on the physical controller. The Linux panel can read the file directly,

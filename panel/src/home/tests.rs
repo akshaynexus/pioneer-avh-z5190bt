@@ -969,7 +969,7 @@ fn native_background_choices_omit_unsupported_image_import() {
 }
 
 #[test]
-fn native_spatial_atmos_is_discoverable_at_leaf_8_without_fake_toggle() {
+fn native_stereo_presets_replace_the_local_mix_and_keep_stable_page_ids() {
     let mut m = native_opened();
     let spatial = catalog::groups()
         .iter()
@@ -982,7 +982,7 @@ fn native_spatial_atmos_is_discoverable_at_leaf_8_without_fake_toggle() {
     assert_eq!(m.status().detail, 8);
     {
         let f = m.frame.as_ref().unwrap();
-        // Evolution X Dolby Atmos DSP controls live directly on atmos (leaf 8).
+        // The original page ID now names the stereo effects.
         assert!(f.center(Act::Menu(Command::Tap("dolby_enable"))).is_some());
         assert!(f.center(Act::Menu(Command::Tap("dolby_profile"))).is_some());
         assert!(f.center(Act::Menu(Command::Tap("dolby_ieq"))).is_some());
@@ -995,16 +995,24 @@ fn native_spatial_atmos_is_discoverable_at_leaf_8_without_fake_toggle() {
     hit(&mut m, Act::Menu(Command::Open(View::Leaf("joc_render"))), 130);
     {
         let f = m.frame.as_ref().unwrap();
-        // No fake active JOC Atmos decoder toggle on native controller; local mix controls stay available.
-        assert!(f.center(Act::Menu(Command::Tap("atmos_mode"))).is_none());
-        assert!(f.center(Act::Menu(Command::Tap("joc_layout"))).is_some());
-        assert!(f.center(Act::Menu(Command::Slide("center_db"))).is_some());
-        assert!(f.center(Act::Menu(Command::Slide("height_db"))).is_some());
-        assert!(f.center(Act::Menu(Command::Slide("surround_db"))).is_some());
-        assert_compact_frame_clean(f, "native-joc-render");
+        for id in ["atmos_mode", "joc_layout", "center_db", "height_db", "surround_db"] {
+            assert!(f.center(Act::Menu(Command::Tap(id))).is_none());
+            assert!(f.center(Act::Menu(Command::Slide(id))).is_none());
+        }
+        for i in 0..6 {
+            assert!(f.center(Act::Menu(Command::Choose("dolby_profile", i))).is_some());
+        }
+        assert_compact_frame_clean(f, "native-stereo-presets");
     }
-    hit(&mut m, Act::Menu(Command::Back), 160);
-    hit(&mut m, Act::Menu(Command::Open(View::Leaf("formats"))), 190);
+    let flags = hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 4)), 160);
+    assert_ne!(flags & SOUND, 0);
+    assert_eq!(m.panel.settings.value("dolby_enable"), 1);
+    assert_eq!(m.panel.settings.value("dolby_dialogue"), 3);
+    assert_eq!(m.panel.menu.current(), Some(View::Leaf("joc_render")));
+    hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 0)), 190);
+    assert_eq!(m.panel.settings.value("dolby_enable"), 0);
+    hit(&mut m, Act::Menu(Command::Back), 220);
+    hit(&mut m, Act::Menu(Command::Open(View::Leaf("formats"))), 250);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "native-formats");
 }
 
@@ -1362,7 +1370,7 @@ fn native_menu_distinguishes_usb_sessions_from_unmeasured_status() {
         assert_eq!(read(&m.panel, "carplay"), carplay);
         assert_eq!(read(&m.panel, "android"), android);
         for id in ["wifi", "wifi_status"] {
-            assert_eq!(read(&m.panel, id), "No Wi-Fi report");
+            assert_eq!(read(&m.panel, id), "Wi-Fi status unknown");
         }
         for id in ["frame_rate", "resolution"] {
             assert_eq!(read(&m.panel, id), "Not measured");
@@ -1470,6 +1478,13 @@ fn native_usb_projection_discovery_never_exposes_wireless_policy_controls() {
     hit(&mut m, Act::Show(Page::Home), 100);
     hit(&mut m, Act::Source(1), 130);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "phone-aa-usb-connected");
+    let before = m.panel.render();
+    let mut tel = crate::bridge::NativeTelemetry::default();
+    tel.proj_phone_name[..5].copy_from_slice(b"Track");
+    m.panel.telemetry = Some(tel);
+    assert!(before.p.pixels.data() == m.panel.render().p.pixels.data(),
+        "media titles must not replace the USB status");
+    m.panel.telemetry = None;
     assert_eq!(m.phone(Some(aa_blocked)), FRAME);
     assert!(m
         .frame
