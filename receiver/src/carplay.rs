@@ -30,6 +30,12 @@ pub enum Handoff {
     Invitation(PublicService),
     PioneerBonjour { peer: [u8; 6] },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authentication {
+    Dedicated(u32),
+    PioneerWired,
+}
 impl Handoff {
     fn port(&self) -> u16 {
         match self {
@@ -178,8 +184,14 @@ fn owned_socket(
     established: bool,
     owns: impl Fn(u64) -> Result<bool>,
 ) -> Result<bool> {
-    for row in table.lines().filter(|row| has_socket(row, port, address, established)) {
-        let inode = row.split_ascii_whitespace().nth(9).and_then(|v| v.parse::<u64>().ok());
+    for row in table
+        .lines()
+        .filter(|row| has_socket(row, port, address, established))
+    {
+        let inode = row
+            .split_ascii_whitespace()
+            .nth(9)
+            .and_then(|v| v.parse::<u64>().ok());
         if let Some(id) = inode.filter(|&id| id != 0) {
             if owns(id)? {
                 return Ok(true);
@@ -276,7 +288,8 @@ fn respond(
             return Ok(None);
         }
         AuthenticationFailed::MSG_ID => {
-            return Err("iPhone declined accessory authentication".into())
+            AuthenticationFailed::decode(frame)?;
+            return Err(iap2_mfi::MfiError::AuthFailed { error_code: None }.into());
         }
         RequestAccessoryWiFiConfigurationInformation::MSG_ID if phase.authenticated() => {
             RequestAccessoryWiFiConfigurationInformation::decode(frame)?;
@@ -352,7 +365,7 @@ pub fn run<B: Read + Write + AsRawFd>(
     ap: &mut AccessPoint,
     bt: &mut B,
     device: &Endpoint,
-    bus: u32,
+    authentication: Authentication,
     mut connected: impl FnMut(),
 ) -> Result<()> {
     device.validate()?;
@@ -373,8 +386,12 @@ pub fn run<B: Read + Write + AsRawFd>(
     let mut controller = None;
     let mut pending_network = None;
     let mut listening = false;
-    // Platform powers and reserves the physical chip. Never change GPIO lines.
-    let mut hardware = I2cCoprocessor::open(bus, -1)?;
+    // The wired path delegates to CoreUtils only after IdentificationAccepted.
+    // Keep the dedicated-bus integration separate. Never probe the shared bus.
+    let mut hardware: Box<dyn AuthCoprocessor> = match authentication {
+        Authentication::PioneerWired => Box::new(crate::wired_mfi::Wired::default()),
+        Authentication::Dedicated(bus) => Box::new(I2cCoprocessor::open(bus, -1)?),
+    };
     let mut link = LinkEngine::new(LinkConfig {
         max_outgoing: 4,
         control_version: 2,
@@ -390,6 +407,14 @@ pub fn run<B: Read + Write + AsRawFd>(
     let mut last_check = 0u64;
     let mut last_connection = None;
     loop {
+        // A cable may arrive between authentication and the media handoff,
+        // or after the Bluetooth channel has closed. Leave the USB owner alone.
+        if authentication == Authentication::PioneerWired
+            && (std::path::Path::new("/sys/class/net/usb0").try_exists()?
+                || std::path::Path::new("/tmp/avh-bypass").try_exists()?)
+        {
+            return Err(iap2_mfi::MfiError::Io("Wired CarPlay or bypass active".into()).into());
+        }
         if bt_open {
             link.advance_time(ticks());
             while let Some(event) = link.poll_event() {
@@ -397,9 +422,14 @@ pub fn run<B: Read + Write + AsRawFd>(
                     Event::Control(bytes) => {
                         frames.push(&bytes)?;
                         while let Some(msg) = frames.next()? {
-                            if let Some(response) =
-                                respond(&msg, &mut phase, device, &ap.network, addr, &mut hardware)?
-                            {
+                            if let Some(response) = respond(
+                                &msg,
+                                &mut phase,
+                                device,
+                                &ap.network,
+                                addr,
+                                hardware.as_mut(),
+                            )? {
                                 if let Handoff::PioneerBonjour { peer } = device.handoff {
                                     // Only the authenticated Wi-Fi request transitions us to
                                     // Invited. Launch before issuing the ephemeral network data.
@@ -538,6 +568,83 @@ mod tests {
         )
         .is_err());
         assert!(!phase.authenticated());
+    }
+    #[test]
+    fn network_details_wait_for_phone_confirmation_after_the_hardware_reply() {
+        // Test the control message order with opaque, non-credential bytes.
+        // This fixture isn't available to the receiver or the Linux VM.
+        struct TestChip;
+        impl AuthCoprocessor for TestChip {
+            fn protocol_major(&mut self) -> std::result::Result<u8, iap2_mfi::MfiError> {
+                unreachable!()
+            }
+            fn read_certificate(&mut self) -> std::result::Result<Vec<u8>, iap2_mfi::MfiError> {
+                Ok(vec![1, 2])
+            }
+            fn generate_challenge_response(
+                &mut self,
+                input: &[u8],
+            ) -> std::result::Result<Vec<u8>, iap2_mfi::MfiError> {
+                assert_eq!(input, &[42; 20]);
+                Ok(vec![3, 4])
+            }
+        }
+        let device = Endpoint {
+            name: "Receiver".into(),
+            model: "Lab".into(),
+            manufacturer: "Test".into(),
+            serial: "VM".into(),
+            hardware: "1".into(),
+            firmware: "1".into(),
+            bt_mac: [2, 1, 1, 1, 1, 1],
+            handoff: Handoff::PioneerBonjour {
+                peer: [2, 1, 1, 1, 1, 2],
+            },
+        };
+        let net = Network {
+            ssid: "Lab".into(),
+            channel: 36,
+            bssid: "02:00:00:00:00:01".into(),
+            key: "Test only".into(),
+        };
+        let mut phase = Phase::Idle;
+        let mut feed = |msg: Vec<u8>| {
+            respond(
+                &msg,
+                &mut phase,
+                &device,
+                &net,
+                "fe80::1".parse().unwrap(),
+                &mut TestChip,
+            )
+        };
+        let request = RequestAccessoryWiFiConfigurationInformation {}.encode();
+        feed(StartIdentification {}.encode()).unwrap();
+        feed(IdentificationAccepted {}.encode()).unwrap();
+        let cert = feed(RequestAuthenticationCertificate {}.encode())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            AuthenticationCertificate::decode(&cert)
+                .unwrap()
+                .certificate,
+            [1, 2]
+        );
+        assert!(feed(request.clone()).is_err());
+        let challenge = RequestAuthenticationChallengeResponse {
+            challenge: vec![42; 20],
+        }
+        .encode();
+        let response = feed(challenge.clone()).unwrap().unwrap();
+        assert_eq!(
+            AuthenticationResponse::decode(&response).unwrap().response,
+            [3, 4]
+        );
+        assert!(feed(challenge).is_err());
+        assert!(feed(request.clone()).is_err());
+        feed(AuthenticationSucceeded {}.encode()).unwrap();
+        assert_eq!(feed(request).unwrap().unwrap(), net.apple_configuration());
+        assert_eq!(phase, Phase::Invited);
     }
     #[test]
     fn fragments_and_pipelining() {

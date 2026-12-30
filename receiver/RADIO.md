@@ -80,9 +80,9 @@ values used by the [display report](../state/src/wireless.rs).
 * `error` identifies the failed step. Only this code goes to the VM.
   The private error message and device identifiers stay on Linux.
 
-The AIC sample enables Android Auto. Wireless CarPlay also requires a
-provisioned accessory profile, its authentication hardware and a working
-projection handoff. The VM status interface does not provide these.
+The AIC profile configures Android Auto and [experimental wireless CarPlay](../docs/WIRELESS.md).
+CarPlay uses the wired receiver's identity and MFi hardware. The ARM guest
+checks the failure cases and network setup separately from a real session.
 
 `AVH_WPA_SUPPLICANT`, `AVH_WPA_CLI` and `AVH_UDHCPD` accept absolute paths to
 trusted, platform-compatible helpers. For systems where funcmng kills services

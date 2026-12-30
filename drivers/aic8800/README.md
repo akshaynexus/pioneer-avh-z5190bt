@@ -79,10 +79,15 @@ The standalone driver build does not package the receiver or its settings.
 | `linux-dap/build/arm/libavh_airplay_iface.so` | `/usr/lib/avh/libavh_airplay_iface.so` | 0755 |
 | `out/airplay-info-armv7` | `/usr/sbin/airplay-info` | 0755 |
 | `out/airplay-server-armv7` | `/usr/sbin/airplay-server` | 0755 |
+| `out/avh-wired-mfi-armv7` | `/usr/sbin/avh-wired-mfi` | 0700 |
+| `linux-dap/build/arm/libavh_accessory.so` | `/usr/lib/avh/libavh_accessory.so` | 0755 |
+| `linux-dap/build/arm/wrap/AVModule_iAP` | `/usr/bin/AVModule_iAP` | 0755 |
 | `drivers/reference/usbip-core.ko` | `/lib/modules/3.14.19/extra/usbip-core.ko` | 0644 |
 | `drivers/reference/vhci-hcd.ko` | `/lib/modules/3.14.19/extra/vhci-hcd.ko` | 0644 |
 | `drivers/aic8800/avh-wireless.json` | `/etc/avh-wireless.json` | 0644 |
 
+The Linux packager derives the SPP profile mask from the validated settings.
+For a manual dual-profile library build use `AVH_SPP_PROFILES=3`.
 Rebuild the DAP wrappers too. The Bluetooth wrapper appends the SPP library
 when installed. The receiver checks the executable inode at either the stock
 location or `/usr/lib/avh/real/bluetooth`. Validate the exact binary being
@@ -91,7 +96,7 @@ after copying the fresh build there. The packaged `aic8800d80` transport
 checks that the netdev belongs to the operational `a69c:8d81` USB device.
 It leaves unrelated adapters alone, including after unplug.
 
-The default enables Android Auto only. The receiver waits for an authorized
+The default configures Android Auto and experimental CarPlay. The receiver waits for an authorized
 SPP event before starting a channel 36 WPA2 AP and DHCP. Stock 8.11 provides
 `/usr/sbin/wpa_supplicant`, `/usr/sbin/wpa_cli` and the BusyBox symlink
 `/usr/sbin/udhcpd`. AP startup requires an unused USB PHY that permits channel
@@ -104,10 +109,11 @@ The native Bluetooth adapter listens for the matching stock stack's
 registration callbacks and checks link security before passing events to
 the receiver. This differs from the generic VM integration in
 `receiver/platform/avh-spp.h`. USB detection does not redirect wired
-CarPlay to Wi-Fi. Wireless CarPlay needs an
-explicit `carplay` profile, verified device identity, a dedicated MFi I²C
-bus and compatible handoff to the local projection service. No bus or
-identity is assumed here.
+CarPlay to Wi-Fi. The [wired identity profile](../../docs/WIRELESS.md#reuse-wired-carplay-on-cvj2791-g-811)
+uses the public iAP accessory fields and original 8.11 authentication library.
+The packager preserves and verifies the original AVModule_iAP under
+`/usr/lib/avh/real/`. Omitting the CarPlay profile leaves AVModule_iAP in place.
+Successful authentication and projection require physical validation.
 
 Run `make -C linux-dap wireless-test` for the isolated Bluetooth, USB and
 interface fixtures. To run the same cases in QEMU with the extracted stock

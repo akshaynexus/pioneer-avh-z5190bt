@@ -29,6 +29,11 @@ const PAYLOAD: &[(&str, &[u8], u32)] = &[
     ),
     ("avh-audio", include_bytes!("../out/avh-audio-armv7"), 0o700),
     (
+        "avh-wired-mfi",
+        include_bytes!("../out/avh-wired-mfi-armv7"),
+        0o700,
+    ),
+    (
         "airplay-server",
         include_bytes!("../out/airplay-server-armv7"),
         0o700,

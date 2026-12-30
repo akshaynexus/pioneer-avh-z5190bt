@@ -144,6 +144,35 @@ fn stock_transport(tmp: &str) -> Result<()> {
         ld.arg(format!("-l:{name}"));
     }
     run(ld.args(["-o", "out/airplay-server-armv7"]))?;
+    let mfi = format!("{tmp}/wired-mfi.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/wired-mfi.rs",
+        &mfi,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-z",
+        "now",
+        "-z",
+        "relro",
+        "-s",
+        &mfi,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+        "-l:libCoreUtils.so",
+        "-o",
+        "out/avh-wired-mfi-armv7",
+    ]))?;
     let dns = format!("{tmp}/dns.o");
     crate::compile(
         "armv7-unknown-linux-musleabihf",
@@ -366,6 +395,7 @@ fn pack(tmp: &str, lab: bool) -> Result<()> {
         ("usbip-core.ko", "drivers/reference/usbip-core.ko", "644"),
         ("vhci-hcd.ko", "drivers/reference/vhci-hcd.ko", "644"),
         ("airplay-server", "out/airplay-server-armv7", "755"),
+        ("avh-wired-mfi", "out/avh-wired-mfi-armv7", "700"),
         ("airplay-info", "out/airplay-info-armv7", "755"),
         ("avh-receiver", "out/receiver-armv7", "755"),
         ("libavh-spp.so", "out/libavh-spp.so", "755"),
@@ -639,6 +669,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         ("usr/sbin/avh-receiver", "out/receiver-armv7", "755"),
         ("usr/sbin/airplay-info", "out/airplay-info-armv7", "755"),
         ("usr/sbin/airplay-server", "out/airplay-server-armv7", "755"),
+        ("usr/sbin/avh-wired-mfi", "out/avh-wired-mfi-armv7", "700"),
         (
             "etc/avh-wireless.json",
             "drivers/aic8800/avh-wireless.json",
@@ -668,6 +699,42 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
     }
     fs::create_dir_all(&tmp)?;
     let result = (|| -> Result<Vec<u8>> {
+        // Select the identity adapter only when the board uses the original
+        // iAP accessory fields. An Android-only overlay leaves AVModule_iAP alone.
+        let profile = format!("{tmp}/avh-wireless.json");
+        let mut spp_profiles = 0;
+        let mut wrapped = WRAPPED.to_vec();
+        let mut wifi_artifacts = wifi_artifacts.to_vec();
+        if include_wifi {
+            fs::copy("drivers/aic8800/avh-wireless.json", &profile)?;
+            run(Command::new("qemu-arm").args([
+                "-cpu",
+                "cortex-a9",
+                "out/receiver-armv7",
+                "validate",
+                &profile,
+            ]))?;
+            let config: serde_json::Value = serde_json::from_slice(&fs::read(&profile)?)?;
+            let wired = config["carplay"] == "pioneer_wired";
+            spp_profiles = u8::from(wired || config["carplay"].is_object())
+                | (u8::from(config["android_virtual_port"].is_u64()) << 1);
+            check(spp_profiles != 0, "No wireless projection profile")?;
+            if wired {
+                wrapped.push("AVModule_iAP");
+                wifi_artifacts.extend([
+                    (
+                        "usr/bin/AVModule_iAP",
+                        "linux-dap/build/arm/wrap/AVModule_iAP",
+                        "755",
+                    ),
+                    (
+                        "usr/lib/avh/libavh_accessory.so",
+                        "linux-dap/build/arm/libavh_accessory.so",
+                        "755",
+                    ),
+                ]);
+            }
+        }
         let orig_pf = format!("{tmp}/original.pf");
         let original = snapshot(ROOTFS, &orig_pf)?;
         check(original.len() == 1072, "Unexpected original file count")?;
@@ -683,7 +750,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         let mut new_header = String::with_capacity(header.len() + 256);
         for line in header.lines() {
             let mut matched = false;
-            for name in WRAPPED {
+            for name in &wrapped {
                 let prefix = format!("usr/bin/{name} ");
                 if let Some(rest) = line.strip_prefix(&prefix) {
                     new_header.push_str(&format!("usr/lib/avh/real/{name} {rest}\n"));
@@ -698,8 +765,8 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             }
         }
         check(
-            relocated == WRAPPED.len(),
-            "Expected to relocate all 5 stock audio/supervisor binaries",
+            relocated == wrapped.len(),
+            "Missing stock application while staging the Linux overlay",
         )?;
 
         let mut mod_pf_bytes = Vec::with_capacity(new_header.len() + raw_pf.len() - sep_pos);
@@ -717,32 +784,21 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             .filter(|v| *v > 0)
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .to_string();
-        // The stock Bluetooth process may start before the USB watcher.
-        // Advertise only the integrations in this same, validated board file.
-        let profile = format!("{tmp}/avh-wireless.json");
-        let mut spp_profiles = 0;
-        if include_wifi {
-            fs::copy("drivers/aic8800/avh-wireless.json", &profile)?;
-            run(Command::new("qemu-arm").args([
-                "-cpu", "cortex-a9", "out/receiver-armv7", "validate", &profile,
-            ]))?;
-            let config: serde_json::Value = serde_json::from_slice(&fs::read(&profile)?)?;
-            spp_profiles = u8::from(config["carplay"].is_object())
-                | (u8::from(config["android_virtual_port"].is_u64()) << 1);
-            check(spp_profiles != 0, "No wireless projection profile")?;
-        }
         build_dap_binaries(&tmp, &workers, spp_profiles)?;
         let artifacts = artifacts.map(|(dst, src)| (dst, format!("{tmp}/{src}")));
-        let wifi_artifacts = wifi_artifacts.map(|(dst, src, mode)| {
-            let input = if src.starts_with("linux-dap/") {
-                format!("{tmp}/{src}")
-            } else if dst == "etc/avh-wireless.json" {
-                profile.clone()
-            } else {
-                src.to_owned()
-            };
-            (dst, input, mode)
-        });
+        let wifi_artifacts: Vec<_> = wifi_artifacts
+            .into_iter()
+            .map(|(dst, src, mode)| {
+                let input = if src.starts_with("linux-dap/") {
+                    format!("{tmp}/{src}")
+                } else if dst == "etc/avh-wireless.json" {
+                    profile.clone()
+                } else {
+                    src.to_owned()
+                };
+                (dst, input, mode)
+            })
+            .collect();
         if include_wifi {
             for (_, src, _) in &wifi_artifacts {
                 check(
@@ -800,7 +856,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         }
         run(&mut builder)?;
 
-        // Verify exact readback of all 5 relocated stock ELFs, all 8 DAP binaries,
+        // Verify exact readback of all relocated stock ELFs, all 8 DAP binaries,
         // and all included wireless drivers, helpers and configuration.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
         let extra = 10
@@ -817,7 +873,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 original.len() + extra
             ),
         )?;
-        for name in WRAPPED {
+        for name in wrapped {
             let orig_bytes = inspect::squash(&["-cat", ROOTFS, &format!("usr/bin/{name}")])?;
             let real_bytes =
                 inspect::squash(&["-cat", &candidate, &format!("usr/lib/avh/real/{name}")])?;
@@ -841,10 +897,13 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
                 }) && built.contains_key("usr/sbin/wpa_supplicant"),
                 "Wireless supplicant link failed readback",
             )?;
-            for (dst, src, _) in &wifi_artifacts {
+            for (dst, src, mode) in &wifi_artifacts {
                 let got = inspect::squash(&["-cat", &candidate, dst])?;
                 check(
-                    got == fs::read(src)?,
+                    got == fs::read(src)?
+                        && built.get(*dst).is_some_and(|r| {
+                            r.starts_with(&format!("{dst} R 1542223442 {mode} 0 0 "))
+                        }),
                     &format!("Added AIC8800D80 Wi-Fi file {dst} failed readback"),
                 )?;
             }

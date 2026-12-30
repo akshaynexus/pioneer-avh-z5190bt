@@ -116,6 +116,7 @@ fn setup_guest() -> Result<()> {
         for name in [
             "avh-panel",
             "avh-receiver",
+            "avh-wired-mfi",
             "avh-audio",
             "libavh-spp.so",
             "libavh-video.so",
@@ -472,6 +473,99 @@ fn exercise_android(controllers: &radios::Controllers) -> Result<()> {
     Ok(())
 }
 
+fn exercise_wired_auth(controllers: &radios::Controllers) -> Result<()> {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    require_guest()?;
+    const BOARD: &str = "/tmp/avh-apple-guest.json";
+    const STATUS: &str = "/tmp/avh-apple-guest.status";
+    const BUS: &str = "/dev/i2c-3";
+    if process::id() != 1 || Path::new(BUS).try_exists()? {
+        return Err("Expected isolated guest without a physical accessory bus".into());
+    }
+    save(
+        BOARD,
+        r#"{"ssid":"AVH-Lab","channel":36,"transport":"existing_interface","interface":"wlan0",
+        "carplay":"pioneer_wired"}"#,
+    )?;
+    // This boot's public descriptor fixture. No key, certificate or saved response.
+    let mut record = [0u8; 266];
+    record[..4].copy_from_slice(b"AVI1");
+    for (i, field) in ["Guest", "Lab", "Test", "VM"].iter().enumerate() {
+        let offset = 4 + 64 * i;
+        record[offset..offset + field.len()].copy_from_slice(field.as_bytes());
+    }
+    record[260..].copy_from_slice(&[8, 1, 1, 2, 3, 4]);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open("/run/avh-accessory")?
+        .write_all(&record)?;
+    let (socket, mut phone) = controllers.channel(bluetooth::CARPLAY)?;
+    let mut receiver = Service(
+        Command::new("./avh-receiver")
+            .args(["carplay", BOARD])
+            .env("AVH_WIRELESS_STATUS", STATUS)
+            .stdin(Stdio::from(socket))
+            .spawn()?,
+    );
+    iap_fixture::request_certificate(&mut phone)?;
+    fs::remove_file("/run/avh-accessory")?;
+    wait_for(
+        || receiver.0.try_wait().is_ok_and(|s| s.is_some()),
+        "missing chip rejection",
+    )?;
+    let status = fs::read_to_string(STATUS)?;
+    if receiver.0.wait()?.success()
+        || !status.contains("Pioneer authentication bus unavailable")
+        || !status.contains(&format!("\"error\":{}", wireless::ERR_ACCESSORY))
+    {
+        return Err("Missing MFi hardware was not reported by the receiver".into());
+    }
+    let (socket, _phone) = controllers.channel(bluetooth::CARPLAY)?;
+    let result = Command::new("./avh-receiver")
+        .args(["carplay", BOARD])
+        .env("AVH_WIRELESS_STATUS", STATUS)
+        .stdin(Stdio::from(socket))
+        .status()?;
+    let status = fs::read_to_string(STATUS)?;
+    if result.success()
+        || !status.contains("Pioneer accessory identity unavailable")
+        || !status.contains(&format!("\"error\":{}", wireless::ERR_IDENTITY))
+    {
+        return Err("Receiver accepted missing wired identity".into());
+    }
+    println!("AVH-LAB receiver loaded wired accessory fields and rejected missing identity");
+    // Exclusive creation in the isolated VM only. A regular file supports
+    // flock but cannot service an I2C ioctl, so the genuine 8.11 API must fail.
+    let file = fs::File::create_new(BUS)?;
+    let reject = |reason| -> Result<()> {
+        let (mut socket, remote) = UnixStream::pair()?;
+        socket.set_read_timeout(Some(Duration::from_secs(7)))?;
+        let mut child = Service(
+            Command::new("./avh-wired-mfi")
+                .env_clear()
+                .stdin(OwnedFd::from(remote))
+                .spawn()?,
+        );
+        let mut result = [0; 3];
+        socket.read_exact(&mut result)?;
+        if result != [0, 0, reason] || child.0.wait()?.success() {
+            return Err("Unexpected wired authentication result".into());
+        }
+        Ok(())
+    };
+    file.try_lock()?;
+    reject(1)?;
+    drop(file);
+    reject(3)?;
+    fs::remove_file(BUS)?;
+    println!(
+        "AVH-LAB wired CarPlay rejected absent bus, wired contention and stock certificate failure"
+    );
+    Ok(())
+}
+
 fn exercise_apple(ap: &mut AccessPoint, controllers: &radios::Controllers) -> Result<()> {
     let addr = ap.wait_link_local()?;
     let mut server = start_apple(addr)?;
@@ -491,7 +585,10 @@ fn exercise_apple(ap: &mut AccessPoint, controllers: &radios::Controllers) -> Re
         return Err("Station failed".into());
     }
     wait_for(
-        || carplay::server_socket_state(&server, Client::Apple.port(), addr, true).is_ok_and(|live| !live),
+        || {
+            carplay::server_socket_state(&server, Client::Apple.port(), addr, true)
+                .is_ok_and(|live| !live)
+        },
         "CarPlay control socket release",
     )?;
     server.healthy()?;
@@ -572,6 +669,7 @@ fn virtual_test() -> Result<()> {
     }
     let controllers = radios::Controllers::start()?;
     exercise_android(&controllers)?;
+    exercise_wired_auth(&controllers)?;
     let mut ap = AccessPoint::start(SSID, handoff::CHANNEL)?;
     println!(
         "AVH-LAB receiver AP on {} MHz WPA2-PSK CCMP completed",

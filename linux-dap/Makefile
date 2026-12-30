@@ -22,7 +22,7 @@ ARM_LIBM    = $(ARM_SYSROOT)/lib/libm.so.6
 ARM_LIBDL   = $(ARM_SYSROOT)/lib/libdl.so.2
 
 DAP_WRAPPERS = airplayclient aap_manager bluetooth mediaplay
-ALL_WRAPPERS = $(DAP_WRAPPERS) funcmng
+ALL_WRAPPERS = $(DAP_WRAPPERS) funcmng AVModule_iAP
 
 .PHONY: all test arm-objs arm arm-test clean
 
@@ -142,7 +142,15 @@ build/arm/avh_airplay_iface.o: avh_airplay_iface.c avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_airplay_iface.c -o $@
 
-arm-objs: build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o build/arm/avh_isc_bridge.o build/arm/avh_dap_ctl.o build/arm/avh_bt_spp.o build/arm/avh_aap_bus.o build/arm/avh_airplay_iface.o
+build/arm/avh_accessory.o: avh_accessory.c avh_dap_sys.h
+	@mkdir -p build/arm
+	$(ARM_CC) $(ARM_CFLAGS) -c avh_accessory.c -o $@
+
+arm-objs: build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o build/arm/avh_isc_bridge.o build/arm/avh_dap_ctl.o build/arm/avh_bt_spp.o build/arm/avh_aap_bus.o build/arm/avh_airplay_iface.o build/arm/avh_accessory.o
+
+build/arm/libavh_accessory.so: build/arm/avh_accessory.o
+	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_accessory.so \
+	    --no-undefined $< $(ARM_LIBDL) $(ARM_LIBC) -o $@
 
 build/arm/libavh_dap.so: build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o
 	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_dap.so \
@@ -176,13 +184,14 @@ build/arm/wrap/$(1): avh_wrap.c avh_dap_sys.h build/arm/avh_arm_crt.o
 	@mkdir -p build/arm/wrap
 	$(ARM_CC) $(ARM_CFLAGS) \
 	    -DAVH_WRAP_TARGET=\"/usr/lib/avh/real/$(1)\" \
-	    -DAVH_WRAP_PRELOAD=\"/usr/lib/avh/libavh_dap.so\" \
+	    -DAVH_WRAP_PRELOAD=\"/usr/lib/avh/$(if $(2),$(2),libavh_dap.so)\" \
 	    -c avh_wrap.c -o build/arm/wrap/$(1).o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/wrap/$(1).o $(ARM_LIBC) -o $$@
 	rm -f build/arm/wrap/$(1).o
 endef
 
 $(foreach w,$(DAP_WRAPPERS),$(eval $(call BUILD_DAP_WRAPPER,$(w))))
+$(eval $(call BUILD_DAP_WRAPPER,AVModule_iAP,libavh_accessory.so))
 
 build/arm/wrap/funcmng: avh_wrap.c avh_dap_sys.h build/arm/avh_arm_crt.o
 	@mkdir -p build/arm/wrap
@@ -195,7 +204,7 @@ build/arm/wrap/funcmng: avh_wrap.c avh_dap_sys.h build/arm/avh_arm_crt.o
 
 ARM_PRODUCTION = build/arm/libavh_dap.so build/arm/libavh_isc_bridge.so \
                  build/arm/libavh_bt_spp.so build/arm/libavh_aap_bus.so build/arm/libavh_airplay_iface.so \
-                 build/arm/avh-dap-ctl \
+                 build/arm/avh-dap-ctl build/arm/libavh_accessory.so \
                  $(addprefix build/arm/wrap/,$(ALL_WRAPPERS))
 
 arm: $(ARM_PRODUCTION)

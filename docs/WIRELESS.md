@@ -1,13 +1,27 @@
 # Wireless CarPlay and Android Auto
 
-The Material 07 controller build keeps the stock Linux 820 image and wired projection. The [AIC8800D80 overlay](../drivers/aic8800/README.md) is a separate Linux build. Its default profile enables wireless Android Auto. Wireless CarPlay requires the accessory’s own provisioned identity, authentication hardware and media handoff.
+The Material 07 controller build keeps the stock Linux 820 image and wired projection. The separate [AIC8800D80 Linux overlay](../drivers/aic8800/README.md) configures Android Auto and experimental wireless CarPlay. A configured profile does not prove a phone can authenticate or project.
+
+## Reuse wired CarPlay on CVJ2791-G 8.11
+
+The [adapter profile](../drivers/aic8800/avh-wireless.json) selects `"carplay": "pioneer_wired"`. The receiver uses its own public identification fields and asks the original CarPlay library to handle a fresh challenge. No certificate, private key, serial number or saved pairing response is bundled in this profile. Apple describes the Bluetooth setup and Wi-Fi handoff in [Developing CarPlay Systems, Part 1](https://developer.apple.com/videos/play/wwdc2016/722/).
+
+1. The [identity adapter](../linux-dap/avh_accessory.c) forwards `iapSetAccessoryInfo` to the stock middleware. On success it publishes only the receiver name, model, manufacturer, serial and two versions. The receiver checks the owner, mode and format of the record in RAM. A failed update clears it. The serial stays on the receiver and is used in iAP2 identification.
+2. If **CarPlay setup needed** appears, start wired CarPlay with the iPhone, disconnect the cable and retry via Bluetooth during the same boot. The unit may need this after each restart if it only supplies the fields during USB setup. This sequence still needs a bench test.
+3. After paired Bluetooth identification, the [ARM helper](../receiver/platform/wired-mfi.rs) calls the stock `libCoreUtils.so` functions `MFiPlatform_CopyCertificate` and `MFiPlatform_CreateSignature`. The library uses `/dev/i2c-3` and accepts a 20-byte challenge. The helper tries the exclusive lock used by wired iAP without waiting, releasing it between operations. It does not change chip power or probe other addresses.
+4. **CarPlay authentication failed** means the chip was unavailable, busy, rejected the request or the phone refused authorization. Wired USB takes priority. The receiver sends network settings only after phone confirmation and after the Pioneer media helper owns the listener. This mode uses the stock Bonjour control client and does not invent a missing DNS-SD public key.
+
+The real receiver must still supply its identity, power the chip, accept the challenge format and complete the wireless session with the phone. A pass in the emulator covers message flow and failure handling. It cannot confirm a successful chip response, iPhone acceptance, video, audio, controls or reconnect behavior.
 
 ## Run the wireless emulator
 
 Run `./build.sh vm-wireless-test` from the repository root with the lab dependencies installed. It boots a read-only Linux 3.14.19 guest with virtual Bluetooth and Wi-Fi radios, then runs the host adapter tests. It does not export an update or access the car. Read [the generated report](../analysis/virtual-tests.json) and [the guest log](../out/vm/boot.log) after a successful run.
 
 * **Android Auto** starts the packaged `avh-receiver android` on a paired virtual Bluetooth socket. The simulated phone joins its 5 GHz network. Pioneer’s USB library exchanges AAP version frames through the virtual USB controller. The test checks that the status only changes to connected after two-way traffic and that disconnect releases the port.
-* **CarPlay** starts a fresh network after Android disconnects. The test waits for a usable IPv6 address, checks that the Pioneer helper owns both the listener and accepted connection, then verifies that the selected virtual controller receives the connection request. The simulated iAP2 peer exchanges setup messages only.
+* **CarPlay authentication** uses the packaged receiver with a temporary public identity fixture. It checks the six advertised fields over virtual RFCOMM and verifies rejection when identity or hardware is missing. A locked file in the isolated guest tests wired contention. An unlocked, non-I²C file tests rejection by the stock library. No simulated certificate is accepted.
+* **CarPlay networking** runs separately. It waits for a usable IPv6 address, checks the listener and accepted socket belong to the Pioneer helper, then verifies that the selected virtual controller receives the connection request. This test exchanges setup messages only.
+
+After the VM succeeds, `target/release/pioneer native-linux-check` verifies the Linux filesystem without writing an update. Check its profile summary. A build without the AIC overlay has neither wireless profile. With an extracted, unmodified 8.11 root directory, `make -C linux-dap wireless-arm-test ARM_SYSROOT=/absolute/path/to/root` also compares the public metadata layout with Pioneer's own `iapSetiAP2IdentifyParameter` under QEMU.
 
 Neither test authenticates a real phone, streams media or checks touch input through projection. The virtual radios do not exercise the USB adapter’s RF hardware. The [separate driver test](../drivers/aic8800/vexpress.sh) loads both modules in a guest using simulated USB identifiers.
 
@@ -31,7 +45,7 @@ The Z9190BT reference image uses a different Android-based platform with an i.MX
 
 `fixtures/android-board.example.json` contains a test SSID, channel, a virtual Android port and `carplay: null`. The example disables Apple sessions. `avh-receiver validate BOARD.json` checks the data format without accessing a radio. A valid configuration cannot prove hardware availability.
 
-For authorized integration the optional `carplay` object specifies `mfi_bus`, `name`, `model`, `manufacturer`, `serial`, `hardware`, `firmware`, `instance` and optional `handoff`. Only use identity and a dedicated coprocessor bus from the actual approved accessory integration. No private keys, passphrases, fabricated identities or board calibration are included. The optional `board_nvram_sha256` must correspond to genuine calibration for this board. A digest cannot establish the provenance of those data.
+For a separate authorized board integration, the explicit `carplay` object accepts `name`, `model`, `manufacturer`, `serial`, `hardware`, `firmware`, and one authentication source. Use either `"authentication": "pioneer_wired"` or a dedicated `mfi_bus`. Bus 3 is reserved for Pioneer. The `invitation` handoff also requires `instance` and a complete local service. The `pioneer_bonjour` handoff uses the actual peer address. Keep private board settings out of source control.
 
 The `android` and `carplay` modes take an already authorized RFCOMM socket as standard input. The `pioneer` and `bluez` services own profile dispatch and session lifetimes. The `AVH_CONTROL` environment variable connects the panel to an existing local control socket. The panel can change admission for an available service. It cannot manufacture a pairing or start projection by changing a saved preference.
 

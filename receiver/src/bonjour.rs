@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-fn helper(name: &str) -> Result<PathBuf> {
+pub(crate) fn helper(name: &str) -> Result<PathBuf> {
     // Use sibling ARM adapters in the private installation. The 8.11 shared
     // libraries themselves are always resolved by the platform dynamic loader.
     let executable = std::env::current_exe()?;

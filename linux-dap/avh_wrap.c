@@ -5,9 +5,10 @@
  *   -DAVH_WRAP_TARGET=\"/usr/lib/avh/real/<name>\"
  *   -DAVH_WRAP_PRELOAD=\"/usr/lib/avh/<lib>.so\"
  *
- * Supports all 5 Pioneer stock binaries:
+ * Supports the following Pioneer stock binaries:
  *   airplayclient, aap_manager, bluetooth, mediaplay -> libavh_dap.so
  *   funcmng                                          -> libavh_isc_bridge.so
+ *   AVModule_iAP (wired identity profile only)        -> libavh_accessory.so
  *
  * Properties:
  *   - Zero fork(): directly execve()'s AVH_WRAP_TARGET so /proc/<pid>/comm

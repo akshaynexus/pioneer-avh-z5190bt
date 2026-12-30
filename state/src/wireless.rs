@@ -34,6 +34,8 @@ pub const ERR_AP: u8 = 3;
 pub const ERR_BRIDGE: u8 = 4;
 pub const ERR_PHONE: u8 = 5;
 pub const ERR_LINK: u8 = 6;
+pub const ERR_ACCESSORY: u8 = 7;
+pub const ERR_IDENTITY: u8 = 8;
 
 /// Keep the shared network status independent of the requested phone app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +61,12 @@ impl Report {
         (self.state <= USB_ONLY
             && self.configured <= 3
             && self.platform <= 2
-            && self.error <= ERR_LINK
+            && (self.error <= ERR_LINK
+                || (self.platform == Mode::Apple.mask()
+                    && matches!(
+                        (self.error, self.state),
+                        (ERR_ACCESSORY, ENDED) | (ERR_IDENTITY, ENDED | PAIR)
+                    )))
             && self.platform & !self.configured == 0
             && (self.state != ACTIVE || self.platform != 0)
             && (!self.session_in_progress() || self.error == 0)
@@ -99,7 +106,9 @@ impl Report {
             ENDED => ("Disconnected", Unknown),
             _ => ("Status unknown", Unknown),
         };
-        let failed = signal == Failed || (self.error != 0 && !self.other(mode));
+        let waiting_for_identity = self.error == ERR_IDENTITY && self.state == PAIR;
+        let failed =
+            signal == Failed || (self.error != 0 && !self.other(mode) && !waiting_for_identity);
         let title = if self.state == USB_ONLY {
             "Connect by USB"
         } else if signal == Failed {
@@ -110,6 +119,8 @@ impl Report {
             }
         } else if self.unconfigured(mode) {
             "Wireless profile unavailable"
+        } else if waiting_for_identity && self.other(mode) {
+            "Pair your phone"
         } else if self.other(mode) {
             match self.platform {
                 _ if !self.session_in_progress() => "Connect your phone",
@@ -121,6 +132,8 @@ impl Report {
             match self.error {
                 ERR_BT => "Bluetooth pairing failed",
                 ERR_BRIDGE => "Android Auto couldn’t start",
+                ERR_ACCESSORY => "CarPlay authentication failed",
+                ERR_IDENTITY => "CarPlay setup needed",
                 _ => "Wireless connection failed",
             }
         } else {
@@ -151,8 +164,11 @@ impl Report {
             SERVICE => "Wi-Fi service offline",
             INVALID_REPORT => "Wi-Fi status error",
             _ if self.unconfigured(mode) => "Use USB",
+            PAIR if self.error == ERR_IDENTITY && self.other(mode) => "Pair via Bluetooth",
             _ if self.other(mode) && !self.session_in_progress() => "Wi-Fi idle",
             _ if self.other(mode) => "Wi-Fi in use",
+            _ if self.error == ERR_ACCESSORY => "CarPlay auth failed",
+            _ if self.error == ERR_IDENTITY => "Connect USB first",
             _ if self.error != 0 => "Wireless failed",
             PAIR => "Pair via Bluetooth",
             AP => "5 GHz network ready",
@@ -220,6 +236,8 @@ impl Report {
         match self.error {
             ERR_BT => "Try pairing again in Bluetooth settings.",
             ERR_BRIDGE => "Check the Android Auto USB bridge and retry.",
+            ERR_ACCESSORY => "Disconnect wired CarPlay and retry, or use USB.",
+            ERR_IDENTITY => "Start CarPlay by USB, then unplug and try again.",
             ERR_PHONE if mode == Mode::Apple => {
                 "Confirm CarPlay is enabled on your iPhone and retry."
             }
@@ -355,6 +373,28 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessory_error_is_specific_to_a_failed_apple_link() {
+        let mut r = Report {
+            state: ENDED,
+            platform: Mode::Apple.mask(),
+            configured: 3,
+            error: ERR_ACCESSORY,
+        };
+        assert_eq!(r.validated(), Some(r));
+        assert_eq!(r.view(Mode::Apple).title, "CarPlay authentication failed");
+        assert!(!r.view(Mode::Android).failed);
+        r.state = PAIR;
+        r.error = ERR_IDENTITY;
+        assert_eq!(r.validated(), Some(r));
+        assert_eq!(r.view(Mode::Apple).title, "CarPlay setup needed");
+        assert!(!r.view(Mode::Apple).failed);
+        assert_eq!(r.for_mode(Mode::Android), "Pair via Bluetooth");
+        assert_eq!(r.view(Mode::Android).title, "Pair your phone");
+        r.platform = Mode::Android.mask();
+        assert!(r.validated().is_none());
+    }
 
     #[test]
     fn availability_link_and_projection_are_independent() {

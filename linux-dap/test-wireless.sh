@@ -52,3 +52,13 @@ compile -shared -DAVH_AIRPLAY_BYPASS_PATH='"./bypass"' -DAVH_CARPLAY_IFACE_PATH=
     "$src/avh_airplay_iface.c" -o libavh_airplay_iface.so
 compile -DAVH_TEST_AIRPLAY "$src/test_aap_bus.c" -lmock_airplay -o test_apple
 exercise ./libavh_airplay_iface.so ./test_apple
+
+compile -shared -DAVH_MOCK_ACCESSORY "$src/test_accessory.c" -o libmock_accessory.so
+compile -shared -DAVH_ACCESSORY_PATH='"./identity"' -DAVH_ACCESSORY_BYPASS='"./skip"' \
+    "$src/avh_accessory.c" -o libavh_accessory.so
+if [ -n "$stock" ] && [ -f "$stock/usr/lib/libiap_middleware_dio.so" ]; then
+    compile -DAVH_STOCK_ID "$src/test_accessory.c" -lmock_accessory -o test_accessory
+else
+    compile "$src/test_accessory.c" -lmock_accessory -o test_accessory
+fi
+exercise ./libavh_accessory.so ./test_accessory

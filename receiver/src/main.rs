@@ -5,13 +5,14 @@ use avh_receiver::{
     android, aoa,
     bluetooth::Session,
     bonjour::PublicService,
-    carplay::{self, Endpoint, Handoff},
+    carplay::{self, Authentication, Endpoint, Handoff},
     radio::{RadioTransport, Selection, WirelessState::*, WirelessStatus},
     wifi::{AccessPoint, CHANNELS},
     Result,
 };
 use avh_state::connection::{Gateway, Mode, Step};
 use avh_state::wireless;
+mod accessory;
 mod pioneer;
 use serde::Deserialize;
 use std::{env, fs, io, os::fd::AsFd};
@@ -27,21 +28,33 @@ struct Config {
     transport: Option<RadioTransport>,
     interface: Option<String>,
     android_virtual_port: Option<u8>,
-    carplay: Option<Apple>,
+    carplay: Option<AppleProfile>,
+}
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum AppleProfile {
+    FromReceiver(AppleAuth),
+    Manual(Apple),
 }
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Apple {
     #[serde(default)]
     handoff: AppleMode,
-    mfi_bus: u32,
+    mfi_bus: Option<u32>,
+    authentication: Option<AppleAuth>,
     name: String,
     model: String,
     manufacturer: String,
     serial: String,
     hardware: String,
     firmware: String,
-    instance: String,
+    instance: Option<String>,
+}
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum AppleAuth {
+    PioneerWired,
 }
 #[derive(Deserialize, Clone, Copy, Default)]
 #[serde(rename_all = "snake_case")]
@@ -51,10 +64,18 @@ enum AppleMode {
     PioneerBonjour,
 }
 impl Apple {
-    fn validate(&self) -> Result<()> {
-        if self.mfi_bus > 255 {
-            return Err("Invalid dedicated I2C bus".into());
+    fn authentication(&self) -> Result<Authentication> {
+        match (self.authentication, self.mfi_bus) {
+            (Some(AppleAuth::PioneerWired), None) => Ok(Authentication::PioneerWired),
+            (None, Some(3)) => {
+                Err("Bus 3 belongs to Pioneer. Use pioneer_wired authentication".into())
+            }
+            (None, Some(bus @ 0..=255)) => Ok(Authentication::Dedicated(bus)),
+            _ => Err("Select either Pioneer wired authentication or a dedicated I2C bus".into()),
         }
+    }
+    fn validate(&self) -> Result<()> {
+        self.authentication()?;
         for field in [
             &self.name,
             &self.model,
@@ -67,12 +88,18 @@ impl Apple {
                 return Err("Invalid board identity".into());
             }
         }
-        PublicService::valid_name(&self.instance)
+        match (&self.instance, self.handoff) {
+            (Some(instance), _) => PublicService::valid_name(instance),
+            (None, AppleMode::PioneerBonjour) => Ok(()),
+            _ => Err("Invitation requires a DNS-SD instance".into()),
+        }
     }
     fn endpoint(&self, bt_mac: [u8; 6], peer: [u8; 6]) -> Result<Endpoint> {
         let handoff = match self.handoff {
             AppleMode::Invitation => {
-                let service = PublicService::resolve(&self.instance)?;
+                let service = PublicService::resolve(
+                    self.instance.as_deref().ok_or("Missing DNS-SD instance")?,
+                )?;
                 if !service.complete() {
                     return Err("Local receiver has incomplete public service details".into());
                 }
@@ -123,7 +150,7 @@ impl Config {
         {
             return Err("Invalid SSID".into());
         }
-        if let Some(info) = &self.carplay {
+        if let Some(AppleProfile::Manual(info)) = &self.carplay {
             info.validate()?;
         }
         Ok(())
@@ -147,7 +174,16 @@ impl Config {
     fn refresh_idle(&self, previous: &mut Option<WirelessStatus>) {
         let mut status = self.report(None);
         match self.selection().select(&mut status, false) {
-            Ok(_) => status.state = BtAuthRequired,
+            Ok(_) => {
+                status.state = BtAuthRequired;
+                if matches!(self.carplay, Some(AppleProfile::FromReceiver(_)))
+                    && accessory::current().is_err()
+                {
+                    status.platform = Mode::Apple.mask();
+                    status.error = wireless::ERR_IDENTITY;
+                    status.last_error = Some("Waiting for Pioneer accessory identity".into());
+                }
+            }
             Err(error) => {
                 status.error = wireless::ERR_RADIO;
                 status.last_error = Some(error.to_string());
@@ -192,6 +228,16 @@ impl Config {
         status.error = wireless::ERR_RADIO;
         let radio = self.selection().select(status, true)?;
         status.publish(RadioDetected, None);
+        let wired_info;
+        let apple = match (mode, &self.carplay) {
+            (Mode::Apple, Some(AppleProfile::FromReceiver(AppleAuth::PioneerWired))) => {
+                status.error = wireless::ERR_IDENTITY;
+                wired_info = accessory::current()?;
+                Some(&wired_info)
+            }
+            (Mode::Apple, Some(AppleProfile::Manual(info))) => Some(info),
+            _ => None,
+        };
         if mode == Mode::Android {
             status.error = wireless::ERR_BRIDGE;
             avh_receiver::onboard::local_bridge()?;
@@ -230,7 +276,7 @@ impl Config {
                 );
             }
             Mode::Apple => {
-                let cfg = self.carplay.as_ref().unwrap();
+                let cfg = apple.ok_or("Missing CarPlay profile")?;
                 status.error = wireless::ERR_AP;
                 ap.wait_link_local()?;
                 status.error = wireless::ERR_PHONE;
@@ -239,13 +285,18 @@ impl Config {
                     &mut ap,
                     &mut connection.stream,
                     &endpoint,
-                    cfg.mfi_bus,
+                    cfg.authentication()?,
                     || {
                         gateway.set(Step::Transport);
                         status.publish(TransportConnected, None);
                         status.error = wireless::ERR_LINK;
                     },
-                )?;
+                )
+                .inspect_err(|error| {
+                    if error.is::<iap2_mfi::MfiError>() {
+                        status.error = wireless::ERR_ACCESSORY;
+                    }
+                })?;
             }
         }
         Ok(())
@@ -293,6 +344,37 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_wired_identity_does_not_require_a_manual_profile() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"ssid":"Test","channel":36,"android_virtual_port":1,"carplay":"pioneer_wired"}"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(matches!(
+            cfg.carplay,
+            Some(AppleProfile::FromReceiver(AppleAuth::PioneerWired))
+        ));
+        assert_eq!(cfg.report(None).configured, 3);
+        assert!(
+            serde_json::from_str::<Config>(r#"{"ssid":"Test","channel":36,"carplay":"auto"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_bus_selection_cannot_probe_the_shared_pioneer_bus() {
+        let mut profile: Apple = serde_json::from_str(r#"{"handoff":"pioneer_bonjour","mfi_bus":3,
+            "name":"Lab","model":"Test","manufacturer":"Test","serial":"VM","hardware":"Test","firmware":"Test"}"#).unwrap();
+        assert!(profile.validate().is_err());
+        profile.mfi_bus = Some(4);
+        assert!(profile.validate().is_ok());
+        profile.authentication = Some(AppleAuth::PioneerWired);
+        assert!(profile.validate().is_err());
+        profile.mfi_bus = None;
+        assert!(profile.validate().is_ok());
+    }
+
     #[test]
     fn platform_configuration_is_explicit() {
         let mut c: Config =
