@@ -10,7 +10,7 @@
  *   - 25 ms clickless crossfade on every config / profile transition
  *   - Evolution X 20-band IEQ curves (Off, Balanced, Warm, Open, Focused, Detailed)
  *   - True Mid/Side Dialogue Enhancer (2.2 kHz peaking strictly on M; S untouched)
- *   - Dynamic Bass Enhancer (OFF by default; 65 Hz punch + sub-harmonic enrichment <120 Hz)
+ *   - Dynamic Bass Enhancer (OFF by default; stereo rumble cut, 65 Hz punch + harmonics)
  *   - True Stereo Surround Virtualizer + Spatial Widener (LR2 200 Hz bass-mono, M/S width,
  *     2-stage all-pass interaural decorrelator, static ring-buffer Haas ambience ~11ms/17ms)
  *   - Real-time RMS Volume Leveler + C1-smooth soft-knee Regulator
@@ -34,6 +34,12 @@ typedef struct avh_biquad {
     float z1, z2;
 } avh_biquad_t;
 
+/* One two-pole high-pass section with independent stereo integrator states. */
+typedef struct avh_bass_hp {
+    float g, feedback, scale;
+    float band[2], low[2];
+} avh_bass_hp_t;
+
 /*
  * Self-contained filter/parameter bank (~1.1 KiB) so we can keep `cur` and
  * `prev` side-by-side and crossfade smoothly over 25 ms on any config change
@@ -56,10 +62,10 @@ typedef struct avh_dap_bank {
     /* (b) Mid-channel Dialogue Enhancer (2.2 kHz peaking, S untouched) */
     avh_biquad_t dialogue_eq;
 
-    /* (c) Bass Enhancer + Virtual Bass (<120 Hz sub-harmonic enrichment) */
+    /* (c) Bass Enhancer + Virtual Bass (harmonics derived from the low band) */
+    avh_bass_hp_t bass_hp[2];
     avh_biquad_t bass_shelf_l;
     avh_biquad_t bass_shelf_r;
-    avh_biquad_t vb_src_hp;
     avh_biquad_t vb_src_lp;
     avh_biquad_t vb_mix_hp;
     avh_biquad_t vb_mix_lp;

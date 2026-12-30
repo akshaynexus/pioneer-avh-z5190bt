@@ -216,6 +216,10 @@ fn tone_edit(act: Act) -> Option<(&'static str, u8)> {
 // Stage shares their permission gate but may be available without any of them.
 const BLOCK_STAGE: u8 = 1 << 4;
 
+// Presets own only these two tone fields. Boost and Loudness are manual, even
+// when an old receiver readback happens to match a previous preset's values.
+const DSP_TONES: [(&str, u8); 2] = [("leveler", 4), ("retriever", 8)];
+
 /// Compute a subtle, reversible spatial soundstage contour for Pioneer's 13-band GEQ
 /// (even dB steps in `-4..=+4` dB across `1.25k-12.5k Hz`).
 /// Pass `virt = 0` when preset effects handle it in `compose_hardware_dsp`.
@@ -321,7 +325,7 @@ pub struct Home {
     tone_edit_revision: u32,
     blocked_sound_edits: u8,
     dsp_base_eq: [Option<[i8; 13]>; 2],
-    dsp_base_tone: Option<[i16; 4]>,
+    dsp_base_tone: Option<[i16; DSP_TONES.len()]>,
     dsp_active: bool,
     standalone_virtualizer: bool,
     native_actions: VecDeque<(u32, i32, i32)>,
@@ -979,6 +983,7 @@ impl Home {
     }
     fn back(&self) -> Act {
         match self.panel.page {
+            Page::Light if self.panel.day_colors_open => Act::DayColors(false),
             Page::Player if self.panel.media_browser => Act::BrowseMedia(false),
             Page::Settings if self.panel.menu.current().is_some() => Act::Menu(Command::Back),
             Page::Eq if self.panel.expanded_eq => Act::ExpandEq(false),
@@ -1351,16 +1356,18 @@ impl Home {
                 self.standalone_virtualizer = false;
                 self.queue_dap_sync();
             }
-            if tone.is_some() {
-                self.dsp_base_tone = None;
+            if let (Some(base), Some((id, _))) = (&mut self.dsp_base_tone, tone) {
+                if let Some(i) = DSP_TONES.iter().position(|&(key, _)| key == id) {
+                    base[i] = self.panel.settings.value(id);
+                }
             }
 
+            let bass_changed = self.panel.settings.value("dolby_bass") != before.value("dolby_bass");
             let dolby_changed = [
                 "dolby_enable",
                 "dolby_profile",
                 "dolby_ieq",
                 "dolby_dialogue",
-                "dolby_bass",
                 "dolby_leveler",
                 "dolby_virtualizer",
             ]
@@ -1401,14 +1408,8 @@ impl Home {
                 if now_active {
                     let base_eq = *self.dsp_base_eq[slot_idx]
                         .get_or_insert_with(|| before.mixer.curve());
-                    let base_tone = *self.dsp_base_tone.get_or_insert_with(|| {
-                        [
-                            before.value("boost"),
-                            before.value("loudness"),
-                            before.value("leveler"),
-                            before.value("retriever"),
-                        ]
-                    });
+                    let base_tone = *self.dsp_base_tone
+                        .get_or_insert_with(|| DSP_TONES.map(|(id, _)| before.value(id)));
                     let cur_curve = self.panel.settings.mixer.curve();
                     let (next_gains, next_tone) = if cfg.is_active() {
                         let target = avh_controls::compose_hardware_dsp(cfg, base_eq);
@@ -1417,22 +1418,12 @@ impl Home {
                                 .clamp(-12, 12) as i8
                         });
                         let tone_vals = [
-                            if cfg.bass_enhancer {
-                                i16::from(target.bass_boost)
-                            } else {
-                                base_tone[0]
-                            },
-                            if target.loudness > 0 {
-                                i16::from(target.loudness)
-                            } else {
-                                base_tone[1]
-                            },
                             if cfg.volume_leveler {
                                 i16::from(target.leveler)
                             } else {
-                                base_tone[2]
+                                base_tone[0]
                             },
-                            i16::from(target.retriever.max(spatial_ret)).max(base_tone[3]),
+                            i16::from(target.retriever.max(spatial_ret)).max(base_tone[1]),
                         ];
                         (gains, tone_vals)
                     } else {
@@ -1440,12 +1431,7 @@ impl Home {
                             (i16::from(base_eq[i]) + i16::from(new_contour[i]))
                                 .clamp(-12, 12) as i8
                         });
-                        let tone_vals = [
-                            base_tone[0],
-                            base_tone[1],
-                            base_tone[2],
-                            i16::from(spatial_ret).max(base_tone[3]),
-                        ];
+                        let tone_vals = [base_tone[0], i16::from(spatial_ret).max(base_tone[1])];
                         (gains, tone_vals)
                     };
                     if next_gains != cur_curve {
@@ -1456,15 +1442,9 @@ impl Home {
                         intent.flags |= INTENT_EQ_BULK;
                         dsp_applied_eq = true;
                     }
-                    for (i, id) in ["boost", "loudness", "leveler", "retriever"]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let bit = 1u8 << i;
-                        if (permitted & bit) != 0
-                            && self.panel.settings.value(id) != next_tone[i]
-                        {
-                            self.panel.settings.set(id, next_tone[i]);
+                    for ((id, bit), value) in DSP_TONES.into_iter().zip(next_tone) {
+                        if (permitted & bit) != 0 && self.panel.settings.value(id) != value {
+                            self.panel.settings.set(id, value);
                             dsp_tone_bits |= bit;
                         }
                     }
@@ -1481,21 +1461,19 @@ impl Home {
                         }
                     }
                     if let Some(orig_tone) = self.dsp_base_tone.take() {
-                        for (i, id) in ["boost", "loudness", "leveler", "retriever"]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let bit = 1u8 << i;
-                            if (permitted & bit) != 0
-                                && self.panel.settings.value(id) != orig_tone[i]
-                            {
-                                self.panel.settings.set(id, orig_tone[i]);
+                        for ((id, bit), value) in DSP_TONES.into_iter().zip(orig_tone) {
+                            if (permitted & bit) != 0 && self.panel.settings.value(id) != value {
+                                self.panel.settings.set(id, value);
                                 dsp_tone_bits |= bit;
                             }
                         }
                     }
                     self.dsp_active = false;
                 }
+            }
+            // Bass Enhancer is PCM-only. A toggle still sends bit 9 of DAP1,
+            // but must never recompose a user's edited EQ or send tone writes.
+            if dolby_changed || spatial_changed || bass_changed {
                 self.queue_dap_sync();
             }
             self.emit_native_setting_actions(&before, act);
@@ -1917,6 +1895,7 @@ impl Home {
         let flags = if let Some((act, cx)) = commit {
             let cy = self.touch.last_y();
             let old_page = self.panel.page;
+            let old_day_colors = self.panel.day_colors_open;
             let old_slot = old_page.rail_slot();
             let old_menu_view = self.panel.menu.current();
             let old_switch = commit_area.and_then(|r| self.frame.as_ref()?.switch_in(r));
@@ -1928,15 +1907,16 @@ impl Home {
                 && f & (FRAME | FACTORY) == FRAME
             {
                 let new_slot = self.panel.page.rail_slot();
-                let view_changed =
-                    old_page != self.panel.page || old_menu_view != self.panel.menu.current();
+                let view_changed = old_page != self.panel.page
+                    || old_menu_view != self.panel.menu.current()
+                    || old_day_colors != self.panel.day_colors_open;
                 if view_changed || matches!(act, Act::Detail(_)) {
                     if new_slot != old_slot {
                         self.panel.motion.start_nav(old_slot, new_slot, ms);
                     } else if let Act::Detail(fine) = act {
                         self.panel.motion.start_page_slide(if fine { 16 } else { -16 }, 0, ms);
                     } else {
-                        let back = matches!(act, Act::Menu(Command::Back) | Act::Return)
+                        let back = old_day_colors || matches!(act, Act::Menu(Command::Back) | Act::Return)
                             || self.panel.page == Page::Home;
                         self.panel
                             .motion

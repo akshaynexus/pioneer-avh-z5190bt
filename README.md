@@ -37,6 +37,16 @@ All 72 Material images are emulated with demo inputs. Seven images come from the
 
 **This boot only.** Material keeps up to 12 Favorites, tile order, clock offsets and local preferences in memory. [The settings guide](docs/SETTINGS.md) explains which controls can send changes to Pioneer.
 
+**Day colors.** Open **Display → Day colors** to adjust midtones, contrast and warmth against a gray ramp. Reset colors restores neutral settings. This affects Material in Day mode only.
+
+**Music.** Bass Enhancer rolls off deep rumble below 40 Hz in the processed stereo path. It leaves Pioneer Bass Boost, Loudness and your EQ alone. If an older preset raised them, check those values separately.
+
+## LIVI interoperability
+
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
+See [the comparison and ARM tests](docs/LIVI-PORTS.md) for wireless setup, display calibration, audio processing and the optional buffered stereo decoder. A standalone AirPlay 2 receiver and live Atmos playback remain unavailable.
+
 ## Run the firmware emulator on macOS
 
 Tested on Apple silicon with Xcode Command Line Tools, Homebrew and Rust via rustup.

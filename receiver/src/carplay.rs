@@ -12,13 +12,13 @@ use super::{
 use iap2_mfi::{AuthCoprocessor, I2cCoprocessor};
 use livi_setup_codecs::{
     frame_header,
-    link::{Event, LinkConfig, LinkEngine, CONTROL_SESSION_ID},
+    link::{Event, LinkConfig, LinkEngine, LinkPacketHeader, CONTROL_SESSION_ID},
     messages::{authentication::*, car_play::*, identification::*, wifi::*},
     CsmMessage,
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::Ipv6Addr,
     os::fd::AsRawFd,
     time::{Duration, Instant},
@@ -358,6 +358,82 @@ impl Frames {
     }
 }
 
+/// The Bluetooth bootstrap can disappear while the phone switches to Wi-Fi.
+/// LinkEngine::send can queue data behind the peer's ACK window, so the
+/// protocol phase alone cannot tell us if the handoff reached RFCOMM.
+struct Bootstrap {
+    open: bool,
+    sent: bool,
+    expected: u16,
+}
+
+impl Bootstrap {
+    fn new(handoff: &Handoff) -> Self {
+        Self {
+            open: true,
+            sent: false,
+            expected: match handoff {
+                Handoff::PioneerBonjour { .. } => AccessoryWiFiConfigurationInformation::MSG_ID,
+                Handoff::Invitation(_) => CarPlayStartSession::MSG_ID,
+            },
+        }
+    }
+
+    fn offer_in(&self, mut output: &[u8]) -> bool {
+        // Inspect only the already framed outbound control message ID. Link
+        // output may contain ACKs or retransmissions before the actual offer.
+        while let Some(header) = output.first_chunk::<9>().and_then(LinkPacketHeader::parse) {
+            let len = usize::from(header.length);
+            if len < 9 || len > output.len() {
+                break;
+            }
+            if header.session_id == CONTROL_SESSION_ID
+                && len >= 16
+                && frame_header(&output[9..len - 1]).is_ok_and(|(kind, _)| kind == self.expected)
+            {
+                return true;
+            }
+            output = &output[len..];
+        }
+        false
+    }
+
+    fn disconnected(&self, error: &io::Error) -> bool {
+        self.sent
+            && matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::BrokenPipe
+            )
+    }
+
+    fn send(&mut self, bt: &mut impl Write, output: &[u8], phase: Phase) -> io::Result<()> {
+        match bt.write_all(output) {
+            Ok(()) => {
+                if !self.sent && phase == Phase::Invited {
+                    self.sent = self.offer_in(output);
+                }
+            }
+            Err(e) if self.disconnected(&e) => self.open = false,
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, bt: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+        match bt.read(buf) {
+            Ok(0) => self.open = false,
+            Ok(n) => return Ok(n),
+            Err(e) if self.disconnected(&e) => self.open = false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
+        }
+        Ok(0)
+    }
+}
+
 /// The RFCOMM channel can close after Wi-Fi handoff. Keep the AP up until the
 /// actual receiver connection closes. A TCP connection alone does not imply
 /// successful CarPlay projection.
@@ -403,7 +479,7 @@ pub fn run<B: Read + Write + AsRawFd>(
     let mut phase = Phase::Idle;
     let mut frames = Frames::default();
     let mut data = [0u8; 4096];
-    let mut bt_open = true;
+    let mut bootstrap = Bootstrap::new(&device.handoff);
     let mut last_check = 0u64;
     let mut last_connection = None;
     loop {
@@ -415,7 +491,7 @@ pub fn run<B: Read + Write + AsRawFd>(
         {
             return Err(iap2_mfi::MfiError::Io("Wired CarPlay or bypass active".into()).into());
         }
-        if bt_open {
+        if bootstrap.open {
             link.advance_time(ticks());
             while let Some(event) = link.poll_event() {
                 match event {
@@ -450,18 +526,18 @@ pub fn run<B: Read + Write + AsRawFd>(
                         }
                     }
                     Event::Dead { .. } => {
-                        bt_open = false;
+                        bootstrap.open = false;
                         break;
                     }
                     _ => (),
                 }
             }
-            if bt_open {
-                bt.write_all(&link.take_output())?;
+            if bootstrap.open {
+                bootstrap.send(bt, &link.take_output(), phase)?;
             }
         }
         require(
-            bt_open || (phase == Phase::Invited && pending_network.is_none()),
+            bootstrap.open || bootstrap.sent,
             "iAP2 disconnected before handoff",
         )?;
         let t = ticks();
@@ -473,16 +549,16 @@ pub fn run<B: Read + Write + AsRawFd>(
                     listening = server_socket_state(server, port, addr, false)?;
                     if listening {
                         link.send(CONTROL_SESSION_ID, response, ticks());
-                        bt.write_all(&link.take_output())?;
+                        bootstrap.send(bt, &link.take_output(), phase)?;
                     } else {
                         pending_network = Some(response);
                     }
                     false
                 } else {
-                    listening && server_socket_state(server, port, addr, true)?
+                    bootstrap.sent && listening && server_socket_state(server, port, addr, true)?
                 }
             } else {
-                phase == Phase::Invited && socket_state(port, addr, true)?
+                bootstrap.sent && socket_state(port, addr, true)?
             };
             if live {
                 if last_connection.is_none() {
@@ -504,14 +580,12 @@ pub fn run<B: Read + Write + AsRawFd>(
             .next_deadline()
             .map_or(500, |v| v.saturating_sub(t).min(500)) as i32;
         let mut fd = [ready(
-            if bt_open { bt.as_raw_fd() } else { -1 },
+            if bootstrap.open { bt.as_raw_fd() } else { -1 },
             libc::POLLIN,
         )];
-        if wait(&mut fd, if bt_open { ms } else { 500 })? {
-            let n = bt.read(&mut data)?;
-            if n == 0 {
-                bt_open = false;
-            } else {
+        if wait(&mut fd, if bootstrap.open { ms } else { 500 })? {
+            let n = bootstrap.receive(bt, &mut data)?;
+            if n != 0 {
                 link.feed(&data[..n], ticks());
             }
         }
@@ -521,6 +595,137 @@ pub fn run<B: Read + Write + AsRawFd>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn links() -> (LinkEngine, LinkEngine) {
+        let link = || {
+            LinkEngine::new(LinkConfig {
+                max_outgoing: 1,
+                control_version: 2,
+                ..LinkConfig::default()
+            })
+        };
+        let (mut a, mut b) = (link(), link());
+        a.start(false, 0);
+        b.start(false, 0);
+        for _ in 0..3 {
+            let (left, right) = (a.take_output(), b.take_output());
+            a.feed(&right, 0);
+            b.feed(&left, 0);
+        }
+        assert!(a.writable() && b.writable());
+        (a, b)
+    }
+
+    #[test]
+    fn queued_handoff_waits_for_the_actual_packet_and_complete_write() {
+        let mut bt = Bootstrap::new(&Handoff::PioneerBonjour { peer: [1; 6] });
+        let (mut radio, mut phone) = links();
+        let offer = AccessoryWiFiConfigurationInformation {
+            ssid: Some("Test".into()),
+            passphrase: None,
+            channel: 36,
+            security_type: SecurityType::WpaWpa2,
+        }
+        .encode();
+        // Fill the peer's ACK window, leaving the offer queued.
+        for _ in 0..2 {
+            radio.send(CONTROL_SESSION_ID, StartIdentification {}.encode(), 0);
+        }
+        radio.send(CONTROL_SESSION_ID, offer, 0);
+        assert!(!radio.writable());
+        let mut wire = Vec::new();
+        bt.send(&mut wire, &radio.take_output(), Phase::Invited)
+            .unwrap();
+        assert!(!bt.sent);
+        phone.feed(&wire, 0);
+        phone.advance_time(600);
+        radio.feed(&phone.take_output(), 600);
+        let packet = radio.take_output();
+        assert!(bt.offer_in(&packet));
+        let mut short = vec![0; packet.len() - 1];
+        assert!(bt
+            .send(&mut short.as_mut_slice(), &packet, Phase::Invited)
+            .is_err());
+        assert!(!bt.sent);
+        bt.send(&mut io::sink(), &packet, Phase::Invited).unwrap();
+        assert!(bt.sent);
+    }
+
+    #[test]
+    fn only_the_selected_handoff_may_outlive_its_bluetooth_connection() {
+        use std::os::unix::net::UnixStream;
+        let mut bootstrap = Bootstrap::new(&Handoff::Invitation(PublicService {
+            port: 7000,
+            device_id: String::new(),
+            public_key: String::new(),
+            source_version: String::new(),
+        }));
+        let (mut radio, _) = links();
+        let (mut channel, peer) = UnixStream::pair().unwrap();
+        radio.send(
+            CONTROL_SESSION_ID,
+            AccessoryWiFiConfigurationInformation {
+                ssid: None,
+                passphrase: None,
+                channel: 36,
+                security_type: SecurityType::WpaWpa2,
+            }
+            .encode(),
+            0,
+        );
+        bootstrap
+            .send(&mut channel, &radio.take_output(), Phase::Invited)
+            .unwrap();
+        assert!(!bootstrap.sent);
+        radio.send(
+            CONTROL_SESSION_ID,
+            CarPlayStartSession {
+                wired_attributes: None,
+                wireless_attributes: None,
+                port: Some(7000),
+                device_identifier: None,
+                public_key: None,
+                source_version: None,
+            }
+            .encode(),
+            0,
+        );
+        let packet = radio.take_output();
+        bootstrap.send(&mut channel, &packet, Phase::Ready).unwrap();
+        assert!(!bootstrap.sent);
+        bootstrap
+            .send(&mut channel, &packet, Phase::Invited)
+            .unwrap();
+        assert!(bootstrap.sent);
+        drop(peer);
+        bootstrap
+            .send(&mut channel, b"late ACK", Phase::Invited)
+            .unwrap();
+        assert!(!bootstrap.open);
+        let mut early = Bootstrap::new(&Handoff::PioneerBonjour { peer: [1; 6] });
+        assert!(early.send(&mut channel, &packet, Phase::Invited).is_err());
+    }
+
+    #[test]
+    fn post_handoff_reset_retires_only_the_bluetooth_transport() {
+        struct Reset(io::ErrorKind);
+        impl Read for Reset {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let mut bt = Bootstrap::new(&Handoff::PioneerBonjour { peer: [1; 6] });
+        let mut reset = Reset(io::ErrorKind::ConnectionReset);
+        assert!(bt.receive(&mut reset, &mut [0]).is_err());
+        bt.sent = true;
+        assert!(bt
+            .receive(&mut Reset(io::ErrorKind::InvalidInput), &mut [0])
+            .is_err());
+        assert!(bt.open);
+        assert_eq!(bt.receive(&mut reset, &mut [0]).unwrap(), 0);
+        assert!(!bt.open);
+    }
+
     #[test]
     fn no_wifi_or_invitations_before_hardware_authorization() {
         let device = Endpoint {

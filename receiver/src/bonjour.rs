@@ -6,7 +6,8 @@ use std::{
     io::Write,
     os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
+    time::Duration,
 };
 
 pub(crate) fn helper(name: &str) -> Result<PathBuf> {
@@ -68,7 +69,17 @@ impl PioneerServer {
     }
     pub fn healthy(&mut self) -> Result<()> {
         if let Some(status) = self.0.try_wait()? {
-            return Err(format!("Pioneer media service stopped ({status})").into());
+            // Exit codes are defined in receiver/platform/airplay.rs. Keep
+            // these distinct from a failure to find the phone on the AP.
+            let reason = match status.code() {
+                Some(3) => "Pioneer could not create the media receiver",
+                Some(4) => "Pioneer could not start the media receiver",
+                Some(6 | 7) => "Pioneer could not start CarPlay controller discovery",
+                Some(8) => "Pioneer could not bind CarPlay to the Wi-Fi interface",
+                Some(9) => "Pioneer did not receive a valid controller address",
+                _ => "Pioneer media service stopped",
+            };
+            return Err(format!("{reason} ({status})").into());
         }
         Ok(())
     }
@@ -98,9 +109,27 @@ pub struct PublicService {
 impl PublicService {
     pub fn resolve(instance: &str) -> Result<Self> {
         Self::valid_name(instance)?;
-        let reply = Command::new(helper("airplay-info")?)
-            .arg(instance)
-            .output()?;
+        let adapter = helper("airplay-info")?;
+        Self::discover(
+            || Command::new(&adapter).arg(instance).output(),
+            std::thread::sleep,
+        )
+    }
+    fn discover(
+        mut resolve: impl FnMut() -> std::io::Result<Output>,
+        pause: impl FnOnce(Duration),
+    ) -> Result<Self> {
+        // Like LIVI's Bonjour browser, re-enter discovery after a quiet
+        // window. airplay-info uses local-only DNS-SD and exits 10 after
+        // four 500 ms polls. Limit retries while the RFCOMM peer waits.
+        let mut reply = resolve()?;
+        if reply.status.code() == Some(10) {
+            pause(Duration::from_millis(250));
+            reply = resolve()?;
+        }
+        if reply.status.code() == Some(10) {
+            return Err("Local CarPlay service was not advertised over Bonjour".into());
+        }
         if !reply.status.success() {
             return Err(format!("Local DNS-SD resolution failed ({})", reply.status).into());
         }
@@ -165,6 +194,53 @@ impl PublicService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn reply(code: i32) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: b"APSD\x1b\x58\x00\x00\x031.2".to_vec(),
+            stderr: vec![],
+        }
+    }
+
+    #[test]
+    fn a_late_announcement_gets_one_new_local_resolution_window() {
+        let mut replies = [reply(10), reply(0)].into_iter();
+        let found = PublicService::discover(
+            || Ok(replies.next().unwrap()),
+            |delay| assert_eq!(delay, Duration::from_millis(250)),
+        )
+        .unwrap();
+        assert_eq!(found.port, 7000);
+        assert!(!found.complete());
+        let mut attempts = 0;
+        let err = PublicService::discover(
+            || {
+                attempts += 1;
+                Ok(reply(10))
+            },
+            |_| (),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(err.to_string().contains("Bonjour"));
+    }
+
+    #[test]
+    fn resolver_errors_and_corrupt_replies_are_final() {
+        for code in [0, 4, 5, 6, 7, 11] {
+            let mut response = reply(code);
+            response.stdout.clear();
+            assert!(PublicService::discover(
+                || Ok(response.clone()),
+                |_| panic!("unexpected discovery retry")
+            )
+            .is_err());
+        }
+    }
+
     #[test]
     fn missing_txt_fields_are_not_a_valid_identity() {
         let msg = b"APSD\x1b\x58\x00\x00\x031.2";

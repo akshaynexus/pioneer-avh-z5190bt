@@ -36,6 +36,31 @@ pub type Result<T> = core::result::Result<T, String>;
 const LIMIT: u64 = 65536;
 const FORMAT: &str = "avh-lab-1";
 
+/// Material palette correction for the Day bank, independent of picture and touch.
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DayColors {
+    pub midtones: i8,
+    pub contrast: i8,
+    pub warmth: i8,
+}
+impl DayColors {
+    pub const LIMIT: i8 = 4;
+    pub fn neutral(&self) -> bool {
+        *self == Self::default()
+    }
+    fn validate(self) -> Result<()> {
+        let bipolar = -Self::LIMIT..=Self::LIMIT;
+        if !bipolar.contains(&self.midtones)
+            || !bipolar.contains(&self.warmth)
+            || !(0..=Self::LIMIT).contains(&self.contrast)
+        {
+            return Err("Invalid Day colors".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Bass {
@@ -73,6 +98,8 @@ struct Serialized {
     order: [u8; 6],
     source: u8,
     contrast: bool,
+    #[serde(default, skip_serializing_if = "DayColors::neutral")]
+    day_colors: DayColors,
     #[serde(default)]
     details: catalog::Values,
     #[serde(default)]
@@ -93,6 +120,7 @@ struct Serialized {
 pub struct Settings {
     pub mixer: Controls,
     pub contrast: bool,
+    pub day_colors: DayColors,
     pub details: catalog::Values,
     pub favorites: Vec<String>,
     pub calibration: [i16; 4],
@@ -158,6 +186,7 @@ impl Settings {
         mixer.set_night(raw.mode == 1);
         mixer.choose_source(raw.source.into());
         Self::check_touch(&raw.touch_grid, raw.calibration)?;
+        raw.day_colors.validate()?;
         catalog::validate(&raw.details, &raw.favorites, &raw.calibration)?;
         picture::validate(&raw.pictures)?;
         if !(-70_000_000..=70_000_000).contains(&raw.clock_offset) {
@@ -169,6 +198,7 @@ impl Settings {
         Ok(Self {
             mixer,
             contrast: raw.contrast,
+            day_colors: raw.day_colors,
             details: raw.details,
             favorites: raw.favorites,
             calibration: raw.calibration,
@@ -180,6 +210,7 @@ impl Settings {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         Self::check_touch(&self.touch_grid, self.calibration)?;
+        self.day_colors.validate()?;
         catalog::validate(&self.details, &self.favorites, &self.calibration)?;
         let mut c = self.mixer.clone();
         let now = c.slot();
@@ -203,6 +234,7 @@ impl Settings {
             order: core::array::from_fn(|i| c.source_at(i) as u8),
             source: c.active_source(),
             contrast: self.contrast,
+            day_colors: self.day_colors,
             details: self.details.clone(),
             favorites: self.favorites.clone(),
             calibration: self.calibration,
@@ -255,6 +287,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn day_colors_are_optional_bounded_and_reset_with_display() {
+        let mut s = Settings::parse(include_bytes!("../../fixtures/avh-settings.json")).unwrap();
+        assert!(s.day_colors.neutral());
+        let neutral: serde_json::Value = serde_json::from_slice(&s.encode().unwrap()).unwrap();
+        assert!(neutral.get("day_colors").is_none());
+        s.day_colors = DayColors { midtones: 4, contrast: 3, warmth: -4 };
+        let profile = s.encode().unwrap();
+        assert_eq!(Settings::parse(&profile).unwrap(), s);
+        for (key, value) in [("midtones", -5), ("contrast", -1), ("warmth", 5)] {
+            let mut bad: serde_json::Value = serde_json::from_slice(&profile).unwrap();
+            bad["day_colors"][key] = value.into();
+            assert!(Settings::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        s.day_colors.contrast = 5;
+        assert!(s.encode().is_err());
+        s.clear_display();
+        assert!(s.day_colors.neutral());
+    }
+
     #[test]
     fn roundtrip_and_reject_malformed() {
         let bytes = include_bytes!("../../fixtures/avh-settings.json");

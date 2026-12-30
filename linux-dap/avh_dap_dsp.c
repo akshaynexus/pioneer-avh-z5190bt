@@ -157,6 +157,34 @@ static inline float biquad_tick(avh_biquad_t *q, float x) {
     return y;
 }
 
+/* Like LIVI's stereo EQ, cut rumble before applying gain on either channel.
+ * Two Butterworth pole pairs give 24 dB/octave below 40 Hz without sacrificing
+ * the 65 Hz kick. Use trapezoidal integrators here: direct-form f32 pole
+ * coefficients lose precision for a 40 Hz corner at 192 kHz sample rate. */
+static void bass_hp_init(avh_bass_hp_t hp[2], float rate) {
+    const float angle = AVH_PI_F * 40.0f / rate;
+    const float g = sinf(angle) / cosf(angle);
+    /* 1/Q = 2 cos(pi/8), 2 cos(3 pi/8), most damped pair first. */
+    static const float damping[2] = { 1.847759065f, 0.765366865f };
+    for (unsigned i = 0; i < 2; ++i) {
+        hp[i].g = g;
+        hp[i].feedback = g + damping[i];
+        hp[i].scale = 1.0f / (1.0f + g * hp[i].feedback);
+    }
+}
+
+static inline float bass_hp_tick(avh_bass_hp_t hp[2], unsigned ch, float x) {
+    for (unsigned i = 0; i < 2; ++i) {
+        avh_bass_hp_t *s = &hp[i];
+        float high = (x - s->feedback * s->band[ch] - s->low[ch]) * s->scale;
+        float band = s->band[ch] + s->g * high;
+        s->band[ch] += 2.0f * s->g * high;
+        s->low[ch] += 2.0f * s->g * band;
+        x = high;
+    }
+    return x;
+}
+
 static float profile_ieq_amount(uint8_t profile) {
     switch (profile) {
     case AVH_DAP_PROFILE_DYNAMIC: return 0.75f;
@@ -304,8 +332,8 @@ static void bank_configure(avh_dap_bank_t *b, uint32_t rate, const avh_dap_cfg_t
         b->dialogue_active = 1u;
     }
 
-    /* (c) Dynamic Bass Enhancer (OFF by default): 100 Hz low-shelf punch around 65 Hz
-     * + warm 2nd/3rd-order sub-harmonic enrichment below 120 Hz. */
+    /* (c) Dynamic Bass Enhancer (OFF by default). Protect the main stereo
+     * path as well as the harmonic generator from sub-bass shelf gain. */
     if (dolby_on && cfg->bass_enhancer != 0u) {
         float shelf_db = (cfg->profile == AVH_DAP_PROFILE_MOVIE ||
                           cfg->profile == AVH_DAP_PROFILE_DYNAMIC)
@@ -313,7 +341,7 @@ static void bank_configure(avh_dap_bank_t *b, uint32_t rate, const avh_dap_cfg_t
                              : 4.0f;
         biquad_low_shelf(&b->bass_shelf_l, fs, 100.0f, shelf_db);
         b->bass_shelf_r = b->bass_shelf_l;
-        biquad_butterworth(&b->vb_src_hp, fs, 35.0f, true);
+        bass_hp_init(b->bass_hp, fs);
         biquad_butterworth(&b->vb_src_lp, fs, 120.0f, false);
         biquad_butterworth(&b->vb_mix_hp, fs, 85.0f, true);
         biquad_butterworth(&b->vb_mix_lp, fs, 360.0f, false);
@@ -456,13 +484,15 @@ static inline void bank_tick(avh_dap_bank_t *b,
         r = mid - side;
     }
 
-    /* (c) Dynamic Bass Enhancer + Sub-Harmonic Enrichment (<120 Hz) */
+    /* (c) Dynamic Bass Enhancer. Only the harmonic generator is mono. */
     if (b->bass_active) {
+        l = bass_hp_tick(b->bass_hp, 0, l);
+        r = bass_hp_tick(b->bass_hp, 1, r);
         float mono = (l + r) * 0.5f;
         l = biquad_tick(&b->bass_shelf_l, l);
         r = biquad_tick(&b->bass_shelf_r, r);
 
-        float sub_in = biquad_tick(&b->vb_src_lp, biquad_tick(&b->vb_src_hp, mono));
+        float sub_in = biquad_tick(&b->vb_src_lp, mono);
         float u = fast_tanhf(sub_in * 2.0f);
         float u2 = u * u;
         float h2 = u2;

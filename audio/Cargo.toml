@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = []
+airplay = ["dep:symphonia-core", "dep:symphonia-codec-aac", "dep:symphonia-codec-alac"]
 joc = ["dep:openjoc-api", "dep:openjoc-eac3"]
 
 [dependencies]
@@ -14,5 +15,8 @@ avh-controls = { path = "../controls" }
 hound = "3.5.1"
 openjoc-api = { version = "=0.23.0", optional = true, default-features = false }
 openjoc-eac3 = { version = "=0.23.0", optional = true }
+symphonia-core = { version = "=0.5.5", optional = true, default-features = false }
+symphonia-codec-aac = { version = "=0.5.5", optional = true, default-features = false }
+symphonia-codec-alac = { version = "=0.5.5", optional = true, default-features = false }
 [dev-dependencies]
 serde_json = "1.0"

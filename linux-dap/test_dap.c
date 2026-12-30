@@ -457,6 +457,15 @@ static void test_f_bass_and_warm_ieq(void) {
     CHECK(fabs(g65_off) < 0.1, "Bass OFF 65 Hz should be flat, got %+.2f dB", g65_off);
     CHECK(g65_on > 2.5, "Bass ON should boost 65 Hz by >+2.5 dB, got %+.2f dB", g65_on);
 
+    double off20 = measure_sine_gain_db(48000u, 20.0, 0.08f, false, &bass_off);
+    double mid20 = measure_sine_gain_db(48000u, 20.0, 0.08f, false, &bass_on);
+    double side20 = measure_sine_gain_db(48000u, 20.0, 0.08f, true, &bass_on);
+    double mid1k = measure_sine_gain_db(48000u, 1000.0, 0.08f, false, &bass_on);
+    CHECK(fabs(off20) < 0.1, "Bass OFF changed 20 Hz by %+.2f dB", off20);
+    CHECK(mid20 < -18.0 && side20 < -18.0 && fabs(mid20 - side20) < 0.2,
+          "20 Hz must be attenuated in both mid and side, got %+.2f / %+.2f dB", mid20, side20);
+    CHECK(fabs(mid1k) < 0.1, "Bass ON changed 1 kHz by %+.2f dB", mid1k);
+
     /* Sub-harmonic enrichment: 65 Hz -> 130 Hz H2 synthesized */
     double h2_off = measure_harmonic_amp(48000u, 65.0, 130.0, 0.08f, &bass_off);
     double h2_on  = measure_harmonic_amp(48000u, 65.0, 130.0, 0.08f, &bass_on);
@@ -828,6 +837,53 @@ static void fill_stereo_sine_s24(int32_t *buf, size_t frames, uint32_t rate,
     }
 }
 
+/* Exercise the actual interposer with 20 Hz on one side and 65 Hz on the
+ * other. Swapping sides catches mono collapse and swapped/shared states. */
+static void test_bass_music_routes(const char *cfg_path) {
+    static const struct { const char *device; uint32_t rate; bool s24; } routes[] = {
+        { "hw:0,0", 48000, false }, { "hw:0,2", 48000, true },
+        { "hw:0,3", 44100, false }, { "hw:2,2", 96000, true },
+        { "hw:0,0", AVH_DAP_MIN_RATE, false }, { "hw:2,2", AVH_DAP_MAX_RATE, true }
+    };
+    avh_dap_cfg_t cfg = avh_dap_cfg_for_profile(AVH_DAP_PROFILE_CUSTOM);
+    cfg.bass_enhancer = 1u;
+    CHECK(avh_dap_cfg_write_file(cfg_path, &cfg) == 0, "writing bass preset failed");
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
+        const bool wide = routes[i].s24;
+        const uint32_t rate = routes[i].rate;
+        /* Discard 200 ms to settle, then measure four and thirteen cycles. */
+        const size_t settle = rate / 5u, frames = 2u * settle;
+        void *in = malloc(frames * 2u * (wide ? sizeof(int32_t) : sizeof(int16_t)));
+        CHECK(in != NULL, "allocating test PCM failed");
+        if (!in) return;
+        if (wide) fill_stereo_sine_s24(in, frames, rate, 65.0, 20.0, 0.08, false);
+        else fill_stereo_sine(in, frames, rate, 20.0, 65.0, 0.08);
+        snd_pcm_t *pcm = NULL;
+        open_hw_params(&pcm, routes[i].device, 0, wide ? 6 : 2, 2, rate, false);
+        CHECK(snd_pcm_writei(pcm, in, frames) == (snd_pcm_sframes_t)frames, "bass write failed");
+        size_t n = 0;
+        const int32_t *out24 = wide ? mock_alsa_captured_s24(pcm, &n) : NULL;
+        const int16_t *out16 = wide ? NULL : mock_alsa_captured(pcm, &n);
+        CHECK(n == frames, "expected %zu frames, captured %zu", frames, n);
+        double energy[2] = {0};
+        for (size_t j = settle; j < n; ++j) {
+            for (size_t ch = 0; ch < 2; ++ch) {
+                double x = wide ? out24[2*j + ch] / 8388607.0 : out16[2*j + ch] / 32767.0;
+                energy[ch] += x * x;
+            }
+        }
+        const double reference = 0.5 * 0.08 * 0.08 * settle;
+        double rumble = 10.0 * log10(energy[wide ? 1 : 0] / reference);
+        double punch  = 10.0 * log10(energy[wide ? 0 : 1] / reference);
+        CHECK(rumble < -18.0 && rumble > -22.0 && punch > 2.5 && punch < 4.0,
+              "%s at %u Hz: 20 Hz %+.2f dB, 65 Hz %+.2f dB", routes[i].device, rate, rumble, punch);
+        printf("  Bass %s S%u %u Hz: 20 Hz %+.2f dB, 65 Hz %+.2f dB\n",
+               routes[i].device, wide ? 24u : 16u, rate, rumble, punch);
+        snd_pcm_close(pcm);
+        free(in);
+    }
+}
+
 /* (m) 24-bit S24_LE PCM processing and rollback */
 static void test_m_s24_le_and_rollback(const char *cfg_path) {
     const size_t total = 2048u;
@@ -1092,6 +1148,7 @@ int main(void) {
     test_d_dialogue_enhancer();
     test_e_virtualizer_and_spatial();
     test_f_bass_and_warm_ieq();
+    test_bass_music_routes(cfg_path);
     test_g_leveler_and_regulator();
     test_h_live_hot_reload(cfg_path);
     test_k_partial_and_error_dsp_exact(cfg_path);

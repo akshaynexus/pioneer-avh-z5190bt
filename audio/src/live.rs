@@ -142,7 +142,22 @@ fn pump(
     }
 }
 
+#[cfg(feature = "airplay")]
+#[path = "airplay.rs"]
+pub mod airplay;
+
 pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
+    run_with(path, rate, mode, |dsp, mode, rx| {
+        pump(io::stdin().lock(), io::stdout().lock(), dsp, mode, rx)
+    })
+}
+
+fn run_with(
+    path: &str,
+    rate: u32,
+    mode: &str,
+    process: impl FnOnce(Live, Routing, &Receiver<Box<Mixer>>) -> Result<()>,
+) -> Result<()> {
     let mode = Routing::parse(mode)?;
     let settings = Settings::load(path)?;
     let mut tuning = (
@@ -187,7 +202,7 @@ pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
                 last = Some(version);
             }
         });
-        let result = pump(io::stdin().lock(), io::stdout().lock(), dsp, mode, &rx);
+        let result = process(dsp, mode, &rx);
         let _ = stop.send(());
         worker.join().map_err(|_| "Preset worker stopped")?;
         result

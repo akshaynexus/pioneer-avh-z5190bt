@@ -80,6 +80,7 @@ impl Settings {
             self.restore_page(p);
         }
         self.contrast = false;
+        self.day_colors = Default::default();
         self.mixer.set_night(true);
         self.mixer.set_step(14);
         self.manual_light(false);

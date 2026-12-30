@@ -24,6 +24,46 @@ fn hit(m: &mut Home, act: Act, ms: u32) -> i32 {
         .unwrap()
 }
 #[test]
+fn day_colors_touch_edits_only_the_palette_and_resets_in_place() {
+    use crate::ui::{DayTone, Knob};
+    let mut m = native_opened();
+    let focus = m.focus;
+    let original = m.snapshot().unwrap();
+    let brightness = m.status().brightness;
+    hit(&mut m, Act::Show(Page::Light), 10);
+    let reference = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_eq!(hit(&mut m, Act::DayColors(true), 40), FRAME);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "Day colors");
+    let colors = m.frame.as_ref().unwrap().p.t;
+    for (i, tone) in [DayTone::Midtones, DayTone::Contrast, DayTone::Warmth]
+        .into_iter()
+        .enumerate()
+    {
+        let edit = Act::Adjust(Knob::DayTone(tone), 1);
+        assert_eq!(hit(&mut m, edit, 100 + i as u32 * 50), FRAME | PROFILE);
+    }
+    assert_ne!(m.frame.as_ref().unwrap().p.t.hint, colors.hint);
+    let slider = Act::Slide(Knob::DayTone(DayTone::Warmth));
+    let (x, y) = m.frame.as_ref().unwrap().center(slider).unwrap();
+    m.input(focus, Input::Down(x as u16, y as u16), 300).unwrap();
+    m.input(focus, Input::Move(640, y as u16), 320).unwrap();
+    assert_eq!(m.panel.settings.day_colors.warmth, 1);
+    assert_eq!(m.input(focus, Input::Up(640, y as u16), 350), Ok(FRAME | PROFILE));
+    assert_eq!(m.panel.settings.day_colors.warmth, 4);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "Warmest");
+    assert_eq!(m.input(focus, Input::Back, 400), Ok(FRAME));
+    assert!(!m.panel.day_colors_open);
+    assert_ne!(m.frame.as_ref().unwrap().p.pixels.data(), reference);
+    hit(&mut m, Act::DayColors(true), 500);
+    assert_eq!(hit(&mut m, Act::ResetDayColors, 550), FRAME | PROFILE);
+    hit(&mut m, Act::DayColors(false), 600);
+    assert_eq!(m.frame.as_ref().unwrap().p.pixels.data(), reference);
+    assert_eq!(m.snapshot().unwrap(), original);
+    assert_eq!(m.status().brightness, brightness);
+    assert!(m.native_actions.is_empty());
+}
+
+#[test]
 fn native_return_control_needs_a_matching_grant_and_does_not_edit_preferences() {
     let mut m = opened();
     assert!(m.frame.as_ref().unwrap().center(Act::Pioneer).is_none());
@@ -530,6 +570,8 @@ fn native_page_motion_matches_fresh_render_in_both_directions() {
         (132, 39, (-36, 0)),
         (132, 39, (-36, 0)),
         (58, 330, (0, -24)),
+        (720, 364, (28, 0)), // Display > Day colors
+        (132, 41, (-28, 0)),
         (58, 237, (0, -24)),
         (58, 144, (0, -24)),
         (58, 51, (0, -24)),
@@ -2843,6 +2885,53 @@ fn v2_items_bt_projection_usb_disc_autoeq_safety_and_persistence() {
 }
 
 #[test]
+fn bass_enhancer_syncs_pcm_only_and_preserves_existing_hardware_tuning() {
+    let mut m = native_opened();
+    m.panel.native_tone_valid = 0x0f;
+    m.panel.native_tone_editable = 0x0f;
+    // Old Movie presets wrote 3/2. These are also legitimate manual choices.
+    // Existing values have no provenance, so loading them must not reset them.
+    for (id, value) in [
+        ("dolby_enable", 1), ("dolby_profile", 2), ("dolby_bass", 1),
+        ("boost", 3), ("loudness", 2), ("leveler", 0), ("retriever", 0),
+    ] {
+        m.panel.settings.set(id, value);
+    }
+    let mut tuning = m.panel.settings.mixer.tuning();
+    tuning.gains = [4, -2, -4, 0, 0, 2, 4, 2, 0, 2, 0, -2, 4];
+    m.panel.settings.mixer.apply(tuning);
+    m.native_actions.clear();
+    for expected in [0, 1] {
+        m.sound_captured_rev = m.sound_revision;
+        let flags = m.apply(Act::Menu(Command::Tap("dolby_bass")), 0, 0);
+        assert_ne!(flags & SOUND, 0);
+        assert_eq!(m.panel.settings.mixer.curve(), tuning.gains);
+        assert_eq!(m.panel.settings.value("boost"), 3);
+        assert_eq!(m.panel.settings.value("loudness"), 2);
+        assert_eq!((m.tone_intent, m.sound_intent.eq_mask, m.sound_intent.flags), (0, 0, 0));
+        let (op, payload, _) = m.native_actions.pop_front().unwrap();
+        assert_eq!((op, (payload >> 9) & 1), (AVH_ACT_DAP_SYNC, expected));
+        assert!(m.native_actions.is_empty());
+    }
+
+    // A manual Bass Boost edit while the preset is active survives disable,
+    // and must not discard the original leveler/retriever restore point.
+    m.apply(Act::Menu(Command::Choose("dolby_profile", 3)), 0, 0);
+    assert_eq!(m.tone_intent & 3, 0);
+    m.apply(Act::Menu(Command::Delta("boost", 1)), 0, 0);
+    assert_eq!(m.tone_intent, 1);
+    // Simulate a more recent Pioneer Loudness readback.
+    m.panel.settings.set("loudness", 1);
+    m.apply(Act::Menu(Command::Tap("dolby_enable")), 0, 0);
+    assert_eq!(m.panel.settings.value("boost"), 4);
+    assert_eq!(m.panel.settings.value("loudness"), 1);
+    assert_eq!(m.panel.settings.value("leveler"), 0);
+    assert_eq!(m.panel.settings.value("retriever"), 0);
+    assert_eq!(m.panel.settings.mixer.curve(), tuning.gains);
+    assert_eq!(m.tone_intent & 3, 0);
+}
+
+#[test]
 fn dolby_preserves_bass_enhancer_toggle_and_stereo_soundstage_bridges_pioneer_dsp() {
     let mut m = native_opened();
     m.panel.native_tone_valid = 0x0f;
@@ -2873,17 +2962,21 @@ fn dolby_preserves_bass_enhancer_toggle_and_stereo_soundstage_bridges_pioneer_ds
         assert_eq!(m.panel.settings.value("boost"), 0, "profile {idx} forced hardware boost");
     }
 
-    // Explicitly turning Bass Enhancer ON is preserved across profile switches.
+    // The PCM toggle persists across profile switches without any tone boost.
     hit(&mut m, Act::Menu(Command::Tap("dolby_bass")), 260);
     assert_eq!(m.panel.settings.value("dolby_bass"), 1);
     hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), 290);
     hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 2)), 310); // Movie
     assert_eq!(m.panel.settings.value("dolby_bass"), 1);
-    assert_eq!(m.panel.settings.value("boost"), 3);
+    assert_eq!(m.panel.settings.value("boost"), 0);
+    assert_eq!(m.panel.settings.value("loudness"), 0);
+    assert_eq!(m.tone_intent & 3, 0);
     hit(&mut m, Act::Menu(Command::Tap("dolby_profile")), 340);
     hit(&mut m, Act::Menu(Command::Choose("dolby_profile", 3)), 360); // Music
     assert_eq!(m.panel.settings.value("dolby_bass"), 1);
-    assert_eq!(m.panel.settings.value("boost"), 2);
+    assert_eq!(m.panel.settings.value("boost"), 0);
+    assert_eq!(m.panel.settings.value("loudness"), 0);
+    assert_eq!(m.tone_intent & 3, 0);
 
     // Disable Dolby Atmos & flatten so we test Stereo soundstage cleanly from flat EQ.
     hit(&mut m, Act::Menu(Command::Tap("dolby_bass")), 390);
