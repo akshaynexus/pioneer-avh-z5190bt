@@ -972,15 +972,20 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
     })
 }
 
+#[path = "native_radio_settings.rs"]
+pub(super) mod radio_settings;
+
 // Simulate status changes from a steering adapter or the stock UI. The key
 // messages always reach stock. Only the display bank supplies the new item.
 pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> String {
+    radio_settings::verify(image, state, avh_call);
     SourceFixture::new(image, state).run_scoped(|f| {
         f.reset_stock();
         f.set_stock_av(2, AVAIL_ALL, 2);
         f.set_radio_playing(1, [15, 15, 9, 3, 5, 0], 4, b"RED FM  ");
         let b = &f.b;
         let d = &b.d;
+        d.write(STSMNG_DISP + 0x1f71a, &[24]);
         b.start();
         b.present(0, true);
         let focus = b.s(FOCUS);
@@ -989,6 +994,7 @@ pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> Strin
         let radio = playback(3100);
         assert_eq!(super::read_u32(&radio, 4), 3);
         assert!(radio[64..].starts_with(b"RED FM\0"));
+        assert!(radio[160..].starts_with(b"Jazz\0"));
         f.flush_if_dirty(&mut site);
         let mut tap_ms = 3200;
         assert!(f.tap_raw(&mut tap_ms, TILE_RADIO, None).is_empty());
@@ -1071,7 +1077,7 @@ pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> Strin
         assert_eq!(ipc, 0, "readback unexpectedly submitted a stock command");
         b.check_stack();
     });
-    "External tuner, delayed source switch, Bluetooth skips, USB/Disc session changes and Source OFF followed stock without echoing commands.".into()
+    "Tuner settings matched stock callbacks. External tuner, delayed source switch, Bluetooth skips, USB/Disc session changes and Source OFF followed stock without echoing commands.".into()
 }
 
 pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
@@ -1188,7 +1194,104 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
     "CarPlay state 3, UTF-16 Bluetooth Now Playing, live capabilities, stock pause/play/next/previous IPC and cancellation of held skips across phone changes passed.".into()
 }
 
+// Run the complete touch -> Material -> Task 31 -> radio dispatcher path.
+// The real source-2 commands stop at the IPC boundary inside Unicorn.
+pub(super) fn radio_player(image: &[u8], state: u32) -> usize {
+    const AV_IPC: u32 = 0x2036_b270;
+    const BSM: (u32, u32) = (650, 248);
+    const CONFIRM: (u32, u32) = (567, 362);
+    SourceFixture::new(image, state).run_scoped(|f| {
+        let b = &f.b;
+        let d = &b.d;
+        f.reset_stock();
+        f.set_stock_av(2, AVAIL_ALL, 2);
+        f.set_radio_playing(2, [15, 15, 9, 3, 5, 0], 4, b"RED FM  ");
+        // The FM2 page starts at row seven. Only P1 is populated.
+        d.put(STSMNG_TEXT + 0xb20, 12);
+        d.put(STSMNG_TEXT + 0xb24, 7);
+        d.put(STSMNG_TEXT + 0xb28, 7);
+        d.write(STSMNG_TEXT + 0xb30, &[2, 0, 0, 1, 2, 3, 4, 5]);
+        d.write(STSMNG_TEXT + 0xb88, &[1]);
+        d.write(STSMNG_TEXT + 0xb90, &[15, 15, 9, 4, 5, 0]);
+        d.write(STSMNG_TEXT + 0xb9c, &[4]);
+        d.put(AV_IPC, 0xe12f_ff1e); // bx lr
+        d.flush_tb();
+        b.start();
+        b.present(0, true);
+        let focus = b.s(FOCUS);
+        let mut site = 1;
+        let messages = std::cell::RefCell::new(Vec::new());
+        let expect = |action: &str, ops: &[u8]| {
+            let actual = messages.take();
+            let expected: Vec<_> = ops.iter().map(|op| vec![0, 128, 4, *op, 0]).collect();
+            assert_eq!(actual, expected, "{action}");
+            assert_eq!((b.s(FOCUS), b.s(DISABLED), b.s(BUSY)), (focus, 0, 0));
+        };
+        d.with_code_hook(AV_IPC, AV_IPC, |_| {
+            assert_eq!((b.s(BUSY), d.get(UI_TCB)), (0, b.ui));
+            assert!(!(FLOOR..=STACK_TOP).contains(&d.reg(SP)));
+            let packet = d.reg(R0);
+            assert_eq!(d.get(packet + 8), 0);
+            messages.borrow_mut().push(d.bytes(packet, 5));
+        }, || {
+            let tap = |mut ms, pos, site: &mut usize| {
+                assert!(f.tap_raw(&mut ms, pos, None).is_empty());
+                f.flush_if_dirty(site);
+            };
+            b.tick(3200);
+            f.flush_if_dirty(&mut site);
+            tap(3400, TILE_RADIO, &mut site);
+            f.assert_player(focus);
+            tap(3600, (592, 337), &mut site);
+            expect("empty preset tap", &[]);
+            tap(3800, (441, 337), &mut site);
+            expect("recall P1", &[12]);
+            b.touch(4000, 0, 592, 337);
+            b.touch(5100, 0, 592, 337);
+            b.touch(6100, 0, 592, 337);
+            expect("a held finger cannot write", &[]);
+            b.touch(6200, 1, 592, 337);
+            expect("store P2 once on release", &[19]);
+            f.flush_if_dirty(&mut site);
+            // Even a transient source loss during a hold cancels the write.
+            b.touch(6500, 0, 441, 337);
+            d.write(STSMNG_DISP, &[22]);
+            b.tick(7500);
+            d.write(STSMNG_DISP, &[2]);
+            b.touch(8600, 1, 441, 337);
+            expect("source changed and returned during hold", &[]);
+            f.flush_if_dirty(&mut site);
+            // A station replacement can land after the last player poll.
+            b.touch(8900, 0, 441, 337);
+            d.write(STSMNG_DISP + 0x1f705, &[7]);
+            b.touch(11000, 1, 441, 337);
+            expect("retune during hold", &[]);
+            f.flush_if_dirty(&mut site);
+            tap(11300, (721, 39), &mut site);
+            assert_eq!(b.s(PAGE), 4);
+            tap(11600, BSM, &mut site);
+            expect("review", &[]);
+            tap(11900, CONFIRM, &mut site);
+            expect("confirmed BSM start", &[5]);
+            d.write(STSMNG_COMMON + 0x25f, &[2]);
+            f.poll_frame(12200, &mut site);
+            tap(12500, BSM, &mut site);
+            expect("stop review", &[]);
+            tap(12800, CONFIRM, &mut site);
+            expect("confirmed BSM stop", &[6]);
+            d.write(STSMNG_COMMON + 0x25f, &[0]);
+            f.poll_frame(13100, &mut site);
+            tap(13400, BSM, &mut site);
+            b.touch(13700, 0, CONFIRM.0, CONFIRM.1);
+            d.write(STSMNG_DISP, &[22]);
+            b.touch(13760, 1, CONFIRM.0, CONFIRM.1);
+            expect("lost Radio during scan confirmation", &[]);
+        });
+        b.check_stack()
+    })
+}
+
 pub(super) fn sources(image: &[u8], state: u32) -> String {
-    let used = unavailable_and_feedback(image, state);
-    format!("Six Home source tiles, availability, playback readback and query-only resume passed. Stack {used} B.")
+    let used = unavailable_and_feedback(image, state).max(radio_player(image, state));
+    format!("Six Home source tiles, readback, query-only resume, radio recall, hold-to-store, confirmed BSM and stale-target rejection passed. Stack {used} B.")
 }

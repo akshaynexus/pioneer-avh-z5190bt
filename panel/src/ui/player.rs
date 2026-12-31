@@ -52,6 +52,24 @@ fn clock(ms: u32) -> String {
     }
 }
 
+fn radio_station(n: &Now, band: &str) -> String {
+    let unit = if n.band == 3 { "kHz" } else { "MHz" };
+    let name = if n.title().is_empty() {
+        band
+    } else {
+        n.title()
+    };
+    if n.band != 3 && !n.artist().is_empty() {
+        format!(
+            "{}  ·  {}  ·  {unit}",
+            short(name, 12),
+            short(n.artist(), 16)
+        )
+    } else {
+        format!("{}  ·  {unit}", short(name, 24))
+    }
+}
+
 fn frequency(khz: u32) -> String {
     if khz == 0 {
         "—".into()
@@ -344,7 +362,11 @@ impl Frame {
             .filter(|v| route_matches && v.state != 0 && v.source == u32::from(src));
         if m.media_browser && m.can_browse_media() {
             if let (Some(n), Some(tel)) = (live, m.telemetry.as_ref()) {
-                self.media_browser(m, n, tel);
+                if let Some(page) = m.files.as_deref() {
+                    self.file_page(m, page);
+                } else {
+                    self.media_browser(m, n, tel);
+                }
                 return;
             }
         }
@@ -354,6 +376,7 @@ impl Frame {
             match src {
                 2 if m.factory_home => ("Bluetooth audio", "Devices", "paired"),
                 2 => ("Bluetooth audio", "Devices", "bluetooth"),
+                3 if m.radio_pty_active() => ("Radio", "Resume", "stations"),
                 3 => ("Radio", "Tuner", "stations"),
                 4 => ("USB audio", "Playback", "volume"),
                 _ => ("AUX", "Input", "input"),
@@ -370,16 +393,25 @@ impl Frame {
             Icon::Source(src.min(5))
         };
         self.p.icon(source_icon, 196, back.cy(), 28, t.key);
-        let phone = m.telemetry.as_ref()
+        let phone = m
+            .telemetry
+            .as_ref()
             .filter(|_| m.factory_home && src == 2)
             .and_then(|t| t.phone_level());
         if let Some((ticket, level)) = phone {
             let percent = (u16::from(level) * 100 + 63) / 127;
-            self.p.label(Area(274, 7, 132, 64), &format!("Phone {percent}%"), 18, t.text);
-            for (x, label, step, enabled) in [(218, "−", -1, level > 0), (406, "+", 1, level < 127)] {
+            self.p.label(
+                Area(274, 7, 132, 64),
+                &format!("Phone {percent}%"),
+                18,
+                t.text,
+            );
+            for (x, label, step, enabled) in [(218, "−", -1, level > 0), (406, "+", 1, level < 127)]
+            {
                 let r = Area(x, 7, 56, 64);
                 self.p.dot(r.cx(), r.cy(), 24., t.rail);
-                self.p.label(r, label, 26, if enabled { t.key } else { t.hint });
+                self.p
+                    .label(r, label, 26, if enabled { t.key } else { t.hint });
                 if enabled {
                     self.add(r, Act::PhoneVolume(step, ticket));
                 }
@@ -394,9 +426,13 @@ impl Frame {
             self.p.icon(Icon::Back, 508, r.cy(), 22, t.hint);
             self.p.block(Area(498, 31, 2, 16), 1, t.hint);
             self.p.left(Area(528, 7, 86, 64), "Pioneer", 18, t.text);
+            let radio_overlay = src == 3
+                && m.telemetry
+                    .as_ref()
+                    .is_some_and(|t| t.front_source == 2 && t.ext_mode != 0);
             self.add(
                 r,
-                if !disc_active && live.is_some_and(|n| n.caps != 0) {
+                if !disc_active && live.is_some_and(|n| n.caps != 0 || radio_overlay) {
                     Act::OpenPioneerSource
                 } else {
                     Act::Pioneer
@@ -415,6 +451,10 @@ impl Frame {
         }
         self.add(opt_r, Act::OpenSourceSetting(page));
 
+        if src == 3 && self.radio_pty_player(m) {
+            return;
+        }
+
         let slot = (0..6).find(|&i| m.settings.mixer.source_at(i) as u8 == src);
         if disc_active {
             if let Some(n) = live {
@@ -424,7 +464,13 @@ impl Frame {
             }
         } else {
             match (src, live) {
-                (3, Some(n)) if m.factory_home && n.caps == 0 => self.native_tuner(n, slot),
+                (3, Some(n))
+                    if m.factory_home
+                        && (n.caps == 0
+                            || (n.caps & media::STORE_PRESET != 0 && m.live_radio().is_none())) =>
+                {
+                    self.native_tuner(n, slot)
+                }
                 (2 | 4, Some(n)) if m.factory_home && n.caps == 0 => {
                     self.native_track(m, src, n, slot)
                 }
@@ -787,7 +833,7 @@ impl Frame {
         let note = if src == 2 {
             "Control playback on the connected device."
         } else {
-            "Control playback in Pioneer."
+            "Playback controls are unavailable for this item."
         };
         self.p.note(Area(SEEK_LEFT, 363, SEEK_WIDTH, 40), note, 18);
     }
@@ -818,12 +864,7 @@ impl Frame {
     fn native_tuner(&mut self, n: &Now, slot: Option<usize>) {
         let t = self.p.t;
         let band = ["FM1", "FM2", "FM3", "AM"][n.band as usize];
-        let unit = if n.band == 3 { "kHz" } else { "MHz" };
-        let station = if n.title().is_empty() {
-            format!("{band}  ·  {unit}")
-        } else {
-            format!("{}  ·  {unit}", short(n.title(), 24))
-        };
+        let station = radio_station(n, band);
         let freq = frequency(n.khz);
         self.record(3, None, n.caps != 0);
 
@@ -832,23 +873,66 @@ impl Frame {
         self.p.left(Area(372, 130, 440, 78), &freq, 62, t.text);
         self.p.note(
             Area(372, 218, 440, 30),
-            "Read-only tuner status · Control tuning in Pioneer",
+            "Waiting for the receiver to enable tuning.",
             16,
         );
         self.retry_source(slot);
     }
 
+    /// The review shows the exact six entries a scan can replace. None of
+    /// these cells are actionable while the confirmation is open.
+    pub(crate) fn radio_preset_summary(&mut self, n: &Now) {
+        let t = self.p.t;
+        for (slot, &khz) in n.presets.iter().enumerate() {
+            let x = 132 + slot as i32 * 112;
+            self.p.block(Area(x, 226, 102, 76), 16, t.rail);
+            self.p
+                .label(Area(x, 232, 102, 24), &format!("P{}", slot + 1), 15, t.hint);
+            let value = if khz == 0 {
+                "Empty".into()
+            } else {
+                frequency(khz)
+            };
+            self.p.label(Area(x, 257, 102, 36), &value, 19, t.text);
+        }
+    }
+
     fn tuner(&mut self, n: &Now) {
         let t = self.p.t;
         let band = ["FM1", "FM2", "FM3", "AM"][n.band as usize];
-        let unit = if n.band == 3 { "kHz" } else { "MHz" };
-        let station = if n.title().is_empty() {
-            format!("{band}  ·  {unit}")
-        } else {
-            format!("{}  ·  {unit}", short(n.title(), 24))
-        };
+        if n.command(CancelBestStations, 0).is_some() {
+            self.record(3, None, false);
+            self.p.left(
+                Area(390, 146, 412, 54),
+                &format!("Scanning {band}"),
+                34,
+                t.text,
+            );
+            self.p.note(
+                Area(390, 204, 412, 36),
+                "Saving the strongest stations.",
+                18,
+            );
+            self.p
+                .note(Area(390, 244, 412, 36), "Open Tuner to stop the scan.", 18);
+            return;
+        }
+        let station = radio_station(n, band);
         let freq = frequency(n.khz);
-        self.record(3, None, n.caps != 0);
+        let writable = n.command(Store(0), 0).is_some();
+        self.record(3, None, n.caps != 0 && !writable);
+        if writable {
+            self.p.label(
+                Area(108, 340, 248, 36),
+                "Hold a preset 2 s to save",
+                17,
+                t.key,
+            );
+            if self.native {
+                self.p
+                    .label(Area(108, 376, 248, 32), "Tap to tune", 17, t.hint);
+            }
+        }
 
         // Station + large frequency + big Step - / Step + buttons (y = 84..190)
         self.p.label(Area(372, 84, 440, 26), &station, 18, t.hint);
@@ -899,10 +983,14 @@ impl Frame {
                 14,
                 if active { t.on_shade } else { t.hint },
             );
-            self.p
-                .label(Area(x, y + 32, 138, 38), &frequency(khz), 22, ink);
+            if khz == 0 && writable {
+                self.p.label(Area(x, y + 32, 138, 38), "Empty", 18, t.hint);
+            } else {
+                self.p
+                    .label(Area(x, y + 32, 138, 38), &frequency(khz), 22, ink);
+            }
             let control = Recall(slot as u8);
-            if n.command(control, 0).is_some() {
+            if writable || n.command(control, 0).is_some() {
                 self.add(r, Act::Media(control));
             }
         }

@@ -9,9 +9,13 @@ for field in 'VERSION = 6' 'PATCHLEVEL = 18' 'SUBLEVEL = 71'; do
 done
 target=$tree/drivers/avh-gerda
 mkdir -p "$target"
-for name in Kbuild Kconfig gerda-{uart,timer,nor,sioext,l2,gpio}.c; do
+for name in Kbuild Kconfig gerda-{machine,uart,timer,nor,sioext,l2,gpio,smsc911x}.c; do
     cmp -s "$here/$name" "$target/$name" || install -m 644 "$here/$name" "$target/$name"
 done
+# Keep the upstream CoreTile description intact for non-emulated targets.
+dts=avh-vexpress-v2p-ca9.dts
+dest=$tree/arch/arm/boot/dts/arm/$dts
+cmp -s "$here/$dts" "$dest" || install -m 644 "$here/$dts" "$dest"
 entry='obj-$(CONFIG_ARM) += avh-gerda/'
 grep -Fxq "$entry" "$tree/drivers/Makefile" || printf '\n%s\n' "$entry" >> "$tree/drivers/Makefile"
 entry='source "drivers/avh-gerda/Kconfig"'

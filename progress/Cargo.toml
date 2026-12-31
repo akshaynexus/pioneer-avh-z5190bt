@@ -1,0 +1,9 @@
+[package]
+name = "avh-progress"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+akcode-progress = { git = "https://github.com/akshaynexus/akcode-progress", rev = "faa52ab32be2faf982e6789c2d9d1870a6d068b9" }
+libc = "0.2"

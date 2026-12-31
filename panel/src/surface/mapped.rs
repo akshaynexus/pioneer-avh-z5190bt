@@ -1,0 +1,269 @@
+//! A private frame lease for a local Linux compositor. The writer keeps its
+//! original shared mapping. Seals forbid truncation, growth and new writers.
+//! The owner requests only slots whose previous frame is no longer in use.
+use avh_state::{surface::Event, uyvy};
+use std::{
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    time::Duration,
+};
+
+const SLOTS: usize = 3;
+// Each consumer slot has an independent lifetime. Align even on 64 KiB pages.
+const STRIDE: usize = uyvy::SIZE.next_multiple_of(65536);
+const LENGTH: usize = STRIDE * SLOTS;
+
+pub(super) struct Channel {
+    socket: UnixStream,
+    mapping: *mut u8,
+    pending: [u8; 6],
+    filled: usize,
+    pub(super) resumed: bool,
+}
+
+impl Channel {
+    #[cfg(target_os = "linux")]
+    pub(super) fn offer(socket: UnixStream) -> io::Result<Self> {
+        use std::{fs::File, os::fd::FromRawFd};
+        // SAFETY: the name is NUL-terminated and we take sole ownership of
+        // the new descriptor before any operation that can fail.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"avh-uyvy".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(LENGTH as u64)?;
+        // SAFETY: this is a new, private fixed-size file. Drop unmaps the
+        // entire region even when sealing or socket negotiation fails.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                LENGTH,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let link = Self {
+            socket,
+            mapping: mapping.cast(),
+            pending: [0; 6],
+            filled: 0,
+            resumed: false,
+        };
+        let seals =
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_FUTURE_WRITE | libc::F_SEAL_SEAL;
+        // SAFETY: the live descriptor is still private to this process.
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Self::send_fd(&link.socket, fd, 1)?;
+        Ok(link)
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn offer(_: UnixStream) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn send_fd(socket: &UnixStream, fd: libc::c_int, mut ready: u8) -> io::Result<()> {
+        let mut iov = libc::iovec {
+            iov_base: std::ptr::addr_of_mut!(ready).cast(),
+            iov_len: 1,
+        };
+        // SAFETY: storage has cmsghdr alignment, holds one descriptor, and
+        // stays live until this synchronous sendmsg returns.
+        unsafe {
+            let mut control = [0usize; 8];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            let n = std::mem::size_of_val(&fd) as u32;
+            let bytes = libc::CMSG_SPACE(n);
+            assert!(bytes as usize <= std::mem::size_of_val(&control));
+            msg.msg_controllen = bytes as _;
+            let header = libc::CMSG_FIRSTHDR(&msg);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(n) as _;
+            libc::CMSG_DATA(header)
+                .cast::<libc::c_int>()
+                .write_unaligned(fd);
+            if libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) != 1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    // A pending priority control always wins over touch. A partial event
+    // cannot hold the service while a reverse or suspension request waits.
+    pub(super) fn wait(
+        &mut self,
+        control: &impl AsRawFd,
+        timeout: Duration,
+    ) -> io::Result<Option<Event>> {
+        let mut fds = [control.as_raw_fd(), self.socket.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: the two initialized entries and both descriptors remain live.
+        let count = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                2,
+                timeout.as_millis().min(i32::MAX as u128) as i32,
+            )
+        };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if count <= 0 || fds[0].revents != 0 {
+            return Ok(None);
+        }
+        let n = self.socket.read(&mut self.pending[self.filled..])?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.filled += n;
+        if self.filled != self.pending.len() {
+            return Ok(None);
+        }
+        self.filled = 0;
+        if usize::from(self.pending[5]) >= SLOTS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Event::read(&self.pending[..5])
+    }
+    pub(super) fn convert(&mut self, rgba: &[u8]) -> io::Result<()> {
+        let slot = usize::from(self.pending[5]);
+        if slot >= SLOTS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: only this mapping can write, for SIZE bytes inside the
+        // chosen stride. The next frame does not alias a retained slot.
+        let dest =
+            unsafe { std::slice::from_raw_parts_mut(self.mapping.add(slot * STRIDE), uyvy::SIZE) };
+        uyvy::convert(rgba, dest)
+    }
+    pub(super) fn reply(&mut self, changed: bool) -> io::Result<()> {
+        self.socket.write_all(&[u8::from(changed)])
+    }
+}
+impl Drop for Channel {
+    fn drop(&mut self) {
+        // SAFETY: ownership begins only on a successful mmap.
+        unsafe {
+            libc::munmap(self.mapping.cast(), LENGTH);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) mod tests {
+    use super::*;
+    use std::{fs::File, os::fd::FromRawFd, os::unix::fs::FileExt};
+
+    pub(in crate::surface) fn offered_frame(socket: &UnixStream) -> File {
+        let mut tag = 0u8;
+        let mut io = libc::iovec {
+            iov_base: std::ptr::addr_of_mut!(tag).cast(),
+            iov_len: 1,
+        };
+        let mut control = [0usize; 8];
+        // SAFETY: the iovec and control region live through recvmsg. Only a
+        // non-truncated SCM_RIGHTS message can transfer descriptor ownership.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut io;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&control) as _;
+            assert_eq!(
+                libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC),
+                1
+            );
+            assert_eq!(tag, 1);
+            assert_eq!(msg.msg_flags & libc::MSG_CTRUNC, 0);
+            let header = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!header.is_null());
+            assert_eq!((*header).cmsg_level, libc::SOL_SOCKET);
+            assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
+            assert_eq!((*header).cmsg_len as u32, libc::CMSG_LEN(4));
+            File::from_raw_fd(
+                libc::CMSG_DATA(header)
+                    .cast::<libc::c_int>()
+                    .read_unaligned(),
+            )
+        }
+    }
+    #[test]
+    fn sealed_frame_remains_readable_and_cannot_be_truncated_or_rewritten() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let mut channel = Channel::offer(writer).unwrap();
+        let frame = offered_frame(&reader);
+        assert_eq!(frame.metadata().unwrap().len(), LENGTH as u64);
+        assert!(frame.set_len(0).is_err());
+        assert!(frame.set_len((LENGTH + 1) as u64).is_err());
+        assert!(frame.write_at(b"bad", 0).is_err());
+        let rgba = (0..uyvy::SIZE * 2).map(|x| x as u8).collect::<Vec<_>>();
+        channel.convert(&rgba).unwrap();
+        for slot in 1..SLOTS {
+            channel.pending[5] = slot as u8;
+            channel.convert(&vec![slot as u8; uyvy::SIZE * 2]).unwrap();
+        }
+        channel.pending[5] = SLOTS as u8;
+        assert!(channel.convert(&rgba).is_err());
+        drop(channel);
+        let mut actual = vec![0; uyvy::SIZE];
+        frame.read_exact_at(&mut actual, 0).unwrap();
+        let mut expected = vec![0; uyvy::SIZE];
+        uyvy::pairs(&rgba, &mut expected);
+        assert!(actual == expected);
+    }
+    #[test]
+    fn partial_packets_yield_to_focus_commands_and_disconnect() {
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let (control, mut priority) = UnixStream::pair().unwrap();
+        let mut channel = Channel::offer(writer).unwrap();
+        let _frame = offered_frame(&reader);
+        reader.write_all(&[1, 99]).unwrap();
+        assert_eq!(channel.wait(&control, Duration::ZERO).unwrap(), None);
+        reader.write_all(&[0, 4, 0, 2]).unwrap();
+        priority.write_all(&[1]).unwrap();
+        assert_eq!(channel.wait(&control, Duration::ZERO).unwrap(), None);
+        (&control).read_exact(&mut [0]).unwrap();
+        assert_eq!(
+            channel.wait(&control, Duration::ZERO).unwrap(),
+            Some(Event::Down(99, 4))
+        );
+        assert_eq!(channel.pending[5], 2);
+        reader.write_all(&[1, 99, 0, 4, 0, 3]).unwrap();
+        assert_eq!(
+            channel.wait(&control, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        reader.write_all(&[1, 255, 255, 0, 0, 0]).unwrap();
+        assert_eq!(
+            channel.wait(&control, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(reader);
+        assert_eq!(
+            channel.wait(&control, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}

@@ -10,4 +10,5 @@ _raw_spin_lock_irqsave = 0x1f0000;
 _raw_spin_unlock_irqrestore = 0x1f0000;
 _raw_spin_lock = 0x1f0000;
 printk = 0x1f0000;
+usb_gadget_set_state = 0x1f0000;
 outer_cache = 0x240000;

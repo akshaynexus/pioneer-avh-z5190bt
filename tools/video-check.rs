@@ -10,6 +10,20 @@ use core::{
 };
 type Handle = *mut c_void;
 const FRAME: usize = 840 * 480 * 2;
+#[repr(C)]
+struct Session {
+    mapping: *mut u8,
+    fd: c_int,
+    pool: [Handle; 3],
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the worker owns the only session and all sends have returned.
+        unsafe { avh_video_session_clear(self) }
+    }
+}
+#[path = "../state/src/panel_packet.rs"]
+mod panel_packet;
 #[path = "../receiver/platform/video_h264.rs"]
 mod video_h264;
 extern "C" {
@@ -158,6 +172,7 @@ extern "C" {
     fn access(name: *const c_char, mode: c_int) -> c_int;
     fn g_object_set(obj: Handle, first: *const c_char, ...);
     fn write(fd: c_int, buf: *const u8, len: usize) -> isize;
+    fn calloc(count: usize, bytes: usize) -> *mut u8;
     fn read(fd: c_int, buf: *mut u8, n: usize) -> isize;
     fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> c_int;
     fn gst_init_check(argc: *mut c_int, argv: Handle, err: Handle) -> c_int;
@@ -178,6 +193,15 @@ extern "C" {
     fn gst_mini_object_unref(buffer: *mut Buffer);
     fn avh_video_configure(src: Handle, stride: u32) -> c_int;
     fn avh_video_send(src: Handle, kind: u32, x: u16, y: u16, pts: u64) -> c_int;
+    fn avh_video_session_send(
+        link: *mut Session,
+        src: Handle,
+        kind: u32,
+        x: u16,
+        y: u16,
+        pts: u64,
+    ) -> c_int;
+    fn avh_video_session_clear(link: *mut Session);
 }
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -206,8 +230,7 @@ unsafe fn compare(sink: Handle, pts: u64) -> bool {
     gst_mini_object_unref(b);
     ok && pos == FRAME
 }
-// fd 0 is opened read/write by the observer on a named private virtio
-// port, separate from the console. It has no device or filesystem commands.
+// Private socket to the virtio observer, separate from the console.
 unsafe fn output(mut bytes: *const u8, mut count: usize) -> bool {
     while count > 0 {
         let n = write(0, bytes, count);
@@ -219,11 +242,114 @@ unsafe fn output(mut bytes: *const u8, mut count: usize) -> bool {
     }
     true
 }
+// Optional ARM-guest stress. Hold two actual appsink buffers through the next
+// redraw. The third must apply backpressure until one reference is dropped.
+// Keep the first frame through focus loss and verify every byte after close.
+struct Retained {
+    frames: [*mut Buffer; 2],
+    copies: *mut u8,
+    checked: bool,
+}
+
+impl Retained {
+    unsafe fn verify(&self) -> bool {
+        self.frames.iter().enumerate().all(|(i, frame)| {
+            frame.is_null()
+                || memcmp(
+                    (**frame).data.cast(),
+                    self.copies.add(i * FRAME).cast(),
+                    FRAME,
+                ) == 0
+        })
+    }
+    // Takes ownership of b on success. A failed test terminates this worker.
+    unsafe fn accept(&mut self, link: &mut Session, src: Handle, b: *mut Buffer) -> bool {
+        if self.copies.is_null() {
+            gst_mini_object_unref(b);
+            return true;
+        }
+        if link.mapping.is_null()
+            || !link
+                .pool
+                .iter()
+                .any(|slot| !slot.is_null() && (*slot.cast::<Buffer>()).data == (*b).data)
+        {
+            return false;
+        }
+        if !self.checked {
+            if !self.verify() {
+                return false;
+            }
+            if let Some(i) = self.frames.iter().position(|b| b.is_null()) {
+                self.frames[i] = b;
+                core::ptr::copy_nonoverlapping((*b).data, self.copies.add(i * FRAME), FRAME);
+                return true;
+            }
+            // No event is allowed to reach the compositor when every slot
+            // is still on loan. Send a harmless paint request to check.
+            if avh_video_session_send(link, src, 6, 0, 0, 0) != -2 {
+                return false;
+            }
+            gst_mini_object_unref(self.frames[1]);
+            self.frames[1] = null_mut();
+            self.checked = true;
+        }
+        gst_mini_object_unref(b);
+        true
+    }
+    unsafe fn suspended(&mut self) -> bool {
+        if !self.verify() {
+            return false;
+        }
+        if !self.checked {
+            // Resume negotiates a different memfd. Slots held from the
+            // previous owner cannot provide backpressure on the new one.
+            for frame in &mut self.frames {
+                if !frame.is_null() {
+                    gst_mini_object_unref(*frame);
+                    *frame = null_mut();
+                }
+            }
+        }
+        true
+    }
+    unsafe fn closed(&mut self) -> bool {
+        if self.copies.is_null() {
+            return true;
+        }
+        if !self.checked || !self.verify() {
+            return false;
+        }
+        gst_mini_object_unref(self.frames[0]);
+        self.frames[0] = null_mut();
+        let result = b"AVH-MAPPED-RETENTION-PASS\n";
+        write(1, result.as_ptr(), result.len()) == result.len() as isize
+    }
+}
+
 unsafe fn live(src: Handle, sink: Handle) -> c_int {
+    let stress = access(c"/tmp/avh-video-retain".as_ptr(), 0) == 0;
+    let mut retained = Retained {
+        frames: [null_mut(); 2],
+        copies: if stress { calloc(2, FRAME) } else { null_mut() },
+        checked: false,
+    };
+    if stress && retained.copies.is_null() {
+        return 31;
+    }
     let mut time = 0u64;
-    if !output(b"AVH3".as_ptr(), 4) {
+    let mut link = Session {
+        mapping: null_mut(),
+        fd: -1,
+        pool: [null_mut(); 3],
+    };
+    // One buffer for the worker's lifetime. This process exits with the
+    // display connection. Do not allocate large frames on the ARM stack.
+    let buffer = calloc(1, FRAME);
+    if buffer.is_null() || !output(b"AVH5".as_ptr(), 4) {
         return 20;
     }
+    let scratch = core::slice::from_raw_parts_mut(buffer, FRAME);
     loop {
         let mut packet = [0u8; 5];
         let mut pos = 0;
@@ -235,33 +361,49 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
             pos += n as usize;
         }
         let [kind, a, b, c, d] = packet;
-        let pushed = avh_video_send(
+        let pushed = avh_video_session_send(
+            &mut link,
             src,
             kind.into(),
             u16::from_le_bytes([a, b]),
             u16::from_le_bytes([c, d]),
             time,
         );
+        if kind == 6 && pushed == 1 {
+            let message: &[u8] = if link.mapping.is_null() {
+                b"AVH-VIDEO socket\n"
+            } else {
+                b"AVH-VIDEO sealed mapping\n"
+            };
+            write(1, message.as_ptr(), message.len());
+        }
         if pushed == 1 {
             let b = gst_app_sink_pull_buffer(sink);
             if b.is_null() {
                 return 22;
             }
-            let ok = (*b).len == FRAME as u32
-                && !(*b).data.is_null()
-                && (*b).pts == time
-                && output((*b).len.to_le_bytes().as_ptr(), 4)
-                && output((*b).data, FRAME);
-            gst_mini_object_unref(b);
-            if !ok {
+            let ok = if (*b).len == FRAME as u32 && !(*b).data.is_null() && (*b).pts == time {
+                let frame = core::slice::from_raw_parts((*b).data, FRAME);
+                let bytes = panel_packet::encode(frame, scratch)
+                    .and_then(|size| scratch.get(..size))
+                    .unwrap_or(frame);
+                output((bytes.len() as u32).to_le_bytes().as_ptr(), 4)
+                    && output(bytes.as_ptr(), bytes.len())
+            } else {
+                false
+            };
+            if !ok || !retained.accept(&mut link, src, b) {
                 return 23;
             }
             time = time.wrapping_add(33_333_333);
         } else if pushed != 0 || !output([0; 4].as_ptr(), 4) {
             return 24;
         }
+        if kind == 5 && !retained.suspended() {
+            return 33;
+        }
         if kind == 7 {
-            return 0;
+            return if retained.closed() { 0 } else { 32 };
         }
     }
 }

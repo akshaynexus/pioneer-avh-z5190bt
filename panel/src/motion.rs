@@ -159,7 +159,11 @@ impl Motion {
     }
 
     fn page_duration(&self) -> u32 {
-        if self.settings_active { SETTINGS_MS } else { PAGE_MS }
+        if self.settings_active {
+            SETTINGS_MS
+        } else {
+            PAGE_MS
+        }
     }
 
     /// Content opacity in percent and remaining tile lift in pixels.
@@ -168,7 +172,10 @@ impl Motion {
             return (100, 0);
         }
         let delay = row.min(5) as u32 * 10;
-        let elapsed = self.now_ms.wrapping_sub(self.page_start).saturating_sub(delay);
+        let elapsed = self
+            .now_ms
+            .wrapping_sub(self.page_start)
+            .saturating_sub(delay);
         // Rows also inherit the page fade, so a 50% floor keeps the
         // earliest row frame at 25% and avoids a black flash on slow LCDs.
         let opacity = 50 + ((50 * emphasized_std(elapsed, 142) + 2048) >> 12);

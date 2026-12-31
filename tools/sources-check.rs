@@ -1,13 +1,13 @@
 //! CPU-only ARMv7-A verification harness for panel/port/avh811/sources.h.
 //!
 //! Clearly separates three verification tiers in output:
-//! 1. [BUILD] Freestanding ARM32 C11 compile, exact 55-symbol link interface,
+//! 1. [BUILD] Freestanding ARM32 C11 compile, exact 57-symbol link interface,
 //!    and clean-object hygiene (no host paths or extracted stock strings).
 //! 2. [STUBBED] Unicorn ARM32 execution against deterministic mock stubs for
 //!    guards, priority UI, ambiguous/stale/uninitialized states, zero
 //!    unsolicited overlay closes, invalid metadata, and playback/projection.
 //! 3. [EMULATED-8.11] When given `--firmware <path-to-CVJ2791-G.avh>`, links
-//!    sources.h directly against the 55 India 8.11 ARM VMAs and executes real
+//!    sources.h directly against the 57 India 8.11 ARM VMAs and executes real
 //!    read-only getters and real stock switch dispatchers with OS/IPC service
 //!    boundaries intercepted in guest memory (never modifying the image).
 //! 4. [UNVERIFIED] Explicitly marks live receiver and vehicle behavior untested.
@@ -52,6 +52,8 @@ const STOCK_VMAS: &[(&str, u32)] = &[
     ("stock_radio_subband", 0x2038_29d0),
     ("stock_radio_freq", 0x2038_292c),
     ("stock_radio_ps", 0x2038_28c8),
+    ("stock_radio_pty", 0x2038_2914),
+    ("stock_bt_control_bank", 0x2039_3328),
     ("stock_bt_connected", 0x2036_b670),
     ("stock_bt_play_state", 0x203e_15e0),
     ("stock_bt_title", 0x203e_1458),
@@ -215,6 +217,9 @@ fn load_elf_segments(cpu: &Cpu, elf: &Path) {
 #[path = "../panel/src/media.rs"]
 mod media;
 
+const TUNER_CAPS: u32 = media::STEP | media::SCAN | media::BAND | media::PRESETS
+    | media::STORE_PRESET | media::BEST_STATIONS;
+
 fn validate_material_now(raw: &[u8]) -> media::Now {
     assert_eq!(raw.len(), 256);
     let u = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
@@ -261,14 +266,6 @@ const TRANSPORT: &[(u32, u32, u32, u32)] = &[
     (2, 6, 1, 13),
     (2, 7, 0, 11),
     (2, 7, 1, 10),
-    (3, 8, 0, 1),
-    (3, 9, 0, 0),
-    (3, 10, 0, 3),
-    (3, 11, 0, 2),
-    (3, 12, 2, 9),
-    (3, 12, 3, 10),
-    (3, 13, 0, 12),
-    (3, 13, 5, 17),
     (4, 1, 0, 1),
     (4, 2, 0, 2),
     (4, 3, 0, 3),
@@ -298,9 +295,25 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 const MEDIA_WRAPPERS: &str = r#"
 #include "sources.h"
+int entry_radio(uint32_t cmd, uint32_t arg, uint32_t front, uint32_t item) {
+    return avh_radio_transport(cmd, arg, front, item);
+}
 int entry_disc_open(void) { return avh_disc_open(); }
 int entry_folder(int32_t step, uint32_t front) { return avh_folder_step(step, front); }
-int entry_list(uint32_t front) { return avh_media_list(front); }
+/* Comparison fixture only. The old 71/16 request and stock window close
+ * cannot identify a file. The shipped controller uses catalog.h instead. */
+extern uint32_t stock_usb_list_req(void);
+int entry_list(uint32_t front) {
+    if (avh_overlay_state() != 0 || (front == AVH_SYS_DISC && !avh_disc_browsable(0)) ||
+        !avh_media_route_live(front)) return 0;
+    switch (front) {
+    case AVH_SYS_USB: return stock_usb_list_req();
+    case AVH_SYS_DISC:
+        stock_win_close(AVH_WIN_HOME, 0);
+        return AVH_SOURCE_DISPATCHED;
+    default: return 0;
+    }
+}
 void entry_media(struct avh_telemetry *t) {
     t->front_source = stock_front_source();
     avh_media_telemetry(t);
@@ -371,7 +384,7 @@ void wrap_projection(uint8_t *c, uint8_t *al, uint8_t *ac, uint8_t *st) {
         .filter_map(|l| l.split_ascii_whitespace().last().map(str::to_string))
         .collect();
     let expected: BTreeSet<_> = STOCK_VMAS.iter().map(|&(name, _)| name.to_owned()).collect();
-    assert_eq!(expected.len(), 55, "expected 55 distinct source imports");
+    assert_eq!(expected.len(), 57, "expected 57 distinct source imports");
     assert_eq!(got, expected, "unexpected freestanding imports");
 
     // Clean-output hygiene: ensure no private host paths or extracted stock strings leak into .o.
@@ -450,8 +463,9 @@ struct mock_env {
     uint32_t log[16][4];
     uint32_t disc_form, disc_state;
     struct stock_text rows[5];
+    uint8_t radio_pty, pad1, bank[0x269], preset_status, preset_page, torn, bad_preset;
 };
-_Static_assert(sizeof(struct mock_env) == 1020, "mock offsets");
+_Static_assert(sizeof(struct mock_env) == 1644, "mock offsets");
 
 volatile struct mock_env env;
 const struct stock_text *stock_usb_title(void) { return (const struct stock_text *)&env.rows[2]; }
@@ -511,6 +525,8 @@ uint32_t stock_usb_device_type(void) { return env.usb_device_type; }
 uint32_t stock_ext_mode(void) { return env.ext_mode; }
 uint32_t stock_idl_state(void) { return env.idl_state; }
 uint32_t stock_radio_band_type(void) { return env.radio_band_type; }
+uint32_t stock_radio_pty(void) { return env.radio_pty; }
+const uint8_t *stock_bt_control_bank(void) { return (const uint8_t *)env.bank; }
 uint32_t stock_radio_subband(void) { return env.radio_subband; }
 void stock_radio_freq(uint8_t digits[6], uint8_t *dot_pos, uint8_t *flag) {
     for (unsigned i = 0; i < 6u; ++i) digits[i] = env.radio_digits[i];
@@ -540,12 +556,26 @@ uint32_t stock_usb_cmd(uint32_t op, uint32_t arg) { record(7, op, arg, 0); retur
 uint32_t stock_usb_list_req(void) { record(8, 0, 0, 0); return 1; }
 uint32_t stock_disc_cmd(uint32_t op, uint32_t arg) { record(9, op, arg, 0); return 1; }
 void stock_radio_presets(uint8_t *buf) {
-    buf[0x70] = 2;
+    uint32_t *header = (uint32_t *)buf;
+    header[0] = header[1] = env.preset_page == 0 ? 0 : env.preset_page * 6u - 5u;
+    header[2] = header[1] + 5u;
+    buf[0x70] = env.preset_status;
+    buf[0x19] = env.preset_page;
     for (unsigned i = 0; i < 6; ++i) {
         uint8_t *row = buf + 0x284 + i * 0x110;
         row[0] = i == 0 ? 1 : i == 5 ? 3 : 0;
         stock_radio_freq(row + 8, row + 0x14, row + 0x15);
     }
+    if (env.bad_preset == 1) buf[0x284 + 8] = 10;
+    if (env.bad_preset == 2) header[1]++;
+    if (env.bad_preset == 3) header[2]--;
+    if (env.bad_preset == 4) header[0]++;
+    if (env.bad_preset == 5) buf[0x284] = 255;
+    if (env.torn == 1) env.radio_subband++;
+    if (env.torn == 2) env.radio_digits[3]++;
+    if (env.torn == 3) env.bank[0x25f] = 1;
+    if (env.torn == 4) env.aap_interrupt = 1;
+    if (env.torn == 5) env.front_source = 22;
 }
 static const uint8_t times[] = {15, 15, 0, 1, 0, 2, 15, 15, 0, 3, 1, 3};
 const uint8_t *stock_usb_elapsed_min(uint32_t t) { return t == 1 ? times : 0; }
@@ -631,6 +661,7 @@ SECTIONS {{
     let fn_eligible = sym_addr(&harness_elf, "entry_eligible");
     let fn_pioneer = sym_addr(&harness_elf, "entry_pioneer");
     let fn_transport = sym_addr(&harness_elf, "entry_transport");
+    let fn_radio = sym_addr(&harness_elf, "entry_radio");
     let fn_select = sym_addr(&harness_elf, "entry_select");
     let fn_playback = sym_addr(&harness_elf, "entry_playback");
     let fn_proj = sym_addr(&harness_elf, "entry_projection");
@@ -666,9 +697,18 @@ SECTIONS {{
     const O_DISC_FORM: u32 = 640;
     const O_DISC_STATE: u32 = 644;
     const O_ROWS: u32 = 648;
+    const O_R_PTY: u32 = 1018;
+    const O_OPERATION: u32 = 1020 + 0x25f;
+    const O_PTY_MODE: u32 = 1020 + 0x268;
+    const O_PRESET_STATUS: u32 = O_PTY_MODE + 1;
+    const O_PRESET_PAGE: u32 = O_PTY_MODE + 2;
+    const O_TORN: u32 = O_PTY_MODE + 3;
+    const O_BAD_PRESET: u32 = O_PTY_MODE + 4;
 
     let reset_env = || {
-        cpu.write(env_addr, &[0u8; 1020]);
+        cpu.write(env_addr, &[0u8; 1644]);
+        cpu.write(env_addr + O_PRESET_STATUS, &[2]);
+        cpu.write(env_addr + O_PRESET_PAGE, &[1]);
         cpu.write_u32(env_addr + O_WINDOW, 43);
         cpu.write_u32(env_addr + O_FRONT, 1); // Source OFF (valid initialized)
         cpu.write_u32(env_addr + O_MASKS_RC, 2);
@@ -940,7 +980,7 @@ SECTIONS {{
                 (n.session, n.source, n.state),
                 (7, src, if src == 5 { 1 } else { 2 })
             );
-            assert_eq!(n.caps, [0, 0, 27, 480, 27, 0][src as usize]);
+            assert_eq!(n.caps, [0, 0, 27, TUNER_CAPS, 27, 0][src as usize]);
             if src == 2 {
                 assert_eq!((n.title(), n.artist(), n.modes), ("Café 🎵", "東京", 24));
             }
@@ -960,7 +1000,7 @@ SECTIONS {{
     for &(src, cmd, arg, op) in TRANSPORT {
         cpu.write_u32(env_addr + O_FRONT, FRONT[src as usize].into());
         assert_eq!(cpu.call(fn_transport, &[src, cmd, arg, FRONT[src as usize].into()]), 1);
-        assert_eq!(read_log(), [(src + 3, op, u32::from(src == 3), 0)]);
+        assert_eq!(read_log(), [(src + 3, op, 0, 0)]);
         cpu.write_u32(env_addr + O_LOG_CNT, 0);
     }
     for (src, cmd, arg) in [
@@ -994,10 +1034,101 @@ SECTIONS {{
     cpu.write(env_addr + O_R_PS, b"AIR FM  ");
     assert_eq!(cpu.call(fn_playback, &[10, 3, NOW_BUF]), 1);
     let raw = cpu.read_bytes(NOW_BUF, 256);
-    validate_material_now(&raw);
+    let station = validate_material_now(&raw);
     assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 98300);
     assert_eq!(c_text(&raw[64..160]), "AIR FM");
+    for (code, label) in [(1, "News"), (24, "Jazz"), (31, "Alarm"), (32, ""), (255, ""), (0, "")] {
+        cpu.write(env_addr + O_R_PTY, &[code]);
+        assert_eq!(cpu.call(fn_playback, &[10, 3, NOW_BUF]), 1);
+        let n = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+        assert_eq!((n.title(), n.artist(), n.item), ("AIR FM", label, station.item));
+    }
+    assert_eq!(station.command(media::Transport::Store(5), 0), Some((14, 5)));
+    assert_eq!(station.command(media::Transport::BestStations, 0), Some((15, 0)));
+    let radio = |cmd, arg| cpu.call(fn_radio, &[cmd, arg, 2, station.item]);
+    for (cmd, arg, op) in [
+        (8, 0, 1), (9, 0, 0), (10, 0, 3), (11, 0, 2), (12, 1, 9),
+        (13, 0, 12), (13, 5, 17), (14, 0, 18), (14, 2, 20), (14, 5, 23), (15, 0, 5),
+    ] {
+        assert_eq!(radio(cmd, arg), 1);
+        assert_eq!(read_log(), [(6, op, 1, 0)]);
+        cpu.write_u32(env_addr + O_LOG_CNT, 0);
+    }
+    for (cmd, arg) in [
+        (8, 1), (12, 0), (12, 3), (13, 1), (13, 6), (14, 6), (14, u32::MAX),
+        (15, 1), (16, 0),
+    ] {
+        assert_eq!(radio(cmd, arg), 0);
+    }
+    assert_eq!(cpu.call(fn_transport, &[3, 14, 1, 2]), 0); // Cannot bypass item validation.
+    assert_eq!(cpu.call(fn_radio, &[14, 1, 2, 0]), 0);
+    assert_eq!(cpu.call(fn_radio, &[14, 1, 22, station.item]), 0);
+    for (offset, bad) in [
+        (O_WINDOW, 17), (O_FRONT, 22), (O_R_SUB, 2), (O_R_DIG + 3, 7),
+        (O_OPERATION, 1), (O_OPERATION, 2), (O_OPERATION, 255), (O_EXT_MODE, 3),
+        (O_PTY_MODE, 9), (O_PTY_MODE, 145),
+        (O_PRESET_STATUS, 1), (O_PRESET_PAGE, 0), (O_PRESET_PAGE, 2), (O_MASKS_RC, 0),
+        (O_BAD_PRESET, 1), (O_BAD_PRESET, 2), (O_BAD_PRESET, 3), (O_BAD_PRESET, 4),
+        (O_BAD_PRESET, 5),
+        (O_AVAIL, 0), (O_CP_INT, 1), (O_AA_INT, 1), (O_WIN_VAL + 17, 1),
+    ] {
+        let addr = env_addr + offset;
+        let saved = cpu.read_bytes(addr, 1);
+        cpu.write(addr, &[bad]);
+        for (cmd, arg) in [(14, 5), (13, 0), (9, 0), (12, 1), (15, 0)] {
+            assert_eq!(radio(cmd, arg), 0, "radio guard {offset}, command {cmd}");
+        }
+        cpu.write(addr, &saved);
+    }
+    for tear in 1..=5 {
+        let saved = cpu.read_bytes(env_addr, 1644);
+        for (cmd, arg) in [(14, 1), (15, 0)] {
+            cpu.write(env_addr + O_TORN, &[tear]);
+            assert_eq!(radio(cmd, arg), 0, "torn read {tear}, command {cmd}");
+            assert!(read_log().is_empty());
+            cpu.write(env_addr, &saved);
+        }
+    }
+    cpu.write(env_addr + O_PRESET_STATUS, &[0]);
+    assert_eq!(cpu.call(fn_playback, &[10, 3, NOW_BUF]), 1);
+    let pending = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+    assert_eq!(pending.presets, [0; 6]);
+    assert_eq!(pending.command(media::Transport::Store(0), 0), None);
+    assert_eq!(cpu.call(fn_radio, &[14, 0, 2, pending.item]), 0);
+    assert_eq!(cpu.call(fn_radio, &[15, 0, 2, pending.item]), 0);
+    assert!(read_log().is_empty());
+    // BSM changes both the bank and frequency as it runs. Stop is the sole
+    // permitted action and is valid only on the same active radio band.
+    cpu.write(env_addr + O_OPERATION, &[2]);
+    cpu.write(env_addr + O_R_DOT, &[0]);
+    assert_eq!(cpu.call(fn_playback, &[10, 3, NOW_BUF]), 1);
+    let scan = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+    assert_eq!((scan.state, scan.caps, scan.khz), (media::READY, media::CANCEL_BEST_STATIONS, 0));
+    assert_eq!(scan.command(media::Transport::CancelBestStations, 0), Some((16, 0)));
+    assert_ne!(station.item, scan.item);
+    for cmd in 8..=15 {
+        assert_eq!(cpu.call(fn_radio, &[cmd, 0, 2, scan.item]), 0);
+    }
+    assert_eq!(cpu.call(fn_radio, &[16, 1, 2, scan.item]), 0);
+    for (offset, bad) in [
+        (O_OPERATION, 0), (O_OPERATION, 1), (O_R_SUB, 2), (O_FRONT, 22),
+        (O_PTY_MODE, 9), (O_PTY_MODE, 145),
+        (O_CP_INT, 1), (O_AA_INT, 1), (O_WINDOW, 17), (O_EXT_MODE, 3),
+    ] {
+        let addr = env_addr + offset;
+        let saved = cpu.read_bytes(addr, 1);
+        cpu.write(addr, &[bad]);
+        assert_eq!(cpu.call(fn_radio, &[16, 0, 2, scan.item]), 0);
+        cpu.write(addr, &saved);
+    }
+    assert!(read_log().is_empty());
+    cpu.write(env_addr + O_R_DOT, &[4]);
+    assert_eq!(cpu.call(fn_radio, &[16, 0, 2, scan.item]), 1);
+    assert_eq!(read_log(), [(6, 6, 0, 0)]);
+    cpu.write_u32(env_addr + O_LOG_CNT, 0);
+    cpu.write(env_addr + O_OPERATION, &[0]);
+    cpu.write(env_addr + O_PRESET_STATUS, &[2]);
 
     // Radio invalid dot_pos=0 on FM, invalid BCD digit 0x0a, bad subband, out-of-band -> UNAVAILABLE
     for &(btype, sub, digits, dot) in &[
@@ -1024,11 +1155,13 @@ SECTIONS {{
     cpu.write(env_addr + O_R_DIG, &[0x0f, 0x0f, 1, 0, 8, 0]);
     cpu.write(env_addr + O_R_DOT, &[0]);
     cpu.write(env_addr + O_R_PS, b"BAD\x07PS  ");
+    cpu.write(env_addr + O_R_PTY, &[24]);
     assert_eq!(cpu.call(fn_playback, &[10, 3, NOW_BUF]), 1);
     let raw = cpu.read_bytes(NOW_BUF, 256);
     validate_material_now(&raw);
     assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 1080);
+    assert_eq!(c_text(&raw[160..256]), "");
     assert_eq!(c_text(&raw[64..160]), "");
 
     // BT Audio valid UTF-8 + malformed UTF-8 / control / UTF-16 / unknown charset / stale play state
@@ -1288,6 +1421,14 @@ __attribute__((naked)) void enable_neon(void) {
                      "vmsr fpexc, r0\n"
                      "bx lr");
 }
+// Enter the source-2 BSM request after the stock graphics and beep calls.
+// Recreate the handler's saved registers for its pop at 0x20541a6c.
+__attribute__((naked)) void stock_bsm_branch(void) {
+    __asm__ volatile("push {r4, r5, r6, lr}\n"
+                     "movw r12, #0x1a40\n"
+                     "movt r12, #0x2054\n"
+                     "bx r12");
+}
 struct trap_state {
     uint32_t count;
     uint32_t entries[24][5]; /* tag, r0, r1, r2, r3 */
@@ -1436,6 +1577,7 @@ void live_projection(uint8_t *out4) {
     let fn_eligible = sym_addr(&live_elf, "live_eligible");
     let fn_pioneer = sym_addr(&live_elf, "live_pioneer");
     let fn_transport = sym_addr(&live_elf, "live_transport");
+    let fn_radio = sym_addr(&live_elf, "entry_radio");
     let fn_select = sym_addr(&live_elf, "live_select");
     let fn_playback = sym_addr(&live_elf, "live_playback");
     let fn_proj = sym_addr(&live_elf, "live_projection");
@@ -1448,6 +1590,10 @@ void live_projection(uint8_t *out4) {
     let disp: u32 = 0xa041_5164;
     let text: u32 = 0xa045_8a5c;
     let stsmng: u32 = 0xa040_3abc;
+    // Stock radio UI source selector (0x2053cbec). Keep its radio
+    // command tables independent from the Material implementation.
+    cpu.map(0xa0d9_0000, 4096, 3);
+    cpu.write(0xa0d8_f27c + 0x1b22, &[2]);
     let win_tbl: u32 = 0xa051_5910;
 
     let clear_traps = || {
@@ -1523,9 +1669,12 @@ void live_projection(uint8_t *out4) {
         cpu.write(disp + 0x1f6fc, &[1, 2]);
         cpu.write(disp + 0x1f702, &[15, 15, 9, 3, 5, 0, 4, 0]);
         cpu.write(disp + 0x1f70a, b"RED FM  ");
-        // Stock list count, ready flag and two entries in text bank zero.
-        cpu.write_u32(text + 0xb20, 1);
-        cpu.write(text + 0xb30, &[2, 0, 0, 1]);
+        cpu.write(disp + 0x1f71a, &[24]);
+        // FM2 is the second bank, rows 7..12. Two entries and four empty slots.
+        cpu.write_u32(text + 0xb20, 12);
+        cpu.write_u32(text + 0xb24, 7);
+        cpu.write_u32(text + 0xb28, 7);
+        cpu.write(text + 0xb30, &[2, 0, 0, 1, 2, 3, 4, 5]);
         for (i, digit) in [4, 5].into_iter().enumerate() {
             let row = text + 0xb88 + 316 * i as u32;
             cpu.write(row, &[1]);
@@ -1535,9 +1684,75 @@ void live_projection(uint8_t *out4) {
         let n = playback(3);
         assert_eq!(
             (n.state, n.caps, n.band, n.khz, n.title()),
-            (2, 480, 1, 93500, "RED FM")
+            (2, TUNER_CAPS, 1, 93500, "RED FM")
         );
         assert_eq!(n.presets, [94500, 95500, 0, 0, 0, 0]);
+        assert_eq!(n.artist(), "Jazz");
+        for (cmd, arg, op) in [(8, 0, 1), (9, 0, 0), (10, 0, 3), (11, 0, 2), (12, 2, 9)] {
+            assert_eq!(cpu.call(fn_radio, &[cmd, arg, 2, n.item]), 1);
+            assert_eq!(read_traps(), [(12, 32768, 4, op)]);
+            clear_traps();
+        }
+        for (cmd, stock, start) in [(13, 0x2053_d1ec, 12), (14, 0x2053_d27c, 18)] {
+            for slot in 0..6 {
+                cpu.call(stock, &[slot + 1, 1]);
+                let expected = read_traps();
+                assert_eq!(expected, [(12, 32768, 4, start + slot)]);
+                clear_traps();
+                let rc = cpu.call(fn_radio, &[cmd, slot, 2, n.item]);
+                if cmd == 13 && slot > 1 {
+                    assert_eq!(rc, 0);
+                    assert!(read_traps().is_empty());
+                } else {
+                    assert_eq!(rc, 1);
+                    assert_eq!(read_traps(), expected);
+                    assert_eq!(cpu.get(traps_addr + 20), 0);
+                }
+                clear_traps();
+            }
+        }
+        cpu.call(sym_addr(&live_elf, "stock_bsm_branch"), &[]);
+        let start = read_traps();
+        assert_eq!(start, [(12, 32768, 4, 5)]);
+        clear_traps();
+        assert_eq!(cpu.call(fn_radio, &[15, 0, 2, n.item]), 1);
+        assert_eq!(read_traps(), start);
+        clear_traps();
+        cpu.write(stsmng + 0x25f, &[2]);
+        assert_eq!(cpu.call(0x2038_2b78, &[]), 2);
+        assert_eq!(cpu.call(fn_playback, &[20, 3, NOW_BUF]), 1);
+        let scan = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+        assert_eq!(scan.caps, media::CANCEL_BEST_STATIONS);
+        cpu.call(0x2053_d30c, &[]);
+        let stop = read_traps();
+        assert_eq!(stop, [(12, 32768, 4, 6)]);
+        clear_traps();
+        assert_eq!(cpu.call(fn_radio, &[16, 0, 2, scan.item]), 1);
+        assert_eq!(read_traps(), stop);
+        clear_traps();
+        cpu.write(stsmng + 0x25f, &[0]);
+        assert_eq!(cpu.call(0x2038_2b78, &[]), 0);
+        assert_eq!(cpu.call(fn_radio, &[16, 0, 2, scan.item]), 0);
+        // A replacement preset, retune, busy status or new subband invalidates
+        // the old hold even when the front source and station name stay put.
+        for (addr, value) in [
+            (text + 0xb88 + 11, 7), (disp + 0x1f705, 4),
+            (text + 0xb20, 11), (text + 0xb28, 8), (text + 0xb30, 1),
+            (disp + 0x1f6fd, 3), (stsmng + 0x25f, 2), (disp, 22),
+        ] {
+            let old = cpu.read_bytes(addr, 1);
+            cpu.write(addr, &[value]);
+            assert_eq!(cpu.call(fn_radio, &[14, 0, 2, n.item]), 0);
+            assert_eq!(cpu.call(fn_radio, &[15, 0, 2, n.item]), 0);
+            assert!(read_traps().is_empty());
+            cpu.write(addr, &old);
+        }
+        cpu.write(disp + 0x1f6fd, &[3]);
+        assert_eq!(cpu.call(fn_playback, &[20, 3, NOW_BUF]), 1);
+        let fm3 = validate_material_now(&cpu.read_bytes(NOW_BUF, 256));
+        assert_eq!(cpu.call(fn_radio, &[12, 3, 2, fm3.item]), 1);
+        assert_eq!(read_traps(), [(12, 32768, 4, 10)]);
+        clear_traps();
 
         cpu.write(disp, &[22]);
         cpu.write(stsmng + 0x486, &[1]);
@@ -1640,13 +1855,12 @@ void live_projection(uint8_t *out4) {
             assert_eq!(cpu.get(traps_addr + 20), 0);
         }
 
-        // Execute the other three stock dispatchers through their shared IPC boundary.
+        // Execute the Bluetooth and USB dispatchers through the shared IPC boundary.
         for &(src, cmd, arg, op) in TRANSPORT {
             clear_traps();
             cpu.write(disp, &[FRONT[src as usize]]);
             let (mask, class) = match src {
                 2 => (16, 38),
-                3 => (32768, 4),
                 4 => (1024, 21),
                 _ => unreachable!(),
             };

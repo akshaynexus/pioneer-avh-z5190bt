@@ -394,7 +394,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     d.write(STS_BASE0, &[2]); // tuner
     assert_eq!(sample(10840)[124], 127);
     b.check_stack();
-    "404-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
+    "500-byte telemetry passed for firmware, Bluetooth, CarPlay, Android Auto, USB, Disc, Auto EQ, volume, thermal limits and heap. Diagnostics refresh and Debug Log clear and append passed.".into()
 }
 
 const PERSIST_OK: u32 = 0x202e_44b8;
@@ -765,8 +765,8 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
                 assert_eq!(generation(), 0); // name alone cannot identify a phone
             },
         );
-        action(8, 0, 0, &[Window(63, 110, 0, 0)]);
-        assert_eq!(b.s(VISIBLE), 0);
+        action(8, 0, 0, &[]); // Stale TA menu commands must never dismiss Material.
+        assert_eq!(b.s(VISIBLE), 1);
         b.check_stack();
     };
     d.with_code_hook(
@@ -827,7 +827,7 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
             )
         },
     );
-    "Rear Out 67/68, Auto EQ 11/12, source-bound signed SLA, registration-bound Bluetooth commands, TA window 63, guarded Day/Night writes, no Sunlight persistence and Linux-gated DAP1 frames passed.".into()
+    "Rear Out 67/68, Auto EQ 11/12, source-bound signed SLA, registration-bound Bluetooth commands, retired TA shortcut, guarded Day/Night writes, no Sunlight persistence and Linux-gated DAP1 frames passed.".into()
 }
 
 // A changed telemetry snapshot may repaint Display before the independent

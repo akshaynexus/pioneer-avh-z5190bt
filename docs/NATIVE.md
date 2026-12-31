@@ -1,6 +1,6 @@
 # Material 07 · Native Home for the Pioneer AVH-Z5190BT
 
-[Explore 69 screens](native/README.md) · [Find a setting](SETTINGS.md) · [Versioning & updater](VERSIONING.md) · [Build checks](#required-build-checks) · [Build locally](#host-prerequisites-x86-64-linux) · [Reconstruct the stock file](#reconstruct-the-pinned-stock-811-file-locally)
+[Explore 73 screens](native/README.md) · [Find a setting](SETTINGS.md) · [Versioning & updater](VERSIONING.md) · [Build checks](#required-build-checks) · [Build locally](#host-prerequisites-x86-64-linux) · [Reconstruct the stock file](#reconstruct-the-pinned-stock-811-file-locally)
 
 > [!WARNING]
 > **Engineering build. Keep all outputs off USB.** Do not rename or install `CVJ2791-G.avh.candidate`. Physical cold boot, abnormal restart, camera and call priority, and recovery remain unverified. [Recovery limits](RECOVERY.md)
@@ -9,9 +9,9 @@ Material 07 links a dark Rust Home screen directly into the ARM32 controller in 
 
 ## From Pioneer Home to Material and back
 
-Material waits for **two uninterrupted seconds** on an eligible Pioneer Home screen. It checks the display buffers and waits out popups and service screens. Touching Pioneer Home during the wait keeps factory Home for that boot. In Material, tap **Pioneer** on Sources or the main Settings screen for the same result.
+Material takes over after **two uninterrupted seconds** on an eligible Pioneer Home screen. The timer restarts after a window change. Touching Pioneer Home during the startup wait bypasses Material for that boot. The **Pioneer** button inside Material switches interfaces without setting that bypass.
 
-Selecting an available source hands the display to Pioneer. The hardware Home action brings back Pioneer Home, then Material starts on Sources after the wait. Popups, other windows and busy graphics can interrupt drawing. A three-second presentation timeout, stack guard failure or panic retires Material for the boot.
+From factory Home or its expanded source grid, tap **Material UI** or press **Home** to return. Material keeps its own player for ordinary supported sources. Live camera video, microphone measurement, projection, priority windows and installation still use the appropriate receiver service. A three-second presentation timeout, stack guard failure or panic retires Material for the boot.
 
 The [touch adapter](NATIVE-TOUCH.md) handles the full 840 × 480 surface and the center 800 × 480 crop with a 20-pixel offset. The stock Home input coordinator repeats held touches every 125 ms. LCD refresh remains unmeasured.
 
@@ -19,17 +19,19 @@ The [touch adapter](NATIVE-TOUCH.md) handles the full 840 × 480 surface and the
 
 ## Which settings reach Pioneer
 
-All [61 settings pages](native/README.md#all-61-settings-pages) are available. The [Task 31 adapters](../panel/port/avh811/) read current values when available. Opening or resuming Material sends no sound or brightness changes. Leaving Material does not reverse earlier requests.
+The [receiver inventory](MATERIAL-PARITY.md) covers 65 settings pages and identifies which controls have live readback. Opening or resuming Material sends no sound or brightness changes. Leaving Material does not reverse earlier requests.
 
 | Control | What the native code does |
 | --- | --- |
-| [Sources](SOURCE-ROUTING.md) | Opens available Bluetooth audio, Radio, USB or AUX through Pioneer. CarPlay and Android Auto require an existing, permitted wired USB session. Blocked or absent sessions show status only. |
+| [Sources](SOURCE-ROUTING.md) | Material selects Bluetooth audio, Radio, USB, Disc and AUX using receiver services. [Radio](NATIVE-RADIO.md) includes presets, BSM and program type search. [Files and Track list](NATIVE-FILES.md) support ordinary USB audio, CDs and supported data discs. CarPlay and Android Auto require a permitted session. |
 | [Graphic EQ](NATIVE-AUDIO.md) | Reads the active Custom1 or Custom2 curve. Edits to the 13-band curve wait for confirmation and preserve untouched bands. |
 | Subwoofer | Requests on/off, level, cutoff, phase and supported slopes. Changing cutoff preserves the slope. Unknown or unlisted slopes show no selection and survive reset. The three speaker shortcuts show level in dB, cutoff in Hz and local delay in ms. |
-| Stage | Balance and fader require valid readings and permission. Network mode or rear output assigned to the subwoofer allows balance only. A single-axis edit preserves the other axis. Listening position and ambience stay local. |
+| Stage | Balance and fader require valid readings. Network mode or a rear output assigned to the subwoofer allows balance only. For the front listening position and speaker distances see [time alignment](TIME-ALIGNMENT.md). |
 | Tone | Bass boost, Loudness, Auto level control and Sound Retriever each send only the requested change. Missing readings and locked controls are labeled separately. Preamp stays local. |
 | [Brightness](LIGHT.md) | Day starts at 48/48 and Night at 14/48. Sunlight temporarily requests 48/48. Pioneer applies its own thermal limit. The UI separates requested brightness from reported drive duty. |
-| Clock | Reads Pioneer time without writing the receiver clock. An invalid reading or more than 90 seconds without a minute change hides the clock and pauses scheduling. Time offsets affect Material only. |
+| Clock | [Review a receiver change](LIGHT.md#setting-receiver-time) or use a local offset. An invalid reading or more than 90 seconds without a minute change hides the clock and pauses scheduling. |
+| Video and display | [Disc playback and screen fit](NATIVE-VIDEO.md) follow the active input. [Key illumination](NATIVE-INPUTS.md) includes Custom adjustment and Memo. |
+| Steering and volume | [Button assignments](NATIVE-INPUTS.md#steering-button-assignments) supports previously learned direct inputs. Material reads steering feedback without replaying keys. Master volume, mute and [guidance levels](NATIVE-GUIDANCE.md) have separate eligibility checks. |
 
 A detected lock during a Stage or tone press cancels the edit. Loading a sound profile or resetting preferences preserves live Stage and tone values and restrictions. Those actions can still change EQ and subwoofer settings. Display reset and active-source dimmer changes can request brightness. [See the control details](SETTINGS.md).
 
@@ -38,8 +40,8 @@ The [Dark and Sunlight comparison](LIGHT.md#dark-and-sunlight-under-the-same-sim
 ### Session and hardware limits
 
 * Favorites (up to 12), tile order and local preferences stay in RAM for this boot. Pioneer’s retention of changes across restarts is unverified.
-* Use Pioneer for transport, pairing, calls, steering controls, master volume and mute, Auto EQ measurement, receiver time and firmware information. Material sends no volume or mute commands.
-* [Stock 8.11 has no enabled Wi-Fi or wireless projection](NATIVE-WIRELESS.md). The physical Wi-Fi chipset is unknown. Projection preferences in Material are local.
+* Material handles Bluetooth PIN entry and eligible single calls. Device-bound pairing approval, multiple calls and priority screens retain their receiver handlers. Opening Auto EQ measurement or System Information requires explicit confirmation. Firmware installation stays in the factory updater.
+* [Stock Linux 820](NATIVE-WIRELESS.md) supports wired projection. Wireless adapter detection, radio service, phone authentication and actual projection are separate states. The packaged controller alone cannot establish wireless support.
 * Listening presets request stereo EQ and tone adjustments. Phone audio shows the capabilities of CarPlay, Android Auto and Bluetooth. These stock inputs do not deliver an Atmos stream to Material. See [audio limits](NATIVE-AUDIO.md).
 
 ## Controller changes and memory
@@ -64,7 +66,7 @@ Use the logs from the package you are inspecting. Paths below are relative to `B
 | `logs/native-check.log` | Individual controller cases, seven captures and scenario-specific stack and arena measurements |
 | `logs/light-check.log`, `logs/sound-check.log`, `logs/sources-check.log` | Separate stock service tests for dimming, audio and routing |
 | `logs/compact-stress.log` | [Compact ARM stress run](../panel/examples/compact_stress.rs) with page, choice and render counts, peak heap, non-surface bytes, remaining margin and stack use |
-| `logs/encode-native.log`, `logs/compact-gallery.log` | Seven controller frames and 62 separate QEMU captures with demo inputs, including Home with a clock and all 61 detail pages |
+| `logs/encode-native.log`, `logs/compact-gallery.log` | Seven controller frames and 66 separate QEMU captures with demo inputs, including Home with a clock and all 65 detail pages |
 | `logs/sections.txt`, `logs/controller.su` | Linked sections and compiler stack estimates per function |
 | `logs/build-inputs.txt`, `logs/package-tests.log` | Build inputs and packaging tests |
 
@@ -72,9 +74,9 @@ The compact tests require at least 64 KiB of free arena space and at most 40 KiB
 
 ### Measured results
 
-One Material 07 engineering build passed all **19 ARM scenarios**, including the audio permission and daylight checks. All **122 package checksums** matched. The controller occupied 1,161,712 bytes of its 2 MiB slot. All 37 block sums matched, and [local reconstruction](#reconstruct-the-pinned-stock-811-file-locally) reproduced the original India 8.11 file byte for byte.
+The [kernel and controller report](KERNEL-BENCHMARKS.md) separates Linux timings from the ARM display tests. Every native build checks the controller slot, stack guards, stock bindings, display ownership and command dispatch in emulation. Its own logs and checksums identify exactly what ran.
 
-The compact ARM stress run covered **61 pages and 71 choice lists in 1,029 renders**. Peak heap use was 1,705,964 bytes, including 93,164 bytes beyond the drawing surface. That left 129,044 bytes free in the arena. Stack use peaked at 16,388 bytes out of 49,152. These measurements apply to the tested build and the compact stress run only.
+The compact stress test covers all **65 pages** and **66 ordinary choice lists**, plus specialized screens and interrupted sessions. It supplies receiver, radio, disc, USB photo and steering state for controls that otherwise remain locked. See `logs/compact-stress.log` for per-build heap and stack margins.
 
 The emulator cannot establish physical boot, LCD and touch behavior, speaker output, source switching, steering controls, reverse camera or hands-free call priority, persistence or recovery.
 

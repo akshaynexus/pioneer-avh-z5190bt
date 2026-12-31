@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(panasonic)]
+mod uac2;
+
 extern "C" {
     fn mount(
         src: *const c_char,
@@ -45,6 +48,7 @@ const _: () = assert!(size_of::<Bulk>() == 16);
 // linux/usbdevice_fs.h, ARM EABI
 const CLAIM: c_ulong = 0x8004_550f;
 const BULK: c_ulong = 0xc010_5502;
+const SET_INTERFACE: c_ulong = 0x8008_5504;
 const UDC: &str = "dummy_udc.0";
 
 fn checked(ret: c_int) -> i32 {
@@ -115,19 +119,23 @@ fn host_device() -> Option<PathBuf> {
     None
 }
 
-fn verify_descriptors(dev: &Path, second: &str) -> (u8, u8) {
-    let bytes = fs::read(dev.join("descriptors")).unwrap();
-    let mut packet = bytes.as_slice();
+fn descriptors(mut packet: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let len = *packet.first()? as usize;
+        assert!((2..=packet.len()).contains(&len));
+        let (d, rest) = packet.split_at(len);
+        packet = rest;
+        Some(d)
+    })
+}
+
+fn verify_descriptors(bytes: &[u8], second: &str, max_packet: u16) -> (u8, u8) {
     let mut input = None;
     let mut output = None;
     let mut iap = false;
     let mut association = false;
     let mut companion = false;
-    while !packet.is_empty() {
-        let len = packet[0] as usize;
-        assert!((2..=packet.len()).contains(&len));
-        let (d, rest) = packet.split_at(len);
-        packet = rest;
+    for d in descriptors(bytes) {
         match d[1] {
             11 if d[2] == 0 => association = d == [8, 11, 0, 1, 0xff, 0xf0, 0, 0],
             4 => {
@@ -143,7 +151,8 @@ fn verify_descriptors(dev: &Path, second: &str) -> (u8, u8) {
                 }
             }
             5 if iap => {
-                assert_eq!(d[3..7], [2, 0, 2, 0]);
+                let [lo, hi] = max_packet.to_le_bytes();
+                assert_eq!(d[3..7], [2, lo, hi, 0]);
                 if d[2] & 0x80 != 0 {
                     input = Some(d[2])
                 } else {
@@ -169,19 +178,18 @@ fn bulk(host: &File, ep: u8, bytes: &mut [u8]) {
     assert_eq!(n as usize, bytes.len());
 }
 
-fn ready(dev: &File, events: i16, label: &str) {
+fn poll_mask(dev: &File, events: i16, timeout: i32) -> i16 {
     let mut fd = PollFd {
         fd: dev.as_raw_fd(),
         events,
         revents: 0,
     };
-    checked(unsafe { poll(&mut fd, 1, 2000) });
-    assert_ne!(
-        fd.revents & events,
-        0,
-        "{label}: poll expected {events}, got {}",
-        fd.revents
-    );
+    checked(unsafe { poll(&mut fd, 1, timeout) });
+    fd.revents
+}
+
+fn ready(dev: &File, events: i16, label: &str) {
+    assert_eq!(poll_mask(dev, events, 2000), events, "{label}");
 }
 
 // Send an experimental EtherType over the virtual USB cable, without IP routes.
@@ -226,8 +234,12 @@ fn ncm_frames() -> io::Result<()> {
         (Path::new("/sys/class/net/usb0").exists() && Path::new("/sys/class/net/usb1").exists())
             .then_some(())
     });
-    let gadget = endpoint("usb0", "/sys/devices/platform/dummy_udc.0")?;
+    // Open the host first. usbnet_open arms the status interrupt before
+    // setting EVENT_DEV_OPEN. If the gadget has already queued CONNECT,
+    // the link worker can run too early and ignore the only "up" event.
+    // Only bring up the gadget once the host ioctl has returned.
     let host = endpoint("usb1", "/sys/devices/platform/dummy_hcd.0")?;
+    let gadget = endpoint("usb0", "/sys/devices/platform/dummy_udc.0")?;
     // SIOCSIFFLAGS starts NCM notifications. usbnet schedules its RX queue
     // only after the host processes CONNECT, and linkwatch activates the
     // transmit queue asynchronously. Wait for both ends before the first
@@ -259,7 +271,7 @@ fn ncm_frames() -> io::Result<()> {
     Ok(())
 }
 
-fn exercise(legacy: bool) -> io::Result<()> {
+fn exercise(legacy: bool, max_packet: u16, stale: Option<File>) -> io::Result<File> {
     if legacy {
         assert!(Command::new("/bin/busybox")
             .args([
@@ -283,13 +295,16 @@ fn exercise(legacy: bool) -> io::Result<()> {
         fs::write("UDC", UDC)?;
     }
     let dev = wait_for("dummy host enumeration", host_device);
+    let speed = if max_packet == 64 { "12" } else { "480" };
+    assert_eq!(fs::read_to_string(dev.join("speed"))?.trim(), speed);
     if legacy {
         assert_eq!(fs::read_to_string(dev.join("product"))?.trim(), "AVH-Lab");
     }
     assert!(fs::read_to_string("/proc/devices")?
         .lines()
         .any(|s| s.ends_with(" USB iap2 gadget")));
-    let (input, output) = verify_descriptors(&dev, "ncm");
+    let (input, output) =
+        verify_descriptors(&fs::read(dev.join("descriptors"))?, "ncm", max_packet);
     let num = |key: &str| {
         fs::read_to_string(dev.join(key))
             .unwrap()
@@ -313,21 +328,52 @@ fn exercise(legacy: bool) -> io::Result<()> {
     };
     let mut port = open()?;
     assert_eq!(open().unwrap_err().raw_os_error(), Some(16));
+    if let Some(mut stale) = stale {
+        ready(&stale, 16, "old iap2 descriptor");
+        assert_eq!(stale.write(&[1]).unwrap_err().raw_os_error(), Some(19));
+        assert_eq!(
+            stale.read(&mut [0; 8]).unwrap_err().raw_os_error(),
+            Some(19)
+        );
+    }
+    let (tx, rx) = if legacy {
+        (0x041, 0x104)
+    } else {
+        (0x104, 0x041)
+    };
+    assert_eq!(poll_mask(&port, tx | rx, 0), tx);
     assert_eq!(
         port.read(&mut [0; 8]).unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
-    for len in [1, 63, 64, 511, 512, 513] {
+    // A short read consumes exactly one queued OUT request on the stock ABI.
+    bulk(&host, output, &mut [0x7a; 23]);
+    ready(&port, rx, "iap2 short RX");
+    let mut prefix = [0; 7];
+    assert_eq!(port.read(&mut prefix)?, prefix.len());
+    assert_eq!(prefix, [0x7a; 7]);
+    assert_eq!(poll_mask(&port, tx | rx, 0), tx);
+    // SET_INTERFACE(0,0) must flush stale data and re-arm both endpoints.
+    bulk(&host, output, &mut [0x5a; 13]);
+    ready(&port, rx, "iap2 before reset");
+    let mut interface = [0u32; 2];
+    checked(unsafe { ioctl(host.as_raw_fd(), SET_INTERFACE, interface.as_mut_ptr()) });
+    assert_eq!(poll_mask(&port, tx | rx, 0), tx);
+    for len in [1, 63, 64, 65, 511, 512, 513] {
         let mut data: Vec<u8> = (0..len).map(|n| (n * 7 + len) as u8).collect();
         let want = len.min(512);
-        ready(&port, 4, "iap2 TX");
+        ready(&port, tx, "iap2 TX");
         assert_eq!(port.write(&data)?, want);
         let mut got = vec![0; want];
         bulk(&host, input, &mut got);
         assert_eq!(got, data[..want]);
         data[0] ^= 0xff;
         bulk(&host, output, &mut data[..want]);
-        ready(&port, 1, "iap2 RX");
+        if want < 512 && want % usize::from(max_packet) == 0 {
+            // End a full-size FS packet with an explicit short packet.
+            bulk(&host, output, &mut []);
+        }
+        ready(&port, rx, "iap2 RX");
         assert_eq!(port.read(&mut got)?, want);
         assert_eq!(got, data[..want]);
     }
@@ -345,7 +391,6 @@ fn exercise(legacy: bool) -> io::Result<()> {
     }
     ready(&port, 16, "iap2 unbind");
     assert_eq!(port.read(&mut [0; 8]).unwrap_err().raw_os_error(), Some(19));
-    drop(port);
     wait_for("device removal", || (!dev.exists()).then_some(()));
     if !legacy {
         for name in ["ncm", "iap2"] {
@@ -355,8 +400,8 @@ fn exercise(legacy: bool) -> io::Result<()> {
         fs::remove_dir("configs/c.1")?;
     }
     let mode = if legacy { "g_carplay" } else { "configfs" };
-    println!("AVH-USB {mode} iap2+ncm HS bulk packets + unbind PASS");
-    Ok(())
+    println!("AVH-USB {mode} iap2+ncm {speed} Mbps bulk, poll, reset and unbind PASS");
+    Ok(port)
 }
 
 fn main() -> io::Result<()> {
@@ -381,10 +426,12 @@ fn main() -> io::Result<()> {
     fs::write("idVendor", "0x0525")?;
     fs::write("idProduct", "0xa4a1")?;
     fs::write("bcdUSB", "0x0200")?;
+    fs::write("max_speed", "full-speed")?;
+    let full = exercise(false, 64, None)?;
     fs::write("max_speed", "high-speed")?;
-    exercise(false)?;
-    exercise(true)?;
-    // Linux dummy_hcd lacks isochronous endpoints. Verify configfs only.
+    let high = exercise(false, 512, Some(full))?;
+    drop(exercise(true, 512, Some(high))?);
+    // Keep the generic configfs capability check separate from g_iap2.
     configure("uac2")?;
     for stream in ["p", "c"] {
         for (suffix, value) in [
@@ -397,9 +444,9 @@ fn main() -> io::Result<()> {
             assert_eq!(got.trim(), value);
         }
     }
-    println!(
-        "AVH-USB iap2+uac2 configfs settings PASS, isochronous streaming unavailable in dummy_hcd"
-    );
+    println!("AVH-USB iap2+uac2 configfs settings PASS");
+    #[cfg(panasonic)]
+    uac2::exercise()?;
     println!("AVH-USB-PASS");
     Ok(())
 }

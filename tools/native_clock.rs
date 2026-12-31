@@ -1,4 +1,4 @@
-//! Integrated ARM32 read-only Task-31 RTC/clock tests for the packaged
+//! Integrated ARM32 Task-31 RTC readback and explicit clock edit tests for the packaged
 //! CVJ2791-G 8.11 native Home candidate.
 //!
 //! Submodule of `tools/native-check.rs`. Exercises `panel/port/avh811/clock.h`
@@ -40,7 +40,9 @@ const STOCK_CYCLE_DUTY: u32 = 0x219a04;
 const STOCK_DIMMER_MODE: u32 = 0x27406c;
 const STOCK_BACKLIGHT_DUTY: u32 = 0x284e44;
 const STOCK_DATETIME_GET: u32 = 0x285064;
-const STOCK_CLOCK_SET: u32 = 0x28bbfc;
+// The six-field RTC service. 0x28bbfc forwards a different seven-byte
+// payload to USB and is not the service used by the stock date editor.
+const STOCK_CLOCK_SET: u32 = 0x2855a0;
 
 const TIERED_CAPS: [i16; 8] = [100, 90, 80, 70, 60, 50, 40, 30];
 const RAMPS: [i16; 8] = [6; 8];
@@ -222,6 +224,88 @@ fn tap_raw(b: &Board, ms: u32, x: u32, y: u32) -> bool {
     b.touch(ms, 0, x, y);
     b.touch(ms + 60, 1, x, y);
     b.s(DIRTY) != 0
+}
+
+// Exercise the real date editor and stock BCD encoder. Only the last IPC
+// boundary is replaced in this disposable emulator. No RTC feedback is
+// synthesized by the hook, and no calendar memory may be written by the UI.
+fn edit_clock(image: &[u8], state: u32) -> usize {
+    const SEND: u32 = 0x2036_b270;
+    const BRAKE: u32 = MODE_BASE + 0x22d;
+    let b = Board::init(image, state);
+    init_stock_clock_and_light_fixture(&b);
+    let d = &b.d;
+    d.write(STS_BASE0, &[1]); // source off
+    d.write(STS_BASE0 + 0x1c4a5, &[1]); // Auto EQ idle
+    d.write(BRAKE, &[1]);
+    write_slot_date(d, 0, 2028, 2, 28, 19, 52);
+    let before = snapshot_calendar(d);
+    d.put(SEND, 0xe3a0_0001); // mov r0, #1
+    d.put(SEND + 4, 0xe12f_ff1e); // bx lr
+    d.flush_tb();
+    let packets = RefCell::new(Vec::new());
+    d.with_code_hook(SEND, SEND, |_| {
+        let p = d.reg(R0);
+        if d.bytes(p, 3) == [0, 128, 41] {
+            packets.borrow_mut().push((d.bytes(p + 3, 2), d.bytes(d.get(p + 8), 6), d.bytes(p + 12, 1)));
+        }
+    }, || {
+        b.start();
+        b.present(0, true);
+        let mut ms = 3450;
+        let mut tap = |x, y| {
+            b.tap(ms, x, y);
+            ms += 175;
+            b.present(0, true);
+        };
+        tap(44, 423);
+        tap(284, 424);
+        tap(644, 238);
+        assert_eq!(b.s(DETAIL), 58);
+        tap(460, 246);
+        assert_eq!(b.s(DETAIL), 59);
+        tap(706, 246); // February 29
+        tap(654, 40); // Review
+        assert!(packets.borrow().is_empty());
+        tap(278, 416); // Keep local
+        tap(654, 40);
+        assert!(packets.borrow().is_empty());
+        tap(638, 416); // Confirm
+        assert_eq!(*packets.borrow(), [(vec![0, 6], vec![0x20, 0x28, 2, 0x29, 0x19, 0x52], vec![1])]);
+        assert_eq!(snapshot_calendar(d), before);
+        tap(300, 384); // minute down
+        tap(654, 40);
+        tap(638, 416);
+        assert_eq!(packets.borrow().len(), 2);
+        assert_eq!(packets.borrow()[1], (vec![0, 6], vec![0x20, 0x28, 2, 0x28, 0x19, 0x51], vec![2]));
+        assert_eq!(snapshot_calendar(d), before);
+        tap(706, 384);
+        tap(654, 40);
+        // Losing the brake during a held confirmation cancels the edit
+        // even if the parked signal has returned before release.
+        b.touch(ms, 0, 638, 416);
+        d.write(BRAKE, &[0]);
+        b.tick(ms + 50);
+        d.write(BRAKE, &[1]);
+        b.touch(ms + 100, 1, 638, 416);
+        b.present(0, true);
+        assert_eq!(packets.borrow().len(), 2);
+        assert_eq!(snapshot_calendar(d), before);
+        for (x, y) in [(706, 384), (654, 40)] {
+            ms += 250;
+            b.tap(ms, x, y);
+            b.present(0, true);
+        }
+        ms += 250;
+        // The status changes after the review opens. A cached permission
+        // cannot authorize the packet, even if the touch still resolves.
+        d.write(BRAKE, &[0]);
+        tap_raw(&b, ms, 638, 416);
+        b.tick(ms + 250);
+        assert_eq!(packets.borrow().len(), 2);
+        assert_eq!(snapshot_calendar(d), before);
+    });
+    b.check_stack()
 }
 
 pub(super) fn clock(image: &[u8], state: u32) -> String {
@@ -736,9 +820,9 @@ pub(super) fn clock(image: &[u8], state: u32) -> String {
         },
     );
 
-    let used = b.check_stack();
+    let used = b.check_stack().max(edit_clock(image, state));
     format!(
-        "RTC Task-31 read-only bridge passed ({} stock_datetime_get calls, 0 calendar writes, unset/bad/in-place Schedule/Day-Night dimmer/Home clock (394,42)/tear/stale+wrap/transient-invalid/pause-reopen verified; stack {} B, arena peak {} B).",
+        "RTC Task-31 bridge passed ({} reads, 0 automatic writes, reviewed leap day and minute changes encoded by stock, brake loss blocked, unset/bad/Schedule/Day-Night/Home clock/tear/stale+wrap/pause verified; stack {} B, arena peak {} B).",
         dt_calls.get(),
         used,
         b.s(PEAK)

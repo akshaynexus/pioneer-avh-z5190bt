@@ -75,7 +75,7 @@ enum avh_log_tag {
  * Safety invariants (verified from CVJ2791-G.avh disassembly):
  * - AVH_ACT_REAR_OUT MUST use guarded stock_audio_cmd(67/68), NEVER 61/62.
  * - AVH_ACT_AUTOEQ MUST use guarded stock_audio_cmd(12/11), NEVER 29/30.
- * - AVH_ACT_TA_MODE opens stock TA window 63, NEVER sends 55/56.
+ * - TA uses the guarded mode and distance operations. NEVER send 55/56 for a toggle.
  */
 enum avh_native_action {
     AVH_ACT_NONE = 0,
@@ -85,10 +85,10 @@ enum avh_native_action {
     AVH_ACT_ATT_TOGGLE = 4,       /* stock_audio_cmd(4, 0) */
     AVH_ACT_SPK_LEVEL = 5,        /* arg0=ch(0..3), arg1=delta(-1/+1) */
     AVH_ACT_LISTEN_POS = 6,       /* arg0=pos(0..4) -> stock_audio_cmd(49+pos, 0) */
-    AVH_ACT_SLA = 7,              /* arg0=db(-4..+4), arg1=expected stock front source */
+    AVH_ACT_SLA = 7,              /* dB(-4..+4), front. AM and Android Auto bind the route and observed signed level. */
     AVH_ACT_TA_SET = 80,          /* arg0=1 Off/2 On, arg1=mode:seat:previous (8 bits each) */
     AVH_ACT_TA_STEP = 81,         /* arg0=2*channel + increment flag, same arg1 with live step */
-    AVH_ACT_TA_MODE = 8,          /* Opens Pioneer TA window 63 (stock_win_open(63,110,0,0)) */
+    /* Retired opcode 8 opened the legacy time alignment window. */
     AVH_ACT_CROSSOVER_HP = 9,     /* arg0=ch(0=Front,1=Rear), arg1=encoded(on<<8|slope<<5|cut) */
     AVH_ACT_REAR_OUT = 10,        /* arg0=0(Rear:67)/1(Sub:68), guarded Standard+SrcOFF+ext0 */
     AVH_ACT_AUTOEQ = 11,          /* arg0=0(Off:12)/1(On:11), guarded */
@@ -109,7 +109,7 @@ enum avh_native_action {
     AVH_ACT_OPEN_PIONEER_SRC = 20,/* arg0=material_source -> dismiss Home / open stock win */
     AVH_ACT_EXPORT_LOGS = 21,     /* ISC SYSTEM 0xd1 log export request */
     AVH_ACT_SYSTEM_INFO = 56,     /* (0,0) opens Settings > System Information only */
-    AVH_ACT_SOURCE_OFF = 22,      /* expected front, 0 or AVH_ACT_SYSTEM_INFO */
+    AVH_ACT_SOURCE_OFF = 22,      /* expected front, 0 or context (SYSTEM_INFO / RADIO_FM_STEP) */
     AVH_ACT_EQ_PRESET = 23,       /* arg0=stock_audio_cmd ID for factory EQ preset */
     /* v2 actions (Items 2, 3, 6, 8, 10) */
     AVH_ACT_BT_CONNECT = 24,      /* arg0=slot(1..5) -> guarded stock_bt_connect(slot, 0) */
@@ -127,12 +127,83 @@ enum avh_native_action {
     AVH_ACT_DIMMER_PERSIST = 36,  /* arg0=0(Day:6)/1(Night:7), arg1=step(1..48) -> 0x203e79a4 */
     AVH_ACT_FOLDER_STEP = 37,     /* arg0=+1(Next)/-1(Prev), arg1=expected front USB 16 or Disc 6 */
     AVH_ACT_DISC_OPEN = 38,       /* guarded stock_select_source(6, 0) if disc_avail */
-    AVH_ACT_MEDIA_LIST = 39,      /* arg1=expected front USB 16 or Disc 6 */
+    AVH_ACT_MEDIA_LIST = 39,      /* arg0=session, arg1=front USB 16 or Disc 6 */
     AVH_ACT_PHONE_VOLUME = 48,    /* arg0=-1 or +1, arg1=expected stream ticket. */
+    /* Input and system controls carry target and expected readback.
+     * Both use the 1-based telemetry values. No raw stock opcode is accepted. */
+    AVH_ACT_AV_INPUT = 82,
+    AVH_ACT_BEEP = 83,
+    AVH_ACT_BT_RING = 84,
+    AVH_ACT_AV_SIGNAL = 85,
+    AVH_ACT_AUX_SIGNAL = 86,
+    AVH_ACT_APP_RADIO = 87,
+    AVH_ACT_AUTO_MIX = 88,
+    AVH_ACT_DEMO = 89,
+    AVH_ACT_SET_CLOCK = 90, /* reviewed local minute, expected receiver minute */
+    AVH_ACT_DRIVER_SIDE = 91,
+    AVH_ACT_AA_LAUNCH = 92,
+    AVH_ACT_MUTE_LEVEL = 93,
+    AVH_ACT_KEYBOARD_LANG = 94,
+    AVH_ACT_MIX_DURATION = 95,
+    AVH_ACT_MIX_DISPLAY = 96,
+    AVH_ACT_MIX_CUT = 97,
+    AVH_ACT_MIX_STYLE = 98,
+    AVH_ACT_MIX_FLASH = 99,
+    AVH_ACT_KEY_MODE = 100,
+    /* Tuner settings carry a 1-based target and the observed
+     * value, source, family and subband in successive low-to-high bytes. */
+    AVH_ACT_RADIO_FM_STEP = 101,
+    AVH_ACT_RADIO_AM_STEP = 102,
+    AVH_ACT_RADIO_LOCAL_FM = 103,
+    AVH_ACT_RADIO_LOCAL_AM = 104,
+    AVH_ACT_RADIO_REGIONAL = 105,
+    AVH_ACT_RADIO_ALTERNATE = 106,
+    AVH_ACT_RADIO_AUTO_PI = 107,
+    AVH_ACT_RADIO_ALARM = 108,
+    AVH_ACT_RADIO_TRAFFIC = 109,
+    AVH_ACT_RADIO_NEWS = 110,
+    AVH_ACT_KEY_TONE = 114,
+    AVH_ACT_KEY_LEVEL = 115,
+    AVH_ACT_GUIDANCE_STEP = 130, /* arg0=-1/+1, arg1=observed guidance ticket */
+    AVH_ACT_GUIDANCE_MUTE = 131, /* arg0=target 1/2, arg1=observed guidance ticket */
+    AVH_ACT_LIST_SCROLL = 139,   /* arg0=-1/+1 page, arg1=last page ticket */
+    AVH_ACT_LIST_PLAY = 140,     /* arg0=0..3, arg1=last page ticket */
+    AVH_ACT_LIST_BACK = 141,     /* arg0=session, arg1=front */
+    AVH_ACT_LIST_UP = 142,       /* arg0=0, arg1=last page ticket */
+    /* arg0 = new value. arg1 = prior value | front << 16 | disc form << 24. */
+    AVH_ACT_DVD_ASPECT = 143,
+    AVH_ACT_DVD_ANGLE = 144,
+    AVH_ACT_DVD_AUTO = 145,
+    AVH_ACT_PHOTO_INTERVAL = 146,
+    AVH_ACT_DVD_SUBTITLE = 147,
+    AVH_ACT_DVD_AUDIO = 148,
+    AVH_ACT_DVD_MENU = 149,
+    AVH_ACT_MIX_EFFECT = 150, /* arg0 = 1..10 toggle or 11 save, arg1 = observed mix_effects */
+    AVH_ACT_RADIO_PTY = 151, /* arg0 = open/up/down/search/cancel/close, arg1 = observed route */
+    AVH_ACT_WHEEL_ASSIGN = 157, /* arg0 = function, arg1 = index | prior << 8 | mode << 16 */
+    AVH_ACT_SCREEN_FIT = 158, /* arg0 = stock mode, arg1 = observed screen_fit */
+    AVH_ACT_KEY_MEMO = 154, /* arg0 = 1 recall or 2 save, arg1 = live mode, tone, level */
     AVH_ACT_DAP_SYNC = 40         /* arg0=flags(0..14), HP(15..18), curve(19..20). arg1=width,L,R bytes. */
 };
 
-/* Exact 404-byte live hardware telemetry snapshot (matches NativeTelemetry in
+/* A separate, transient page keeps filename bytes off the periodic settings
+ * path. Frame objects and persistent profiles never store item addresses. */
+struct avh_file {
+    uint32_t number;
+    uint16_t folder;
+    uint8_t kind, current;
+    uint8_t name[40];
+};
+struct avh_catalog {
+    uint32_t session, ticket, first, total;
+    uint8_t front, status, prev, next;
+    uint16_t folder, parent;
+    struct avh_file rows[4];
+};
+_Static_assert(sizeof(struct avh_catalog) == 216, "catalog page ABI");
+extern int32_t material_native_catalog(uint32_t focus, const struct avh_catalog *page, uint32_t size);
+
+/* Exact 500-byte live hardware telemetry snapshot (matches NativeTelemetry in
  * panel/src/home/native_bridge.rs). All strings are NUL-terminated ASCII/UTF-8. */
 struct avh_telemetry {
     uint8_t fw_main[16];      /* Main FW version (0x20399f7c + 0x12) */
@@ -206,8 +277,30 @@ struct avh_telemetry {
     uint8_t cam_guides, cam_mode, cam_allowed;
     uint8_t cam_polarity, cam_signal;
     uint32_t phone_volume; /* Confirmed Bluetooth stream ticket, zero if unknown. */
+    /* v4 tail. Zero means unavailable. Binary values use 1=Off, 2=On. */
+    uint8_t av_input; /* Also 3=Camera, 4=Source. Both are read-only. */
+    uint8_t beep, bt_ring;
+    uint8_t av_signal, aux_signal; /* Same format codes as cam_signal. */
+    uint8_t app_radio; /* 1=Head unit, 2=Phone */
+    uint8_t auto_mix, demo;
+    uint8_t driver_side, aa_launch; /* 1=Left, 2=Right for driver_side */
+    uint8_t mute_level; /* 1=Off, 2=Mute, 3=ATT */
+    uint8_t keyboard_lang; /* AppRadio keyboard language code + 1 */
+    uint8_t radio_settings[10]; /* Action order 101..110. 0 if unavailable. */
+    uint8_t radio_family;
+    uint8_t radio_subband;
+    uint8_t mix_duration, mix_display, mix_cut, mix_style, mix_flash;
+    uint8_t key_mode, key_tone, key_level; /* mode + 1, tone + 1, brightness 1..20 */
+    uint32_t guidance; /* Level, mute, route (3/4 projection, 5/6 AppRadio), revision. Zero unavailable. */
+    uint16_t dvd_lang[3]; /* Subtitle, audio and menu. Two BCD bytes per language. */
+    uint8_t dvd_aspect, dvd_angle, dvd_auto, photo_interval;
+    uint16_t mix_effects; /* window 49 effect masks, style in bits 1-2, dirty/busy in bits 14-15 */
+    uint8_t radio_pty_mode, radio_pty_group; /* 1..4 group, bit 7 waiting for a reply */
+    uint8_t mix_needs_cut, wheel_mode;
+    uint8_t wheel_keys[40];
+    uint32_t screen_fit; /* mode, option group, media format, front source in LE order */
 };
-_Static_assert(sizeof(struct avh_telemetry) == 404, "404-byte native telemetry struct");
+_Static_assert(sizeof(struct avh_telemetry) == 500, "500-byte native telemetry struct");
 
 /* Push live Master Volume (0..40 or 0xff), mute state (0..3), and whether
  * Pioneer's Volume/Mute OSD is active (1 -> display Material Volume HUD).
@@ -215,7 +308,7 @@ _Static_assert(sizeof(struct avh_telemetry) == 404, "404-byte native telemetry s
 extern int32_t material_native_volume(uint32_t focus, uint8_t vol, uint8_t mute_mode,
                                       uint8_t show_hud);
 
-/* Push live hardware telemetry snapshot (404 bytes) into Rust.
+/* Push live hardware telemetry snapshot (500 bytes) into Rust.
  * Returns MATERIAL_FRAME (1) if a visible diagnostics/device/BT page changed. */
 extern int32_t material_native_telemetry(uint32_t focus, const struct avh_telemetry *t,
                                          size_t bytes);

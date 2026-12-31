@@ -2,7 +2,7 @@
 
 In **Speaker setup → Time alignment**, select **Front left** or **Front right** and wait for the receiver to confirm the seat. Enable alignment, then open **Speaker distances**. Each tap requests one 2.5 cm step. The screen shows the last receiver reading. The **Calculated delays** page estimates relative delays from eligible channels at 343 m/s. Extra sub delay and the portable profile's integer distances stay local.
 
-Material retains a labeled Pioneer TA shortcut to window 63 when the mode is unknown. A recognized but locked mode displays its state without a toggle. Speaker mode remains read-only. Standard uses Front and Rear. Network uses High and Mid. Rear channels require full rear output in Standard mode. Subwoofer steps require the subwoofer to be enabled.
+When the mode is unknown, Material waits for a receiver reading and keeps adjustment locked. A recognized but locked mode displays its state without a toggle. Speaker mode remains read-only. Standard uses Front and Rear. Network uses High and Mid. Rear channels require full rear output in Standard mode. Subwoofer steps require the subwoofer to be enabled.
 
 ## Stock evidence
 

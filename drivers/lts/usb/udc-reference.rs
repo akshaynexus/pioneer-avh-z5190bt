@@ -3,6 +3,10 @@
 #![allow(dead_code)]
 include!("../../../tools/arm_cpu.rs");
 use std::cell::RefCell;
+#[path = "irq-reference.rs"]
+mod irq;
+#[path = "uac2-reference.rs"]
+mod uac2;
 const BASE: u32 = 0x100000;
 const DEV: u32 = 0x200000;
 const REG: u32 = 0x210000;
@@ -56,12 +60,49 @@ struct Bus {
     tx: Vec<u8>,
     layout: Vec<(u32, u32, u32)>,
     delegated: bool,
+    trace: Vec<u8>,
+    delay: [u32; 2],
+    polls: [u32; 2],
+    drained: [u32; 2],
 }
 fn emulate(c: &Cpu, pc: u32, b: &mut Bus) {
     match pc - BASE {
-        // The two reset bits normally self-clear in hardware.
-        0x600 => put(c, REG + 0x80, 0),
-        0x648 => put(c, REG + 0x90, 0),
+        // Record each actual write to the interrupt status word and each
+        // callback in instruction order. The handler only reads status once.
+        0x4640 | 0x4684 | 0x46e0 | 0x4748 | 0x477c | 0x4860 | 0x4890 | 0x48c0 | 0x48f0 | 0x4920
+        | 0x4950 | 0x4980 | 0x49b0 => {
+            assert_eq!(c.reg(R0 + 3), REG);
+            let ack = c.reg(R0 + 2);
+            assert!(ack.is_power_of_two() && ack <= 0x8000);
+            b.trace.push(1 + ack.trailing_zeros() as u8);
+        }
+        0x46ec => assert_eq!(c.reg(R0 + 1), 8), // USB_STATE_SUSPENDED
+        0x46b0 => b.trace.push(17),             // resume
+        0x4718 => b.trace.push(18),             // suspend
+        0x3774 => b.trace.push(19),             // disconnect
+        0x2d3c => b.trace.push(20),             // request completion
+        // Hold each reset bit high for a programmable number of polls.
+        0x5fc | 0x644 => {
+            let i = usize::from(pc - BASE == 0x644);
+            assert_eq!(c.reg(R0 + 3), REG);
+            assert_eq!(c.reg(R0 + 2), 0x10);
+            b.polls[i] = 0;
+            b.drained[i] = 0;
+        }
+        0x600 | 0x648 => {
+            let i = usize::from(pc - BASE == 0x648);
+            let reg = REG + 0x80 + 16 * i as u32;
+            assert_eq!(c.get(reg), 0x10);
+            b.polls[i] += 1;
+            if b.polls[i] > b.delay[i] {
+                put(c, reg, 0);
+            }
+        }
+        0x7e4 | 0x854 => {
+            let i = usize::from(pc - BASE == 0x854);
+            assert_eq!(c.reg(R0 + 3), REG);
+            b.drained[i] += 1;
+        }
         0x744 => b
             .layout
             .push((c.get(REG + 0x1c), c.get(REG + 0x60), c.get(REG + 0x64))),
@@ -230,7 +271,11 @@ fn control(c: &Cpu, b: &RefCell<Bus>) {
                     bus.pos = 0;
                     bus.delegated = false;
                 }
-                call(c, 0x59b4, DEV, 0, 0);
+                put(c, REG + 4, 1);
+                put(c, REG + 8, 0x1001);
+                b.borrow_mut().trace.clear();
+                assert_eq!(call(c, 0x45e8, 0, DEV, 0), 1);
+                assert_eq!(b.borrow().trace, [1]);
                 assert_eq!(b.borrow().pos, 4);
                 println!(
                     "{{{high},{state},{{{},{},{},{}}},{},{},{},{},{},{},{},{}}},",
@@ -255,23 +300,35 @@ fn control(c: &Cpu, b: &RefCell<Bus>) {
 fn packets(c: &Cpu, b: &RefCell<Bus>) {
     println!("static const struct packet_case packets[] __initconst = {{");
     let data: Vec<u8> = (0..1024).map(|i| (i * 13 + 21) as u8).collect();
-    for max in [64u16, 512] {
+    // The legacy UAC2 profile uses a 192-byte adaptive endpoint at both
+    // speeds. Stereo S16_LE sends 44, 45 or 48 sample pairs per interval.
+    for (speed, typ, max) in [(2, 2, 64u16), (3, 2, 512), (2, 9, 192), (3, 9, 192)] {
+        let adaptive = typ == 9;
         for tx in [false, true] {
             let i = if tx { 2 } else { 1 };
-            for n in [
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 63, 64, 65, 127, 511, 512, 513, 1024,
-            ] {
+            let lengths: &[u32] = if adaptive {
+                &[0, 4, 176, 180, 192]
+            } else {
+                &[
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 63, 64, 65, 127, 511, 512, 513, 1024,
+                ]
+            };
+            for &n in lengths {
                 if !tx && n > max as u32 {
                     continue;
                 }
-                for cap in if tx {
+                for cap in if !tx && adaptive {
+                    vec![max.into()]
+                } else if tx {
                     vec![n]
                 } else {
                     vec![n, n.saturating_sub(1), n + 1]
                 } {
-                    for zero in [0, 1] {
-                        let speed = if max == 64 { 2 } else { 3 };
-                        assert_eq!(configure(c, i, speed, if tx { 0x82 } else { 1 }, 2, max), 0);
+                    for zero in 0..=u32::from(!adaptive) {
+                        assert_eq!(
+                            configure(c, i, speed, if tx { 0x82 } else { 1 }, typ, max),
+                            0
+                        );
                         let csr = REG + c.get(ep(i) + 0x38);
                         put(c, csr, (!tx) as u32);
                         put(c, REG + 8, 0x11ff);
@@ -309,7 +366,7 @@ fn packets(c: &Cpu, b: &RefCell<Bus>) {
                             assert!(bytes[actual..].iter().all(|b| *b == 0xa5));
                         }
                         println!(
-                            "{{{max},{},{n},{cap},{zero},{done},{actual},{},{},{}}},",
+                            "{{{speed},{typ},{max},{},{n},{cap},{zero},{done},{actual},{},{},{}}},",
                             tx as u32,
                             c.get(REQ + 0x2c) as i32,
                             c.get(csr),
@@ -326,6 +383,7 @@ fn packets(c: &Cpu, b: &RefCell<Bus>) {
 fn main() {
     let c = Cpu::new(false);
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
+    uac2::clock_requests(&dir);
     for (addr, name) in [(BASE, "text"), (0x110000, "rodata"), (0x120000, "data")] {
         c.load(addr, &std::fs::read(dir.join(name)).unwrap());
     }
@@ -347,6 +405,7 @@ fn main() {
         |pc| emulate(&c, pc, &mut b.borrow_mut()),
         || {
             init(&c, &b);
+            irq::vectors(&c, &b);
             endpoints(&c);
             control(&c, &b);
             packets(&c, &b);
@@ -367,16 +426,15 @@ fn ep0_packets(c: &Cpu, b: &RefCell<Bus>) {
                     }
                     put(c, ep(0) + 0x40, (tx as u32) << 22);
                     put(c, DEV + 0x11c, 0);
+                    put(c, REG + 8, 0x1001);
                     put(c, REG + 0x18, if tx { 0 } else { 1 });
                     put(c, REQ, BUF);
                     put(c, REQ + 4, n);
                     put(c, REQ + 0x1a, zero << 1);
                     put(c, REQ + 0x1c, RET);
-                    put(c, REQ + 0x2c, (-115i32) as u32);
-                    put(c, REQ + 0x30, 0);
                     for off in [0, 4] {
-                        put(c, ep(0) + 0x2c + off, REQ + 0x34);
-                        put(c, REQ + 0x34 + off, ep(0) + 0x2c);
+                        put(c, ep(0) + 0x2c + off, ep(0) + 0x2c);
+                        put(c, REQ + 0x34 + off, REQ + 0x34);
                     }
                     {
                         let mut bus = b.borrow_mut();
@@ -400,8 +458,15 @@ fn ep0_packets(c: &Cpu, b: &RefCell<Bus>) {
                             1
                         };
                         put(c, REG + 0x18, mask);
-                        put(c, REG + 0x50, (n - c.get(REQ + 0x30)).min(64));
-                        call(c, if step == 0 { 0x64dc } else { 0x59b4 }, DEV, ep(0), 0);
+                        let sent = if step == 0 { 0 } else { c.get(REQ + 0x30) };
+                        put(c, REG + 0x50, (n - sent).min(64));
+                        if step == 0 {
+                            // panasonic_queue invokes the first EP0 kick itself.
+                            assert_eq!(call(c, 0x4044, ep(0), REQ, 0), 0);
+                        } else {
+                            put(c, REG + 4, 1);
+                            assert_eq!(call(c, 0x45e8, 0, DEV, 0), 1);
+                        }
                         let actual = c.get(REQ + 0x30) as usize;
                         let csr = c.get(REG + 0x18);
                         let next = c.get(DEV + 0x11c);

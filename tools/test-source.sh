@@ -14,14 +14,17 @@ cd "$root"
 public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
     "docs/guide with spaces [1].md" docs/receiver/settings/theme.png docs/screenshots/pioneer/home.png
     docs/licenses/NOTICE.txt src/main.rs controls/src/lib.rs state/{pages,coverage}.json
-    radio-check/src/main.rs panel/src/home/mod.rs panel/port/avh811/task.S prototype/panel.html.in
+    radio-check/src/main.rs panel/src/home/mod.rs panel/port/avh811/task.S prototype/panel.html.in progress/{Cargo.toml,src/main.rs}
     panel/src/home/native_tone.rs panel/port/avh811/tone.h
     audio/src/main.rs receiver/platform/profiles.rs wireless/src/boot.rs viewer/src/main.rs
     linux-dap/{Makefile,avh_arm_crt.S,avh_arm_glibc219.ld,avh_dap_alsa.c,avh_audio_status.h}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
-    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c}
-    drivers/lts/{build.sh,guest-init,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
+    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,kernel-workload.c,stream-sink.c}
+    drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
+    drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}
+    drivers/lts/projection/{Cargo.toml,Cargo.lock,prepare.sh,prepare-cp.sh,src/main.rs,src/cp.rs,src/cp_wired.rs,vexpress.h,video/sink.c,video/reference.rs,audio/avh-phone-audio.c}
+    panel/src/surface/mapped.rs state/src/projection_input.rs receiver/platform/video_map.rs receiver/src/{projection,adapter}.rs
     drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
     third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
@@ -29,7 +32,9 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     third_party/livi/{src/lib.rs,sdp/AA.xml,NOTICE,LICENSE,Cargo.toml,Cargo.lock}
     third_party/livi/iap2-mfi/{src/lib.rs,Cargo.toml})
 private=(drivers/lts/{kernel.ko,lab.cpio.gz,board/debug.log} drivers/sources/LIVI/README.md
+    drivers/lts/projection/{receiver.pem,receiver.key,phone-ca.pem,mfi.sock,pioneer-mfi.json,pairings.json,identity.json,main.rgb565}
     settings.json board.json avh-profile-1.json wallpaper.rgb headunit.html
+    tools/include/unicorn/{unicorn.h,arm.h} tools/lib/libunicorn.so.2
     linux-dap/{build/arm/scratch.c,libavh_dap.so,avh-dap-ctl,test_dap}
     docs/{.env,.env.local,qa.key,qa.pem,qa.log,qa.avh,qa.candidate,qa.zip} panel/qa.rgba
     docs/nested/{.ENV.PROD,app.Env,app.env.toml,.envrc,.netrc,.git-credentials,credentials.TXT}

@@ -54,7 +54,7 @@ for kernel in "$@"; do
         -display none -serial stdio -monitor none -nic none -no-reboot -audio none \
         -kernel "$kernel/zImage" -dtb "$kernel/vexpress-v2p-ca9.dtb" -initrd "$work/guest.gz" \
         -append 'console=ttyAMA0 loglevel=4 maxcpus=2 rdinit=/init LD_LIBRARY_PATH=/lib panic=1' \
-        2>&1 | tr -d '\r\000' | tee "$work/log"
+        </dev/null 2>&1 | tr -d '\r\000' | tee "$work/log"
     grep -Fxq AUDIO-PASS "$work/log"
     grep '^PCM ' "$work/log" > "$work/result"
     [[ $(wc -l < "$work/result") == 6 ]]

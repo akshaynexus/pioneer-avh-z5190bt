@@ -75,9 +75,7 @@ pub const REGULATOR_KNEE_DBFS: f64 = -12.0;
 pub const REGULATOR_CEILING_DBFS: f64 = -0.3;
 
 /// Eight octave-spaced IEQ filter bank centers (Hz) spanning the 20-band Evolution X grid.
-const IEQ_BANK_HZ: [f64; 8] = [
-    63.0, 160.0, 328.0, 750.0, 1500.0, 3000.0, 6000.0, 12000.0,
-];
+const IEQ_BANK_HZ: [f64; 8] = [63.0, 160.0, 328.0, 750.0, 1500.0, 3000.0, 6000.0, 12000.0];
 const IEQ_BANK_Q: f64 = 1.4;
 
 /// Evolution X Dolby Atmos listening profiles.
@@ -218,8 +216,7 @@ impl DolbyIeq {
         let mut out = [0.0; 20];
         let mut idx = 0;
         while idx < 20 {
-            let mut db =
-                ((target[idx] as f64 - IEQ_PINK_REF_Q4[idx] as f64) - level_offset) / 16.0;
+            let mut db = ((target[idx] as f64 - IEQ_PINK_REF_Q4[idx] as f64) - level_offset) / 16.0;
             if matches!(self, Self::Warm) {
                 // Tame sub-bass bloat (47-141 Hz), preserve smooth upper-bass/lower-mid warmth
                 // (+1.0..+2.0 dB across 125-315 Hz), and apply gentle HF softening (-1.0..-2.5 dB
@@ -859,7 +856,11 @@ impl DapProcessor {
             hp_active: bass_active || music_hp.is_some(),
             bass_shelf: [shelf; 2],
             bass_hp: damping.map(|d| {
-                [if d == 0. { Biquad::UNITY } else { Biquad::pass(fs, hz.into(), true, d) }; 2]
+                [if d == 0. {
+                    Biquad::UNITY
+                } else {
+                    Biquad::pass(fs, hz.into(), true, d)
+                }; 2]
             }),
             vb_src_lp: Biquad::butterworth(fs, VIRTUAL_BASS_SRC_HIGH_HZ, false),
             vb_mix_hp: Biquad::butterworth(fs, VIRTUAL_BASS_MIX_LOW_HZ, true),
@@ -969,9 +970,9 @@ impl DapProcessor {
             let side_hi = self.virt_side_hp.tick(side);
 
             let decorr = self.virt_ap2.tick(self.virt_ap1.tick(side_hi));
-            let side_hi_out =
-                (side_hi * (1.0 - self.virt_decorr_mix) + decorr * self.virt_decorr_mix)
-                    * self.virt_width;
+            let side_hi_out = (side_hi * (1.0 - self.virt_decorr_mix)
+                + decorr * self.virt_decorr_mix)
+                * self.virt_width;
 
             let mid_out = mid_lo + mid_hi;
             let side_out = side_lo * self.virt_bass_side + side_hi_out;
@@ -1057,7 +1058,13 @@ mod tests {
     }
 
     /// Measure DFT energy at a specific harmonic frequency in steady state.
-    fn harmonic_amplitude(rate: u32, src_hz: f64, probe_hz: f64, amp: f32, cfg: DolbyConfig) -> f64 {
+    fn harmonic_amplitude(
+        rate: u32,
+        src_hz: f64,
+        probe_hz: f64,
+        amp: f32,
+        cfg: DolbyConfig,
+    ) -> f64 {
         let mut dap = DapProcessor::new(rate, cfg).unwrap();
         let skip = (rate as usize) / 2;
         let n = rate as usize;
@@ -1085,14 +1092,8 @@ mod tests {
         assert_eq!(IEQ_BALANCED_Q4.len(), 20);
         assert_eq!(IEQ_DETAILED_Q4.len(), 20);
         assert_eq!(IEQ_WARM_Q4.len(), 20);
-        assert_eq!(
-            DolbyIeq::Balanced.targets_q4().unwrap(),
-            &IEQ_BALANCED_Q4
-        );
-        assert_eq!(
-            DolbyIeq::Detailed.targets_q4().unwrap(),
-            &IEQ_DETAILED_Q4
-        );
+        assert_eq!(DolbyIeq::Balanced.targets_q4().unwrap(), &IEQ_BALANCED_Q4);
+        assert_eq!(DolbyIeq::Detailed.targets_q4().unwrap(), &IEQ_DETAILED_Q4);
         assert_eq!(DolbyIeq::Warm.targets_q4().unwrap(), &IEQ_WARM_Q4);
         assert!(DolbyIeq::Off.targets_q4().is_none());
 
@@ -1100,8 +1101,18 @@ mod tests {
         // Warm has more low/warmth energy (141-469 Hz) than Detailed.
         let det = DolbyIeq::Detailed.differential_db();
         let warm = DolbyIeq::Warm.differential_db();
-        assert!(det[13] > warm[13] + 2.0, "Detailed 4.7k {} vs Warm {}", det[13], warm[13]);
-        assert!(warm[1] > det[1] + 2.0, "Warm 141Hz {} vs Detailed {}", warm[1], det[1]);
+        assert!(
+            det[13] > warm[13] + 2.0,
+            "Detailed 4.7k {} vs Warm {}",
+            det[13],
+            warm[13]
+        );
+        assert!(
+            warm[1] > det[1] + 2.0,
+            "Warm 141Hz {} vs Detailed {}",
+            warm[1],
+            det[1]
+        );
 
         // Profile index roundtrips and defaults: Bass Enhancer is ALWAYS off by default.
         for idx in 0..=5 {
@@ -1130,7 +1141,11 @@ mod tests {
     fn warm_ieq_is_balanced_bounded_and_never_forces_bass_boost() {
         let warm = DolbyIeq::Warm.differential_db();
         // Sub-bass (47 Hz) stays tame; upper-bass/warmth (141-328 Hz) sits in +1.0..+2.0 dB.
-        assert!(warm[0] <= 0.5, "47 Hz sub-bass should stay tame, got {}", warm[0]);
+        assert!(
+            warm[0] <= 0.5,
+            "47 Hz sub-bass should stay tame, got {}",
+            warm[0]
+        );
         assert!(
             (1.0..=2.0).contains(&warm[1])
                 && (1.0..=2.0).contains(&warm[2])
@@ -1157,7 +1172,10 @@ mod tests {
                 ..DolbyConfig::for_profile(profile)
             };
             let hw_warm = compose_hardware_dsp(cfg_warm, [0; 13]);
-            assert_eq!(hw_warm.bass_boost, 0, "{profile:?} + Warm must keep bass_boost=0");
+            assert_eq!(
+                hw_warm.bass_boost, 0,
+                "{profile:?} + Warm must keep bass_boost=0"
+            );
             assert!(
                 hw_warm.bands[0] <= 2 && hw_warm.bands[1] <= 2,
                 "{profile:?} + Warm 50/80 Hz must stay <= +2 dB, got {:?}",
@@ -1188,7 +1206,10 @@ mod tests {
         let off = compose_hardware_dsp(DolbyConfig::OFF, [2, -4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(!off.apply_bands);
         assert_eq!(off.bands[0..3], [2, -4, 6]);
-        assert_eq!((off.bass_boost, off.loudness, off.leveler, off.retriever), (0, 0, 0, 0));
+        assert_eq!(
+            (off.bass_boost, off.loudness, off.leveler, off.retriever),
+            (0, 0, 0, 0)
+        );
 
         // Exhaustive check across all profiles, IEQ modes, dialogue, bass, leveler, virtualizer.
         let extreme_bases: [[i8; 13]; 3] = [[0; 13], [12; 13], [-12; 13]];
@@ -1217,7 +1238,10 @@ mod tests {
                                     }
                                     assert_eq!((target.bass_boost, target.loudness), (0, 0));
                                     if bass_enhancer {
-                                        let no_bass = DolbyConfig { bass_enhancer: false, ..cfg };
+                                        let no_bass = DolbyConfig {
+                                            bass_enhancer: false,
+                                            ..cfg
+                                        };
                                         assert_eq!(target, compose_hardware_dsp(no_bass, base));
                                     }
                                     assert!(target.leveler <= 2);
@@ -1232,7 +1256,8 @@ mod tests {
 
         // Custom preserves user gains when no hardware contour is active.
         let user_base = [4, 2, 0, -2, -4, 0, 2, 4, 2, 0, -2, 2, 4];
-        let custom_flat = compose_hardware_dsp(DolbyConfig::for_profile(DolbyProfile::Custom), user_base);
+        let custom_flat =
+            compose_hardware_dsp(DolbyConfig::for_profile(DolbyProfile::Custom), user_base);
         assert!(custom_flat.apply_bands);
         assert_eq!(custom_flat.bands, user_base);
         let bass_only = DolbyConfig {
@@ -1292,11 +1317,17 @@ mod tests {
             };
             let det_hi = sine_gain(rate, 5500.0, 0.08, false, det_cfg);
             let warm_hi = sine_gain(rate, 5500.0, 0.08, false, warm_cfg);
-            assert!(det_hi > warm_hi * 1.15, "rate {rate}: det_hi={det_hi} warm_hi={warm_hi}");
+            assert!(
+                det_hi > warm_hi * 1.15,
+                "rate {rate}: det_hi={det_hi} warm_hi={warm_hi}"
+            );
 
             let det_lo = sine_gain(rate, 200.0, 0.08, false, det_cfg);
             let warm_lo = sine_gain(rate, 200.0, 0.08, false, warm_cfg);
-            assert!(warm_lo > det_lo * 1.15, "rate {rate}: warm_lo={warm_lo} det_lo={det_lo}");
+            assert!(
+                warm_lo > det_lo * 1.15,
+                "rate {rate}: warm_lo={warm_lo} det_lo={det_lo}"
+            );
 
             // (b) Dialogue Enhancer: +6 dB on 2.2 kHz Mid, gentle duck on Side.
             let dlg_cfg = DolbyConfig {
@@ -1311,7 +1342,10 @@ mod tests {
                 (mid_gain - 1.995).abs() < 0.05,
                 "rate {rate}: 2.2kHz mid gain {mid_gain}"
             );
-            assert!(side_gain < 0.90 && side_gain > 0.78, "rate {rate}: side duck {side_gain}");
+            assert!(
+                side_gain < 0.90 && side_gain > 0.78,
+                "rate {rate}: side duck {side_gain}"
+            );
 
             // Match the receiver's Custom profile response. Its 100 Hz shelf
             // tapers to +1.55 dB there, with the stronger lift at 65 Hz.
@@ -1322,11 +1356,17 @@ mod tests {
                 ..DolbyConfig::OFF
             };
             let bass_gain = sine_gain(rate, 100.0, 0.06, false, bass_cfg);
-            assert!((1.18..1.21).contains(&bass_gain), "rate {rate}: 100 Hz gain {bass_gain}");
+            assert!(
+                (1.18..1.21).contains(&bass_gain),
+                "rate {rate}: 100 Hz gain {bass_gain}"
+            );
             for side in [false, true] {
                 let rumble = sine_gain(rate, 20.0, 0.06, side, bass_cfg);
                 let kick = sine_gain(rate, 65.0, 0.06, side, bass_cfg);
-                assert!((0.09..0.11).contains(&rumble), "rate {rate}: 20 Hz gain {rumble}");
+                assert!(
+                    (0.09..0.11).contains(&rumble),
+                    "rate {rate}: 20 Hz gain {rumble}"
+                );
                 assert!((1.4..1.5).contains(&kick), "rate {rate}: 65 Hz gain {kick}");
             }
             let h2_amp = harmonic_amplitude(rate, 60.0, 120.0, 0.08, bass_cfg);
@@ -1346,8 +1386,14 @@ mod tests {
             let lo_side = sine_gain(rate, 80.0, 0.08, true, virt_cfg);
             let hi_side = sine_gain(rate, 1200.0, 0.08, true, virt_cfg);
             let hi_mono = sine_gain(rate, 1200.0, 0.08, false, virt_cfg);
-            assert!(lo_side < 0.35, "rate {rate}: expected <200Hz bass-mono, got {lo_side}");
-            assert!(hi_side > 1.25, "rate {rate}: expected >200Hz widening, got {hi_side}");
+            assert!(
+                lo_side < 0.35,
+                "rate {rate}: expected <200Hz bass-mono, got {lo_side}"
+            );
+            assert!(
+                hi_side > 1.25,
+                "rate {rate}: expected >200Hz widening, got {hi_side}"
+            );
             assert!(
                 (hi_mono - 1.0).abs() < 0.05,
                 "rate {rate}: mono should stay unity, got {hi_mono}"

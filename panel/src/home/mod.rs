@@ -5,11 +5,11 @@ use crate::{
     bridge::{
         ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUDIO_EN,
         AVH_ACT_CAM_EN, AVH_ACT_CAM_GUIDES, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
-        AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS, AVH_ACT_FOLDER_STEP,
-        AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST, AVH_ACT_MUTE_TOGGLE,
-        AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST, AVH_ACT_REAR_OUT,
-        AVH_ACT_SAVE_SOUND, AVH_ACT_SLA, AVH_ACT_SMARTPHONE_MODE, AVH_ACT_SOURCE_OFF,
-        AVH_ACT_SPK_LEVEL, AVH_ACT_TA_MODE, AVH_ACT_USB_MTP, AVH_ACT_VOL_DOWN, AVH_ACT_VOL_UP,
+        AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS,
+        AVH_ACT_FOLDER_STEP, AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST,
+        AVH_ACT_MUTE_TOGGLE, AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST,
+        AVH_ACT_REAR_OUT, AVH_ACT_SAVE_SOUND, AVH_ACT_SLA, AVH_ACT_SMARTPHONE_MODE,
+        AVH_ACT_SOURCE_OFF, AVH_ACT_SPK_LEVEL, AVH_ACT_USB_MTP, AVH_ACT_VOL_DOWN, AVH_ACT_VOL_UP,
     },
     menu::{Command, View},
     screen::Contact,
@@ -25,8 +25,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod abi;
 mod audio;
+mod files;
 mod owner;
 mod pixels;
+#[cfg(test)]
+mod radio_tests;
 #[cfg(test)]
 mod tests;
 pub use pixels::Format;
@@ -310,6 +313,7 @@ pub struct Home {
     frame: Option<Frame>,
     touch: Contact,
     pressed: Option<u32>,
+    press_started_ms: u32,
     preview_visible: bool,
     local: u32,
     focus: u32,
@@ -358,6 +362,7 @@ impl Home {
             frame: None,
             touch: Contact::surface(),
             pressed: None,
+            press_started_ms: 0,
             preview_visible: false,
             local,
             focus: 0,
@@ -421,7 +426,8 @@ impl Home {
             | (leveler << 10)
             | (virt << 11)
             | (space << 13);
-        self.native_actions.retain(|&(op, _, _)| op != AVH_ACT_DAP_SYNC);
+        self.native_actions
+            .retain(|&(op, _, _)| op != AVH_ACT_DAP_SYNC);
         let (hp, delays) = self.panel.pcm_tuning();
         self.queue_native_action(AVH_ACT_DAP_SYNC, (packed | hp) as i32, width | delays);
     }
@@ -443,6 +449,12 @@ impl Home {
             sound_revision: self.sound_revision,
             detail: match (self.panel.page, self.panel.menu.current()) {
                 (Page::Settings, Some(View::Leaf(id))) => avh_state::catalog::detail_code(id),
+                (Page::Settings, Some(View::WheelKey { .. })) => {
+                    avh_state::catalog::detail_code("wheel_learn")
+                }
+                (Page::Settings, Some(View::Choices("zoom"))) => {
+                    avh_state::catalog::detail_code("screen")
+                }
                 _ => 0,
             },
             page: match self.panel.page {
@@ -551,9 +563,16 @@ impl Home {
         self.front_baseline = None;
         self.readback_due = false;
         self.panel.cancel_bt_pin();
-        if matches!(
+        while matches!(
             self.panel.menu.current(),
-            Some(View::ForgetPhone(_) | View::AutoEqReview | View::UpdateReview)
+            Some(
+                View::ForgetPhone(_)
+                    | View::AutoEqReview
+                    | View::UpdateReview
+                    | View::ClockReview { .. }
+                    | View::RadioScan { .. }
+                    | View::WheelKey { .. }
+            )
         ) {
             self.panel.menu_action(Command::Back, 0);
         }
@@ -596,6 +615,12 @@ impl Home {
     // Hardware, steering and Pioneer controls can change the source while any
     // Material page is open. Follow confirmed changes without selecting it again.
     fn follow_front(&mut self, snap: &crate::bridge::NativeTelemetry) -> i32 {
+        if matches!(self.panel.menu.current(), Some(View::RadioScan { .. }))
+            && self.panel.radio_review() != self.panel.menu.current()
+        {
+            self.cancel();
+            self.panel.menu_action(Command::Back, 0);
+        }
         if !self.panel.can_browse_media() {
             self.close_media_browser();
         }
@@ -622,8 +647,10 @@ impl Home {
         // the select request. An intermediate OFF report (or the old input)
         // is only a baseline until the first playback reply, even when that
         // reply says the requested input is unavailable.
-        if self.panel.page == Page::Player && self.session != 0
-            && self.panel.now.is_none() && source != Some(selected)
+        if self.panel.page == Page::Player
+            && self.session != 0
+            && self.panel.now.is_none()
+            && source != Some(selected)
         {
             return 0;
         }
@@ -636,8 +663,8 @@ impl Home {
         }
         // A rejected input-disable request restores the live setting on the
         // next poll. Rebind that input even though its hardware ID didn't change.
-        let restore = source == Some(selected) && self.session == 0
-            && (front == 6) == self.panel.disc_view;
+        let restore =
+            source == Some(selected) && self.session == 0 && (front == 6) == self.panel.disc_view;
         if previous == Some(0) || (previous == Some(front) && !restore) {
             return 0;
         }
@@ -671,13 +698,18 @@ impl Home {
 
     fn close_media_browser(&mut self) {
         self.panel.media_browser = false;
+        self.panel.files = None;
         // A request can wait behind other actions until the same drive is
         // selected again. Its front ID alone would match the new session.
-        self.native_actions
-            .retain(|a| !matches!(a.0, AVH_ACT_FOLDER_STEP | AVH_ACT_MEDIA_LIST));
+        self.clear_file_requests();
+        self.native_actions.retain(|a| a.0 != AVH_ACT_FOLDER_STEP);
     }
 
     fn end_session(&mut self) {
+        if matches!(self.panel.menu.current(), Some(View::RadioScan { .. })) {
+            self.cancel();
+            self.panel.menu_action(Command::Back, 0);
+        }
         self.close_media_browser();
         self.session = 0;
         self.panel.now = None;
@@ -736,10 +768,20 @@ impl Home {
         }
         let was_available = self.panel.now.is_some_and(|old| old.state != 0);
         let stable = self.panel.now.is_some_and(|old| old.same_controls(&report));
-        let retire_cover = self.panel.cover.as_ref().is_some_and(|c| !c.matches(&report));
+        let retire_cover = self
+            .panel
+            .cover
+            .as_ref()
+            .is_some_and(|c| !c.matches(&report));
         if retire_cover {
             self.panel.cover = None;
         }
+        let tuner = self.panel.factory_home
+            && self.panel.page == Page::Settings
+            && matches!(
+                self.panel.menu.current(),
+                Some(View::Leaf("stations") | View::RadioScan { .. })
+            );
         let wheel = self.panel.factory_home
             && self.panel.page == Page::Settings
             && matches!(
@@ -752,9 +794,12 @@ impl Home {
         if report.source == 4 && !self.panel.can_browse_media() {
             self.close_media_browser();
         }
-        if self.panel.page == Page::Player || wheel {
+        if self.panel.page == Page::Player || wheel || tuner {
             if !stable {
                 self.cancel();
+                if matches!(self.panel.menu.current(), Some(View::RadioScan { .. })) {
+                    self.panel.menu_action(Command::Back, 0);
+                }
             } else if self.panel.motion.cover_radius != 0 {
                 return Ok(self.paint_snapshot());
             }
@@ -933,11 +978,15 @@ impl Home {
                 self.panel.menu.current(),
                 Some(
                     View::Leaf("brightness" | "date_time" | "set_clock" | "theme" | "wallpaper")
+                        | View::ClockReview { .. }
                         | View::Choices("trigger" | "clock" | "date_order" | "clock_style")
                 )
             );
         if flags != 0
-            || minute_change && (was_clock_visible || self.panel.clock_visible())
+            || minute_change
+                && (was_clock_visible
+                    || self.panel.clock_visible()
+                    || matches!(self.panel.menu.current(), Some(View::ClockReview { .. })))
             || unset_changed && (was_clock_visible || self.panel.clock_visible() || time_menu)
             || self.panel.page == Page::Light && could_use_sun != self.panel.can_use_sunlight()
         {
@@ -983,6 +1032,7 @@ impl Home {
     fn back(&self) -> Act {
         match self.panel.page {
             Page::Light if self.panel.day_colors_open => Act::DayColors(false),
+            Page::Player if self.panel.files.is_some() => Act::FileBack,
             Page::Player if self.panel.media_browser => Act::BrowseMedia(false),
             Page::Settings if self.panel.menu.current().is_some() => Act::Menu(Command::Back),
             Page::Eq if self.panel.expanded_eq => Act::ExpandEq(false),
@@ -1022,11 +1072,61 @@ impl Home {
             return 0;
         }
         let entering = at.filter(|_| {
-            self.panel.factory_home && self.anim_enabled && self.panel.page == Page::Settings
+            self.panel.factory_home
+                && self.anim_enabled
+                && self.panel.page == Page::Settings
                 && !self.panel.menu.calibrating()
         });
         let depth = self.panel.menu.depth();
         let previous_view = self.panel.menu.current();
+        // Neither a stale review nor a direct media key authorizes writing
+        // the preset bank. A scan and a stop each need their own release.
+        use crate::media::Transport::{BestStations, CancelBestStations, Store};
+        match act {
+            Act::Menu(Command::Open(view @ View::RadioScan { .. })) => {
+                if self.panel.page != Page::Settings
+                    || previous_view != Some(View::Leaf("stations"))
+                    || self.panel.radio_review() != Some(view)
+                {
+                    return 0;
+                }
+                self.command = (0, 0);
+            }
+            Act::Media(control @ (BestStations | CancelBestStations)) => {
+                self.command = (0, 0);
+                let Some(View::RadioScan { session, stop, .. }) = previous_view else {
+                    return 0;
+                };
+                self.panel.menu_action(Command::Back, 0);
+                if at.is_some()
+                    && self.panel.page == Page::Settings
+                    && self.session == session
+                    && stop == (control == CancelBestStations)
+                    && self.panel.radio_review() == previous_view
+                {
+                    if let Some(req) = self.panel.now.and_then(|n| n.command(control, 0)) {
+                        self.command = req;
+                        return self.paint() | TRANSPORT;
+                    }
+                }
+                return self.paint();
+            }
+            Act::Media(_)
+                if self.panel.radio_pty_active()
+                    && self.panel.now.is_some_and(|n| n.source == 3) =>
+            {
+                self.command = (0, 0);
+                return 0;
+            }
+            Act::Media(Store(_))
+                if at.is_none()
+                    || self.panel.page != Page::Player
+                    || (self.panel.factory_home && self.panel.live_radio().is_none()) =>
+            {
+                return self.paint();
+            }
+            _ => (),
+        }
         self.tone_intent = 0;
         let tone = tone_edit(act).filter(|_| self.panel.factory_home);
         let stage = stage_intent_for_action(act);
@@ -1044,7 +1144,10 @@ impl Home {
             };
         }
         if self.panel.factory_home {
-            if matches!(act, Act::BtPinDigit(_) | Act::BtPinErase | Act::BtPinNext | Act::BtPinSet) {
+            if matches!(
+                act,
+                Act::BtPinDigit(_) | Act::BtPinErase | Act::BtPinNext | Act::BtPinSet
+            ) {
                 self.panel.edit_bt_pin(act);
                 return self.paint();
             }
@@ -1074,12 +1177,32 @@ impl Home {
                     }
                     return self.paint();
                 }
+                Act::GuidanceStep(_, _) | Act::GuidanceMute(_, _) => {
+                    use crate::bridge::{AVH_ACT_GUIDANCE_MUTE, AVH_ACT_GUIDANCE_STEP};
+                    if self.focus != 0
+                        && !self
+                            .native_actions
+                            .iter()
+                            .any(|a| matches!(a.0, AVH_ACT_GUIDANCE_STEP | AVH_ACT_GUIDANCE_MUTE))
+                    {
+                        if let Some((op, arg, ticket)) = self.panel.guidance_request(act) {
+                            self.queue_native_action(op, arg, ticket);
+                        }
+                    }
+                    return 0;
+                }
                 Act::PhoneVolume(step @ (-1 | 1), ticket) => {
-                    if self.focus != 0 && self.panel.page == Page::Player
+                    if self.focus != 0
+                        && self.panel.page == Page::Player
                         && self.panel.settings.mixer.active_source() == 2
-                        && self.panel.telemetry.as_ref().and_then(|t| t.phone_level())
-                            .is_some_and(|(key, level)| key == ticket &&
-                                if step > 0 { level < 127 } else { level > 0 })
+                        && self
+                            .panel
+                            .telemetry
+                            .as_ref()
+                            .and_then(|t| t.phone_level())
+                            .is_some_and(|(key, level)| {
+                                key == ticket && if step > 0 { level < 127 } else { level > 0 }
+                            })
                     {
                         let op = crate::bridge::AVH_ACT_PHONE_VOLUME;
                         if !self.native_actions.iter().any(|a| a.0 == op) {
@@ -1093,21 +1216,147 @@ impl Home {
                     self.queue_native_action(AVH_ACT_OPEN_PIONEER_SRC, src, 0);
                     return self.paint();
                 }
+                Act::Menu(
+                    cmd @ (Command::Tap(
+                        "region" | "alternate" | "pi" | "alarm" | "traffic" | "news",
+                    )
+                    | Command::Choose("fm_step" | "am_step" | "local_fm" | "local_am", _)),
+                ) => {
+                    if self.focus == 0 {
+                        return 0;
+                    }
+                    let Some((op, target, stamp)) = self.panel.tuner_request(cmd) else {
+                        return 0;
+                    };
+                    if target != (stamp & 255) && !self.native_actions.iter().any(|a| a.0 == op) {
+                        self.queue_native_action(op, target, stamp);
+                    }
+                    if matches!(cmd, Command::Choose(_, _)) {
+                        self.panel.menu_action(Command::Back, 0);
+                    }
+                    return self.paint();
+                }
+                Act::Menu(Command::Confirm("wheel_assign")) => {
+                    if self.focus == 0
+                        || !at.is_some_and(|ms| {
+                            (2_000..=15_000).contains(&ms.wrapping_sub(self.press_started_ms))
+                        })
+                    {
+                        return self.paint();
+                    }
+                    if let Some((target, stamp)) = self.panel.wheel_request() {
+                        let op = crate::bridge::AVH_ACT_WHEEL_ASSIGN;
+                        if !self.native_actions.iter().any(|a| a.0 == op) {
+                            self.queue_native_action(op, target, stamp);
+                        }
+                    }
+                    return self.paint();
+                }
+                Act::Menu(
+                    cmd @ Command::Tap(
+                        "pty_open" | "pty_up" | "pty_down" | "pty_search" | "pty_cancel"
+                        | "pty_close",
+                    ),
+                ) => {
+                    if self.focus == 0 {
+                        return 0;
+                    }
+                    if let Some((op, target, stamp)) = self.panel.radio_pty_request(cmd) {
+                        if !self.native_actions.iter().any(|a| a.0 == op) {
+                            self.queue_native_action(op, target, stamp);
+                        }
+                    }
+                    return self.paint();
+                }
+                Act::Menu(
+                    cmd @ (Command::Choose("key_mode" | "key_memo" | "mix_flash" | "mix_effect", _)
+                    | Command::Tap("key_tone" | "key_level")
+                    | Command::Delta("key_tone" | "key_level", _)),
+                ) => {
+                    if self.focus == 0
+                        || (matches!(cmd, Command::Choose("key_memo", _)) && at.is_none())
+                    {
+                        return 0;
+                    }
+                    let Some((op, target, expected)) = self.panel.mix_request(cmd, x) else {
+                        return 0;
+                    };
+                    if (op == crate::bridge::AVH_ACT_MIX_EFFECT || target != expected)
+                        && !self.native_actions.iter().any(|a| a.0 == op)
+                    {
+                        self.queue_native_action(op, target, expected);
+                    }
+                    return self.paint();
+                }
+                Act::Menu(
+                    cmd @ (Command::Tap("angle" | "auto_dvd")
+                    | Command::Choose(
+                        "aspect" | "subtitles" | "dub" | "dvd_menu" | "interval" | "zoom",
+                        _,
+                    )
+                    | Command::AcceptCode("code_0" | "code_1" | "code_2")),
+                ) => {
+                    if self.focus == 0 {
+                        return 0;
+                    }
+                    if let Some((op, target, stamp)) = self.panel.video_request(cmd) {
+                        if !self.native_actions.iter().any(|a| a.0 == op) {
+                            self.queue_native_action(op, target, stamp);
+                        }
+                    } else if self.panel.menu.current() == previous_view {
+                        return 0;
+                    }
+                    return self.paint();
+                }
+                Act::Menu(
+                    cmd @ (Command::Tap(
+                        "av_input" | "beep" | "ring" | "auto_mix" | "demo" | "aa_launch"
+                        | "mix_display" | "cut_in",
+                    )
+                    | Command::Choose(
+                        "app_radio" | "signal_av" | "signal_aux" | "side" | "mute"
+                        | "keyboard_lang_id" | "duration" | "effect",
+                        _,
+                    )),
+                ) => {
+                    if self.focus == 0 {
+                        return 0;
+                    }
+                    let Some((op, target, expected)) = self.panel.input_request(cmd) else {
+                        return 0;
+                    };
+                    if target != expected && !self.native_actions.iter().any(|a| a.0 == op) {
+                        self.queue_native_action(op, target, expected);
+                    }
+                    if matches!(cmd, Command::Choose(_, _)) {
+                        self.panel.menu_action(Command::Back, 0);
+                    }
+                    return self.paint();
+                }
                 Act::Menu(Command::Choose(id @ ("polarity" | "signal_camera"), index)) => {
                     use crate::bridge::{AVH_ACT_CAM_POLARITY, AVH_ACT_CAM_SIGNAL, CAMERA_FORMATS};
-                    if self.focus == 0 || self.panel.page != Page::Settings
+                    if self.focus == 0
+                        || self.panel.page != Page::Settings
                         || previous_view != Some(View::Choices(id))
                     {
                         return 0;
                     }
-                    let Ok(current) = self.panel.camera_choice(id) else { return 0 };
+                    let Ok(current) = self.panel.camera_choice(id) else {
+                        return 0;
+                    };
                     if current != index {
                         if id == "polarity" && matches!(index, 0 | 1) {
                             self.queue_native_action(AVH_ACT_CAM_POLARITY, i32::from(index), 0);
                         } else if id == "signal_camera" {
-                            let Some(&target) = CAMERA_FORMATS.get(index as usize) else { return 0 };
+                            let Some(&target) = CAMERA_FORMATS.get(index as usize) else {
+                                return 0;
+                            };
                             let expected = CAMERA_FORMATS[current as usize];
-                            self.queue_native_action(AVH_ACT_CAM_SIGNAL, target.into(), expected.into());
+                            self.queue_native_action(
+                                AVH_ACT_CAM_SIGNAL,
+                                target.into(),
+                                expected.into(),
+                            );
                         } else {
                             return 0;
                         }
@@ -1116,13 +1365,19 @@ impl Home {
                     return self.paint();
                 }
                 Act::OpenCamera | Act::Menu(Command::Tap("camera_input" | "guides")) => {
-                    if self.focus == 0 || self.panel.page != Page::Settings ||
-                        !matches!(previous_view, Some(View::Leaf("camera_view" | "rear"))) {
+                    if self.focus == 0
+                        || self.panel.page != Page::Settings
+                        || !matches!(previous_view, Some(View::Leaf("camera_view" | "rear")))
+                    {
                         return 0;
                     }
                     if let Act::Menu(Command::Tap(id)) = act {
                         if let Ok(on) = self.panel.camera_toggle(id) {
-                            let op = if id == "guides" { AVH_ACT_CAM_GUIDES } else { AVH_ACT_CAM_EN };
+                            let op = if id == "guides" {
+                                AVH_ACT_CAM_GUIDES
+                            } else {
+                                AVH_ACT_CAM_EN
+                            };
                             self.queue_native_action(op, i32::from(!on), 0);
                         }
                     } else if self.panel.camera_can_open() {
@@ -1144,7 +1399,10 @@ impl Home {
                         let generation = if matches!(act, Act::Menu(_)) {
                             0
                         } else {
-                            self.panel.telemetry.as_ref().map_or(0, |t| i32::from(t.bt_generation))
+                            self.panel
+                                .telemetry
+                                .as_ref()
+                                .map_or(0, |t| i32::from(t.bt_generation))
                         };
                         self.queue_native_action(op, arg, generation);
                     }
@@ -1155,19 +1413,24 @@ impl Home {
                     self.queue_native_action(AVH_ACT_SMARTPHONE_MODE, i32::from(mode), 0);
                     return self.paint();
                 }
-                Act::FolderStep(-1 | 1) | Act::MediaList => {
+                Act::MediaList
+                | Act::FileBack
+                | Act::FilePage(_, _)
+                | Act::FilePlay(_, _)
+                | Act::FileUp(_) => {
+                    return self.file_action(act);
+                }
+                Act::FolderStep(dir @ (-1 | 1)) => {
                     if self.panel.can_browse_media()
-                        && self.panel.now.as_ref().is_some_and(|n| n.session == self.session)
+                        && self
+                            .panel
+                            .now
+                            .as_ref()
+                            .is_some_and(|n| n.session == self.session)
                     {
                         let expected = if self.panel.disc_view { 6 } else { 16 };
-                        match act {
-                            Act::FolderStep(dir) if self.panel.media_has_folders() => {
-                                self.queue_native_action(AVH_ACT_FOLDER_STEP, i32::from(dir), expected);
-                            }
-                            Act::MediaList if self.panel.media_browser => {
-                                self.queue_native_action(AVH_ACT_MEDIA_LIST, 0, expected);
-                            }
-                            _ => (),
+                        if self.panel.files.is_none() && self.panel.media_has_folders() {
+                            self.queue_native_action(AVH_ACT_FOLDER_STEP, i32::from(dir), expected);
                         }
                     }
                     return self.paint();
@@ -1197,8 +1460,13 @@ impl Home {
                     return self.paint() | query;
                 }
                 Act::SourceOff(front) => {
-                    if !(2..=34).contains(&front) || front == 7
-                        || !self.panel.telemetry.as_ref().is_some_and(|t| t.front_source == front)
+                    if !(2..=34).contains(&front)
+                        || front == 7
+                        || !self
+                            .panel
+                            .telemetry
+                            .as_ref()
+                            .is_some_and(|t| t.front_source == front)
                     {
                         return 0;
                     }
@@ -1207,24 +1475,29 @@ impl Home {
                             crate::bridge::AVH_ACT_SYSTEM_INFO as i32
                         }
                         Some(View::Leaf("speaker_output" | "measure")) => 0,
+                        Some(View::Leaf("general"))
+                            if self.panel.demo_source_off() == Some(front) =>
+                        {
+                            0
+                        }
+                        Some(View::Leaf("radio" | "rds"))
+                            if self.panel.tuner_source_off() == Some(front) =>
+                        {
+                            crate::bridge::AVH_ACT_RADIO_FM_STEP as i32
+                        }
                         _ => return 0,
                     };
                     self.queue_native_action(AVH_ACT_SOURCE_OFF, front.into(), context);
                     return self.paint();
                 }
                 Act::Menu(cmd @ Command::Tap("time_align"))
-                | Act::Menu(cmd @ Command::Delta("dist0" | "dist1" | "dist2" | "dist3" | "dist4", _)) => {
+                | Act::Menu(
+                    cmd @ Command::Delta("dist0" | "dist1" | "dist2" | "dist3" | "dist4", _),
+                ) => {
                     if self.blocked_sound_edits & BLOCK_STAGE != 0 {
                         return self.paint();
                     }
-                    // The Stereo shortcut explicitly requests the stock screen. Also
-                    // retain that fallback for an unknown receiver TA protocol state.
-                    if cmd == Command::Tap("time_align")
-                        && (previous_view == Some(View::Leaf("stereo"))
-                            || self.panel.telemetry.as_ref().is_none_or(|t| !matches!(t.ta_mode, 1 | 2)))
-                    {
-                        self.queue_native_action(AVH_ACT_TA_MODE, 0, 0);
-                    } else if let Some((op, arg, expected)) = self.panel.ta_request(cmd) {
+                    if let Some((op, arg, expected)) = self.panel.ta_request(cmd) {
                         self.queue_native_action(op, arg, expected);
                         // Keep the last reported value visible without predicting success.
                         if let Some(t) = &mut self.panel.telemetry {
@@ -1270,6 +1543,46 @@ impl Home {
                     self.queue_native_action(AVH_ACT_LOAD_SOUND, 1, 0);
                     return self.paint();
                 }
+                Act::Menu(Command::Open(View::ClockReview { .. })) => return 0,
+                Act::Menu(Command::Tap("apply_clock") | Command::Confirm("apply_clock")) => {
+                    if at.is_none() || self.panel.page != Page::Settings || self.focus == 0 {
+                        return 0;
+                    }
+                    let edit = Date::on_receiver(self.local, || self.panel.review_clock())
+                        .and_then(Result::ok);
+                    match (act, previous_view, edit) {
+                        (
+                            Act::Menu(Command::Tap(_)),
+                            Some(View::Leaf("set_clock")),
+                            Some((expected, target)),
+                        ) => {
+                            self.panel.menu_action(
+                                Command::Open(View::ClockReview { expected, target }),
+                                0,
+                            );
+                        }
+                        (
+                            Act::Menu(Command::Confirm(_)),
+                            Some(View::ClockReview { expected, target }),
+                            Some(pair),
+                        ) if pair == (expected, target) => {
+                            self.panel.menu_action(Command::Back, 0);
+                            // Clear the offset before readback so a successful edit can't be
+                            // applied twice. Show the actual receiver time even on rejection.
+                            let old = self.panel.settings.clone();
+                            self.panel.settings.sync_clock();
+                            self.environment();
+                            self.queue_native_action(
+                                crate::bridge::AVH_ACT_SET_CLOCK,
+                                target as i32,
+                                expected as i32,
+                            );
+                            return self.changes(&old) | self.paint();
+                        }
+                        _ => return 0,
+                    }
+                    return self.paint();
+                }
                 Act::Menu(Command::Tap("updater")) => {
                     if self.panel.page != Page::Settings
                         || previous_view != Some(View::Leaf("update"))
@@ -1281,7 +1594,9 @@ impl Home {
                     return self.paint();
                 }
                 Act::Menu(Command::Confirm("updater")) => {
-                    if self.panel.page != Page::Settings || previous_view != Some(View::UpdateReview) {
+                    if self.panel.page != Page::Settings
+                        || previous_view != Some(View::UpdateReview)
+                    {
                         return 0;
                     }
                     self.panel.menu_action(Command::Back, 0);
@@ -1304,7 +1619,8 @@ impl Home {
                     return self.paint();
                 }
                 Act::Menu(Command::Tap("bt_connect" | "bt_remove")) => {
-                    self.panel.menu_action(Command::Open(View::Leaf("paired")), 0);
+                    self.panel
+                        .menu_action(Command::Open(View::Leaf("paired")), 0);
                     return self.paint();
                 }
                 _ => (),
@@ -1375,7 +1691,8 @@ impl Home {
                 }
             }
 
-            let bass_changed = self.panel.settings.value("dolby_bass") != before.value("dolby_bass");
+            let bass_changed =
+                self.panel.settings.value("dolby_bass") != before.value("dolby_bass");
             let dolby_changed = [
                 "dolby_enable",
                 "dolby_profile",
@@ -1386,8 +1703,8 @@ impl Home {
             ]
             .iter()
             .any(|id| self.panel.settings.value(id) != before.value(id));
-            let virt_changed = self.panel.settings.value("dolby_virtualizer")
-                != before.value("dolby_virtualizer");
+            let virt_changed =
+                self.panel.settings.value("dolby_virtualizer") != before.value("dolby_virtualizer");
             let is_restore_space = matches!(act, Act::Menu(Command::Tap("restore_space")));
             let spatial_changed = is_restore_space
                 || virt_changed
@@ -1409,26 +1726,24 @@ impl Home {
                 } else {
                     0
                 };
-                let new_contour = spatial_stage_contour(
-                    if cfg.is_active() { 0 } else { eff_virt },
-                    space,
-                    width,
-                );
+                let new_contour =
+                    spatial_stage_contour(if cfg.is_active() { 0 } else { eff_virt }, space, width);
                 let spatial_ret = spatial_retriever(eff_virt, space, width);
                 let now_active = cfg.is_active() || new_contour != [0; 13] || spatial_ret != 0;
                 let permitted = self.panel.native_tone_valid & self.panel.native_tone_editable;
 
                 if now_active {
-                    let base_eq = *self.dsp_base_eq[slot_idx]
-                        .get_or_insert_with(|| before.mixer.curve());
-                    let base_tone = *self.dsp_base_tone
+                    let base_eq =
+                        *self.dsp_base_eq[slot_idx].get_or_insert_with(|| before.mixer.curve());
+                    let base_tone = *self
+                        .dsp_base_tone
                         .get_or_insert_with(|| DSP_TONES.map(|(id, _)| before.value(id)));
                     let cur_curve = self.panel.settings.mixer.curve();
                     let (next_gains, next_tone) = if cfg.is_active() {
                         let target = avh_controls::compose_hardware_dsp(cfg, base_eq);
                         let gains: [i8; 13] = core::array::from_fn(|i| {
-                            (i16::from(target.bands[i]) + i16::from(new_contour[i]))
-                                .clamp(-12, 12) as i8
+                            (i16::from(target.bands[i]) + i16::from(new_contour[i])).clamp(-12, 12)
+                                as i8
                         });
                         let tone_vals = [
                             if cfg.volume_leveler {
@@ -1441,8 +1756,7 @@ impl Home {
                         (gains, tone_vals)
                     } else {
                         let gains: [i8; 13] = core::array::from_fn(|i| {
-                            (i16::from(base_eq[i]) + i16::from(new_contour[i]))
-                                .clamp(-12, 12) as i8
+                            (i16::from(base_eq[i]) + i16::from(new_contour[i])).clamp(-12, 12) as i8
                         });
                         let tone_vals = [base_tone[0], i16::from(spatial_ret).max(base_tone[1])];
                         (gains, tone_vals)
@@ -1494,6 +1808,19 @@ impl Home {
                 self.queue_dap_sync();
             }
             self.emit_native_setting_actions(&before, act);
+            // Android Auto and ordinary USB share the same front-source ID.
+            // The controller may reject a release if the route changed while
+            // held. Never compound that unconfirmed change on the next tap.
+            if let Some(t) = self
+                .panel
+                .telemetry
+                .as_ref()
+                .filter(|t| t.front_source == 16)
+            {
+                if let Some(id) = crate::menu::active_sla_row(t) {
+                    self.panel.settings.set(id, i16::from(t.sla_db));
+                }
+            }
             if is_restore_space && before.value("seat") == 0 {
                 self.queue_native_action(AVH_ACT_LISTEN_POS, 0, 0);
             }
@@ -1650,12 +1977,16 @@ impl Home {
             }
         }
         if let Some(ms) = entering {
-            if self.panel.page == Page::Settings && previous_view != self.panel.menu.current()
-                && !self.panel.menu.calibrating() && flags & FACTORY == 0
+            if self.panel.page == Page::Settings
+                && previous_view != self.panel.menu.current()
+                && !self.panel.menu.calibrating()
+                && flags & FACTORY == 0
             {
                 // Begin before drawing the first frame so there's no flash
                 // of the final page or double render on a tap.
-                self.panel.motion.start_settings(self.panel.menu.depth() < depth, ms);
+                self.panel
+                    .motion
+                    .start_settings(self.panel.menu.depth() < depth, ms);
                 return flags | effects | self.paint_snapshot();
             }
         }
@@ -1674,8 +2005,12 @@ impl Home {
             actions.push_back((op, arg0, arg1));
         };
         let edit = match act {
-            Act::Menu(Command::Delta(id, _) | Command::Slide(id) | Command::Tap(id)
-                | Command::Choose(id, _)) => Some(id),
+            Act::Menu(
+                Command::Delta(id, _)
+                | Command::Slide(id)
+                | Command::Tap(id)
+                | Command::Choose(id, _),
+            ) => Some(id),
             _ => None,
         };
         for (ch, id) in ["gain0", "gain1", "gain2", "gain3"].into_iter().enumerate() {
@@ -1728,11 +2063,29 @@ impl Home {
         if let Some(tel) = self.panel.telemetry.as_ref() {
             if let Some(id) = crate::menu::active_sla_row(tel) {
                 if edit == Some(id) && new.value(id) != before.value(id) {
-                    push(AVH_ACT_SLA, i32::from(new.value(id)), i32::from(tel.front_source));
+                    let stamp = match id {
+                        "src_am" => i32::from_le_bytes([
+                            tel.front_source,
+                            tel.radio_family,
+                            tel.radio_subband,
+                            tel.sla_db as u8,
+                        ]),
+                        // Stock source 16 uses group 24 for Android Auto. Bind the
+                        // request to this route so a USB drive cannot inherit it.
+                        "src1" => i32::from_le_bytes([
+                            tel.front_source,
+                            24,
+                            tel.carplay_raw,
+                            tel.sla_db as u8,
+                        ]),
+                        _ => i32::from(tel.front_source),
+                    };
+                    push(AVH_ACT_SLA, i32::from(new.value(id)), stamp);
                 }
             }
         }
-        if edit == Some("rear_output") && new.value("rear_output") != before.value("rear_output")
+        if edit == Some("rear_output")
+            && new.value("rear_output") != before.value("rear_output")
             && self.panel.rear_output_allowed()
         {
             push(AVH_ACT_REAR_OUT, i32::from(new.value("rear_output")), 0);
@@ -1805,6 +2158,7 @@ impl Home {
         self.tone_intent = 0;
         if matches!(event, Down(..)) {
             self.blocked_sound_edits = 0;
+            self.press_started_ms = ms;
         }
         let (x, y) = match event {
             Down(x, y) | Move(x, y) | Up(x, y) => (x, y),
@@ -1842,8 +2196,14 @@ impl Home {
         } else {
             Some(ms)
         };
-        let raw = self.panel.page == Page::Settings && self.panel.menu.calibrating()
-            && self.panel.telemetry.as_ref().and_then(|t| t.call_key()).is_none();
+        let raw = self.panel.page == Page::Settings
+            && self.panel.menu.calibrating()
+            && self
+                .panel
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.call_key())
+                .is_none();
         self.touch.configure(&self.panel.settings, raw);
         self.touch.set_native(self.panel.factory_home);
         let last = self.touch.preview();
@@ -1851,7 +2211,11 @@ impl Home {
         // The 840-wide panel reports the outer gutter too. Extend the
         // left rail to that edge without moving its visible 800-wide layout
         // or shifting raw calibration samples.
-        let x = if self.panel.factory_home && !raw { x.max(20) } else { x };
+        let x = if self.panel.factory_home && !raw {
+            x.max(20)
+        } else {
+            x
+        };
         let commit = self.touch.point_at(
             x,
             y,
@@ -1911,6 +2275,67 @@ impl Home {
         }
         let flags = if let Some((act, cx)) = commit {
             let cy = self.touch.last_y();
+            // A preset or light Memo hold uses the original DOWN time across repeat samples.
+            // Promote only a completed on-target release. The native ten-pixel
+            // edge tolerance for ordinary taps must never authorize a write.
+            let act = match act {
+                Act::Menu(Command::Confirm("wheel_assign"))
+                    if self
+                        .frame
+                        .as_ref()
+                        .ok_or(STATE)?
+                        .pick(self.touch.last_x(), cy)
+                        != Some(act) =>
+                {
+                    return Ok(self.paint());
+                }
+                Act::Menu(Command::Tap("key_memo")) if self.panel.factory_home => {
+                    if self
+                        .frame
+                        .as_ref()
+                        .ok_or(STATE)?
+                        .pick(self.touch.last_x(), cy)
+                        != Some(act)
+                    {
+                        return Ok(self.paint());
+                    }
+                    Act::Menu(Command::Choose(
+                        "key_memo",
+                        i16::from(ms.wrapping_sub(self.press_started_ms) >= 2_000),
+                    ))
+                }
+                Act::Media(
+                    crate::media::Transport::BestStations
+                    | crate::media::Transport::CancelBestStations,
+                ) if self
+                    .frame
+                    .as_ref()
+                    .ok_or(STATE)?
+                    .pick(self.touch.last_x(), cy)
+                    != Some(act) =>
+                {
+                    return Ok(self.paint());
+                }
+                Act::Media(crate::media::Transport::Recall(slot))
+                    if ms.wrapping_sub(self.press_started_ms) >= 2000
+                        && self
+                            .panel
+                            .now
+                            .is_some_and(|n| n.caps & crate::media::STORE_PRESET != 0) =>
+                {
+                    if self
+                        .frame
+                        .as_ref()
+                        .ok_or(STATE)?
+                        .pick(self.touch.last_x(), cy)
+                        != Some(act)
+                    {
+                        return Ok(self.paint());
+                    }
+                    Act::Media(crate::media::Transport::Store(slot))
+                }
+                _ => act,
+            };
             let old_page = self.panel.page;
             let old_day_colors = self.panel.day_colors_open;
             let old_slot = old_page.rail_slot();
@@ -1931,9 +2356,12 @@ impl Home {
                     if new_slot != old_slot {
                         self.panel.motion.start_nav(old_slot, new_slot, ms);
                     } else if let Act::Detail(fine) = act {
-                        self.panel.motion.start_page_slide(if fine { 16 } else { -16 }, 0, ms);
+                        self.panel
+                            .motion
+                            .start_page_slide(if fine { 16 } else { -16 }, 0, ms);
                     } else {
-                        let back = old_day_colors || matches!(act, Act::Menu(Command::Back) | Act::Return)
+                        let back = old_day_colors
+                            || matches!(act, Act::Menu(Command::Back) | Act::Return)
                             || self.panel.page == Page::Home;
                         self.panel
                             .motion
@@ -1994,7 +2422,6 @@ impl Home {
                     && band < 13
                     && self.panel.factory_home
                     && self.panel.page == Page::Eq
-                    && !self.panel.expanded_eq
                     && self.preview_visible
                     && !self.panel.vol_hud_active
                     && !self.panel.motion.is_active()
@@ -2003,7 +2430,11 @@ impl Home {
                         .as_mut()
                         .ok_or(STATE)?
                         .repaint_band(&self.panel, band, travel);
-                    self.dirty_rect = [101, 13, 812, 397];
+                    self.dirty_rect = if self.panel.expanded_eq {
+                        [56, 13, 812, 464]
+                    } else {
+                        [101, 13, 812, 397]
+                    };
                     self.generation = token();
                     return Ok(FRAME);
                 }

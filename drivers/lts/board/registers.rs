@@ -5,6 +5,9 @@ use std::{env, fs, path::Path};
 
 const BASE: u32 = 0xc0008000;
 const IO: u32 = 0x02000000;
+const STACK: u32 = OUT + 3584;
+
+mod machine;
 
 #[path = "../stock_image.rs"]
 mod stock_image;
@@ -53,12 +56,23 @@ extern "C" fn mmio(uc: Handle, event: i32, address: u64, size: i32, value: i64, 
 }
 
 fn run(cpu: &Cpu, entry: u32, stop: u32, args: &[u32], borrow: bool) -> (u32, Trace) {
+    run_bounded(cpu, entry, stop, args, borrow, 10000)
+}
+
+fn run_bounded(
+    cpu: &Cpu,
+    entry: u32,
+    stop: u32,
+    args: &[u32],
+    borrow: bool,
+    limit: usize,
+) -> (u32, Trace) {
     let mut trace = Trace {
         borrow,
         ..Trace::default()
     };
     let mut hook = 0;
-    cpu.set(SP, OUT + 3584);
+    cpu.set(SP, STACK);
     cpu.set(LR, stop);
     for (n, &arg) in args.iter().enumerate() {
         cpu.set(R0 + n as i32, arg);
@@ -79,7 +93,7 @@ fn run(cpu: &Cpu, entry: u32, stop: u32, args: &[u32], borrow: bool) -> (u32, Tr
             0
         );
         cpu.flush_tb();
-        let rc = uc_emu_start(cpu.0, entry.into(), stop.into(), 300000, 10000);
+        let rc = uc_emu_start(cpu.0, entry.into(), stop.into(), 300000, limit);
         assert_eq!(uc_hook_del(cpu.0, hook), 0);
         assert_eq!(rc, 0, "ARM callback {entry:#x}, PC {:#x}", cpu.reg(PC));
     }
@@ -106,6 +120,10 @@ fn main() {
     let args: Vec<_> = env::args_os().collect();
     let kernel = Path::new(&args[1]);
     let map = fs::read_to_string(kernel.join("System.map")).unwrap();
+    let thumb = fs::read_to_string(kernel.join(".config"))
+        .unwrap()
+        .lines()
+        .any(|line| line == "CONFIG_THUMB2_KERNEL=y");
     let sym = |name: &str| {
         let mut rows = map
             .lines()
@@ -114,14 +132,27 @@ fn main() {
             .next()
             .unwrap_or_else(|| panic!("missing kernel symbol: {name}"));
         assert!(rows.next().is_none(), "ambiguous: {name}");
-        u32::from_str_radix(&addr[..8], 16).unwrap()
+        // System.map contains aligned addresses. Select Thumb on entry to
+        // the linked C functions only. Stock code, data and _text stay ARM
+        // addresses, even when the 6.18 kernel is built with Thumb-2.
+        let code = matches!(addr.split_whitespace().nth(1), Some("T" | "t"));
+        let address = u32::from_str_radix(&addr[..8], 16).unwrap();
+        address | u32::from(thumb && code && name != "_text")
     };
     assert_eq!(sym("_text"), BASE);
-    let old = emulated(&uncompress(&fs::read(&args[2]).unwrap()), 0xc06083fc);
+    let avh = fs::read(&args[2]).unwrap();
+    let old = emulated(&uncompress(&avh), 0xc06083fc);
     let new = emulated(
         &fs::read(kernel.join("arch/arm/boot/Image")).unwrap(),
         sym("timer_base"),
     );
+    machine::placement(
+        &fs::read(kernel.join("arch/arm/boot/zImage")).unwrap(),
+        u32::from_str_radix(args[4].to_str().unwrap(), 16).unwrap(),
+        &avh,
+        &fs::read(&args[3]).unwrap(),
+    );
+    machine::bindings(&old, &new, &sym);
     // Stock inlined setup, starting after clock enable and ending before rate lookup.
     old.set(R0 + 4, 0xc06083fc);
     let writes = run(&old, BASE + 0x595464, BASE + 0x59550c, &[], false).1;
@@ -206,6 +237,18 @@ fn main() {
             run(&old, BASE + 0x2156dc, STOP, &[OUT], false),
             run(&new, sym("sio_tx_empty"), STOP, &[OUT], false)
         );
+        for (offset, function) in [
+            (0x215714, "sio_get_mctrl"),
+            (0x21571c, "sio_stop_tx"),
+            (0x215728, "sio_stop_rx"),
+        ] {
+            let before = run(&old, BASE + offset, STOP, &[OUT], false);
+            let after = run(&new, sym(function), STOP, &[OUT], false);
+            assert_eq!(before.1, after.1, "{function}");
+            if function == "sio_get_mctrl" {
+                assert_eq!(before.0, after.0);
+            }
+        }
         for status in [4, 8, 64, 76, 0x5a48] {
             old.set(R0 + 4, OUT);
             old.set(R0 + 5, status);
@@ -215,6 +258,40 @@ fn main() {
                 trace,
                 run(&new, sym("sio_ack"), STOP, &[IO, status], false).1
             );
+        }
+    }
+    // The stock TX path computes the bank and bit from GPIO number 81.
+    // Stop immediately before the branch to the FIFO write or stop-TX.
+    old.write(OUT + 0xfc, &IO.to_le_bytes());
+    old.write(OUT + 0x100, &81u32.to_le_bytes());
+    for bits in [0u32, 1 << 17, !(1 << 17), u32::MAX] {
+        for cpu in [&old, &new] {
+            cpu.write(IO + 0x48, &bits.to_le_bytes());
+        }
+        old.set(R0 + 4, OUT);
+        let trace = run(&old, BASE + 0x2163dc, BASE + 0x216424, &[], false).1;
+        assert_eq!(trace.accesses, [(0x48, 4, None)]);
+        assert_eq!(
+            (u32::from(old.reg(R0 + 3) != 0), trace),
+            run(&new, sym("sio_cts_blocked"), STOP, &[IO + 0x48], false)
+        );
+    }
+    // Check every combination of IGNBRK, BRKINT, IGNPAR, PARMRK,
+    // INPCK and CREAD against the two masks in the old uart_port.
+    let masks = sym("sio_status_masks");
+    for iflag in 0..32u32 {
+        for cflag in [0u32, 0x80] {
+            old.write(OUT + 512, &iflag.to_le_bytes());
+            old.write(OUT + 520, &cflag.to_le_bytes());
+            old.set(R0 + 5, OUT);
+            old.set(R0 + 7, OUT + 512);
+            let old_trace = run(&old, BASE + 0x215e98, BASE + 0x215f18, &[], false).1;
+            let args = [OUT + 0x38, OUT + 0x3c, iflag, cflag];
+            let new_trace = run(&new, masks, STOP, &args, false).1;
+            assert!(old_trace.accesses.is_empty() && new_trace.accesses.is_empty());
+            for ptr in [OUT + 0x38, OUT + 0x3c] {
+                assert_eq!(old.get(ptr), new.get(ptr), "iflag {iflag} cflag {cflag}");
+            }
         }
     }
     // Use the actual stock termios arithmetic, including the silicon revision
@@ -254,10 +331,135 @@ fn main() {
         );
     }
     println!("AVH-GERDA-SIOEXT-PASS");
+    nor_geometry(&old, &new, &sym);
+    ethernet(&old, &new, &sym);
+    boot_pins(&old, &new, &sym);
     gpio(&old, &new, &sym);
     if map.lines().any(|l| l.ends_with(" gerda_l2_base")) {
         cache(&old, &new, sym);
     }
+}
+
+fn name(cpu: &Cpu, address: u32, bytes: &[u8]) {
+    let mut value = vec![0u8; bytes.len()];
+    // SAFETY: Unicorn only copies into this bounded, writable buffer.
+    unsafe {
+        assert_eq!(
+            uc_mem_read(cpu.0, address.into(), value.as_mut_ptr(), value.len()),
+            0
+        );
+    }
+    assert_eq!(value, bytes);
+}
+
+fn nor_geometry(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
+    // The stock probe walks three 36-byte entries ending at the pointer
+    // loaded at Image+0x240b84. The pinned DT selects the middle entry.
+    let chip = old.get(BASE + 0x24144c) - 2 * 36;
+    name(old, chip, b"mx66l51235f\0");
+    let desc = old.get(chip + 32);
+    assert_eq!(old.get(desc), 0xc2201a);
+    let sector = old.get(desc + 8);
+    let count = old.get(desc + 12) & 0xffff;
+    let aperture = 64 << 20;
+    assert_eq!(sector * count, aperture);
+
+    // Only multiplier 1 fits the 64 MiB window. Start after controller
+    // access and stop before the next register read. The stock private
+    // struct embeds struct mtd_info at +8, the port at +0.
+    let base = OUT + 1024;
+    old.write(base + 0x1e0, &1u32.to_le_bytes());
+    old.set(R0 + 6, OUT + 2048);
+    old.set(R0 + 8, base);
+    old.set(R0 + 12, desc);
+    let stock = run(old, BASE + 0x240d18, BASE + 0x240dd0, &[], false).1;
+    assert!(stock.accesses.is_empty());
+    let args = [base, aperture];
+    let port = run(new, sym("mn_nor_geometry"), STOP, &args, false).1;
+    assert_eq!(port, stock);
+
+    // Compare the ARM32 mtd_info size, erasesize, writesize and
+    // writebufsize fields. The port is explicitly a read-only ROM.
+    for (offset, expected) in [(8, aperture), (12, 0), (16, 4096), (20, 1), (24, 256)] {
+        assert_eq!(old.get(base + 8 + offset), expected);
+        assert_eq!(new.get(base + offset), expected);
+    }
+    assert_eq!(new.get(base) & 0xff, 2); // MTD_ROM
+    assert_eq!(new.get(base + 4), 0x1000); // MTD_NO_ERASE
+    println!("AVH-GERDA-NOR-GEOMETRY-PASS");
+}
+
+fn ethernet(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
+    // Stop at platform_device_register() to capture its actual argument.
+    // Layouts here are the stock ARM32 platform_device and non-LPAE
+    // 6.18 platform_device_info. The latter has a 32-byte struct resource.
+    let (pdev, trace) = run(old, BASE + 0x595564, BASE + 0x21f2e4, &[], false);
+    assert!(trace.accesses.is_empty());
+    assert_eq!(pdev, BASE + 0x5cccf0);
+    let info = sym("gerda_smsc_device");
+    name(old, old.get(pdev), b"smsc911x\0");
+    name(new, new.get(info + 12), b"smsc911x\0");
+    assert_eq!(old.get(pdev + 4), 0);
+    assert_eq!(new.get(info + 16), old.get(pdev + 4));
+    assert_eq!(old.get(pdev + 0xe0), 2);
+    assert_eq!(new.get(info + 24), old.get(pdev + 0xe0));
+    let (orig, port) = (old.get(pdev + 0xe4), new.get(info + 20));
+    name(old, old.get(orig + 8), b"smsc911x-memory\0");
+    name(new, new.get(port + 8), b"smsc911x-memory\0");
+    for (old_off, new_off, expected) in [
+        (0, 0, 0x9c041804),
+        (4, 4, 0x9c041950),
+        (12, 12, 0x200),
+        (28, 32, 124),
+        (32, 36, 124),
+        (36, 40, 0),
+        (40, 44, 0x400),
+    ] {
+        assert_eq!(old.get(orig + old_off), expected);
+        assert_eq!(new.get(port + new_off), expected);
+    }
+    // Polarity, output mode, 16-bit flag, shift, PHY and MAC.
+    let (orig_cfg, port_cfg) = (old.get(pdev + 0x64), new.get(info + 28));
+    assert_eq!(new.get(info + 32), 28);
+    for (i, word) in [1, 1, 1, 0, 0, 0, 0].into_iter().enumerate() {
+        let off = 4 * i as u32;
+        assert_eq!(old.get(orig_cfg + off), word);
+        assert_eq!(new.get(port_cfg + off), word);
+    }
+
+    let vm = OUT + 128;
+    for (start, size, flags, irq, valid) in [
+        (0x9c041804u32, 0x14d, 0x200u32, 124, false),
+        (0x4e000000, 0xff, 0x200, 41, false),
+        (0x4e000000, 0x10000, 0x400, 41, false),
+        (0x4e000000, 0x10000, 0x200, 0, false),
+        (0x4e000000, 0x10000, 0x200, 41, true),
+    ] {
+        new.write(vm, &start.to_le_bytes());
+        new.write(vm + 4, &(start + size - 1).to_le_bytes());
+        new.write(vm + 12, &flags.to_le_bytes());
+        let (ret, trace) = run(
+            new,
+            sym("gerda_smsc_translate"),
+            STOP,
+            &[OUT, vm, irq],
+            false,
+        );
+        assert!(trace.accesses.is_empty());
+        if !valid {
+            assert_eq!(ret as i32, -22);
+            continue;
+        }
+        assert_eq!(ret, 0);
+        assert_eq!(new.get(OUT), start);
+        assert_eq!(new.get(OUT + 4), start + 0x14c);
+        assert_eq!(new.get(OUT + 8), new.get(port + 8));
+        assert_eq!(new.get(OUT + 12), 0x200);
+        assert_eq!(new.get(OUT + 32), irq);
+        assert_eq!(new.get(OUT + 36), irq);
+        assert_eq!(new.get(OUT + 44), 0x400);
+    }
+    println!("AVH-GERDA-SMSC911X-PLATFORM-PASS");
 }
 
 fn cache(old: &Cpu, new: &Cpu, sym: impl Fn(&str) -> u32) {
@@ -360,7 +562,66 @@ fn cache(old: &Cpu, new: &Cpu, sym: impl Fn(&str) -> u32) {
     println!("AVH-GERDA-L2-PASS");
 }
 
+// Run the machine initialization between its ioremap/iounmap calls.
+// The addresses are offsets into the pinned 3.14 ARM Image.
+fn boot_pins(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
+    let setup = sym("gerda_boot_pins");
+    let release = sym("gerda_backup_off");
+    for seed in [0u32, u32::MAX, 0x96c34a5d, 0x693cb5a2] {
+        for cpu in [old, new] {
+            for off in [0x68, 0x70, 0x90, 0x108] {
+                cpu.write(IO + off, &seed.rotate_left(off / 4).to_le_bytes());
+            }
+        }
+        let mut stock = Vec::new();
+        for (start, end, offset) in [
+            (0x59527c, 0x5952c8, 0),
+            (0x5952e4, 0x595308, 0x68),
+            (0x595324, 0x595348, 0x108),
+            (0x595364, 0x595388, 0x70),
+            (0x12fc0, 0x12fe8, 0x70),
+        ] {
+            old.set(R0 + 4, IO + offset);
+            let t = run(old, BASE + start, BASE + end, &[IO + offset], false).1;
+            stock.extend(t.accesses);
+        }
+        let port = run(new, setup, STOP, &[IO, IO + 0x108], false).1;
+        assert_eq!(stock.len(), 12);
+        assert_eq!(port.accesses, stock, "boot pins {seed:#x}");
+        // Only the first write of the stock backup-off ISR is meaningful.
+        // Stop before its nonreturning back edge.
+        let down = run(
+            old,
+            BASE + 0x12f68,
+            BASE + 0x12f98,
+            &[122, IO + 0x70],
+            false,
+        )
+        .1;
+        assert_eq!(down.accesses.len(), 2);
+        assert_eq!(run(new, release, STOP, &[IO], false).1, down);
+        for (off, set, clear) in [
+            (0x68, 0, 1 << 7),
+            (0x70, 0x10001, 1 << 22),
+            (0x90, 1, 0),
+            (0x108, 1 << 22, 0),
+        ] {
+            let expected = (seed.rotate_left(off / 4) | set) & !clear;
+            assert_eq!(old.get(IO + off), expected);
+            assert_eq!(new.get(IO + off), expected);
+        }
+    }
+    println!("AVH-GERDA-BOOT-PINS-PASS");
+}
+
 fn gpio(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
+    let resource = sym("gerda_gpio_resource");
+    for offset in [0, 4, 12] {
+        assert_eq!(
+            new.get(resource + offset),
+            old.get(BASE + 0x5ccbd0 + offset)
+        );
+    }
     // The old gpio_chip has its base word at +0x5c and its lock at +0x60.
     // Compare every valid line and both data states against synthetic banks.
     old.write(OUT + 0x5c, &IO.to_le_bytes());

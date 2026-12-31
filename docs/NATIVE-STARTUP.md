@@ -22,7 +22,7 @@ Material 07 uses a 2 MiB `0xFF`-filled XIP slot and five integration words outsi
 
 ### Compact ARM budget check
 
-`panel/examples/compact_stress.rs` drives the compact ARM object through `panel/tests/compact_harness.c` under `qemu-arm`. The check exercises all 61 detail pages, 71 reachable choice lists, all 12 pins and repeated suspend/resume cycles. It requires more than 64 KiB of free arena space at peak and at most 40 KiB of the 48 KiB private stack.
+`panel/examples/compact_stress.rs` drives the compact ARM object through `panel/tests/compact_harness.c` under `qemu-arm`. The check exercises all 65 detail pages, 66 reachable choice lists, all 12 pins and repeated suspend/resume cycles. It requires more than 64 KiB of free arena space at peak and at most 40 KiB of the 48 KiB private stack.
 
 Read `logs/compact-stress.log` for the actual render count, peak heap, non-surface bytes, remaining margin and stack usage. `logs/native-check.log` records the separate candidate CPU scenarios, including low-memory and guard faults. See [NATIVE.md](NATIVE.md) for the exact run. Neither harness measures the receiver’s peak stock heap use.
 

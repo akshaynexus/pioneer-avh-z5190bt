@@ -35,17 +35,36 @@ done
 for param in {c,p}_{chmask,srate,ssize}; do
     compare "$param" "$param"
 done
-# Runtime descriptor tests in lab.rs cover the corresponding enumerated ranges.
-llvm-objcopy --dump-section .data="$work/iap" "$stock/usb_f_iap2.ko" "$work/copy.ko"
 match() {
     local hex=$2
-    [[ $(od -An -v -tx1 -j "$1" -N "$((${#hex}/2))" "$work/iap" | tr -d '[:space:]') == "$hex" ]] ||
-        { echo "Stock iAP2 layout changed at $1" >&2; exit 1; }
+    [[ $(od -An -v -tx1 -j "$1" -N "$((${#hex}/2))" "$section" | tr -d '[:space:]') == "$hex" ]] ||
+        { echo "Stock USB layout changed at $1" >&2; exit 1; }
 }
+# g_iap2.ko embeds UAC2. The active FS/HS lists each have 15 entries,
+# ending with AS OUT, its class-specific endpoint and the NULL terminator.
+# The IN templates in .data are absent from both relocation lists.
+section=$work/original.data
+match 196 020044ac000044ac00000000000080bb000080bb000000000000
+match 420 08240a060107000008240a0501070000
+match 612 07050009c00001
+match 636 07050009c00004
+match 712 000000002803000000000000
+match 776 000000002803000000000000
+llvm-readelf -r "$stock/g_iap2.ko" |
+    awk '/^Relocation section/ {data = $3 == "\047.rel.data\047"}
+         data && /_ep(in|out)_desc$/ {print $1, $NF}' >"$work/audio-endpoints"
+diff -u <(printf '%s\n' '000002c8 fs_epout_desc' '00000308 hs_epout_desc') "$work/audio-endpoints"
+# Runtime descriptor tests in lab.rs cover the corresponding enumerated ranges.
+section=$work/iap
+llvm-objcopy --dump-section .data="$section" "$stock/usb_f_iap2.ko" "$work/copy.ko"
 match 8 0904000002fff00000
 match 20 080b0001fff00000
 match 28 07058002000000
 match 40 07050002000000
 match 52 07058002000200
 match 64 07050002000200
-echo 'AVH-USB stock descriptors, module parameter types and UAC2 defaults PASS'
+# iap2_poll checks the OUT queue at +44 for POLLOUT|POLLWRNORM (0x104)
+# and the IN-free byte at +40 for POLLIN|POLLRDNORM (0x41).
+llvm-objcopy --dump-section .text="$work/iap" "$stock/usb_f_iap2.ko" "$work/copy.ko"
+match 84 2c0094e52c2084e22830d4e5020050e1410fa0130000a003000053e341008013
+echo 'AVH-USB stock descriptors, poll masks, module parameter types, UAC2 streams and rates PASS'

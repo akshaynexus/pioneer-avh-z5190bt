@@ -5,6 +5,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr::{addr_of_mut, null};
 mod video_h264;
+mod video_map;
 type Handle = *mut c_void;
 const SIZE: u32 = 840 * 480 * 2;
 const ENDPOINT: &[u8] = b"/var/run/avh-material/panel.sock\0";
@@ -151,7 +152,7 @@ pub unsafe extern "C" fn avh_video_connect(bin: Handle, sink: Handle, stride: u3
     }
     source
 }
-unsafe fn transfer(fd: c_int, src: Handle, packet: &[u8; 9], pts: u64) -> c_int {
+unsafe fn connect_panel(fd: c_int) -> bool {
     let mut address = Local {
         family: 1,
         path: [0; 108],
@@ -161,14 +162,15 @@ unsafe fn transfer(fd: c_int, src: Handle, packet: &[u8; 9], pts: u64) -> c_int 
     let timeout = [2i32, 0i32];
     let mut cred = [0u32; 3];
     let mut len = 12;
-    if setsockopt(fd, 1, 20, timeout.as_ptr(), 8) != 0
-        || setsockopt(fd, 1, 21, timeout.as_ptr(), 8) != 0
-        || connect(fd, &address, (2 + ENDPOINT.len()) as u32) != 0
-        || getsockopt(fd, 1, 17, cred.as_mut_ptr(), &mut len) != 0
-        || len != 12
-        || cred[1] != geteuid()
-        || send(fd, packet.as_ptr(), packet.len(), 0x4000) != 9
-    {
+    setsockopt(fd, 1, 20, timeout.as_ptr(), 8) == 0
+        && setsockopt(fd, 1, 21, timeout.as_ptr(), 8) == 0
+        && connect(fd, &address, (2 + ENDPOINT.len()) as u32) == 0
+        && getsockopt(fd, 1, 17, cred.as_mut_ptr(), &mut len) == 0
+        && len == 12
+        && cred[1] == geteuid()
+}
+unsafe fn transfer(fd: c_int, src: Handle, packet: &[u8; 9], pts: u64) -> c_int {
+    if !connect_panel(fd) || send(fd, packet.as_ptr(), packet.len(), 0x4000) != 9 {
         return -3;
     }
     let mut n = 0u32;
@@ -193,6 +195,9 @@ unsafe fn transfer(fd: c_int, src: Handle, packet: &[u8; 9], pts: u64) -> c_int 
         gst_mini_object_unref(buffer);
         return -3;
     }
+    push(src, buffer, pts)
+}
+unsafe fn push(src: Handle, buffer: *mut Buffer, pts: u64) -> c_int {
     (*buffer).pts = pts;
     (*buffer).duration = 33_333_333;
     if gst_app_src_push_buffer(src, buffer) == 0 {
@@ -200,6 +205,20 @@ unsafe fn transfer(fd: c_int, src: Handle, packet: &[u8; 9], pts: u64) -> c_int 
     } else {
         -4
     }
+}
+unsafe fn validate(src: Handle, event: u32, x: u16, y: u16, pts: u64) -> c_int {
+    if event > 7 || x >= 840 || y >= 480 || (!matches!(event, 1..=3) && (x != 0 || y != 0)) {
+        return -1;
+    }
+    if !matches!(event, 5 | 7) {
+        if !valid(src) || !video_h264::stream(src).is_null() || pts == u64::MAX {
+            return -1;
+        }
+        if gst_app_src_get_current_level_bytes(src) >= SIZE as u64 {
+            return -2;
+        }
+    }
+    0
 }
 /// # Safety
 /// The supplied appsrc must be configured and borrowed from the owner. It
@@ -212,16 +231,9 @@ pub unsafe extern "C" fn avh_video_send(
     y: u16,
     pts: u64,
 ) -> c_int {
-    if event > 7 || x >= 840 || y >= 480 || (!matches!(event, 1..=3) && (x != 0 || y != 0)) {
-        return -1;
-    }
-    if !matches!(event, 5 | 7) {
-        if !valid(src) || !video_h264::stream(src).is_null() || pts == u64::MAX {
-            return -1;
-        }
-        if gst_app_src_get_current_level_bytes(src) >= SIZE as u64 {
-            return -2;
-        }
+    let result = validate(src, event, x, y, pts);
+    if result != 0 {
+        return result;
     }
     let fd = socket(1, 1 | 0x80000, 0);
     if fd < 0 {

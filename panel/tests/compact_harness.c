@@ -3,6 +3,7 @@
  * a dedicated 48 KiB private stack with guard word, matching the controller
  * port budget. Only this test caller uses Linux syscalls under qemu-arm. */
 #include "../port/material_home.h"
+#include "../port/avh811/bridge.h"
 
 _Static_assert(sizeof(uintptr_t) == 4, "ARM32 only");
 _Static_assert(sizeof(struct material_info) == 60, "status layout");
@@ -249,6 +250,14 @@ __attribute__((used, noinline)) static void exercise(void) {
             REQUIRE(material_cover(cmd.a, cmd.b, cmd.c + 1, cover, sizeof cover) == MATERIAL_STALE);
             out.rc = material_cover(cmd.a, cmd.b, cmd.c, cover, sizeof cover);
             break;
+        case 18: {
+            struct avh_telemetry telemetry;
+            read_exact(&telemetry, sizeof telemetry);
+            REQUIRE(material_native_telemetry(cmd.a, &telemetry, sizeof telemetry - 1) ==
+                    MATERIAL_INVALID);
+            out.rc = material_native_telemetry(cmd.a, &telemetry, sizeof telemetry);
+            break;
+        }
         default:
             quit(200);
         }

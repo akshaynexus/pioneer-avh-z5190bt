@@ -47,15 +47,24 @@ fn control(f: &File, request: u32, arg: i32) -> io::Result<()> {
     Ok(())
 }
 pub(super) fn tap(device: &mut File, x: i32, y: i32) -> io::Result<()> {
+    emit(
+        device,
+        &[
+            (3u16, 0u16, x),
+            (3, 1, y),
+            (1, 330, 1),
+            (0, 0, 0),
+            (1, 330, 0),
+            (0, 0, 0),
+        ],
+    )
+}
+pub(super) fn next_track(device: &mut File) -> io::Result<()> {
+    emit(device, &[(1, 163, 1), (0, 0, 0), (1, 163, 0), (0, 0, 0)])
+}
+fn emit(device: &mut File, events: &[(u16, u16, i32)]) -> io::Result<()> {
     let mut bytes = vec![];
-    for (ty, code, val) in [
-        (3u16, 0u16, x),
-        (3, 1, y),
-        (1, 330, 1),
-        (0, 0, 0),
-        (1, 330, 0),
-        (0, 0, 0),
-    ] {
+    for &(ty, code, val) in events {
         bytes.extend([0; std::mem::size_of::<libc::input_event>() - 8]);
         bytes.extend(ty.to_ne_bytes());
         bytes.extend(code.to_ne_bytes());
@@ -66,7 +75,14 @@ pub(super) fn tap(device: &mut File, x: i32, y: i32) -> io::Result<()> {
 const TOUCH_NAME: &[u8] = b"AVH virtual panel";
 pub(super) fn make_touch() -> Result<File> {
     let mut d = File::options().write(true).open("/dev/uinput")?;
-    for (command, code) in [(100, 1), (100, 3), (101, 330), (103, 0), (103, 1)] {
+    for (command, code) in [
+        (100, 1),
+        (100, 3),
+        (101, 330),
+        (101, 163),
+        (103, 0),
+        (103, 1),
+    ] {
         control(&d, 0x40045500 + command, code)?
     }
     let name = TOUCH_NAME;

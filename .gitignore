@@ -3,6 +3,7 @@
 /firmware/
 /analysis/
 /tools/bin/
+/tools/include/unicorn/
 /tools/lib/
 /tools/qemu/
 /drivers/sources/

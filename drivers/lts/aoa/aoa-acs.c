@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // AVH-Z5190BT 8.11 Android accessory host interface, ARM32.
-#include <linux/idr.h>
-#include <linux/miscdevice.h>
+#include <linux/cdev.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
 
@@ -11,51 +11,131 @@
 #define HID_DESCRIPTOR 0x40085001
 #define HID_UNREGISTER 0x40045002
 #define TIMEOUT 2000
+#define ACS_MINOR_BASE 192
+#define HID_MINORS 128
+#define RX_PACKETS 10
+#define TX_LIMIT 16
+
+static bool legacy_hid_index;
+module_param(legacy_hid_index, bool, 0444);
+MODULE_PARM_DESC(legacy_hid_index, "Use 8.11 HID descriptor packet numbers instead of byte offsets");
 
 struct avh_phone {
 	struct usb_device *usb;
-	struct miscdevice acs, hid;
-	struct kref refs;
-	int id;
-	struct mutex io, reader;
+	struct device hid;
+	struct cdev hid_chr;
+	/* Serializes submission with close, suspend, reset and disconnect.
+	 * Neither a completion nor a sleeping reader/writer holds io.
+	 */
+	struct mutex io;
 	wait_queue_head_t wait;
 	struct urb *rx;
-	unsigned int tx_pipe, used;
-	int received;
-	bool pending, gone;
+	struct usb_anchor submitted;
+	atomic_t writes, error;
+	unsigned int tx_pipe, received, used, opens;
+	bool pending, suspended, gone;
 };
 
-static DEFINE_IDA(numbers);
+static struct usb_driver avh_driver;
+static const struct class hid_class = { .name = "aoahid" };
+static dev_t hid_base;
 
-static void destroy(struct kref *refs)
+static void destroy(struct device *dev)
 {
-	struct avh_phone *p = container_of(refs, struct avh_phone, refs);
+	struct avh_phone *p = container_of(dev, struct avh_phone, hid);
 
 	if (p->rx) {
 		kfree(p->rx->transfer_buffer);
 		usb_free_urb(p->rx);
 	}
 	usb_put_dev(p->usb);
-	ida_free(&numbers, p->id);
-	kfree(p->acs.name);
-	kfree(p->hid.name);
 	kfree(p);
+}
+
+/* Preserve the first asynchronous error until read, write or flush. */
+static void save_error(struct avh_phone *p, int status)
+{
+	if (status && status != -ENOENT && status != -ECONNRESET && status != -ESHUTDOWN)
+		atomic_cmpxchg(&p->error, 0, status == -EPIPE ? -EPIPE : -EIO);
+}
+
+static void complete_rx(struct urb *urb)
+{
+	struct avh_phone *p = urb->context;
+	int status = urb->status;
+
+	/* A terminating zero-length packet is not EOF. Re-arm even when
+	 * userspace waits in poll without issuing another read. usb_kill_urb()
+	 * prevents resubmission while a port is being quiesced.
+	 */
+	if (!status && !urb->actual_length) {
+		status = usb_submit_urb(urb, GFP_ATOMIC);
+		if (!status)
+			return;
+	}
+	save_error(p, status);
+	p->received = status ? 0 : urb->actual_length;
+	/* Publish the transfer buffer and length together to rx_idle(). */
+	smp_store_release(&p->pending, false);
+	wake_up_interruptible(&p->wait);
+}
+
+static bool rx_idle(struct avh_phone *p)
+{
+	/* Pairs with complete_rx() before accessing received or the buffer. */
+	return !smp_load_acquire(&p->pending);
+}
+
+static int start_rx(struct avh_phone *p)
+{
+	int rc;
+
+	lockdep_assert_held(&p->io);
+	p->used = p->received = 0;
+	WRITE_ONCE(p->pending, true);
+	rc = usb_submit_urb(p->rx, GFP_KERNEL);
+	if (rc)
+		WRITE_ONCE(p->pending, false);
+	return rc;
 }
 
 static int acs_open(struct inode *inode, struct file *file)
 {
-	struct avh_phone *p = container_of(file->private_data, struct avh_phone, acs);
+	struct usb_interface *intf = usb_find_interface(&avh_driver, iminor(inode));
+	struct avh_phone *p;
+	int rc;
 
-	kref_get(&p->refs);
-	file->private_data = p;
-	return stream_open(inode, file);
+	if (!intf)
+		return -ENODEV;
+	/* usb_open holds the core's minor_rwsem through this callback. */
+	p = usb_get_intfdata(intf);
+	mutex_lock(&p->io);
+	if (p->gone)
+		rc = -ENODEV;
+	else if (p->suspended)
+		rc = -EHOSTUNREACH;
+	else {
+		/* Only the first open starts the shared receive stream. */
+		rc = 0;
+		if (!p->opens) {
+			atomic_set(&p->error, 0);
+			rc = start_rx(p);
+		}
+		if (!rc) {
+			p->opens++;
+			get_device(&p->hid);
+			file->private_data = p;
+		}
+	}
+	mutex_unlock(&p->io);
+	return rc ?: stream_open(inode, file);
 }
 
 static int hid_open(struct inode *inode, struct file *file)
 {
-	struct avh_phone *p = container_of(file->private_data, struct avh_phone, hid);
+	struct avh_phone *p = container_of(inode->i_cdev, struct avh_phone, hid_chr);
 
-	kref_get(&p->refs);
+	get_device(&p->hid);
 	file->private_data = p;
 	return stream_open(inode, file);
 }
@@ -64,17 +144,88 @@ static int release(struct inode *inode, struct file *file)
 {
 	struct avh_phone *p = file->private_data;
 
-	kref_put(&p->refs, destroy);
+	put_device(&p->hid);
 	return 0;
 }
 
-static void complete_rx(struct urb *urb)
+static void drain(struct avh_phone *p)
 {
-	struct avh_phone *p = urb->context;
+	lockdep_assert_held(&p->io);
+	if (!usb_wait_anchor_empty_timeout(&p->submitted, 1000))
+		usb_kill_anchored_urbs(&p->submitted);
+}
 
-	p->received = urb->status ?: urb->actual_length;
-	smp_store_release(&p->pending, false);
-	wake_up_interruptible(&p->wait);
+static int acs_flush(struct file *file, fl_owner_t owner)
+{
+	struct avh_phone *p = file->private_data;
+	int rc;
+
+	mutex_lock(&p->io);
+	if (!p->gone)
+		drain(p);
+	rc = atomic_xchg(&p->error, 0);
+	mutex_unlock(&p->io);
+	return rc;
+}
+
+static int acs_release(struct inode *inode, struct file *file)
+{
+	struct avh_phone *p = file->private_data;
+
+	mutex_lock(&p->io);
+	if (!--p->opens && !p->gone) {
+		usb_kill_anchored_urbs(&p->submitted);
+		usb_kill_urb(p->rx);
+	}
+	mutex_unlock(&p->io);
+	return release(inode, file);
+}
+
+static __poll_t acs_poll(struct file *file, poll_table *wait)
+{
+	struct avh_phone *p = file->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(file, &p->wait, wait);
+	mutex_lock(&p->io);
+	if (p->gone) {
+		mask = EPOLLERR | EPOLLHUP;
+	} else if (!p->suspended) {
+		if (rx_idle(p)) {
+			if (p->received > p->used)
+				mask |= EPOLLIN | EPOLLRDNORM;
+			/* Another descriptor may have consumed the error
+			 * during flush. Do not leave a polling reader idle.
+			 */
+			else if (!atomic_read(&p->error))
+				save_error(p, start_rx(p));
+		}
+		if (atomic_read(&p->writes) < TX_LIMIT)
+			mask |= EPOLLOUT | EPOLLWRNORM;
+		if (atomic_read(&p->error))
+			mask |= EPOLLERR;
+	}
+	mutex_unlock(&p->io);
+	return mask;
+}
+
+static int check_io(struct avh_phone *p)
+{
+	int rc;
+
+	lockdep_assert_held(&p->io);
+	if (p->gone)
+		return -ENODEV;
+	if (p->suspended)
+		return -EHOSTUNREACH;
+	rc = atomic_xchg(&p->error, 0);
+	if (rx_idle(p) && p->used == p->received) {
+		int ret = start_rx(p);
+
+		if (ret)
+			return ret;
+	}
+	return rc;
 }
 
 static ssize_t acs_read(struct file *file, char __user *data, size_t size, loff_t *pos)
@@ -84,96 +235,105 @@ static ssize_t acs_read(struct file *file, char __user *data, size_t size, loff_
 
 	if (!size)
 		return 0;
-	if (mutex_lock_interruptible(&p->reader))
-		return -ERESTARTSYS;
 	for (;;) {
-		if (READ_ONCE(p->gone)) {
-			rc = -ENODEV;
-			break;
-		}
-		if (!smp_load_acquire(&p->pending)) {
-			if (p->received < 0) {
-				rc = p->received;
-				p->received = 0;
-				break;
-			}
-			if (p->received > p->used) {
-				rc = min_t(size_t, p->received - p->used, size);
-				if (copy_to_user(data, p->rx->transfer_buffer + p->used, rc))
-					rc = -EFAULT;
-				else
-					p->used += rc;
-				break;
-			}
-			p->used = 0;
-			p->received = 0;
-			mutex_lock(&p->io);
-			WRITE_ONCE(p->pending, true);
-			rc = p->gone ? -ENODEV : usb_submit_urb(p->rx, GFP_KERNEL);
-			mutex_unlock(&p->io);
-			if (rc) {
-				WRITE_ONCE(p->pending, false);
-				break;
-			}
-		}
-		if (file->f_flags & O_NONBLOCK) {
-			rc = -EAGAIN;
-			break;
-		}
-		rc = wait_event_interruptible(p->wait, !smp_load_acquire(&p->pending));
+		if (mutex_lock_interruptible(&p->io))
+			return -ERESTARTSYS;
+		rc = check_io(p);
 		if (rc)
 			break;
+		if (rx_idle(p) && p->received) {
+			rc = min_t(size_t, p->received - p->used, size);
+			if (copy_to_user(data, p->rx->transfer_buffer + p->used, rc)) {
+				rc = -EFAULT;
+				break;
+			}
+			p->used += rc;
+			if (p->used == p->received)
+				save_error(p, start_rx(p));
+			break;
+		}
+		mutex_unlock(&p->io);
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		rc = wait_event_interruptible(p->wait, rx_idle(p) ||
+				atomic_read(&p->error) || READ_ONCE(p->gone) ||
+				READ_ONCE(p->suspended));
+		if (rc)
+			return rc;
 	}
-	mutex_unlock(&p->reader);
+	mutex_unlock(&p->io);
 	return rc;
 }
 
 static void complete_tx(struct urb *urb)
 {
-	complete(urb->context);
+	struct avh_phone *p = urb->context;
+
+	save_error(p, urb->status);
+	atomic_dec(&p->writes);
+	wake_up_interruptible(&p->wait);
 }
 
 static ssize_t acs_write(struct file *file, const char __user *data, size_t size, loff_t *pos)
 {
 	struct avh_phone *p = file->private_data;
-	DECLARE_COMPLETION_ONSTACK(done);
 	struct urb *tx;
-	int rc;
 	void *buf;
+	int rc;
 
 	if (!size)
 		return 0;
+	for (;;) {
+		if (mutex_lock_interruptible(&p->io))
+			return -ERESTARTSYS;
+		rc = check_io(p);
+		if (rc)
+			goto out;
+		if (atomic_read(&p->writes) < TX_LIMIT)
+			break;
+		mutex_unlock(&p->io);
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		rc = wait_event_interruptible(p->wait, atomic_read(&p->writes) < TX_LIMIT ||
+				atomic_read(&p->error) || READ_ONCE(p->gone) ||
+				READ_ONCE(p->suspended));
+		if (rc)
+			return rc;
+	}
+
+	/* 8.11 queues writes asynchronously. Bound live buffers to 1 MiB per
+	 * accessory so a stopped phone cannot exhaust the receiver's memory.
+	 */
 	size = min_t(size_t, size, SZ_64K);
 	buf = memdup_user(data, size);
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
+	if (IS_ERR(buf)) {
+		rc = PTR_ERR(buf);
+		goto out;
+	}
 	tx = usb_alloc_urb(0, GFP_KERNEL);
 	if (!tx) {
 		kfree(buf);
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto out;
 	}
-	usb_fill_bulk_urb(tx, p->usb, p->tx_pipe, buf, size, complete_tx, &done);
-	/* 8.11 aoa_acs_write at image +0x263e00. End even a full-size
-	 * packet with a short transfer so a larger receiver buffer completes. */
-	tx->transfer_flags |= URB_ZERO_PACKET;
-	mutex_lock(&p->io);
-	rc = p->gone ? -ENODEV : usb_submit_urb(tx, GFP_KERNEL);
-	if (!rc) {
-		if (!wait_for_completion_timeout(&done, msecs_to_jiffies(TIMEOUT))) {
-			usb_kill_urb(tx);
-			rc = -ETIMEDOUT;
-		} else {
-			rc = tx->status ?: tx->actual_length;
-		}
+	usb_fill_bulk_urb(tx, p->usb, p->tx_pipe, buf, size, complete_tx, p);
+	tx->transfer_flags |= URB_ZERO_PACKET | URB_FREE_BUFFER;
+	usb_anchor_urb(tx, &p->submitted);
+	atomic_inc(&p->writes);
+	rc = usb_submit_urb(tx, GFP_KERNEL);
+	if (rc) {
+		atomic_dec(&p->writes);
+		usb_unanchor_urb(tx);
 	}
-	mutex_unlock(&p->io);
 	usb_free_urb(tx);
-	kfree(buf);
-	return rc;
+out:
+	mutex_unlock(&p->io);
+	return rc ? rc : size;
 }
 
 /* Control transfers are serialized with disconnect. The caller supplies only
- * report IDs and bytes. Recipient, request type and routing are fixed. */
+ * report IDs and bytes. Recipient, request type and routing are fixed.
+ */
 static int hid_send(struct avh_phone *p, u8 request, u16 id, u16 index,
 		    void *buf, u16 size)
 {
@@ -181,6 +341,8 @@ static int hid_send(struct avh_phone *p, u8 request, u16 id, u16 index,
 
 	if (p->gone)
 		return -ENODEV;
+	if (p->suspended)
+		return -EHOSTUNREACH;
 	n = usb_control_msg(p->usb, usb_sndctrlpipe(p->usb, 0), request,
 			    USB_TYPE_VENDOR | USB_RECIP_DEVICE, id, index, buf, size, TIMEOUT);
 	return n == size ? 0 : -EINVAL;
@@ -238,7 +400,12 @@ static long hid_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		for (offset = 0; step && offset < hdr.len; offset += step) {
 			u16 size = min_t(unsigned int, step, hdr.len - offset);
 
-			rc = hid_send(p, 56, hdr.id, offset, buf + offset, size);
+			/* 8.11 indexes chunks by ordinal, while standard AOA
+			 * indexes by byte position in the complete descriptor.
+			 */
+			u16 index = legacy_hid_index ? offset / step : offset;
+
+			rc = hid_send(p, 56, hdr.id, index, buf + offset, size);
 			if (rc)
 				break;
 		}
@@ -253,8 +420,8 @@ static long hid_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 }
 
 static const struct file_operations acs_ops = {
-	.owner = THIS_MODULE, .open = acs_open, .release = release,
-	.write = acs_write, .read = acs_read,
+	.owner = THIS_MODULE, .open = acs_open, .release = acs_release,
+	.write = acs_write, .read = acs_read, .poll = acs_poll, .flush = acs_flush,
 };
 
 static const struct file_operations hid_ops = {
@@ -262,73 +429,84 @@ static const struct file_operations hid_ops = {
 	.write = hid_write, .unlocked_ioctl = hid_ioctl,
 };
 
-static void unplug(struct avh_phone *p)
+static struct usb_class_driver acs_class = {
+	.name = "aoaACS%d", .fops = &acs_ops, .minor_base = ACS_MINOR_BASE,
+};
+
+static void unplug(struct usb_interface *intf, struct avh_phone *p)
 {
+	/* Publish hangup before the USB minor can be reused. Do not hold io
+	 * across usb_deregister_dev(), which waits for concurrent opens.
+	 */
 	mutex_lock(&p->io);
 	WRITE_ONCE(p->gone, true);
-	mutex_unlock(&p->io);
 	usb_kill_urb(p->rx);
-	kref_put(&p->refs, destroy);
+	usb_kill_anchored_urbs(&p->submitted);
+	mutex_unlock(&p->io);
+	wake_up_interruptible(&p->wait);
+	usb_deregister_dev(intf, &acs_class);
+	usb_set_intfdata(intf, NULL);
+	put_device(&p->hid);
 }
 
 static int attach(struct usb_interface *intf, const struct usb_device_id *id)
 {
 	struct usb_endpoint_descriptor *in, *out;
 	struct avh_phone *p;
-	int rc, size;
+	int rc, size, index;
 	void *buf;
 
 	rc = usb_find_common_endpoints(intf->cur_altsetting, &in, &out, NULL, NULL);
 	if (rc)
 		return rc;
-	size = usb_endpoint_maxp(in);
+	size = RX_PACKETS * usb_endpoint_maxp(in);
 	if (!size)
 		return -EINVAL;
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
-	p->id = ida_alloc_max(&numbers, 127, GFP_KERNEL);
-	if (p->id < 0) {
-		rc = p->id;
-		kfree(p);
-		return rc;
-	}
-	kref_init(&p->refs);
+	device_initialize(&p->hid);
+	p->hid.release = destroy;
+	p->hid.class = &hid_class;
+	p->hid.parent = &intf->dev;
 	mutex_init(&p->io);
-	mutex_init(&p->reader);
 	init_waitqueue_head(&p->wait);
+	init_usb_anchor(&p->submitted);
 	p->usb = usb_get_dev(interface_to_usbdev(intf));
 	p->tx_pipe = usb_sndbulkpipe(p->usb, out->bEndpointAddress);
-	p->acs = (struct miscdevice) {
-		.minor = MISC_DYNAMIC_MINOR, .fops = &acs_ops, .parent = &intf->dev,
-		.name = kasprintf(GFP_KERNEL, "aoaACS%d", p->id),
-	};
-	p->hid = (struct miscdevice) {
-		.minor = MISC_DYNAMIC_MINOR, .fops = &hid_ops, .parent = &intf->dev,
-		.name = kasprintf(GFP_KERNEL, "aoaHID%d", p->id),
-	};
 	p->rx = usb_alloc_urb(0, GFP_KERNEL);
 	rc = -ENOMEM;
-	if (!p->acs.name || !p->hid.name || !p->rx)
+	if (!p->rx)
 		goto fail;
 	buf = kmalloc(size, GFP_KERNEL);
 	if (!buf)
 		goto fail;
 	usb_fill_bulk_urb(p->rx, p->usb, usb_rcvbulkpipe(p->usb, in->bEndpointAddress),
 			  buf, size, complete_rx, p);
-	rc = misc_register(&p->acs);
+	usb_set_intfdata(intf, p);
+	rc = usb_register_dev(intf, &acs_class);
 	if (rc)
 		goto fail;
-	rc = misc_register(&p->hid);
-	if (rc) {
-		misc_deregister(&p->acs);
-		unplug(p);
-		return rc;
+	index = intf->minor - (IS_ENABLED(CONFIG_USB_DYNAMIC_MINORS) ? 0 : ACS_MINOR_BASE);
+	if (index >= HID_MINORS) {
+		rc = -ENOSPC;
+		goto deregister;
 	}
-	usb_set_intfdata(intf, p);
-	return 0;
+	p->hid.devt = hid_base + index;
+	rc = dev_set_name(&p->hid, "aoaHID%d", index);
+	if (rc)
+		goto deregister;
+	cdev_init(&p->hid_chr, &hid_ops);
+	p->hid_chr.owner = THIS_MODULE;
+	rc = cdev_device_add(&p->hid_chr, &p->hid);
+	if (!rc)
+		return 0;
+deregister:
+	unplug(intf, p);
+	return rc;
 fail:
-	kref_put(&p->refs, destroy);
+	usb_set_intfdata(intf, NULL);
+	put_device(&p->hid);
 	return rc;
 }
 
@@ -336,10 +514,55 @@ static void detach(struct usb_interface *intf)
 {
 	struct avh_phone *p = usb_get_intfdata(intf);
 
-	usb_set_intfdata(intf, NULL);
-	misc_deregister(&p->hid);
-	misc_deregister(&p->acs);
-	unplug(p);
+	cdev_device_del(&p->hid_chr, &p->hid);
+	unplug(intf, p);
+}
+
+static int pause_io(struct usb_interface *intf)
+{
+	struct avh_phone *p = usb_get_intfdata(intf);
+
+	mutex_lock(&p->io);
+	WRITE_ONCE(p->suspended, true);
+	drain(p);
+	usb_kill_urb(p->rx);
+	mutex_unlock(&p->io);
+	wake_up_interruptible(&p->wait);
+	return 0;
+}
+
+static int suspend(struct usb_interface *intf, pm_message_t message)
+{
+	return pause_io(intf);
+}
+
+static int restart_io(struct usb_interface *intf, bool reset)
+{
+	struct avh_phone *p = usb_get_intfdata(intf);
+	int rc = 0;
+
+	mutex_lock(&p->io);
+	WRITE_ONCE(p->suspended, false);
+	if (p->opens) {
+		if (reset)
+			atomic_set(&p->error, -EPIPE);
+		if (reset || p->received == p->used)
+			rc = start_rx(p);
+		save_error(p, rc);
+	}
+	mutex_unlock(&p->io);
+	wake_up_interruptible(&p->wait);
+	return rc;
+}
+
+static int resume(struct usb_interface *intf)
+{
+	return restart_io(intf, false);
+}
+
+static int post_reset(struct usb_interface *intf)
+{
+	return restart_io(intf, true);
 }
 
 #define ACCESSORY(pid) { USB_DEVICE_AND_INTERFACE_INFO(0x18d1, pid, 0xff, 0xff, 0) }
@@ -350,7 +573,36 @@ MODULE_DEVICE_TABLE(usb, phones);
 
 static struct usb_driver avh_driver = {
 	.name = "aoa_accessory", .probe = attach, .disconnect = detach, .id_table = phones,
+	.suspend = suspend, .resume = resume, .reset_resume = post_reset,
+	.pre_reset = pause_io, .post_reset = post_reset,
 };
-module_usb_driver(avh_driver);
+
+static int __init avh_init(void)
+{
+	int rc;
+
+	rc = alloc_chrdev_region(&hid_base, 0, HID_MINORS, hid_class.name);
+	if (rc)
+		return rc;
+	rc = class_register(&hid_class);
+	if (!rc) {
+		rc = usb_register(&avh_driver);
+		if (!rc)
+			return 0;
+		class_unregister(&hid_class);
+	}
+	unregister_chrdev_region(hid_base, HID_MINORS);
+	return rc;
+}
+
+static void __exit avh_exit(void)
+{
+	usb_deregister(&avh_driver);
+	class_unregister(&hid_class);
+	unregister_chrdev_region(hid_base, HID_MINORS);
+}
+
+module_init(avh_init);
+module_exit(avh_exit);
 MODULE_DESCRIPTION("Gerda Android accessory bulk and HID device nodes");
 MODULE_LICENSE("GPL");

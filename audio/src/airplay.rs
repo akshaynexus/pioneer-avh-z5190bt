@@ -132,7 +132,7 @@ pub fn run(path: &str, format: &str, rate: u32, mode: &str) -> Result<()> {
     let mut stream = Stream::open(format, rate)?;
     run_with(path, rate, mode, |mut dsp, route, changes| {
         let mut input = io::stdin().lock();
-        let mut output = io::stdout().lock();
+        let mut output = super::pcm_output()?;
         let mut pcm = vec![0u8; stream.max_frames * 10];
         let mut pts = 0;
         while let Some(packet) = next_packet(&mut input, pts)? {
@@ -148,7 +148,6 @@ pub fn run(path: &str, format: &str, rate: u32, mode: &str) -> Result<()> {
                 used += route.write(frame, &mut pcm[used..]);
             }
             output.write_all(&pcm[..used])?;
-            output.flush()?;
             pts += (block.len() / 2) as u64;
         }
         Ok(())

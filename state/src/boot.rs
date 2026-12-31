@@ -22,6 +22,16 @@ pub enum Command {
     LoadVirtualProfile,
     Surface(Event),
     Video(Event),
+    /// Negotiate three sealed, read-only UYVY slots and a private event stream.
+    /// The display still needs an explicit Resume before the first frame.
+    MapVideo,
+    /// Lend the emulated display to the local receiver and stream its input.
+    Project,
+    /// Keep display ownership during projection. The caller gets a single-use
+    /// 16-byte ticket for the decoder after the one-byte grant.
+    ProjectManaged,
+    /// Present the ticket and receive the sealed RGB565 buffer descriptor.
+    ProjectVideo,
 }
 impl Command {
     pub fn parse(args: &[&str]) -> Result<Self> {
@@ -50,6 +60,10 @@ impl Command {
             [1, b'l', night @ 0..=1, 0] => Ok(Self::Illumination(night != 0)),
             [1, b'f', f @ 0..=15, e @ 0..=63] => Ok(Self::Framebuffer(f, e)),
             [1, b'y', 0, 0] => Ok(Self::Video(Event::read(src)?.ok_or("Missing video event")?)),
+            [1, b'm', 3, 0] => Ok(Self::MapVideo),
+            [1, b'a', 0, 0] => Ok(Self::Project),
+            [1, b'a', 1, 0] => Ok(Self::ProjectManaged),
+            [1, b'a', 2, 0] => Ok(Self::ProjectVideo),
             [1, b'v', 0, 0] => Ok(Self::Surface(
                 Event::read(src)?.ok_or("Missing input event")?,
             )),
@@ -60,6 +74,10 @@ impl Command {
         let packet = match self {
             Self::Status => [1, b's', 0, 0],
             Self::LoadVirtualProfile => [1, b'c', 0, 0],
+            Self::MapVideo => [1, b'm', 3, 0],
+            Self::Project => [1, b'a', 0, 0],
+            Self::ProjectManaged => [1, b'a', 1, 0],
+            Self::ProjectVideo => [1, b'a', 2, 0],
             Self::Suspend => [1, b'p', 0, 0],
             Self::Resume => [1, b'r', 0, 0],
             Self::Stop => [1, b'q', 0, 0],
@@ -89,7 +107,15 @@ impl Command {
         Ok(stream)
     }
     pub fn request(self) -> Result<String> {
-        if matches!(self, Self::Surface(_) | Self::Video(_)) {
+        if matches!(
+            self,
+            Self::Surface(_)
+                | Self::Video(_)
+                | Self::MapVideo
+                | Self::Project
+                | Self::ProjectManaged
+                | Self::ProjectVideo
+        ) {
             return Err("Surface requires a binary reply".into());
         }
         let mut msg = String::new();
@@ -117,6 +143,10 @@ mod tests {
             Command::Framebuffer(4, 23),
             Command::Surface(Event::Down(60, 244)),
             Command::Video(Event::Resume),
+            Command::MapVideo,
+            Command::Project,
+            Command::ProjectManaged,
+            Command::ProjectVideo,
         ] {
             let mut bytes = vec![];
             op.write(&mut bytes).unwrap();
@@ -129,6 +159,9 @@ mod tests {
             [1, b'l', 2, 0],
             [1, b'f', 1, 64],
             [1, b'v', 0, 0],
+            [1, b'm', 1, 0],
+            [1, b'a', 0, 1],
+            [1, b'a', 3, 0],
         ] {
             assert!(Command::read(&bad[..]).is_err());
         }

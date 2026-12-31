@@ -255,7 +255,11 @@ const NATIVE_CAPTURES: [&str; 7] = [
 ];
 
 fn encode_rgba(pixels: Vec<u8>, name: &str, out_png: &Path) {
-    assert_eq!(pixels.len(), 840 * 480 * 4, "unexpected RGBA size for {name}");
+    assert_eq!(
+        pixels.len(),
+        840 * 480 * 4,
+        "unexpected RGBA size for {name}"
+    );
     assert!(
         pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
         "transparent pixel in {name}"
@@ -287,8 +291,12 @@ fn encode_native(dir: &Path) {
     let mut seen = BTreeSet::new();
     for name in NATIVE_CAPTURES {
         let raw = dir.join(format!("{name}.rgba"));
-        let pixels = fs::read(&raw).unwrap_or_else(|e| panic!("failed to read {}: {e}", raw.display()));
-        assert!(seen.insert(pixels.clone()), "duplicate native capture for {name}");
+        let pixels =
+            fs::read(&raw).unwrap_or_else(|e| panic!("failed to read {}: {e}", raw.display()));
+        assert!(
+            seen.insert(pixels.clone()),
+            "duplicate native capture for {name}"
+        );
         encode_rgba(pixels, name, &dir.join(format!("{name}.png")));
     }
     println!(
@@ -303,7 +311,10 @@ fn main() {
     let first = args.next().expect("ARM consumer or --encode-native");
     if first == "--encode-native" {
         let dir = PathBuf::from(args.next().expect("native capture directory"));
-        assert!(args.next().is_none(), "expected only --encode-native <directory>");
+        assert!(
+            args.next().is_none(),
+            "expected only --encode-native <directory>"
+        );
         encode_native(&dir);
         return;
     }
@@ -396,7 +407,7 @@ fn main() {
         for (i, p) in g.sections.iter().enumerate() {
             t.tile(i, g.sections.len());
             assert_eq!(t.info[9], 4);
-            assert_eq!(t.info[10], catalog::detail_code(&p.id), "{}", p.id);
+            assert_eq!(t.info[10], catalog::detail_code(p.id), "{}", p.id);
             assert!(t.pages.insert(t.info[10]));
             if p.id == "atmos" {
                 t.tap(786, 39);

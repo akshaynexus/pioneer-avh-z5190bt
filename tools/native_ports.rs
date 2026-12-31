@@ -2,6 +2,17 @@
 //! below are replaced in guest RAM. No device or actual updater is involved.
 use super::*;
 
+#[path = "native_catalog.rs"]
+pub(crate) mod catalog;
+#[path = "native_guidance.rs"]
+mod guidance;
+#[path = "native_mix.rs"]
+mod mix;
+#[path = "native_video.rs"]
+pub(crate) mod video;
+#[path = "native_wheel.rs"]
+pub(crate) mod wheel;
+
 const ANSWER: u32 = 0x2036_c600;
 const END: u32 = 0x2036_c4ec;
 const PIN: u32 = 0x2036_bf68;
@@ -18,6 +29,16 @@ const BRAKE: u32 = MODE_BASE + 0x22d;
 const PHASE: u32 = STS_BASE0 + 0x1c4a5;
 const INPUT_BANK: u32 = 0xa05a_1000;
 const CFG: u32 = 0xa05a_0000;
+const PROFILE: u32 = 0xa05a_2000;
+const PROFILE_BANK2: u32 = 0xa0cb_f2b0;
+const STORE: u32 = 0x2029_8810;
+const FLUSH: u32 = 0x202e_5104;
+const RING_EVENT: u32 = 0x2037_4344;
+const PROFILE_EVENT: u32 = 0x203d_d3f4;
+const DEMO_EVENT: u32 = 0x2036_b23c;
+const APP_ROUTE: u32 = 0x2038_32c8;
+const AA_EVENT: u32 = 0x2037_4144;
+const SIDE_EVENT: u32 = 0x203d_e088;
 
 // Keep only non-sensitive arguments. In particular, never retain the PIN.
 type Event = (u32, u32, u32);
@@ -33,8 +54,10 @@ fn intercept(d: &Cpu, targets: &[u32], calls: &RefCell<Vec<Event>>, body: &dyn F
             let a = d.reg(R0);
             let b = d.reg(R0 + 1);
             let event = match vma {
+                mix::PACKET => mix::event(d, a),
                 CMD | INPUT | WIN_OPEN | SELECT => (vma, a, b),
-                GUIDE | FORMAT => (vma, a, 0),
+                GUIDE | FORMAT | STORE | FLUSH | RING_EVENT | PROFILE_EVENT | DEMO_EVENT
+                | APP_ROUTE | AA_EVENT | SIDE_EVENT => (vma, a, 0),
                 VALUE if b == 3 => {
                     let p = d.bytes(d.reg(R0 + 2), 3);
                     (vma, a, u32::from_le_bytes([p[0], p[1], p[2], 0]))
@@ -79,6 +102,27 @@ fn setup(image: &[u8], state: u32, avh: u32, port: u32) {
     let b = board(image, state);
     let d = &b.d;
     let calls = RefCell::new(Vec::new());
+    if port == 95 {
+        mix::init(d);
+    }
+    if port == 82 {
+        d.write(0xa05b_bca0, &[4, 2]); // AVH-Z5190BT
+        d.write(CFG + 88, &[1, 0, 2]);
+        d.write(CFG + 187, &[1]);
+        d.write(CFG + 80, &[3]);
+        d.write(CFG + 234, &[3]); // navigation ATT
+        d.write(CFG + 38, &[4]);
+        d.write(0xa051_5eed, &[4]); // English
+        d.write(CFG + 66, &[1, 0, 3]);
+        d.write(0xa051_5ef0, &[1, 3]);
+        d.write(0xa019_23e4, &[1]);
+        d.put(0xa019_23e8, PROFILE);
+        d.put(0xa019_23f0, PROFILE_BANK2);
+        d.write(PROFILE_BANK2 + 0xad, &[1]);
+        d.write(PROFILE_BANK2 + 0x114, &[0, 1]); // left, no auto-launch
+        d.put(0xa040_3754, PROFILE + 0x400);
+        d.write(PROFILE + 0x407, &[1]);
+    }
     let pending = Cell::new(None::<[u32; 3]>);
     let payload = Cell::new(0);
     let now = Cell::new(3200);
@@ -99,6 +143,167 @@ fn setup(image: &[u8], state: u32, avh: u32, port: u32) {
         assert_eq!(t[394], 0x1f, "Source OFF allows distance readback only");
         assert_eq!(&t[395..400], &[1, 0, 1, 1, 2]);
         match port {
+            95 => {
+                mix::check(&b, avh, &t, &send, &now);
+                mix::touches(&b, &calls, now.get() + 500);
+                return;
+            }
+            82 => {
+                assert_eq!(&t[404..416], &[1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 3, 5]);
+                let changes = [
+                    (82, 2, 1), (83, 2, 1), (84, 2, 1), (85, 2, 1),
+                    (86, 2, 3), (87, 2, 1), (88, 2, 1), (89, 2, 1),
+                    (91, 2, 1), (92, 2, 1), (93, 2, 3), (94, 16, 5),
+                ];
+                for (op, target, old) in changes {
+                    d.write(CFG + 80, &[if op == 94 { 2 } else { 3 }]);
+                    let invalid = match op { 85 | 86 => 7, 93 => 4, 94 => 21, _ => 3 };
+                    for (a, b) in [(0, old), (invalid, old), (target, target), (target, 0),
+                        (target, u32::MAX), (old, target)]
+                    {
+                        send(op, a, b, &[]);
+                    }
+                    d.write(BRAKE, &[0]);
+                    send(op, target, old, &[]);
+                    d.write(BRAKE, &[1]);
+                    d.write(PHASE, &[3]);
+                    send(op, target, old, &[]);
+                    d.write(PHASE, &[1]);
+                }
+                d.write(CFG + 80, &[3]);
+                // AV is a two-state switch only for this model. Its other modes
+                // must never become either a target or a source of permission.
+                d.write(0xa05b_bca0, &[3]);
+                send(82, 2, 1, &[]);
+                d.write(0xa05b_bca0, &[4]);
+                d.put(0xa054_ff40, 9);
+                d.put(0xa054_ff44, 3);
+                send(82, 2, 1, &[]);
+                d.put(0xa054_ff40, 2);
+                d.put(0xa054_ff44, 4);
+                for mode in [0, 3, 4, 255] {
+                    d.write(CFG + 88, &[mode]);
+                    send(82, 2, 1, &[]);
+                    send(82, 2, mode.into(), &[]);
+                }
+                d.write(CFG + 88, &[1]);
+                send(85, 3, 1, &[]);
+                send(82, 2, 1, &[(INPUT, 1, 0)]);
+                d.write(CFG + 88, &[2]); // receiver echo
+                send(82, 2, 1, &[]);
+                d.write(STS_BASE0, &[13]);
+                send(82, 1, 2, &[]);
+                d.write(STS_BASE0, &[1]);
+                send(82, 1, 2, &[(INPUT, 0, 0)]);
+                send(83, 2, 1, &[(INPUT, 6, 1)]);
+                d.write(CFG + 187, &[2]);
+                send(83, 1, 2, &[(INPUT, 7, 2)]);
+
+                // Exercise the stock setters in guest RAM. Hook only their
+                // downstream notifications, including the profile flush.
+                d.write(CFG + 66, &[3]);
+                send(85, 2, 1, &[]); // cached AV format disagrees
+                d.write(CFG + 66, &[1]);
+                send(85, 3, 1, &[(STORE, 11, 0)]);
+                d.write(CFG + 90, &[1]);
+                send(86, 2, 3, &[]);
+                d.write(CFG + 90, &[2]);
+                send(86, 2, 3, &[(STORE, 11, 0)]);
+                assert_eq!(d.bytes(0xa051_5ef0, 3), [3, 2, 2]);
+                assert_eq!(d.bytes(CFG + 66, 4), [3, 0, 2, 2]);
+                d.write(0xa019_23e4, &[0]);
+                send(84, 2, 1, &[]);
+                send(88, 2, 1, &[]);
+                d.write(0xa019_23e4, &[1]);
+                d.put(0xa019_23e8, 0);
+                send(84, 2, 1, &[]);
+                d.put(0xa019_23e8, PROFILE);
+                d.write(PROFILE + 0x227, &[2]); // invalid ring profile
+                send(84, 2, 1, &[]);
+                d.write(PROFILE + 0x227, &[0]);
+                d.put(0xa019_23f0, 0);
+                send(88, 2, 1, &[]);
+                send(91, 2, 1, &[]);
+                send(92, 2, 1, &[]);
+                d.put(0xa019_23f0, PROFILE_BANK2);
+                d.put(0xa040_3754, 0);
+                send(88, 2, 1, &[]);
+                d.put(0xa040_3754, PROFILE + 0x400);
+                d.write(MODE_BASE + 0x480, &[3]); // pairing
+                send(84, 2, 1, &[]);
+                d.write(MODE_BASE + 0x480, &[1]);
+                send(84, 2, 1, &[(FLUSH, 12, 0), (RING_EVENT, 0x1bf, 0)]);
+                assert_eq!(d.bytes(PROFILE + 0x226, 2), [0, 1]);
+                send(84, 2, 1, &[]); // a repeat cannot invert it
+                d.write(0xa051_5ee8, &[1]);
+                send(88, 2, 1, &[]); // cached mix flag disagrees
+                d.write(0xa051_5ee8, &[0]);
+                send(88, 2, 1, &[(PROFILE_EVENT, 3, 0), (STORE, 1, 0)]);
+                assert_eq!(d.bytes(PROFILE_BANK2 + 0xad, 1), [2]);
+                assert_eq!(d.bytes(0xa051_5ee8, 1), [1]);
+                d.write(CFG + 80, &[4]); // Other
+                send(91, 2, 1, &[]);
+                d.write(CFG + 80, &[2]); // iPhone
+                send(87, 2, 1, &[]);
+                send(92, 2, 1, &[]);
+                d.write(CFG + 38, &[7]); // saved and active keyboard disagree
+                send(94, 16, 5, &[]);
+                d.write(CFG + 38, &[4]);
+                send(94, 16, 5, &[(STORE, 11, 0)]); // Arabic
+                d.write(CFG + 80, &[3]); // Android
+                send(94, 5, 16, &[]); // Android
+                d.write(STS_BASE0 + 0x2bb, &[1]);
+                send(87, 2, 1, &[]);
+                send(91, 2, 1, &[]);
+                send(92, 2, 1, &[]);
+                d.write(STS_BASE0 + 0x2bb, &[0]);
+                send(87, 2, 1, &[(STORE, 11, 0), (APP_ROUTE, 0, 0)]);
+                d.put(0xa008_b47c, 0);
+                send(91, 2, 1, &[]);
+                d.put(0xa008_b47c, 1);
+                d.write(0xa046_8124, &[2]); // stock side notification is enabled
+                send(91, 2, 1, &[(PROFILE_EVENT, 5, 0), (SIDE_EVENT, 1, 0)]);
+                d.put(0xa008_b480, 0);
+                send(92, 2, 1, &[]);
+                d.put(0xa008_b480, 1);
+                send(92, 2, 1, &[(PROFILE_EVENT, 5, 0), (AA_EVENT, 188, 0)]);
+                assert_eq!(d.bytes(PROFILE_BANK2 + 0x114, 2), [1, 2]);
+                send(93, 2, 3, &[(INPUT, 84, 0)]);
+                d.write(CFG + 234, &[2]); // receiver echo
+                d.write(STS_BASE0, &[2]);
+                send(89, 2, 1, &[]);
+                d.write(STS_BASE0, &[1]);
+                send(89, 2, 1, &[(DEMO_EVENT, 22, 0), (STORE, 11, 0)]);
+                let t = b.sample_payload(avh, 108, crate::TELEMETRY_BYTES, now.get() + 1200);
+                assert_eq!(&t[404..416], &[2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 16]);
+
+                // Go back the other way after the echoed changes. The camera
+                // format and camera input are separate receiver settings.
+                now.set(now.get() + 1300);
+                send(84, 1, 2, &[(FLUSH, 12, 0), (RING_EVENT, 0x1bf, 0)]);
+                send(85, 1, 3, &[(STORE, 11, 0)]);
+                send(86, 3, 2, &[(STORE, 11, 0)]);
+                send(87, 1, 2, &[(STORE, 11, 0), (APP_ROUTE, 1, 0)]);
+                send(88, 1, 2, &[(PROFILE_EVENT, 3, 0), (STORE, 1, 0)]);
+                send(89, 1, 2, &[(DEMO_EVENT, 23, 0), (STORE, 11, 0)]);
+                send(91, 1, 2, &[(PROFILE_EVENT, 5, 0), (SIDE_EVENT, 0, 0)]);
+                send(92, 1, 2, &[(PROFILE_EVENT, 5, 0), (AA_EVENT, 188, 0)]);
+                send(93, 1, 2, &[(INPUT, 83, 0)]);
+                d.write(CFG + 234, &[1]);
+                send(93, 3, 1, &[(INPUT, 85, 0)]);
+                d.write(CFG + 234, &[3]);
+                d.write(CFG + 80, &[2]);
+                send(94, 5, 16, &[(STORE, 11, 0)]);
+                d.write(CFG + 88, &[1]);
+                d.write(CFG + 187, &[1]);
+                let t = b.sample_payload(avh, 108, crate::TELEMETRY_BYTES, now.get() + 1200);
+                assert_eq!(&t[404..416], &[1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 3, 5]);
+                assert_eq!(d.bytes(INPUT_BANK + 0x132, 2), [2, 1]);
+                assert_eq!(d.bytes(CFG + 69, 1), [2]);
+                assert_eq!(b.s(VISIBLE), 1);
+                b.check_stack();
+                return;
+            }
             18 => {
                 send(17, 0, 0, &[(INPUT, 45, 0)]);
                 send(17, 1, 0, &[]);
@@ -180,7 +385,15 @@ fn setup(image: &[u8], state: u32, avh: u32, port: u32) {
     let targets = [
         CMD, VALUE, INPUT, GUIDE, FORMAT, PREPARE, MANUAL, CAMERA, WIN_OPEN, PIN, SELECT,
     ];
-    intercept(d, &targets, &calls, &|| {
+    let inputs = [
+        INPUT, STORE, FLUSH, RING_EVENT, PROFILE_EVENT, DEMO_EVENT, APP_ROUTE, AA_EVENT, SIDE_EVENT,
+    ];
+    let targets = match port {
+        82 => &inputs[..],
+        95 => mix::TARGETS,
+        _ => &targets[..],
+    };
+    intercept(d, targets, &calls, &|| {
         d.with_code_hook(
             avh,
             avh + 0x1c,
@@ -205,9 +418,12 @@ fn setup(image: &[u8], state: u32, avh: u32, port: u32) {
 }
 
 pub(crate) fn verify(image: &[u8], state: u32, avh: u32) -> String {
-    for port in [18, 33, 56, 62] {
+    for port in [18, 33, 56, 62, 82, 95] {
         setup(image, state, avh, port);
     }
+    guidance::verify(image, state, avh);
+    video::verify(image, state, avh);
+    wheel::verify(image, state, avh);
     calls(image, state);
     let b = board(image, state);
     for (index, signal) in [0xa040_3ade, 0xa040_3adf, 0xa051_5ef6]
@@ -226,7 +442,7 @@ pub(crate) fn verify(image: &[u8], state: u32, avh: u32) -> String {
         b.tick(ms + 2200);
         b.present(0, true);
     }
-    "Verified PIN guard, single-call controls, TA echoes, camera commands, Auto EQ setup and System Information without entering an update.".into()
+    "Verified PIN guard, single-call controls, CarPlay, Android Auto and AppRadio guidance volume and mute, Android Auto music level and USB isolation, TA echoes, input and system settings, steering assignments, MIXTRAX and button illumination packets, camera commands, Auto EQ setup and System Information without entering an update.".into()
 }
 
 fn calls(image: &[u8], state: u32) {

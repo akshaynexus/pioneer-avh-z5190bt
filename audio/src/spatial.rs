@@ -5,11 +5,9 @@ use crate::{Result, Wave};
 use crate::{Scene, Tuning, HEADROOM};
 #[cfg(test)]
 use avh_controls::dsp::dolby::{DolbyIeq, DolbyProfile};
-use avh_controls::{
-    dsp::{
-        cabin::Speakers,
-        dolby::{regulator_soft_limit, DapProcessor, DialogueFilter, DolbyConfig},
-    },
+use avh_controls::dsp::{
+    cabin::Speakers,
+    dolby::{regulator_soft_limit, DapProcessor, DialogueFilter, DolbyConfig},
 };
 use avh_state::spatial::Cabin;
 pub use avh_state::spatial::Profile;
@@ -209,9 +207,10 @@ impl SpatialDolby {
         out[3] = regulator_soft_limit((channels[3] * self.lfe_gain) as f64) as f32;
 
         // Discrete Surrounds (Ls, Rs): Surround Boost + IEQ/Regulator timbre match.
-        let [ls, rs] = self
-            .rear_dap
-            .tick(channels[4] * self.surround_gain, channels[5] * self.surround_gain);
+        let [ls, rs] = self.rear_dap.tick(
+            channels[4] * self.surround_gain,
+            channels[5] * self.surround_gain,
+        );
         out[4] = ls;
         out[5] = rs;
 
@@ -474,7 +473,8 @@ mod tests {
         let mut fc_energy_off = 0.0f64;
         let mut fc_energy_on = 0.0f64;
         for i in 0..48000 {
-            let x = (2.0 * std::f64::consts::PI * 2200.0 * (i as f64) / 48000.0).sin() as f32 * 0.05;
+            let x =
+                (2.0 * std::f64::consts::PI * 2200.0 * (i as f64) / 48000.0).sin() as f32 * 0.05;
             let frame = [0.0, 0.0, x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             let out_off = cabin_off.tick(&frame);
             let processed = stage_on.process(&frame, &mut buf);

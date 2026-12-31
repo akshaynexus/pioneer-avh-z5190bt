@@ -316,7 +316,11 @@ fn main() -> Result<()> {
         Some("assemble")=>{verify()?;stage::assemble()?;package::create()},
         Some("inspect")=>inspect::analyze(&checked_image()?),
         Some("lab")=>stage::stage(),
+        Some("vm-root")=>{stage::stage()?;stage::runtime()},
         Some("vm")=>vm::boot(),
+        Some("vm-gerda")=>vm::boot_guests(&[vm::Guest::Gerda]),
+        Some("vm-lts")=>vm::boot_guests(&[vm::Guest::Lts]),
+        Some("vm-both")=>vm::boot_guests(&[vm::Guest::Legacy,vm::Guest::Lts]),
         Some("compare")=>donor::report(),
         Some("probe")=>probe(),
         Some("stock-xz-blocks")=>compression::shard(env::args().nth(2).ok_or("Missing XZ worker")?.parse()?),
@@ -331,6 +335,6 @@ fn main() -> Result<()> {
             else{println!("Reference images absent. Skipping the optional donor comparison.")}
             vm::boot()
         },
-        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|native-assemble|native-original|receiver-image|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm|probe|driver|bench|all]".into())
+        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|native-assemble|native-original|receiver-image|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm-root|vm|vm-lts|vm-gerda|vm-both|probe|driver|bench|all]".into())
     }
 }

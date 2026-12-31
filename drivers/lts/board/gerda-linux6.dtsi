@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Amend only the pinned 8.11 tree in check.sh. The stock zero-length
+ * placeholder is not a second RAM bank. Keep cpu@1, the real memory
+ * node, interrupt specifiers, clock rates and board resources unchanged.
+ */
+/delete-node/ &{/memory};
+
+/ {
+	model = "Panasonic GERDA-C";
+
+	aliases {
+		serial0 = &{/serial@9c01c200};
+	};
+
+	/* The stock board file supplies channel 3 outside the DT. Keep it
+	 * offline until a bench identifies the clock provider, pin routing
+	 * and GIC interrupt translation. IRQ 144 is a legacy Linux number. */
+	i2c@9c059100 {
+		compatible = "panasonic,gerdac-mn-i2c";
+		reg = <0x9c059100 0x80>;
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	/* The controller packet ranges alone do not prove CPU ownership.
+	 * The board integrator must supply an exclusive no-map reservation.
+	 */
+	gerda-pcm {
+		compatible = "panasonic,gerda-pcm";
+		status = "disabled";
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/* The ARM decompressor otherwise accepts 0xa8000000 as a
+		 * 128 MiB aligned base when loaded farther up this bank.
+		 */
+		linux,usable-memory-range = <0xa6000000 0x09c00000>;
+	};
+};
+
+&{/interrupt-controller@60001000} {
+	#address-cells = <0>;
+};
+
+&{/clocks} {
+	/delete-property/ #address-cells;
+	/delete-property/ #size-cells;
+};

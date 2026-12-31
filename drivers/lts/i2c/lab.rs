@@ -27,6 +27,58 @@ fn word(input: &mut &[u8]) -> u32 {
     u32::from_le_bytes(n.try_into().unwrap())
 }
 
+fn irq_count() -> u32 {
+    let text = fs::read_to_string("/proc/interrupts").unwrap();
+    let mut lines = text
+        .lines()
+        .filter(|line| line.split_whitespace().last() == Some("mn-i2c-vm"));
+    let count = lines
+        .next()
+        .expect("no MN IRQ")
+        .split_whitespace()
+        .skip(1)
+        .map_while(|s| s.parse::<u32>().ok())
+        .sum();
+    assert!(lines.next().is_none(), "duplicate MN interrupt");
+    count
+}
+
+fn recover(fd: i32, trace: &std::path::Path) {
+    // The injected lost interrupt must be consumed exactly once.
+    assert_eq!(
+        fs::read_to_string("/sys/module/i2c_mn/parameters/lose_first_irq")
+            .unwrap()
+            .trim(),
+        "Y"
+    );
+    let mut bytes = [0u8; 257];
+    let mut msg = I2cMsg {
+        addr: 0x31,
+        flags: RD,
+        len: bytes.len() as u16,
+        buf: bytes.as_mut_ptr(),
+    };
+    let tx = Transfer {
+        msgs: &mut msg,
+        nmsgs: 1,
+    };
+    let before = irq_count();
+    assert_eq!(unsafe { ioctl(fd, 0x707, &tx) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(110));
+    assert_eq!(irq_count(), before);
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(
+        trace.contains("80240000\n802803ff\n"),
+        "interrupts still enabled after timeout"
+    );
+    assert_eq!(unsafe { ioctl(fd, 0x707, &tx) }, 1);
+    assert_eq!(irq_count() - before, bytes.len() as u32);
+    for (i, &byte) in bytes.iter().enumerate() {
+        assert_eq!(byte, 0xa0u8.wrapping_add(i as u8));
+    }
+    println!("AVH-I2C-RECOVERY-PASS");
+}
+
 fn main() {
     assert!(fs::read("/proc/device-tree/compatible")
         .unwrap()
@@ -49,12 +101,21 @@ fn main() {
         })
         .unwrap();
     let dev = std::path::Path::new("/dev").join(path.file_name().unwrap());
+    assert_eq!(dev, std::path::Path::new("/dev/i2c-3"));
+    let parent = fs::canonicalize(path.join("..")).unwrap();
+    assert_eq!(parent.file_name().unwrap(), "gerda-mn-i2c.3");
     let adapter = OpenOptions::new().read(true).write(true).open(dev).unwrap();
     let fd = adapter.as_raw_fd();
     let mut funcs = 0u32;
     assert_eq!(unsafe { ioctl(fd, 0x705, &mut funcs) }, 0);
     assert_eq!(funcs, 1);
+    if std::env::args().nth(1).as_deref() == Some("--recover") {
+        recover(fd, &path.join("mn_trace"));
+        return;
+    }
     let reference = fs::read("/i2c.ref").unwrap();
+    let before = irq_count();
+    let mut irqs = 0;
     let mut input = &reference[..];
     let mut total = 0;
     for (case, mut msgs) in std::iter::once(Vec::new()).chain(cases()).enumerate() {
@@ -89,6 +150,8 @@ fn main() {
             .map(|s| u32::from_str_radix(s, 16).unwrap())
             .collect();
         assert_eq!(actual, expected, "I2C trace case {case}");
+        // Every IFCT read in the unmodified ARM trace starts one IRQ.
+        irqs += expected.iter().filter(|&&v| v >> 16 == 0x20).count() as u32;
         total += actual.len();
         for m in msgs {
             let (bytes, rest) = input.split_at(m.data.len());
@@ -101,5 +164,9 @@ fn main() {
         "Gerda I2C: rate + {} transfers, {total} stock register accesses matched",
         cases().len()
     );
+    assert!(irqs > 0);
+    assert_eq!(irq_count() - before, irqs);
+    println!("Gerda I2C: {irqs} Linux IRQs matched the original IFCT reads");
+    println!("AVH-I2C-IRQ-PASS");
     println!("AVH-I2C-PASS");
 }

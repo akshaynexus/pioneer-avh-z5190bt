@@ -11,6 +11,10 @@ busybox uname -a
 busybox grep -q 'avh_lts_vm=1' /proc/cmdline
 busybox grep -q 'arm,vexpress,v2p-ca9' /proc/device-tree/compatible
 [ "$(busybox uname -r)" = "6.18.71-avh-lab" ]
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
+    . /bin/check-guest.sh
+    echo AVH-GERDA-DRIVERS-PASS
+fi
 cd /lib
 load() {
     for mod in "$@"; do
@@ -20,18 +24,122 @@ load() {
 # Verify no automatic peer or accidental success on an unsupported target.
 if busybox insmod ./iscdrv.ko 2>/tmp/refusal; then exit 1; fi
 busybox grep -q "No such device" /tmp/refusal
+check_isc_regions() {
+    busybox grep -q '^6a400000-6a403fff : gerda-isc-control' /proc/iomem
+    busybox grep -q '48004000-48004fff : gerda-isc-bells' /proc/iomem
+}
 busybox insmod ./iscdrv.ko vm=1
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then check_isc_regions; fi
 /bin/isc-test
+busybox rmmod iscdrv
+if busybox grep -q gerda-isc- /proc/iomem; then exit 1; fi
+[ ! -e /sys/class/isc/isc/vm_state ]
+if busybox grep -q isc-notify-vm /proc/interrupts; then exit 1; fi
+busybox insmod ./iscdrv.ko vm=1
+[ -e /sys/class/isc/isc/vm_state ]
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
+    check_isc_regions
+    echo AVH-ISC-RESERVED-PASS
+fi
+echo AVH-ISC-RELOAD-PASS
 load snd-pcm
+# A simulated ISC backend must never be paired with a physical PCM driver.
+if busybox insmod ./gerda_pcm.ko 2>/tmp/pcm-refusal; then exit 1; fi
+busybox grep -q 'No such device' /tmp/pcm-refusal
 busybox insmod ./gerda_pcm.ko vm=1
 /bin/pcm-test
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
+    busybox grep -q '^6a000000-6a3fffff : gerda-pcm' /proc/iomem
+    busybox rmmod gerda_pcm
+    [ ! -e /dev/gerda-peer0 ]
+    if busybox grep -q 'gerda-pcm' /proc/iomem; then exit 1; fi
+    busybox insmod ./gerda_pcm.ko vm=1
+    busybox grep -q '^6a000000-6a3fffff : gerda-pcm' /proc/iomem
+    echo AVH-PCM-RESERVED-PASS
+fi
+# Exercise the same standalone buffered decoder as the two-kernel comparison.
+# No physical sink, ALSA write, streaming client or phone session is involved.
+/bin/avh-audio airplay /audio24/settings.json alac24 48000 stereo24 \
+    </audio24/frame >/tmp/audio24.pcm
+busybox cmp /audio24/expected /tmp/audio24.pcm
+echo AVH-AUDIO24-PASS
+# Only the virtual Gerda peer is used. The settings and playback processes
+# load the same separate ISC and ALSA interposers as the receiver.
+for mode in flat delay; do
+    LD_PRELOAD=/lib/libavh_isc_bridge.so /bin/music-test configure "$mode"
+    LD_PRELOAD=/lib/libavh_dap.so ALSA_CONFIG_PATH=/audio24/alsa.conf /bin/music-test play "$mode"
+done
+echo AVH-AUDIO-BRIDGE-PASS
+/bin/busybox sh /phone-audio/test.sh
+check_video_regions() {
+    busybox grep -q '^6a800000-6aafffff : gerda-vpu-video' /proc/iomem
+    busybox grep -q '48008000-4800bfff : gerda-vpu-regs' /proc/iomem
+    busybox grep -q '48006010-48006013 : gerda-vpu-clock' /proc/iomem
+}
 busybox insmod ./vpu.ko vm=1
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then check_video_regions; fi
 /bin/vpu-test
+busybox rmmod vpu
+if busybox grep -q gerda-vpu- /proc/iomem; then exit 1; fi
+[ ! -e /sys/class/misc/vpu/vm_irq ]
+if busybox grep -q avh-vpu-vm /proc/interrupts; then exit 1; fi
+busybox insmod ./vpu.ko vm=1
+[ -e /sys/class/misc/vpu/vm_irq ]
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
+    check_video_regions
+    /bin/vpu-test
+    echo AVH-VPU-RESERVED-PASS
+fi
+echo AVH-VPU-RELOAD-PASS
+if busybox insmod ./i2c-mn.ko 2>/tmp/refusal; then exit 1; fi
+busybox grep -q "No such device" /tmp/refusal
 busybox insmod ./i2c-mn.ko vm=1
 /bin/i2c-test
+busybox rmmod i2c_mn
+if busybox grep -q mn-i2c-vm /proc/interrupts; then exit 1; fi
+busybox insmod ./i2c-mn.ko vm=1 lose_first_irq=1
+/bin/i2c-test --recover
+busybox rmmod i2c_mn
+if busybox grep -q mn-i2c-vm /proc/interrupts; then exit 1; fi
+busybox insmod ./i2c-mn.ko vm=1 test_sleep=1
+[ "$(busybox cat /sys/module/i2c_mn/parameters/test_sleep)" = Y ]
+/bin/i2c-test
+echo AVH-I2C-PM-PASS
+d=/sys/bus/platform/drivers/gerda-mn-i2c
+echo gerda-mn-i2c.3 > "$d/unbind"
+[ ! -e /dev/i2c-3 ]
+if busybox grep -q mn-i2c-vm /proc/interrupts; then exit 1; fi
+echo gerda-mn-i2c.3 > "$d/bind"
+/bin/i2c-test
+echo AVH-I2C-PLATFORM-PASS
+echo AVH-I2C-RELOAD-PASS
+# Load the modern crypto infrastructure in dependency order before the
+# network drivers. The retired Linux 3 internal APIs stay classified apart.
+load cryptd sha3_generic jitterentropy_rng drbg geniv seqiv echainiv
+for module in cryptd drbg seqiv echainiv; do
+    [ -d "/sys/module/$module" ]
+done
+busybox grep -q '^name *: stdrng$' /proc/crypto
+echo AVH-LTS-DEPENDENCIES-PASS
+# Verify the new module boundaries on the target, including dependencies.
+load scsi_common scsi_mod sd_mod raid_class usb-storage
+load mii usbnet cdc_ether cdc_ncm mdio-bus libphy smsc911x inet_diag tcp_diag
+[ -e /sys/class/net/eth0/device/driver ]
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
+    [ /sys/class/net/eth0/device -ef /sys/bus/platform/devices/smsc911x.0 ]
+fi
+load mc videodev videobuf2-common videobuf2-memops videobuf2-vmalloc videobuf2-v4l2 uvc uvcvideo
+echo AVH-IO-MODULES-PASS
 load ehci-hcd libdes des_generic ansi_cprng deflate xfrm_algo xfrm_ipcomp ah6 esp6
 load tunnel6 xfrm6_tunnel ipcomp6 mip6 ip6_tunnel ip6_gre
 load crc16 ecc ecdh_generic bluetooth hci_uart hci_vhci rfcomm bnep
+# mac80211_hwsim also links against virtio when the display bus is enabled.
+load virtio_ring virtio virtio_mmio virtio_console
+load virtio-rng
+busybox ifconfig lo 127.0.0.1 up
+busybox insmod /lib/vfb.ko vfb_enable=1 mode_option=840x480-16 videomemorysize=2097152
+/bin/avh-projection --about
+/bin/avh-projection-lab --loopback-panel /phone-audio
 load mmc_core cfg80211 libarc4 mac80211 mac80211_hwsim
 load brcmutil brcmfmac brcmfmac-cyw brcmfmac-bca brcmfmac-wcc
 load usbip-core vhci-hcd aic_load_fw aic8800_fdrv
@@ -49,6 +157,7 @@ load usb_f_iap2
 /bin/avh-usb-lab
 load usb_f_ss_lb aoa-acs g_avh_lab
 /bin/aoa-test
+/bin/avh-projection-lab --lab-usb /phone-audio
 echo AVH-LTS-MODULES-PASS
 trap - EXIT
 busybox poweroff -f

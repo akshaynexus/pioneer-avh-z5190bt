@@ -2,6 +2,10 @@
 
 ## Build targets at a glance
 
+* `./build.sh linux-3` builds the 3.14.19 reference image. `./build.sh linux-3-test` boots the ARM guest. `./build.sh linux-6` builds the 6.18.71 driver lab and runs its tests. `./build.sh linux-6-test` replays the saved lab. After both builds, `./build.sh linux-compare` tests them against one identical guest. See [test order, results and limitations](KERNEL-BENCHMARKS.md).
+* `./build.sh vm-linux-3` opens the 3.14 ARM guest. Use `./build.sh vm-linux-6` after building the 6.18 lab. Append `-test` to either target for the headless check. `./build.sh vm-linux-compare` compares both with [one read-only runtime](KERNEL-BENCHMARKS.md#linux-panel-and-touch). The firmware controller has its own [emulator](CONTROLLER-VM.md).
+* `./build.sh vm-wireless-test` exercises the app stack on 3.14. After the Linux 6 build, use `./build.sh vm-wireless-6-test` for 6.18 or `./build.sh vm-wireless-compare` to boot one image on each kernel. The latter command shares userspace and checks the image hash before and after each run. See [wireless testing](WIRELESS.md#run-the-wireless-emulator).
+
 * `./build.sh` and `./build.sh receiver` (default) build the vendor-free **portable Material 06** kit into `Builds/receiver-latest/` without Pioneer downloads or a Linux guest ([RECEIVER.md](RECEIVER.md)).
 * `./build.sh receiver-native` (and `./build.sh receiver-image` without `AVH_BOARD`) links **native Material 07** into the pinned local India 8.11 controller image and publishes `Builds/native-latest/` (`source.zip`, `CVJ2791-G.avh.candidate`, `image.json`, `SHA256SUMS`, logs, and emulated screenshots). Keep `CVJ2791-G.avh.candidate` off USB. See [NATIVE.md](NATIVE.md), [NATIVE-STARTUP.md](NATIVE-STARTUP.md), [NATIVE-TOUCH.md](NATIVE-TOUCH.md), [SOURCE-ROUTING.md](SOURCE-ROUTING.md), [LIGHT.md](LIGHT.md), [NATIVE-AUDIO.md](NATIVE-AUDIO.md), [NATIVE-WIRELESS.md](NATIVE-WIRELESS.md), and [RECOVERY.md](RECOVERY.md).
 * `AVH_BOARD=<board-dir> ./build.sh receiver-image` runs the external full-board integrator assembler requiring `application.elf` and `application.rom` ([RECEIVER.md](RECEIVER.md#when-a-complete-board-build-exists)).
@@ -39,6 +43,23 @@ cd "$where/Pioneer firmware"
 
 If the offline archive is present, the build checks its contents, points Cargo at the bundled crate sources, uses a project-local Cargo home and disables the download fallback in the fetch scripts. Rust itself and the host tools above remain prerequisites. For the networked workflow, leave out the offline archive. Downloads go through the pinned SHA-256 checks. If an upstream file has changed, stop and review its provenance. No other regional firmware is substituted.
 
+## Parallel builds
+
+`make` and Cargo share one job pool sized to every CPU. The Linux 6 lab also
+builds its independent drivers side by side, and boots the VExpress guest
+while it checks the board model and the Gerda configuration. Each of those
+steps prints its log when it ends, followed by `AVH-TIME` and its duration.
+
+## Build progress in AK Code
+
+In an AK Code terminal, `./build.sh` reports the longer targets (`receiver*`, `release`, `firmware`, `kernel`, `linux-*`, `test`, `lint`, `startup`, the `*-test` and `*-compare` targets and the `*-bench` targets) to the thread's build list through [akcode-progress](https://github.com/akshaynexus/akcode-progress). Output and exit status are unchanged.
+
+* **Percentage and ETA** come from the last successful run of the same target, saved under `out/progress-times/`. A first run has no history: the Linux 6 lab, `vm-wireless-compare`, `startup` and the `*-bench` targets then count their numbered steps, and other targets show the elapsed time and the crate being compiled.
+* **Retrying** a target replaces its previous entry. AK Code removes a finished entry from the live list after a minute. A failed build stays in the history until you dismiss it.
+* **Interrupting** a build with Ctrl-C or `kill` withdraws its entry. A build killed with `SIGKILL` cannot report that, so AK Code drops it after ten minutes of silence.
+
+This happens only when AK Code provides a progress endpoint. Set `AKCODE_PROGRESS=0` to turn it off. Builds from an offline bundle run without it. Comparisons and benchmarks skip CPU and memory sampling and report every five seconds to keep their timing clean.
+
 ## Everyday commands
 
 ```sh
@@ -55,6 +76,7 @@ If the offline archive is present, the build checks its contents, points Cargo a
 ./build.sh receiver-native       # Native Material 07 linked into local India 8.11 (Builds/native-latest)
 ./build.sh receiver-image        # Native Material 07 by default, or external board link when AVH_BOARD is set
 ./build.sh release               # Earlier Linux workbench 05, audio check and local bench package
+./build.sh all-compare           # Both Linux comparisons in parallel
 JOBS=4 ./build.sh ui             # Optional concurrency limit
 OFFLINE_KIT=1 ./build.sh release # Also save local inputs for future builds
 ```
@@ -76,7 +98,7 @@ Install the Linux host tools listed in [NATIVE.md](NATIVE.md) and add the Rust t
 (cd Builds/native-latest && sha256sum --quiet --check SHA256SUMS)
 ```
 
-On a busy host, `JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native` gives GNU Make 32 jobs and caps the concurrent Unicorn scenario workers in `native-check` at four. Normally the worker count follows `JOBS` (default `nproc`) up to 16. The optional positive cap leaves all 19 scenarios, the other checks and the receiver code unchanged.
+On a busy host, `JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native` gives GNU Make 32 jobs and caps the concurrent Unicorn scenario workers in `native-check` at four. Normally the worker count follows `JOBS` (default `nproc`) up to 16. The cap changes concurrency only. The current suite exercises 29 ARM scenarios.
 
 For live scenario timings, run `AVH_NATIVE_PROGRESS=out/native/progress-j32-01.log JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native`. In another terminal at the same project root, run `tail -n +1 -F out/native/progress-j32-01.log`. The file appears when `native-check` starts. Choose a fresh filename each run. Existing files and symlinks are refused. The final `PASS native-check` covers all scenarios and seven frame checks. Packaging follows. The build never reuses or packages this log.
 
@@ -105,7 +127,7 @@ Downloaded Pioneer files stay local and are excluded from Git and `source.zip`.
 | `logs/compact-stress.log` | ARM page and choice coverage, actual render count, peak heap, free margin and stack use against the [native budgets](NATIVE-STARTUP.md) |
 | `logs/native-check.log` | Results of the 19 Unicorn scenarios on the assembled candidate, including startup guards, touch, presentation, clock and stock services |
 
-The [capture guide](native/README.md) distinguishes two sources. Unicorn runs the candidate for seven frames in `screens/` (`logs/native-check.log` and `logs/encode-native.log`). A separate `qemu-arm` run of the compact harness uses synthetic inputs for the 61 settings pages and `home-with-clock.png` in `screens/details/` (`logs/compact-gallery.log`). All 69 images are emulated.
+The [capture guide](native/README.md) distinguishes two sources. Unicorn runs the candidate for seven frames in `screens/` (`logs/native-check.log` and `logs/encode-native.log`). A separate `qemu-arm` run of the compact harness uses synthetic inputs for the 65 settings pages and `home-with-clock.png` in `screens/details/` (`logs/compact-gallery.log`). All 73 images are emulated.
 
 **Keep `CVJ2791-G.avh.candidate` off USB.** It is not installable. These checks cannot establish [updater acceptance](FLASHING.md) or [independent hardware recovery](RECOVERY.md).
 

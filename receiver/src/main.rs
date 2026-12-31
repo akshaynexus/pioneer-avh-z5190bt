@@ -14,6 +14,8 @@ use avh_state::connection::{Gateway, Mode, Step};
 use avh_state::wireless;
 mod accessory;
 mod pioneer;
+#[cfg(feature = "projection")]
+mod projection;
 use serde::Deserialize;
 use std::{env, fs, io, os::fd::AsFd};
 #[cfg(feature = "bluez")]
@@ -29,6 +31,8 @@ struct Config {
     interface: Option<String>,
     android_virtual_port: Option<u8>,
     carplay: Option<AppleProfile>,
+    #[cfg(feature = "projection")]
+    projection: Option<projection::Settings>,
 }
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
@@ -75,6 +79,9 @@ impl Apple {
         }
     }
     fn validate(&self) -> Result<()> {
+        self.validate_service(false)
+    }
+    fn validate_service(&self, owned: bool) -> Result<()> {
         self.authentication()?;
         for field in [
             &self.name,
@@ -88,24 +95,40 @@ impl Apple {
                 return Err("Invalid board identity".into());
             }
         }
+        if owned {
+            return if self.instance.is_none() && matches!(self.handoff, AppleMode::Invitation) {
+                Ok(())
+            } else {
+                Err("Choose one CarPlay media service".into())
+            };
+        }
         match (&self.instance, self.handoff) {
             (Some(instance), _) => PublicService::valid_name(instance),
             (None, AppleMode::PioneerBonjour) => Ok(()),
             _ => Err("Invitation requires a DNS-SD instance".into()),
         }
     }
-    fn endpoint(&self, bt_mac: [u8; 6], peer: [u8; 6]) -> Result<Endpoint> {
-        let handoff = match self.handoff {
-            AppleMode::Invitation => {
-                let service = PublicService::resolve(
-                    self.instance.as_deref().ok_or("Missing DNS-SD instance")?,
-                )?;
-                if !service.complete() {
-                    return Err("Local receiver has incomplete public service details".into());
+    fn endpoint(
+        &self,
+        bt_mac: [u8; 6],
+        peer: [u8; 6],
+        owned: Option<PublicService>,
+    ) -> Result<Endpoint> {
+        let handoff = if let Some(service) = owned {
+            Handoff::Invitation(service)
+        } else {
+            match self.handoff {
+                AppleMode::Invitation => {
+                    let service = PublicService::resolve(
+                        self.instance.as_deref().ok_or("Missing DNS-SD instance")?,
+                    )?;
+                    if !service.complete() {
+                        return Err("Local receiver has incomplete public service details".into());
+                    }
+                    Handoff::Invitation(service)
                 }
-                Handoff::Invitation(service)
+                AppleMode::PioneerBonjour => Handoff::PioneerBonjour { peer },
             }
-            AppleMode::PioneerBonjour => Handoff::PioneerBonjour { peer },
         };
         Ok(Endpoint {
             name: self.name.clone(),
@@ -120,6 +143,17 @@ impl Apple {
     }
 }
 impl Config {
+    fn integrated(&self, mode: Mode) -> bool {
+        #[cfg(feature = "projection")]
+        if let Some(settings) = &self.projection {
+            return settings.enabled(mode);
+        }
+        let _ = mode;
+        false
+    }
+    fn android_enabled(&self) -> bool {
+        self.android_virtual_port.is_some() || self.integrated(Mode::Android)
+    }
     fn load(path: &str) -> Result<Self> {
         if fs::metadata(path)?.len() > 16384 {
             return Err("Oversized receiver settings".into());
@@ -130,7 +164,11 @@ impl Config {
     }
     fn validate(&self) -> Result<()> {
         self.selection().validate()?;
-        if self.android_virtual_port.is_none() && self.carplay.is_none() {
+        #[cfg(feature = "projection")]
+        if let Some(settings) = &self.projection {
+            settings.validate(self.android_virtual_port.is_some(), self.carplay.is_some())?;
+        }
+        if !self.android_enabled() && self.carplay.is_none() {
             return Err("No receiver integration configured".into());
         }
         if self
@@ -151,7 +189,11 @@ impl Config {
             return Err("Invalid SSID".into());
         }
         if let Some(AppleProfile::Manual(info)) = &self.carplay {
-            info.validate()?;
+            info.validate_service(self.integrated(Mode::Apple))?;
+            #[cfg(feature = "projection")]
+            if let Some(settings) = &self.projection {
+                settings.check_accessory(info.authentication()?)?;
+            }
         }
         Ok(())
     }
@@ -165,7 +207,7 @@ impl Config {
     fn report(&self, platform: Option<Mode>) -> WirelessStatus {
         let mut status = WirelessStatus::new(&self.ssid, self.channel);
         status.configured = (u8::from(self.carplay.is_some()) * Mode::Apple.mask())
-            | (u8::from(self.android_virtual_port.is_some()) * Mode::Android.mask());
+            | (u8::from(self.android_enabled()) * Mode::Android.mask());
         status.platform = platform.map_or(0, Mode::mask);
         status
     }
@@ -220,7 +262,7 @@ impl Config {
         gateway: &Gateway,
         status: &mut WirelessStatus,
     ) -> Result<()> {
-        if self.android_virtual_port.is_none() && mode == Mode::Android
+        if !self.android_enabled() && mode == Mode::Android
             || self.carplay.is_none() && mode == Mode::Apple
         {
             return Err("Platform integration disabled".into());
@@ -238,12 +280,19 @@ impl Config {
             (Mode::Apple, Some(AppleProfile::Manual(info))) => Some(info),
             _ => None,
         };
-        if mode == Mode::Android {
+        #[cfg(feature = "projection")]
+        let local = self.projection.as_ref().filter(|s| s.enabled(mode));
+        #[cfg(feature = "projection")]
+        if let Some(settings) = local.filter(|_| mode == Mode::Android) {
+            status.error = wireless::ERR_ANDROID_IDENTITY;
+            settings.check_android()?;
+        }
+        if let Some(port) = self.android_virtual_port.filter(|_| mode == Mode::Android) {
             status.error = wireless::ERR_BRIDGE;
             avh_receiver::onboard::local_bridge()?;
             println!(
                 "Android transport on local virtual bus {}",
-                aoa::Port::available_bus(self.android_virtual_port.unwrap())?
+                aoa::Port::available_bus(port)?
             );
         }
         status.error = wireless::ERR_AP;
@@ -260,7 +309,20 @@ impl Config {
             Mode::Android => {
                 let phone = android::accept(&mut ap, &mut connection.stream)?;
                 status.error = wireless::ERR_BRIDGE;
-                let usb = aoa::Port::attach(self.android_virtual_port.unwrap())?;
+                #[cfg(feature = "projection")]
+                if let Some(settings) = local {
+                    return settings.android(
+                        phone,
+                        || ap.healthy(),
+                        || {
+                            gateway.set(Step::Transport);
+                            status.publish(TransportConnected, None);
+                            status.error = wireless::ERR_LINK;
+                        },
+                    );
+                }
+                let usb =
+                    aoa::Port::attach(self.android_virtual_port.ok_or("Missing USB bridge")?)?;
                 let stats = usb.project_with_handoff(
                     phone,
                     || ap.healthy(),
@@ -280,8 +342,26 @@ impl Config {
                 status.error = wireless::ERR_AP;
                 ap.wait_link_local()?;
                 status.error = wireless::ERR_PHONE;
-                let endpoint = cfg.endpoint(connection.local, connection.remote)?;
-                carplay::run(
+                #[cfg(feature = "projection")]
+                let (mut invitation, service) = if let Some(settings) = local {
+                    status.error = wireless::ERR_MFI_HELPER;
+                    settings.check_accessory(cfg.authentication()?)?;
+                    Some(settings.invite(&ap, connection.local)?)
+                } else {
+                    None
+                }
+                .unzip();
+                #[cfg(not(feature = "projection"))]
+                let service = None;
+                let endpoint = cfg.endpoint(connection.local, connection.remote, service)?;
+                status.error = wireless::ERR_PHONE;
+                #[cfg(feature = "projection")]
+                let mut pump = || invitation.as_mut().ok_or("No local listener")?.poll();
+                #[cfg(feature = "projection")]
+                let media = local.map(|_| &mut pump as &mut dyn FnMut() -> Result<bool>);
+                #[cfg(not(feature = "projection"))]
+                let media = None;
+                carplay::run_with_media(
                     &mut ap,
                     &mut connection.stream,
                     &endpoint,
@@ -291,6 +371,7 @@ impl Config {
                         status.publish(TransportConnected, None);
                         status.error = wireless::ERR_LINK;
                     },
+                    media,
                 )
                 .inspect_err(|error| {
                     if error.is::<iap2_mfi::MfiError>() {
@@ -306,6 +387,8 @@ fn main() -> Result<()> {
     let args = env::args().collect::<Vec<_>>();
     if args.len() != 3 {
         println!("Usage: avh-receiver <android|carplay|pioneer|bluez|validate> BOARD.json");
+        #[cfg(feature = "projection")]
+        println!("       avh-receiver android-usb STATE | check-projection BOARD.json");
         println!("android and carplay require an authorized RFCOMM socket as stdin.");
         println!("bluez requires the bluez feature and an existing BlueZ system service.");
         println!("pioneer requires the stock Bluetooth application with the SPP adapter.");
@@ -315,11 +398,26 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(feature = "projection")]
+    if args[1] == "android-usb" {
+        return projection::usb(std::path::Path::new(&args[2]));
+    }
     let config = Config::load(&args[2])?;
-    let gateway = Gateway::new(
-        config.carplay.is_some(),
-        config.android_virtual_port.is_some(),
-    );
+    #[cfg(feature = "projection")]
+    if args[1] == "check-projection" {
+        let mut radio = config.report(None);
+        // Discovery only. Do not load a driver, start an AP, open USB, change
+        // a Bluetooth pairing or overwrite the running receiver's snapshot.
+        let _ = config.selection().select(&mut radio, false);
+        let settings = config
+            .projection
+            .as_ref()
+            .ok_or("No local projection configuration")?;
+        let report = settings.readiness(radio.state)?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    let gateway = Gateway::new(config.carplay.is_some(), config.android_enabled());
     match args[1].as_str(){
         "validate"=>{println!("Configuration schema valid. No radio or phone accessed.");Ok(())}
         "pioneer"=>pioneer::serve(config,gateway),

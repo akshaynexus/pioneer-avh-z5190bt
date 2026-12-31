@@ -43,14 +43,17 @@ impl Bus {
         self.log.push((off << 16) | value);
         value
     }
-    fn write(&mut self, off: u32, val: u32) {
+    fn write(&mut self, cpu: &Cpu, off: u32, val: u32) {
         self.log.push(0x80000000 | (off << 16) | val);
         self.regs[(off / 4) as usize] = val;
         if off == 4 && val & 256 != 0 {
             self.busy = true;
+            // Model a slave with an inverted address bit on REV_DIR_ADDR
+            // transfers. The recorded bus value remains the actual ARM write.
+            let reverse = (cpu.get(STATE + 44) >> 16) & u32::from(REV_DIR_ADDR) != 0;
             self.regs[8] = match val & 255 {
                 0xaa | 0xab => 0x402, // inject address NACK
-                v if v & 1 == 1 => 0x810,
+                v if (v & 1 == 1) ^ reverse => 0x810,
                 _ => 0x600,
             };
         }
@@ -91,7 +94,7 @@ impl Bus {
                     if pc == 0x2707d4 {
                         cpu.set(R0, self.read(off));
                     } else {
-                        self.write(off, cpu.reg(R0 + 2));
+                        self.write(cpu, off, cpu.reg(R0 + 2));
                     }
                     pc = cpu.reg(LR) - BASE;
                     continue;
@@ -108,8 +111,8 @@ impl Bus {
                     assert_eq!(ret, 0, "8.11 I2C at {pc:x}");
                     // The START and continuation paths also use direct stores.
                     match pc {
-                        0x2715a0 | 0x2713f0 => self.write(4, cpu.get(MMIO + 4)),
-                        0x2715b8 => self.write(0, cpu.get(MMIO)),
+                        0x2715a0 | 0x2713f0 => self.write(cpu, 4, cpu.get(MMIO + 4)),
+                        0x2715b8 => self.write(cpu, 0, cpu.get(MMIO)),
                         _ => {}
                     }
                     if cpu.reg(PC) == STOP {
@@ -173,7 +176,7 @@ fn main() {
         let rc = cpu.reg(R0) as i32;
         assert_eq!(
             rc,
-            if msgs.first().is_some_and(|m| m.addr == 0x55) {
+            if msgs.iter().any(|m| m.addr == 0x55 && !m.data.is_empty()) {
                 -121
             } else {
                 msgs.len() as i32

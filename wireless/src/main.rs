@@ -1,4 +1,4 @@
-//! In-guest integration test, running on Linux 3.14.19. There is no connection
+//! In-guest integration test on the ARM VExpress kernels. There is no connection
 //! to an external network or phone. The startup test uses a separate guest.
 mod boot;
 mod controller;
@@ -6,6 +6,7 @@ mod discovery;
 mod handoff;
 mod iap_fixture;
 mod paneltest;
+mod projection;
 mod radios;
 mod serial;
 use avh_receiver::bluetooth;
@@ -25,6 +26,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ROOT: &str = "/opt/avh-lab";
+const ANDROID_TCP: &str = "/tmp/android-transport-ready";
 fn fixture(name: &str) -> std::path::PathBuf {
     let in_ram = env::var_os("AVH_VM_FIXTURES").is_some_and(|v| v == "/mnt");
     Path::new(if in_ram { "/mnt" } else { ROOT }).join(name)
@@ -291,8 +293,12 @@ fn client(which: Client) -> Result<()> {
     };
     let mut tcp =
         TcpStream::connect_timeout(&format!("{AP_IP}:{port}").parse()?, Duration::from_secs(5))?;
+    if which == Client::Android && projection::requested()? {
+        return projection::phone(tcp);
+    }
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
     if which == Client::Android {
+        save(ANDROID_TCP, "")?;
         let mut version = [0u8; 10];
         tcp.read_exact(&mut version)?;
         if version != [0, 3, 0, 6, 0, 1, 0, 1, 0, 7] {
@@ -420,6 +426,32 @@ fn exercise_android(controllers: &radios::Controllers) -> Result<()> {
             error: 0,
         })
     };
+    // USB attachment can only begin after the wireless station has a DHCP
+    // lease and a TCP connection. Budget that step separately, using the
+    // receiver's WPP deadline. A dead peer must fail immediately.
+    let start = std::time::Instant::now();
+    while !Path::new(ANDROID_TCP).try_exists()? {
+        if let Some(status) = phone.0.try_wait()? {
+            return Err(
+                format!("Wireless station exited before AAP TCP connect ({status})").into(),
+            );
+        }
+        if let Some(status) = receiver.0.try_wait()? {
+            return Err(format!(
+                "Android receiver exited during Wi-Fi setup ({status}, {:?})",
+                report()
+            )
+            .into());
+        }
+        if start.elapsed() > Duration::from_secs(45) {
+            return Err(format!(
+                "Timed out before Android TCP connect, status {:?}",
+                report()
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     // No udev daemon in the guest. Let the virtual host finish enumeration
     // before libusb caches its initial device list.
     wait_for(
@@ -470,6 +502,18 @@ fn exercise_android(controllers: &radios::Controllers) -> Result<()> {
     )?;
     println!("AVH-LAB Pioneer libaapsink through VHCI and WLAN passed AAP version exchange");
     println!("AVH-LAB packaged Android receiver confirmed handoff and released the virtual port");
+    // Reuse the same port, then simulate disconnect before the first frame.
+    // The previous session's teardown must never detach a new owner's port.
+    let pending = aoa::Port::attach(1)?;
+    if aoa::Port::available_bus(1).is_ok() {
+        return Err("Virtual port still available during setup".into());
+    }
+    drop(pending);
+    wait_for(
+        || aoa::Port::available_bus(1).is_ok_and(|id| id == bus),
+        "aborted Android port release",
+    )?;
+    println!("AVH-LAB Android port reused and released after early disconnect");
     Ok(())
 }
 
@@ -629,16 +673,36 @@ fn test_panel() -> Result<()> {
 }
 fn virtual_test() -> Result<()> {
     setup_guest()?;
-    println!(
-        "AVH-LAB booted from read-only SquashFS on {}",
-        fs::read_to_string("/proc/sys/kernel/osrelease")?.trim()
-    );
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease")?;
+    let release = release.trim();
+    let preloaded = match release {
+        "3.14.19" => false,
+        "6.18.71-avh-lab"
+            if fs::read_to_string("/proc/cmdline")?
+                .split_ascii_whitespace()
+                .any(|arg| arg == "avh_lts_wireless=1") =>
+        {
+            true
+        }
+        _ => return Err("Unknown guest kernel or missing radio setup".into()),
+    };
+    if !fs::read_to_string("/proc/mounts")?
+        .lines()
+        .any(|s| s.contains(" / squashfs ro,"))
+    {
+        return Err("Expected a read-only SquashFS guest".into());
+    }
+    println!("AVH-LAB booted from read-only SquashFS on {release}");
     test_panel()?;
-    for file in ["brcmutil.ko", "brcmfmac.ko", "usbip-core.ko", "vhci-hcd.ko"] {
-        run("/sbin/insmod", &[file])?;
+    // The files inside this SquashFS were built against 3.14. On 6.18 the
+    // matching initramfs has already loaded these before switching root.
+    if !preloaded {
+        for file in ["brcmutil.ko", "brcmfmac.ko", "usbip-core.ko", "vhci-hcd.ko"] {
+            run("/sbin/insmod", &[file])?;
+        }
     }
     let modules = fs::read_to_string("/proc/modules")?;
-    if !["brcmfmac ", "brcmutil "]
+    if !["brcmfmac ", "brcmutil ", "usbip_core ", "vhci_hcd "]
         .iter()
         .all(|name| modules.lines().any(|s| s.starts_with(name)))
     {
@@ -668,6 +732,9 @@ fn virtual_test() -> Result<()> {
         return Err("Unexpected virtual band map".into());
     }
     let controllers = radios::Controllers::start()?;
+    if preloaded && projection::requested()? {
+        return projection::exercise(&controllers);
+    }
     exercise_android(&controllers)?;
     exercise_wired_auth(&controllers)?;
     let mut ap = AccessPoint::start(SSID, handoff::CHANNEL)?;
@@ -691,6 +758,29 @@ fn check_apple_service() -> Result<()> {
         service.port,service.device_id.len(),service.public_key.len(),service.source_version.len(),service.complete());
     Ok(())
 }
+// Console writes reach the emulated PL011 asynchronously. Drain the tty
+// before poweroff so the last result line and the kernel reboot message
+// cannot be concatenated under load. Keep the host's exact marker checks.
+fn drain_console() -> io::Result<()> {
+    use std::io::IsTerminal;
+    let mut output = io::stdout().lock();
+    output.flush()?;
+    if output.is_terminal() {
+        loop {
+            // SAFETY: stdout is a live terminal descriptor. No user buffer
+            // is passed to the driver and nobody can close it under the lock.
+            if unsafe { libc::tcdrain(libc::STDOUT_FILENO) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if process::id() != 1 {
         if env::args().nth(1).as_deref() == Some("startup-client") {
@@ -721,6 +811,7 @@ fn main() -> Result<()> {
         }
     }
     if Path::new("/sbin/poweroff").is_file() {
+        let _ = drain_console();
         let _ = run("/sbin/poweroff", &["-f"]);
     }
     loop {

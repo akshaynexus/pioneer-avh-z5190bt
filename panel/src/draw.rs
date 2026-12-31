@@ -27,8 +27,14 @@ impl Theme {
     pub fn reveal(mut self, opacity: u32) -> Self {
         if opacity < 100 && !self.contrast {
             for role in [
-                &mut self.rail, &mut self.edge, &mut self.text, &mut self.hint,
-                &mut self.key, &mut self.on_key, &mut self.shade, &mut self.on_shade,
+                &mut self.rail,
+                &mut self.edge,
+                &mut self.text,
+                &mut self.hint,
+                &mut self.key,
+                &mut self.on_key,
+                &mut self.shade,
+                &mut self.on_shade,
                 &mut self.track,
             ] {
                 *role = tint(*role, self.canvas, opacity);
@@ -289,7 +295,7 @@ fn div255(x: u32) -> u8 {
 
 /// Integer square root via Newton iteration (exact floor(sqrt(n)), zero soft-float).
 #[inline(always)]
-fn isqrt_u32(n: u32) -> u32 {
+const fn isqrt_u32(n: u32) -> u32 {
     if n < 2 {
         return n;
     }
@@ -301,6 +307,40 @@ fn isqrt_u32(n: u32) -> u32 {
         }
         x = next;
     }
+}
+
+// Each radius has exactly `r` cap rows. A triangular table covers the common
+// buttons and cards in 1176 bytes of ROM without allocating any local RAM.
+const CAP_RADIUS: usize = 48;
+static CAP_WIDTHS: [u8; CAP_RADIUS * (CAP_RADIUS + 1) / 2] = {
+    let mut widths = [0; CAP_RADIUS * (CAP_RADIUS + 1) / 2];
+    let mut r = 1;
+    let mut i = 0;
+    while r <= CAP_RADIUS {
+        let mut y = 0;
+        while y < r {
+            widths[i] = cap_width(r as u32, y as u32) as u8;
+            i += 1;
+            y += 1;
+        }
+        r += 1;
+    }
+    widths
+};
+
+#[inline]
+const fn cap_width(r: u32, row: u32) -> u32 {
+    let y = (r - row) * 2 - 1;
+    isqrt_u32(4 * r * r - y * y)
+}
+
+#[inline(always)]
+fn fill_words(words: &mut [u32], pixel: u32) {
+    // Group stores on the word-aligned ARM framebuffer. Keep the tail exact
+    // for clipped corners, text backgrounds and narrow progress indicators.
+    let (blocks, rest) = words.as_chunks_mut::<8>();
+    blocks.fill([pixel; 8]);
+    rest.fill(pixel);
 }
 
 #[inline(always)]
@@ -335,7 +375,7 @@ fn fill_span(buf: &mut [u8], y: i32, x0: i32, x1: i32, px: [u8; 4]) {
     // SAFETY: slice length is a multiple of 4 and Pixmap backing Vec is 4-byte aligned on ARMv7.
     let (pre, mid, post) = unsafe { slice.align_to_mut::<u32>() };
     if pre.is_empty() && post.is_empty() {
-        mid.fill(word);
+        fill_words(mid, word);
     } else {
         for chunk in slice.as_chunks_mut::<4>().0 {
             *chunk = px;
@@ -513,7 +553,7 @@ impl Canvas {
         // SAFETY: data length is 840*480*4 (multiple of 4) and aligned for u32 writes.
         let (pre, mid, post) = unsafe { data.align_to_mut::<u32>() };
         if pre.is_empty() && post.is_empty() {
-            mid.fill(word);
+            fill_words(mid, word);
         } else {
             for chunk in data.as_chunks_mut::<4>().0 {
                 *chunk = bg;
@@ -613,15 +653,15 @@ impl<P: Surface> Canvas<P> {
             fill_span(buf, y, x0, x1, px);
         }
         // Rounded top and bottom caps with 4x sub-pixel integer AA edges.
-        let r2_16 = (rad as u32 * 2) * (rad as u32 * 2); // (2*r)^2 in half-pixel units
+        let radius = rad as usize;
+        let widths = (radius <= CAP_RADIUS).then(|| {
+            let start = radius * (radius - 1) / 2;
+            &CAP_WIDTHS[start..start + radius]
+        });
         for row in 0..rad {
-            // Distance from circle center in half-pixel units: 2*(rad - row) - 1
-            let dy2 = (2 * (rad - row) - 1) as u32;
-            let dy2_sq = dy2 * dy2;
-            let dx2 = if r2_16 > dy2_sq {
-                isqrt_u32(r2_16 - dy2_sq)
-            } else {
-                0
+            let dx2 = match widths {
+                Some(span) => u32::from(span[row as usize]),
+                None => cap_width(rad as u32, row as u32),
             };
             let full = (dx2 >> 1) as i32; // completely covered pixels from center of corner arc
             let frac = ((dx2 & 1) * 160 + 48).min(255); // smooth edge pixel coverage
@@ -965,9 +1005,13 @@ impl<P: Surface> Canvas<P> {
             self.thick_segment(pair[0].0, pair[0].1, pair[1].0, pair[1].1, rad_q4, c);
         }
     }
-    /// Pure-integer smooth cubic Hermite EQ curve (exact match to horizontal-tangent
-    /// Bezier `cubic_to(mid, y0, mid, y1, x1, y1)` with zero tiny_skia/soft-float).
     pub fn response(&mut self, points: &[(i32, i32)]) {
+        self.response_in(points, 0..W as i32);
+    }
+
+    /// Clip writes to the requested columns but retain the original Hermite
+    /// endpoints and slopes. A drag can cut either neighboring segment in half.
+    pub(crate) fn response_in(&mut self, points: &[(i32, i32)], columns: core::ops::Range<i32>) {
         let c = self.t.key;
         let px = ink_rgba(c);
         let rgb3 = [px[0], px[1], px[2]];
@@ -978,21 +1022,32 @@ impl<P: Surface> Canvas<P> {
         for pair in points.windows(2) {
             let (x0, y0) = pair[0];
             let (x1, y1) = pair[1];
+            let left = x0.max(columns.start);
+            let right = x1.min(columns.end - 1);
+            if left > right {
+                continue;
+            }
             #[cfg(all(feature = "vm-display", target_os = "none"))]
-            if vm::send(vm::CURVE, Area(x0, y0, x1, y1), c, [0; 4], "") {
+            if vm::send(
+                vm::CURVE,
+                Area(x0, y0, x1, y1),
+                c,
+                [left, right + 1, 0, 0],
+                "",
+            ) {
                 continue;
             }
             // The three-pixel stroke has full coverage on horizontal
             // segments. Skip the per-column slope and coverage divisions.
             if y0 == y1 && x0 <= x1 {
                 for y in y0 - 1..=y0 + 1 {
-                    fill_span(buf, y, x0, x1 + 1, px);
+                    fill_span(buf, y, left, right + 1, px);
                 }
                 continue;
             }
             let span = (x1 - x0).max(1);
             let dy = y1 - y0;
-            for x in x0..=x1 {
+            for x in left..=right {
                 if (x as u32) >= W {
                     continue;
                 }
@@ -1149,6 +1204,55 @@ impl<P: Surface> Canvas<P> {
     }
     pub fn note(&mut self, r: Area, s: &str, pt: i32) {
         self.text(r, s, pt, self.t.hint, false, false)
+    }
+}
+
+#[test]
+fn rounded_caps_match_the_geometric_radius() {
+    // Include cached shapes, the first computed radius and the largest
+    // possible radius on this screen. Check the floor without using isqrt.
+    for radius in 1..=H as usize / 2 {
+        let start = radius * (radius - 1) / 2;
+        for row in 0..radius {
+            let width = if radius <= CAP_RADIUS {
+                usize::from(CAP_WIDTHS[start + row])
+            } else {
+                cap_width(radius as u32, row as u32) as usize
+            };
+            let y = (radius - row) * 2 - 1;
+            let square = 4 * radius * radius - y * y;
+            assert!(width * width <= square && (width + 1) * (width + 1) > square);
+        }
+    }
+}
+
+#[test]
+fn clipped_span_stores_match_bytewise_pixels_and_preserve_guards() {
+    let color = [1, 36, 234, 255];
+    let width = W as i32;
+    for offset in 0..=3 {
+        let mut buf = [0xa5; 4 * W as usize + 8];
+        let mut expected = buf;
+        for (left, right) in [
+            (-40, -1),
+            (-1, 0),
+            (30, 22),
+            (-1, width + 1),
+            (width, width + 20),
+        ]
+        .into_iter()
+        .chain((0..=33).map(|len| (3, 3 + len)))
+        .chain((0..=33).map(|len| (width - len, width + 1)))
+        {
+            buf.fill(0xa5);
+            expected.fill(0xa5);
+            fill_span(&mut buf[offset..], 0, left, right, color);
+            for x in left.max(0)..right.min(width) {
+                let start = offset + x as usize * 4;
+                expected[start..start + 4].copy_from_slice(&color);
+            }
+            assert!(buf == expected, "offset {offset} span {left}..{right}");
+        }
     }
 }
 

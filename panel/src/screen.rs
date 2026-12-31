@@ -21,6 +21,7 @@ use std::{
 use std::{
     io::Read,
     mem::{size_of, zeroed},
+    os::fd::{AsFd, BorrowedFd},
     time::Duration,
 };
 #[cfg(not(target_os = "none"))]
@@ -185,6 +186,42 @@ impl Display {
         let layout = Screen::from_kernel(var, &fixed)?;
         Ok(Self { file, layout })
     }
+    /// Only accept scanouts whose complete phone viewport and colour order
+    /// are known. Never switch modes or expose the device fd to a decoder.
+    pub fn phone_format(&self) -> Option<u8> {
+        let fmt = &self.layout;
+        if !matches!(fmt.width, 800 | 840)
+            || fmt.height != 480
+            || fmt.bpp != 2
+            || fmt.bits != [5, 6, 5, 0]
+        {
+            return None;
+        }
+        match fmt.offsets[..3] {
+            [11, 5, 0] => Some(1),
+            [0, 5, 11] => Some(2),
+            _ => None,
+        }
+    }
+    pub fn phone_frame(&self, pixels: &[u8]) -> io::Result<()> {
+        if pixels.len() != 840 * 480 * 2 || self.phone_format().is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let fmt = &self.layout;
+        let start = fmt.y0 * fmt.stride + fmt.x0 * 2;
+        if fmt.width == 840 && fmt.stride == 1680 {
+            return self.file.write_all_at(pixels, start as u64);
+        }
+        // On an 800-wide screen discard only the two 20-pixel side bars.
+        let left = 840 - fmt.width;
+        for (y, row) in pixels.as_chunks::<1680>().0.iter().enumerate() {
+            self.file.write_all_at(
+                &row[left..left + fmt.width * 2],
+                (start + y * fmt.stride) as u64,
+            )?;
+        }
+        Ok(())
+    }
     pub fn show(&self, frame: &Frame) -> Result<()> {
         self.layout.paint(frame.p.pixels.data(), &self.file)
     }
@@ -314,7 +351,10 @@ impl Decoder {
             if self.sweep {
                 // Express travel in the compact editor's eight-pixel steps.
                 let dy = old_y - y;
-                return (Act::TuneBand(i), if self.expanded_eq { dy * 8 / 18 } else { dy });
+                return (
+                    Act::TuneBand(i),
+                    if self.expanded_eq { dy * 8 / 18 } else { dy },
+                );
             }
         }
         (act, x)
@@ -351,14 +391,14 @@ impl Decoder {
             tolerance: 32,
         }
     }
-    /// Commit once on release. Allow slight drift, require the same target,
-    /// and discard ambiguous multi-touch frames or a SYN_DROPPED sequence.
-    fn event(&mut self, ty: u16, code: u16, v: i32, frame: &Frame) -> Option<(Act, i32)> {
+    // Decode evdev state before deciding whether the current owner is
+    // Material or a phone. A phone press must never pick a hidden UI action.
+    fn track(&mut self, ty: u16, code: u16, v: i32) -> bool {
         if self.reset {
             if ty == 0 && code == 0 {
                 self.reset = false;
             }
-            return None;
+            return false;
         }
         match (ty, code) {
             (0, 3) => {
@@ -377,71 +417,77 @@ impl Decoder {
                 self.py = Some(self.y.scale(v, H))
             }
             (1, 330) => self.touched = v != 0,
-            (0, 0) => {
-                if let (Some(x), Some(y)) = (self.correct_x(), self.correct_y()) {
-                    let target = frame.pick(x, y);
-                    if let Some((a, ox, oy)) = self.start {
-                        if matches!(a, Act::Band(_)) && (oy < 201 || self.expanded_eq) {
-                            // Lock one frequency for the whole gesture. Tiny
-                            // movements select a band without changing gain.
-                            self.sweep |= (oy - y).abs() >= if self.expanded_eq { 10 } else { 8 };
-                            if (ox - x).abs() > self.tolerance.min(28) {
-                                self.cancelled = true;
+            (0, 0) => return true,
+            _ => (),
+        }
+        false
+    }
+    /// Commit once on release. Allow slight drift, require the same target,
+    /// and discard ambiguous multi-touch frames or a SYN_DROPPED sequence.
+    fn event(&mut self, ty: u16, code: u16, v: i32, frame: &Frame) -> Option<(Act, i32)> {
+        if self.track(ty, code, v) {
+            if let (Some(x), Some(y)) = (self.correct_x(), self.correct_y()) {
+                let target = frame.pick(x, y);
+                if let Some((a, ox, oy)) = self.start {
+                    if matches!(a, Act::Band(_)) && (oy < 201 || self.expanded_eq) {
+                        // Lock one frequency for the whole gesture. Tiny
+                        // movements select a band without changing gain.
+                        self.sweep |= (oy - y).abs() >= if self.expanded_eq { 10 } else { 8 };
+                        if (ox - x).abs() > self.tolerance.min(28) {
+                            self.cancelled = true;
+                        }
+                    } else if a.is_slider() {
+                        let dy = (oy - y).abs();
+                        let dx = (ox - x).abs();
+                        let wide_slider = !matches!(
+                            a,
+                            Act::Slide(crate::ui::Knob::Equalize(_, _) | crate::ui::Knob::Band)
+                                | Act::TuneBand(_)
+                        );
+                        let y_limit = if self.native && wide_slider && self.tolerance >= 32 {
+                            if dx >= 48 && (dy <= self.tolerance || dx >= 2 * dy) {
+                                self.lateral = true;
                             }
-                        } else if a.is_slider() {
-                            let dy = (oy - y).abs();
-                            let dx = (ox - x).abs();
-                            let wide_slider = !matches!(
-                                a,
-                                Act::Slide(crate::ui::Knob::Equalize(_, _) | crate::ui::Knob::Band)
-                                    | Act::TuneBand(_)
-                            );
-                            let y_limit = if self.native && wide_slider && self.tolerance >= 32 {
-                                if dx >= 48 && (dy <= self.tolerance || dx >= 2 * dy) {
-                                    self.lateral = true;
-                                }
-                                if self.lateral {
-                                    (self.tolerance + 12).min(48)
-                                } else {
-                                    self.tolerance
-                                }
+                            if self.lateral {
+                                (self.tolerance + 12).min(48)
                             } else {
                                 self.tolerance
-                            };
-                            if dy > y_limit {
-                                self.cancelled = true
                             }
-                        } else if (Some(a) != target
-                            && !(self.native && !self.touched && frame.near_area(a, x, y, 10)))
-                            || (ox - x).abs() > self.tolerance
-                            || (oy - y).abs() > self.tolerance
-                        {
-                            self.cancelled = true
-                        }
-                        if !self.touched {
-                            self.start = None;
-                            self.lateral = false;
-                            return (!core::mem::take(&mut self.cancelled))
-                                .then_some(self.control(a, oy, x, y));
-                        }
-                    } else if self.touched {
-                        self.sweep = false;
-                        self.expanded_eq = frame.expanded_eq;
-                        self.lateral = false;
-                        if let Some(a) = target {
-                            self.start = Some((a, x, y))
                         } else {
+                            self.tolerance
+                        };
+                        if dy > y_limit {
                             self.cancelled = true
                         }
+                    } else if (Some(a) != target
+                        && !(self.native && !self.touched && frame.near_area(a, x, y, 10)))
+                        || (ox - x).abs() > self.tolerance
+                        || (oy - y).abs() > self.tolerance
+                    {
+                        self.cancelled = true
+                    }
+                    if !self.touched {
+                        self.start = None;
+                        self.lateral = false;
+                        return (!core::mem::take(&mut self.cancelled))
+                            .then_some(self.control(a, oy, x, y));
+                    }
+                } else if self.touched {
+                    self.sweep = false;
+                    self.expanded_eq = frame.expanded_eq;
+                    self.lateral = false;
+                    if let Some(a) = target {
+                        self.start = Some((a, x, y))
+                    } else {
+                        self.cancelled = true
                     }
                 }
-                if !self.touched {
-                    self.cancelled = false;
-                    self.lateral = false;
-                    self.start = None;
-                }
             }
-            _ => (),
+            if !self.touched {
+                self.cancelled = false;
+                self.lateral = false;
+                self.start = None;
+            }
         }
         None
     }
@@ -450,6 +496,69 @@ impl Decoder {
 pub struct Touch {
     file: File,
     pub input: Contact,
+}
+
+// Wait on both sources in one syscall. A queued display handoff or suspend
+// must be serviced before reading another event from the old input device.
+#[cfg(target_os = "linux")]
+fn touch_ready(
+    input: Option<BorrowedFd<'_>>,
+    control: Option<BorrowedFd<'_>>,
+    timeout: Duration,
+) -> io::Result<bool> {
+    touch_or_frame_ready(input, control, None, timeout)
+}
+#[cfg(target_os = "linux")]
+fn touch_or_frame_ready(
+    input: Option<BorrowedFd<'_>>,
+    control: Option<BorrowedFd<'_>>,
+    video: Option<BorrowedFd<'_>>,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let mut fds = [input, control, video].map(|fd| libc::pollfd {
+        fd: fd.map_or(-1, |f| f.as_raw_fd()),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+    // SAFETY: all descriptors are borrowed for the call. poll ignores
+    // slots with negative descriptors and only writes to the supplied records.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms as i32) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(e)
+        };
+    }
+    if n == 0 || fds[1].revents != 0 || fds[0].revents == 0 {
+        return Ok(false);
+    }
+    if fds[0].revents & libc::POLLIN == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "Touch device disconnected",
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn service_commands_take_priority_over_pending_touch() {
+    use std::os::unix::net::UnixStream;
+    let (touch, mut t) = UnixStream::pair().unwrap();
+    let (control, mut c) = UnixStream::pair().unwrap();
+    let event = Some(touch.as_fd());
+    let owner = Some(control.as_fd());
+    assert!(!touch_ready(event, owner, Duration::ZERO).unwrap());
+    t.write_all(&[1]).unwrap();
+    assert!(touch_ready(event, owner, Duration::ZERO).unwrap());
+    c.write_all(&[1]).unwrap();
+    assert!(!touch_ready(event, owner, Duration::ZERO).unwrap());
+    assert!(!touch_ready(None, owner, Duration::ZERO).unwrap());
+    assert!(touch_ready(event, None, Duration::ZERO).unwrap());
 }
 pub struct Contact {
     decoder: Decoder,
@@ -475,19 +584,90 @@ impl Touch {
         Ok(Self { file, input })
     }
     pub fn wait(&mut self, frame: &Frame, timeout: Duration) -> Result<Option<(Act, i32)>> {
-        let mut fd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one writable pollfd and an open evdev file.
-        let n = unsafe { libc::poll(&mut fd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
-        if n < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        if n == 0 {
+        if !touch_ready(Some(self.file.as_fd()), None, timeout)? {
             return Ok(None);
         }
+        self.read_event(frame)
+    }
+    pub fn wait_with_control(
+        touch: Option<&mut Self>,
+        listener: &std::os::unix::net::UnixListener,
+        frame: &Frame,
+        timeout: Duration,
+    ) -> Result<Option<(Act, i32)>> {
+        let fd = touch.as_ref().map(|t| t.file.as_fd());
+        if !touch_ready(fd, Some(listener.as_fd()), timeout)? {
+            return Ok(None);
+        }
+        match touch {
+            Some(t) => t.read_event(frame),
+            None => Ok(None),
+        }
+    }
+    pub fn cancel_contact(&mut self) {
+        let d = &mut self.input.decoder;
+        d.start = None;
+        d.cancelled = d.touched;
+        self.input.preview = None;
+    }
+    pub fn project(
+        &mut self,
+        listener: &std::os::unix::net::UnixListener,
+        gesture: &mut avh_state::projection_input::Gesture,
+        video: Option<BorrowedFd<'_>>,
+        panel_width: usize,
+        timeout: Duration,
+    ) -> Result<Option<avh_state::projection_input::Input>> {
+        use avh_state::projection_input::Input;
+        if !touch_or_frame_ready(
+            Some(self.file.as_fd()),
+            Some(listener.as_fd()),
+            video,
+            timeout,
+        )? {
+            return Ok(None);
+        }
+        let e = self.raw_event()?;
+        let d = &mut self.input.decoder;
+        if e.type_ == 1 && e.value == 1 && !d.reset {
+            let key = match e.code {
+                163 => Some(Input::Next),
+                165 => Some(Input::Previous),
+                164 => Some(Input::Toggle),
+                102 => Some(Input::Home),
+                158 => Some(Input::Back),
+                _ => None,
+            };
+            if key.is_some() {
+                return Ok(key);
+            }
+        }
+        let dropped = d.reset;
+        let sync = d.track(e.type_, e.code, e.value);
+        if d.reset {
+            return Ok(gesture.sample(None, false, true));
+        }
+        if dropped && d.x.code == 0 {
+            let (_, x) = Axis::new(&self.file, 0)?;
+            let (_, y) = Axis::new(&self.file, 1)?;
+            d.restore_single_touch(x, y);
+        }
+        if !sync {
+            return Ok(None);
+        }
+        // Contact is calibrated to the Material canvas. An 800-wide output
+        // has no black bars, so include its leftmost and rightmost pixels.
+        let x = d.correct_x().map(|x| match panel_width {
+            800 => 20 + (x * 799 + 419) / 839,
+            _ => x,
+        });
+        let result = gesture.sample(x.zip(d.correct_y()), d.touched, d.cancelled);
+        if !d.touched {
+            d.cancelled = false;
+        }
+        Ok(result)
+    }
+    fn raw_event(&mut self) -> Result<libc::input_event> {
         // SAFETY: Linux input_event contains only integers. Read a complete ABI
         // sized event before examining any fields.
         let mut event: libc::input_event = unsafe { zeroed() };
@@ -498,7 +678,10 @@ impl Touch {
             )
         };
         self.file.read_exact(buf)?;
-
+        Ok(event)
+    }
+    fn read_event(&mut self, frame: &Frame) -> Result<Option<(Act, i32)>> {
+        let event = self.raw_event()?;
         let dropped = self.input.decoder.reset;
         let result = self.input.feed(event.type_, event.code, event.value, frame);
         if dropped && !self.input.decoder.reset && self.input.decoder.x.code == 0 {
@@ -669,6 +852,59 @@ mod tests {
         var[11] = 5;
         var[4] = 12;
         assert!(Screen::from_kernel(&var, &fix).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phone_scanout_preserves_pan_padding_and_colour_order() {
+        use std::os::fd::FromRawFd;
+        for (width, pad, pan) in [(800, 12, 3), (840, 0, 0), (840, 8, 1)] {
+            let stride = width * 2 + pad;
+            let len = stride * 482;
+            // SAFETY: private anonymous test file, owned exactly once.
+            let fd = unsafe { libc::memfd_create(c"scanout".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            let file = unsafe { File::from_raw_fd(fd) };
+            let mut expected = vec![0x81; len];
+            file.write_all_at(&expected, 0).unwrap();
+            let mut display = Display {
+                file,
+                layout: Screen {
+                    width,
+                    height: 480,
+                    x0: pan,
+                    y0: 1,
+                    bpp: 2,
+                    stride,
+                    offsets: [11, 5, 0, 0],
+                    bits: [5, 6, 5, 0],
+                },
+            };
+            assert_eq!(display.phone_format(), Some(1));
+            display.layout.offsets = [0, 5, 11, 0];
+            assert_eq!(display.phone_format(), Some(2));
+            let mut pixels = vec![0; 840 * 480 * 2];
+            for y in 0..480 {
+                for x in 0..840 {
+                    let at = (y * 840 + x) * 2;
+                    pixels[at..at + 2].copy_from_slice(&[x as u8, y as u8]);
+                }
+                let begin = stride * (y + 1) + pan * 2;
+                for x in 0..width {
+                    let at = begin + x * 2;
+                    expected[at..at + 2].copy_from_slice(&[(x + (840 - width) / 2) as u8, y as u8]);
+                }
+            }
+            assert!(display.phone_frame(&pixels[1..]).is_err());
+            display.phone_frame(&pixels).unwrap();
+            let mut actual = vec![0; len];
+            display.file.read_exact_at(&mut actual, 0).unwrap();
+            assert!(actual == expected);
+            display.layout.height = 479;
+            assert!(display.phone_frame(&pixels).is_err());
+            display.layout.height = 480;
+            display.layout.bits = [5, 5, 5, 1];
+            assert_eq!(display.phone_format(), None);
+        }
     }
     #[test]
     fn tolerate_jitter_discard_drags_and_duplicates() {

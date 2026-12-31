@@ -92,11 +92,12 @@ pub unsafe extern "C" fn avh_vm_raster(
         CURVE
             if (0..840).contains(&x)
                 && (x..840).contains(&w)
+                && ((a == 0 && b == 0) || (a >= x && a < b && b <= w + 1))
                 && (0..480).contains(&y)
                 && (0..480).contains(&h) =>
         {
             p.t.key = c;
-            p.response(&[(x, y), (w, h)]);
+            p.response_in(&[(x, y), (w, h)], if b == 0 { x..w + 1 } else { a..b });
         }
         SHIFT if (0..840).contains(&w) && (w..=840).contains(&h) => {
             p.shift_content(x, y, c, w as usize, h as usize);
@@ -127,6 +128,15 @@ fn vm_packets_match_software_pixels_and_reject_invalid_text() {
     assert_eq!(send([DOT, 128, 141, 0, 0, key, 288, 0, 0, 0, 0, 0]), 0);
     expected.response(&[(128, 141), (182, 95)]);
     assert_eq!(send([CURVE, 128, 141, 182, 95, key, 0, 0, 0, 0, 0, 0]), 0);
+    expected.response_in(&[(182, 95), (236, 141)], 199..215);
+    assert_eq!(
+        send([CURVE, 182, 95, 236, 141, key, 199, 215, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        send([CURVE, 182, 95, 236, 141, key, 215, 199, 0, 0, 0, 0]),
+        -1
+    );
     let r = Area(200, 320, 116, 48);
     expected.text(r, "Gain", 19, theme.key, false, true);
     assert_eq!(send([TEXT, 200, 320, 116, 48, key, 19, 0, 1, 0, 0, 4]), 0);

@@ -4,6 +4,7 @@
 //! stack. Fails on OOM, insufficient heap headroom, excessive stack usage,
 //! missing pages, surface pointer mismatch, or ABI contract regressions.
 use avh_panel::{
+    bridge::NativeTelemetry,
     media::{Now, Transport, PAUSED, PLAYING, READY},
     menu::{Command as MenuCmd, View},
     ui::{Act, Frame, Knob, Page, Panel},
@@ -493,7 +494,14 @@ impl ArmRunner {
         assert_eq!(self.shadow.menu.current(), Some(View::Choices(id)));
         assert_eq!(
             (reply.info.page, reply.info.detail),
-            (4, 0),
+            (
+                4,
+                if self.shadow.factory_home && id == "zoom" {
+                    catalog::detail_code("screen")
+                } else {
+                    0
+                }
+            ),
             "choice list {id}"
         );
         assert_ne!(reply.rc & avh_panel::home::FRAME, 0, "no redraw for {id}");
@@ -503,7 +511,8 @@ impl ArmRunner {
         let reply = self.tap_act(Act::Menu(MenuCmd::Open(View::Leaf(id))));
         assert_eq!(reply.info.page, 4);
         assert_eq!(
-            reply.info.detail, catalog::detail_code(id),
+            reply.info.detail,
+            catalog::detail_code(id),
             "wrong native page for {id}"
         );
     }
@@ -589,6 +598,204 @@ impl ArmRunner {
             self.shadow.settings.set("fader", i16::from(fader));
         }
         self.shadow.native_stage = flags;
+        self.cached_frame = None;
+    }
+
+    // Give the host hit-test model and the sealed ARM object the same live
+    // receiver state. Serialize fields explicitly so no host padding is sent.
+    fn parked_feedback(&mut self, front: u8, family: u8, phone: u8) {
+        self.parked_report(front, family, phone, [4; 40], 0, false);
+    }
+
+    fn parked_report(
+        &mut self,
+        front: u8,
+        family: u8,
+        phone: u8,
+        wheel_keys: [u8; 40],
+        guidance: u32,
+        aa_music: bool,
+    ) {
+        use std::mem::{offset_of, size_of};
+        let t = NativeTelemetry {
+            front_source: front,
+            top_window: 43,
+            parking_brake: 2,
+            autoeq_status: 1,
+            cam_mode: 0,
+            bt_pin_ready: 1,
+            smartphone_mode: phone,
+            av_input: 2,
+            aux_en: 2,
+            beep: 1,
+            bt_ring: 1,
+            av_signal: 2,
+            aux_signal: 3,
+            app_radio: 1,
+            auto_mix: 1,
+            demo: 1,
+            driver_side: 1,
+            aa_launch: 1,
+            mute_level: 3,
+            keyboard_lang: 5,
+            speaker_mode: 1,
+            rear_out: 1,
+            ta_mask: 0x60,
+            ta_mode: 1,
+            autoeq_en: 1,
+            radio_family: family,
+            radio_subband: if family == 1 { 2 } else { 0 },
+            radio_settings: match (front, family) {
+                (1, 0) => [1, 2, 0, 0, 0, 0, 1, 0, 0, 0],
+                (2, 1) => [0, 0, 5, 0, 2, 1, 0, 1, 2, 1],
+                (2, 2) => [0, 0, 0, 3, 0, 0, 0, 0, 0, 0],
+                _ => [0; 10],
+            },
+            mix_duration: 1,
+            mix_display: 2,
+            mix_cut: 1,
+            mix_style: 1,
+            mix_flash: 16,
+            mix_effects: if front == 16 { 0x168a } else { 0 },
+            wheel_mode: 2,
+            wheel_keys,
+            guidance,
+            aap_connected: aa_music.into(),
+            aap_allowed: aa_music.into(),
+            proj_audio_focus: if aa_music {
+                avh_panel::bridge::AVH_PROJ_AA_MEDIA
+            } else {
+                0
+            },
+            sla_db: if aa_music { -2 } else { 0 },
+            screen_fit: match front {
+                6 => u32::from_le_bytes([2, 1, 10, 6]),
+                16 if family == 3 => u32::from_le_bytes([1, 2, 8, 16]),
+                _ => 0,
+            },
+            disc_avail: 1,
+            disc_form: 10,
+            disc_state: 7,
+            photo_interval: 1,
+            dvd_aspect: 1,
+            dvd_angle: 2,
+            dvd_auto: 1,
+            dvd_lang: [0x0514, 0x0618, 0x1412],
+            key_mode: 4,
+            key_tone: 51,
+            key_level: 10,
+            ..Default::default()
+        };
+        let mut wire = [0; size_of::<NativeTelemetry>()];
+        macro_rules! bytes {
+            ($($field:ident),*) => {
+                $(wire[offset_of!(NativeTelemetry, $field)] = t.$field as u8;)*
+            };
+        }
+        bytes!(
+            front_source,
+            top_window,
+            parking_brake,
+            autoeq_status,
+            cam_mode,
+            bt_pin_ready,
+            smartphone_mode,
+            av_input,
+            aux_en,
+            beep,
+            bt_ring,
+            av_signal,
+            aux_signal,
+            app_radio,
+            auto_mix,
+            demo,
+            driver_side,
+            aa_launch,
+            mute_level,
+            keyboard_lang,
+            speaker_mode,
+            rear_out,
+            ta_mask,
+            ta_mode,
+            autoeq_en,
+            radio_family,
+            radio_subband,
+            mix_duration,
+            mix_display,
+            mix_cut,
+            mix_style,
+            mix_flash,
+            key_mode,
+            key_tone,
+            key_level,
+            master_vol,
+            thermal_zone,
+            thermal_cap,
+            backlight_duty,
+            listen_pos,
+            sla_db,
+            aap_connected,
+            aap_allowed,
+            proj_audio_focus,
+            bt_autoconn,
+            bt_visibility,
+            disc_avail,
+            disc_form,
+            disc_state,
+            dvd_aspect,
+            dvd_angle,
+            dvd_auto,
+            photo_interval,
+            wheel_mode
+        );
+        let i = offset_of!(NativeTelemetry, wheel_keys);
+        wire[i..i + t.wheel_keys.len()].copy_from_slice(&t.wheel_keys);
+        let i = offset_of!(NativeTelemetry, guidance);
+        wire[i..i + 4].copy_from_slice(&t.guidance.to_le_bytes());
+        let i = offset_of!(NativeTelemetry, mix_effects);
+        wire[i..i + 2].copy_from_slice(&t.mix_effects.to_le_bytes());
+        let i = offset_of!(NativeTelemetry, screen_fit);
+        wire[i..i + 4].copy_from_slice(&t.screen_fit.to_le_bytes());
+        let i = offset_of!(NativeTelemetry, dvd_lang);
+        for (pair, code) in wire[i..i + 6]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(t.dvd_lang)
+        {
+            pair.copy_from_slice(&code.to_le_bytes());
+        }
+        let i = offset_of!(NativeTelemetry, radio_settings);
+        wire[i..i + t.radio_settings.len()].copy_from_slice(&t.radio_settings);
+        let i = offset_of!(NativeTelemetry, spk_levels);
+        wire[i..i + t.spk_levels.len()].fill(i8::MAX as u8);
+        let i = offset_of!(NativeTelemetry, pic_vals);
+        wire[i..i + t.pic_vals.len()].fill(i8::MAX as u8);
+        for w in [18, self.last.info.focus, 0, 0, 0, 0] {
+            self.tx.write_all(&w.to_le_bytes()).unwrap();
+        }
+        self.tx.write_all(&wire).unwrap();
+        self.tx.flush().unwrap();
+        let rep = read_reply(&mut self.rx, &mut self.child);
+        assert!(rep.rc >= 0, "receiver feedback failed: {rep:?}");
+        assert_eq!(rep.pixels_ok, 1);
+        assert!(rep.peak < MAX_PEAK);
+        if rep.rc & 1 != 0 {
+            self.renders += 1;
+        }
+        if self.last.info.session != rep.info.session {
+            self.shadow.now = None;
+            self.shadow.cover = None;
+        }
+        self.last = rep;
+        self.shadow.telemetry = Some(t);
+        self.shadow.smartphone_mode = phone;
+        match front {
+            1 => (), // Source OFF ends the session without changing the selection.
+            2 => self.shadow.settings.mixer.choose_source(3),
+            6 | 16 => self.shadow.settings.mixer.choose_source(4),
+            _ => unreachable!(),
+        }
         self.cached_frame = None;
     }
 
@@ -879,6 +1086,7 @@ fn run_stress(elf: &Path) {
     // Exercise unseeded stage (defaults unavailable), then seed live balance/fader stage.
     let mut visited_pages = 0;
     let mut visited_choices = 0usize;
+    let mut unavailable = BTreeSet::new();
     let mut camera_locks = Vec::new();
     let mut pinned = 0usize;
 
@@ -923,9 +1131,9 @@ fn run_stress(elf: &Path) {
 
     for (gi, g) in catalog::groups().iter().enumerate() {
         r.tap_act(Act::Menu(MenuCmd::Open(View::Category(gi))));
-        for p in &g.sections {
+        for p in g.sections {
             visited_pages += 1;
-            r.open_leaf(&p.id);
+            r.open_leaf(p.id);
             if p.id == "joc_render" {
                 // The native leaf itself is a six-choice stereo preset grid.
                 for index in [3, 4, 0] {
@@ -941,11 +1149,11 @@ fn run_stress(elf: &Path) {
                 r.seed_neutral_tone();
             }
             if pinned < catalog::MAX_PINS {
-                r.tap_act(Act::Menu(MenuCmd::Pin(&p.id)));
+                r.tap_act(Act::Menu(MenuCmd::Pin(p.id)));
                 pinned += 1;
             }
-            for row in &p.rows {
-                let id = row.id.as_str();
+            for row in p.rows {
+                let id = row.id;
                 if matches!(
                     id,
                     "equalizer"
@@ -979,14 +1187,18 @@ fn run_stress(elf: &Path) {
                     // This runner does not seed a parked camera. Both paths
                     // to the video standard and the trigger must stay locked.
                     if matches!(id, "polarity" | "signal_camera") {
-                        assert!(r.shadow_frame().center(Act::Menu(MenuCmd::Tap(id))).is_none());
-                        camera_locks.push((p.id.as_str(), id));
+                        assert!(r
+                            .shadow_frame()
+                            .center(Act::Menu(MenuCmd::Tap(id)))
+                            .is_none());
+                        camera_locks.push((p.id, id));
                         continue;
                     }
                     if r.shadow_frame()
                         .center(Act::Menu(MenuCmd::Tap(id)))
                         .is_none()
                     {
+                        assert!(unavailable.insert((p.id, id)));
                         continue;
                     }
                     r.open_choice(id);
@@ -1385,6 +1597,8 @@ fn run_stress(elf: &Path) {
         Act::Menu(MenuCmd::Open(View::PairPhone)),
         Act::Menu(MenuCmd::Back),
         Act::Menu(MenuCmd::Open(View::HandsFree)),
+        Act::Menu(MenuCmd::Open(View::Leaf("guidance"))),
+        Act::Menu(MenuCmd::Back),
         Act::Show(Page::Light),
         Act::Contrast,
     ] {
@@ -1422,17 +1636,106 @@ fn run_stress(elf: &Path) {
     r.renders += 2;
     r.tap_act(Act::Show(Page::Eq));
     r.check_frame();
+    // Revisit gated lists only after a complete parked report, with the
+    // corresponding source, band or phone mode. A missing target must fail.
+    r.key(10);
+    for (source, band, phone, group, leaf, ids) in [
+        (
+            1,
+            0,
+            3,
+            1,
+            "music_filters",
+            &["pcm_hp", "pcm_shape", "pcm_slope"][..],
+        ),
+        (1, 0, 3, 2, "filters", &["front_hp", "rear_hp", "hp_order"]),
+        (1, 0, 3, 2, "speaker_output", &["rear_output", "mute"]),
+        (1, 0, 3, 4, "projection", &["side"]),
+        (1, 0, 3, 5, "input", &["app_radio"]),
+        (1, 0, 3, 5, "radio", &["fm_step", "am_step"]),
+        (2, 1, 3, 5, "radio", &["local_fm"]),
+        (2, 2, 3, 5, "radio", &["local_am"]),
+        (16, 0, 3, 5, "mix", &["duration", "effect"]),
+        (1, 0, 3, 7, "signal", &["signal_av", "signal_aux"]),
+        (6, 0, 3, 7, "dvd", &["aspect"]),
+        (6, 0, 3, 7, "languages", &["subtitles", "dub", "dvd_menu"]),
+        (6, 0, 3, 3, "screen", &["zoom"]),
+        (16, 3, 3, 7, "photos", &["interval", "zoom"]),
+        (1, 0, 3, 8, "general", &["side"]),
+        (1, 0, 2, 8, "keyboard_lang", &["keyboard_lang_id"]),
+    ] {
+        r.parked_feedback(source, band, phone);
+        r.tap_act(Act::Menu(MenuCmd::Open(View::Category(group))));
+        r.open_leaf(leaf);
+        for &id in ids {
+            assert!(
+                unavailable.remove(&(leaf, id)),
+                "{leaf}/{id} unlocked without feedback"
+            );
+            r.open_choice(id);
+            r.check_frame();
+            visited_choices += 1;
+            r.tap_act(Act::Menu(MenuCmd::Back));
+        }
+        r.tap_act(Act::Menu(MenuCmd::Back));
+        r.tap_act(Act::Menu(MenuCmd::Back));
+    }
+    r.parked_feedback(1, 0, 3);
+    r.tap_act(Act::Menu(MenuCmd::Open(View::Category(8))));
+    r.open_leaf("wheel");
+    r.open_leaf("wheel_learn");
+    for _ in 0..4 {
+        r.tap_act(Act::Menu(MenuCmd::Delta("wheel_page", 1)));
+    }
+    for to in [0, 0x3e] {
+        let reply = r.tap_act(Act::Menu(MenuCmd::Open(View::WheelKey {
+            slot: 39,
+            mode: 2,
+            from: 4,
+            to,
+        })));
+        assert_eq!(reply.info.detail, catalog::detail_code("wheel_learn"));
+        r.check_frame();
+    }
+    for _ in 0..5 {
+        r.tap_act(Act::Menu(MenuCmd::Back));
+    }
+    r.parked_feedback(6, 0, 3);
+    r.tap_act(Act::Menu(MenuCmd::Open(View::Category(7))));
+    r.open_leaf("codes");
+    for id in ["code_0", "code_1", "code_2"] {
+        r.tap_act(Act::Menu(MenuCmd::Tap(id)));
+        for digit in [0, 1, 1, 8] {
+            r.tap_act(Act::Menu(MenuCmd::Digit(digit)));
+        }
+        r.check_frame();
+        r.tap_act(Act::Menu(MenuCmd::Back));
+    }
     let (peak, stack, renders, frame_checks) = r.finish();
-    // The factory receiver replaces the local JOC page with presets, keeps speaker_mode
-    // read-only for speaker safety, gates TA on receiver feedback,
-    // and replaces the generic projection choice list with native_projection_view.
-    // Three high-pass choices require live hardware. The two steering pages
-    // show live controls, and the phone view replaces two local call choices.
     assert_eq!(
         camera_locks,
-        [("rear", "polarity"), ("rear", "signal_camera"), ("signal", "signal_camera")]
+        [
+            ("rear", "polarity"),
+            ("rear", "signal_camera"),
+            ("signal", "signal_camera")
+        ]
     );
-    assert_eq!(visited_choices + camera_locks.len(), 65, "missing native choice lists");
+    assert_eq!(visited_choices, 66, "missing native choice lists");
+    // These catalog choices use custom pages (phone, keys, flash, and
+    // tuner) or read-only receiver state. Catch any new silent omissions.
+    assert_eq!(
+        unavailable,
+        BTreeSet::from([
+            ("calls", "names"),
+            ("calls", "outgoing"),
+            ("flash", "pattern"),
+            ("keys", "illumination"),
+            ("stations", "pty"),
+            ("stations", "radio_band"),
+            ("wheel", "adapter"),
+            ("wheel_learn", "adapter"),
+        ])
+    );
     assert_eq!(pinned, catalog::MAX_PINS);
     assert!(frame_checks >= 12, "missing frame verification checks");
     assert!(
@@ -1477,22 +1780,58 @@ fn run_gallery(elf: &Path, dir: &Path) {
     let mut seen_names = BTreeSet::new();
     let mut seen_pixels = BTreeSet::new();
 
+    // Use the same status packet and normal touch targets as the regression
+    // runner. These fixtures exist only in the gallery, never on the receiver.
+    let mut wheel_keys = [0; 40];
+    wheel_keys[..8].copy_from_slice(&[4, 3, 0x3e, 1, 8, 9, 0x16, 0x15]);
+    let mut last_report = None;
     r.key(10);
     for (gi, g) in catalog::groups().iter().enumerate() {
         r.tap_act(Act::Menu(MenuCmd::Open(View::Category(gi))));
-        for p in &g.sections {
+        for p in g.sections {
             assert_ne!(
                 p.id, "home-with-clock",
                 "catalog leaf collides with home-with-clock"
             );
             assert!(
-                seen_names.insert(p.id.as_str()),
+                seen_names.insert(p.id),
                 "duplicate catalog leaf id {}",
                 p.id
             );
             visited_pages += 1;
-            r.open_leaf(&p.id);
-            r.capture_png(&dir.join(format!("{}.png", p.id)), &p.id, &mut seen_pixels);
+            let report = match p.id {
+                "radio" | "rds" | "stations" | "interrupt" | "guidance" => (2, 1, 3),
+                "mix" | "flash" | "sources" => (16, 0, 3),
+                "other_levels" => (2, 2, 3),
+                "screen" | "dvd" | "languages" | "codes" => (6, 0, 3),
+                "photos" => (16, 3, 3),
+                "keyboard_lang" => (1, 0, 2),
+                _ => (1, 0, 3),
+            };
+            let guidance = if p.id == "guidance" {
+                u32::from_le_bytes([14, 1, 6, 1])
+            } else {
+                0
+            };
+            let aa_music = p.id == "sources";
+            if last_report != Some((report, guidance, aa_music)) {
+                r.parked_report(report.0, report.1, report.2, wheel_keys, guidance, aa_music);
+                last_report = Some((report, guidance, aa_music));
+            }
+            r.open_leaf(p.id);
+            if aa_music {
+                assert_eq!(r.check_setting("src1"), -2);
+            }
+            if p.id == "music_filters" {
+                r.open_choice("pcm_hp");
+                r.tap_act(Act::Menu(MenuCmd::Choose("pcm_hp", 6)));
+                assert_eq!(r.check_setting("pcm_hp"), 6);
+            }
+            r.capture_png(&dir.join(format!("{}.png", p.id)), p.id, &mut seen_pixels);
+            if p.id == "music_filters" {
+                r.tap_act(Act::Menu(MenuCmd::Tap("pcm_reset")));
+                assert_eq!(r.check_setting("pcm_hp"), 0);
+            }
             r.tap_act(Act::Menu(MenuCmd::Back));
         }
         r.tap_act(Act::Menu(MenuCmd::Back));
@@ -1544,8 +1883,10 @@ mod cover;
 /// actual image outside the timed region so duplicate frames don't count.
 fn render_bench(elf: &Path) {
     use std::time::Instant;
+    let started = Instant::now();
     let mut r = ArmRunner::start(elf);
     r.resume();
+    let first_frame_ms = started.elapsed().as_secs_f64() * 1000.0;
     let f = r.last.info.focus;
     assert_eq!(r.send(16, f, 0, 0, 0, 0).rc, 0);
     let mut previous = (0, 0);
@@ -1604,12 +1945,41 @@ fn render_bench(elf: &Path) {
             }
         }
     }
-    r.finish();
+    // Full-screen EQ has taller lanes and a separate detail strip. Exercise
+    // three previously untouched bands including the final edge of the graph.
+    let mut expanded = vec![];
+    for (x, y) in [(58, 144), (352, 42)] {
+        assert!(r.send(3, f, 1, x, y, at).rc >= 0);
+        assert!(r.send(3, f, 3, x, y, at + 33).rc >= 0);
+        at += 450;
+        assert!(r.send(16, f, at, 0, 0, 0).rc >= 0);
+    }
+    for band in [2, 7, 12] {
+        let x = 85 + 58 * band;
+        assert!(r.send(3, f, 1, x, 208, at).rc >= 0);
+        for tick in 0..96 {
+            let y = (208 + (4 - (tick % 16_i32 - 8).abs()) * 18) as u32;
+            let ms = at + ((tick as u32 + 1) * 50 + 1) / 3;
+            assert!(
+                measured(&mut r, &mut expanded, [3, 2, x, y, ms]),
+                "missing full EQ frame at band {band}, tick {tick}"
+            );
+        }
+        at += 1617;
+        assert!(r.send(3, f, 3, x, 154, at).rc >= 0);
+        at += 400;
+        assert!(r.send(16, f, at, 0, 0, 0).rc >= 0);
+    }
+    let (peak, stack, _, _) = r.finish();
+    println!(
+        "QEMU ARM startup: process to first frame {first_frame_ms:.2} ms, peak heap {peak} bytes, stack {stack} bytes"
+    );
     for (name, mut ms) in [
         ("Press", presses),
         ("Open", pages),
         ("Motion", slides),
         ("EQ drag", drags),
+        ("Expanded EQ", expanded),
     ] {
         ms.sort_by(f64::total_cmp);
         let n = ms.len();

@@ -52,7 +52,7 @@ impl Settings {
         }
     }
     pub fn picture_label(&self) -> &'static str {
-        &item("picture_source").unwrap().options[self.picture_source() as usize + 1]
+        item("picture_source").unwrap().options[self.picture_source() as usize + 1]
     }
     pub(super) fn picture_value(&self, id: &str) -> Option<i16> {
         let k = key(self.picture_source(), self.mixer.night(), id);
@@ -71,7 +71,7 @@ impl Settings {
     }
     pub fn clear_display(&mut self) {
         self.pictures.clear();
-        for p in &super::catalog::groups()
+        for p in super::catalog::groups()
             .iter()
             .find(|g| g.id == "visual")
             .unwrap()

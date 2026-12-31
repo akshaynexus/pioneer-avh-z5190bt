@@ -142,6 +142,13 @@ impl Settings {
     pub fn clock(&self) -> Date {
         Date::system().advance(self.clock_offset)
     }
+    /// Minutes to review for the receiver's 2000–2099 date editor.
+    /// A local-only date outside that range cannot be sent to the RTC.
+    pub fn receiver_clock_edit(&self) -> Option<(u32, u32)> {
+        let live = Date::system();
+        let edit = live.advance(self.clock_offset);
+        (live != edit && edit.0[0] >= 2000).then(|| (live.stamp() as u32, edit.stamp() as u32))
+    }
     pub fn sync_clock(&mut self) {
         self.clock_offset = 0;
     }

@@ -221,7 +221,7 @@ fn check(
         };
         tap(panel, 44, 423)?; // Settings
         tap(panel, 601, 117)?; // Spatial audio
-        tap(panel, 226, 118)?; // Dolby Atmos
+        tap(panel, 601, 118)?; // JOC speaker render
         tap(panel, 706, 316)?; // Raise the height fold by one dB.
         if Settings::load(config)?.value("height_db") != 1 {
             return Err("Height control did not persist".into());
@@ -289,12 +289,17 @@ fn check_boot(
     if panel.pixels[body..] != home[body..] {
         return Err("Interrupted tap changed the boot screen".into());
     }
+    let mut taps = Vec::new();
     let mut tap = |p: &mut Panel, x: u16, y: u16| -> Result<()> {
         let before = p.pixels.clone();
+        let start = Instant::now();
         p.send(Event::Down(x, y))?;
-        if !p.send(Event::Up(x, y))? || p.pixels == before {
+        let changed = p.send(Event::Up(x, y))?;
+        let micros = start.elapsed().as_micros();
+        if !changed || p.pixels == before {
             return Err(format!("No change after tap at {x},{y}").into());
         }
+        taps.push((x, y, micros));
         display(canvas, texture, p)
     };
     tap(panel, 44, 423)?; // Settings
@@ -302,7 +307,7 @@ fn check_boot(
     capture("settings", &settings)?;
     tap(panel, 601, 118)?; // Spatial audio
     capture("spatial", &panel.pixels)?;
-    tap(panel, 226, 118)?; // Dolby Atmos
+    tap(panel, 601, 118)?; // JOC speaker render
     let original = panel.pixels.clone();
     capture("atmos", &original)?;
     tap(panel, 706, 316)?; // Height +1
@@ -322,15 +327,45 @@ fn check_boot(
         return Err("Height adjustment did not reverse".into());
     }
     tap(panel, 130, 36)?;
-    tap(panel, 601, 118)?; // Stereo soundstage
-    tap(panel, 706, 112)?; // Width 105%
-    tap(panel, 226, 180)?; // Ambience
+    tap(panel, 226, 222)?; // Stereo soundstage
+    tap(panel, 706, 163)?; // Width 105%
+    tap(panel, 226, 220)?; // Ambience
     tap(panel, 601, 118)?; // Studio
-    tap(panel, 706, 248)?; // Rear delay
+    tap(panel, 706, 277)?; // Rear delay
     capture("stereo", &panel.pixels)?;
+    let stage = Settings::load(profile)?;
+    if stage.value("stereo_width") != 105
+        || stage.value("space") != 1
+        || stage.value("rear_lag") != 1
+    {
+        return Err("Soundstage controls missed the saved profile".into());
+    }
     tap(panel, 226, 384)?; // Reset stage
     tap(panel, 130, 36)?;
-    tap(panel, 226, 222)?; // Audio formats
+    tap(panel, 226, 318)?; // Crossover & delay
+    tap(panel, 662, 113)?; // Cutoff
+    tap(panel, 226, 347)?; // 63 Hz
+    tap(panel, 662, 183)?; // Curve
+    tap(panel, 601, 118)?; // Butterworth
+    tap(panel, 662, 253)?; // Slope
+    tap(panel, 226, 216)?; // 24 dB/oct
+    tap(panel, 706, 327)?; // Left channel
+    tap(panel, 706, 394)?; // Right channel
+    tap(panel, 706, 394)?;
+    let crossover = Settings::load(profile)?;
+    let values = |s: &Settings| {
+        ["pcm_hp", "pcm_shape", "pcm_slope", "pcm_left", "pcm_right"].map(|id| s.value(id))
+    };
+    if values(&crossover) != [6, 1, 2, 1, 2] {
+        return Err(format!("Unexpected crossover profile {:?}", values(&crossover)).into());
+    }
+    capture("crossover", &panel.pixels)?;
+    tap(panel, 675, 40)?; // Reset
+    if values(&Settings::load(profile)?) != [0; 5] {
+        return Err("Crossover reset failed".into());
+    }
+    tap(panel, 130, 36)?;
+    tap(panel, 601, 222)?; // Audio formats
     capture("formats", &panel.pixels)?;
     tap(panel, 130, 36)?;
     tap(panel, 130, 36)?;
@@ -354,7 +389,7 @@ fn check_boot(
         return Err("Dark theme did not return".into());
     }
     tap(panel, 226, 416)?; // System
-    tap(panel, 226, 222)?; // System information
+    tap(panel, 226, 174)?; // System information
     capture("information", &panel.pixels)?;
     tap(panel, 130, 36)?;
     tap(panel, 130, 36)?;
@@ -425,8 +460,24 @@ fn check_boot(
     if panel.pixels[body..] != home[body..] {
         return Err("Home did not return".into());
     }
+    if env::var_os("AVH_PANEL_KERNEL").is_some() {
+        // Exclude the host SDL blit, validation and screenshot writes.
+        // Each sample includes the full touch and the new guest video frame.
+        for (i, (x, y, us)) in taps.iter().enumerate() {
+            println!("AVH-TOUCH {i} {x} {y} {us}");
+        }
+        taps.sort_unstable_by_key(|t| t.2);
+        let percentile = |q: usize| taps[(taps.len() * q).div_ceil(100) - 1].2;
+        println!(
+            "AVH-RESPONSE {} {} {} {}",
+            taps.len(),
+            percentile(50),
+            percentile(95),
+            percentile(100)
+        );
+    }
     println!(
-        "Live boot passed dark Home, theme switching, Atmos, spatial controls, focus loss, System Information, Sound, Favorites, EQ drag, subwoofer and display."
+        "Live boot passed dark Home, theme switching, local JOC, soundstage, crossover, delay, focus loss, System Information, Sound, Favorites, EQ drag, subwoofer and display."
     );
     Ok(no_undo)
 }
@@ -450,7 +501,12 @@ fn run() -> Result<()> {
     // until it has a full Home frame to present.
     let sdl = sdl2::init()?;
     let label = if boot {
-        "AVH-Z5190BT  ·  Material  ·  ARM boot"
+        match env::var("AVH_PANEL_KERNEL").as_deref() {
+            Ok("3") => "AVH-Z5190BT  ·  Material  ·  Linux 3.14.19",
+            Ok("6") => "AVH-Z5190BT  ·  Material  ·  Linux 6.18.71",
+            Ok(_) => return Err("Unknown Linux panel guest".into()),
+            Err(_) => "AVH-Z5190BT  ·  Material  ·  ARM boot",
+        }
     } else {
         "AVH-Z5190BT  ·  ARM lab"
     };
@@ -490,7 +546,12 @@ fn run() -> Result<()> {
             seed.set("key_r", 107);
             seed.save(&profile)?;
         }
-        Panel::boot(config, &profile)?
+        let start = Instant::now();
+        let guest = Panel::boot(config, &profile)?;
+        if test && env::var_os("AVH_PANEL_KERNEL").is_some() {
+            println!("AVH-FIRST-FRAME {}", start.elapsed().as_micros());
+        }
+        guest
     } else {
         Panel::new(root, config)?
     };
@@ -537,9 +598,14 @@ fn run() -> Result<()> {
             config.join(avh_state::transfer::IMAGE),
             vec![200; avh_state::transfer::RGB_SIZE],
         )?;
+        let start = Instant::now();
         panel = Panel::boot(config, &profile)?;
+        let restored = start.elapsed().as_micros();
         if panel.pixels == plain || Settings::load(&profile)? != expected {
             return Err("Cold boot did not restore the profile and background".into());
+        }
+        if env::var_os("AVH_PANEL_KERNEL").is_some() {
+            println!("AVH-RESTORED-FRAME {restored}");
         }
         for (x, y) in [(44, 423), (601, 416), (226, 120)] {
             panel.send(Event::Down(x, y))?;

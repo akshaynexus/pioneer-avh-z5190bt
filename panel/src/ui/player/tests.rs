@@ -1,6 +1,148 @@
 use super::*;
 use crate::bridge::NativeTelemetry;
 
+fn radio_player() -> Panel {
+    let mut p = player(false);
+    p.settings.mixer.choose_source(3);
+    p.telemetry.as_mut().unwrap().front_source = 2;
+    p.telemetry.as_mut().unwrap().top_window = 43;
+    p.telemetry.as_mut().unwrap().cam_mode = 0;
+    let n = p.now.as_mut().unwrap();
+    n.source = 3;
+    n.position_ms = 0;
+    n.duration_ms = 0;
+    n.khz = 98300;
+    n.presets = [92100, 0, 94500, 0, 0, 106100];
+    n.caps = media::STEP | media::SCAN | media::BAND | media::PRESETS | media::STORE_PRESET;
+    p
+}
+
+#[test]
+fn radio_program_type_updates_the_player_without_changing_preset_targets() {
+    let mut p = radio_player();
+    let n = p.now.as_mut().unwrap();
+    n.title = [0; 96];
+    n.title[..6].copy_from_slice(b"RED FM");
+    n.artist = [0; 96];
+    let before = p.render();
+    let mut after = p.now.unwrap();
+    after.artist[..4].copy_from_slice(b"Jazz");
+    assert_eq!(radio_station(&after, "FM1"), "RED FM  ·  Jazz  ·  MHz");
+    assert!(p.now.unwrap().same_controls(&after));
+    p.now = Some(after);
+    let frame = p.render();
+    assert_ne!(before.p.pixels.data(), frame.p.pixels.data());
+    assert_eq!(
+        before.center(Act::Media(Recall(0))),
+        frame.center(Act::Media(Recall(0)))
+    );
+    after.band = 3;
+    assert_eq!(radio_station(&after, "AM"), "RED FM  ·  kHz");
+}
+
+#[test]
+fn radio_presets_gate_recall_and_storage_independently() {
+    let mut p = radio_player();
+    let n = p.now.unwrap();
+    assert!(n.valid());
+    let frame = p.render();
+    for slot in 0..6 {
+        assert!(frame.center(Act::Media(Recall(slot))).is_some());
+        assert_eq!(frame.center(Act::Media(Store(slot))), None);
+        assert_eq!(n.command(Store(slot), 0), Some((14, slot.into())));
+        assert_eq!(
+            n.command(Recall(slot), 0),
+            (n.presets[slot as usize] != 0).then_some((13, slot.into()))
+        );
+    }
+    assert_eq!(n.command(Store(6), 0), None);
+    assert_eq!(n.command(Store(255), 0), None);
+    assert_eq!(p.now, Some(n));
+    p.telemetry.as_mut().unwrap().front_source = 22;
+    assert_eq!(p.render().center(Act::Media(Recall(0))), None);
+    p.telemetry.as_mut().unwrap().front_source = 2;
+    for change in 0..3 {
+        let mut invalid = n;
+        match change {
+            0 => invalid.state = media::PAUSED,
+            1 => invalid.caps &= !media::PRESETS,
+            _ => invalid.source = 4,
+        }
+        assert!(!invalid.valid());
+        assert_eq!(invalid.command(Store(0), 0), None);
+    }
+    p.now.as_mut().unwrap().caps &= !media::STORE_PRESET;
+    let read_only = p.render();
+    assert_eq!(p.now.unwrap().command(Store(0), 0), None);
+    assert!(read_only.center(Act::Media(Recall(0))).is_some());
+    assert_eq!(read_only.center(Act::Media(Recall(1))), None);
+    assert_ne!(read_only.p.pixels.data(), frame.p.pixels.data());
+}
+
+#[test]
+fn radio_tap_and_hold_commit_once_on_release_and_wait_for_readback() {
+    use crate::home::{Home, Input, STATE, TRANSPORT};
+    let mut m = Home::start(&[], 29_974_208, Some(false)).unwrap();
+    m.acquire().unwrap();
+    let focus = m.status().focus;
+    let p = Panel {
+        receiver_build: true,
+        ..Default::default()
+    };
+    let (x, y) = p.render().center(Act::Source(3)).unwrap();
+    m.input(focus, Input::Down(x as u16, y as u16), 1).unwrap();
+    m.input(focus, Input::Up(x as u16, y as u16), 10).unwrap();
+    let mut n = radio_player().now.unwrap();
+    n.session = m.status().session;
+    m.playback(focus, n).unwrap();
+    let initial = m.snapshot().unwrap();
+    let press = |m: &mut Home, x, start: u32, duration| {
+        for (event, elapsed) in [
+            (Input::Down(x, 337), 0),
+            (Input::Move(x, 338), duration / 2),
+        ] {
+            assert_eq!(
+                m.input(focus, event, start.wrapping_add(elapsed)).unwrap() & TRANSPORT,
+                0
+            );
+        }
+        let end = start.wrapping_add(duration);
+        let flags = m.input(focus, Input::Up(x, 337), end).unwrap();
+        let status = m.status();
+        assert_eq!(m.input(focus, Input::Up(x, 337), end), Err(STATE));
+        (flags & TRANSPORT, status.transport, status.argument)
+    };
+    assert_eq!(press(&mut m, 441, 20, 1999), (TRANSPORT, 13, 0));
+    assert_eq!(press(&mut m, 592, 3000, 40), (0, 0, 0));
+    assert_eq!(press(&mut m, 441, 4000, 2000), (TRANSPORT, 14, 0));
+    assert_eq!(
+        press(&mut m, 592, u32::MAX - 1000, 2001),
+        (TRANSPORT, 14, 1)
+    );
+    assert_eq!(m.status().item, n.item);
+    assert_eq!(m.snapshot().unwrap(), initial);
+
+    // The held empty slot still cannot be recalled until the owner fills it.
+    assert_eq!(press(&mut m, 592, 2000, 40), (0, 0, 0));
+    n.presets[1] = n.khz;
+    m.playback(focus, n).unwrap();
+    assert_eq!(press(&mut m, 592, 3000, 40), (TRANSPORT, 13, 1));
+    for change in 0..5 {
+        let at = 4000 + change * 3000;
+        m.input(focus, Input::Down(441, 337), at).unwrap();
+        match change {
+            0 => n.khz += 100,
+            1 => n.band += 1,
+            2 => n.presets[0] += 100,
+            3 => n.caps &= !media::STORE_PRESET,
+            _ => n.state = media::READY,
+        }
+        m.playback(focus, n).unwrap();
+        assert_eq!(m.input(focus, Input::Up(441, 337), at + 2100), Err(STATE));
+        assert_eq!(m.status().transport, 0);
+    }
+}
+
 fn player(disc: bool) -> Panel {
     let mut panel = Panel {
         factory_home: true,

@@ -135,12 +135,13 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_native_display_report" { display = 1 }
         $1 == "material_native_volume" { vol = 1 }
         $1 == "material_native_telemetry" { telem = 1 }
+        $1 == "material_native_catalog" { catalog = 1 }
         $1 == "material_native_log" { has_log = 1 }
         $1 == "material_native_action_take" { act = 1 }
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && has_log && act && dirty && anim && cover) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"
@@ -452,6 +453,11 @@ Explicit limits and unverified areas:
   album independently. See logs/sources-check.log for the emulated tests.
   Phone projection hands off to existing wired USB CarPlay and Android Auto
   sessions. Verify actual phone metadata and controls on the receiver.
+- Material includes Files and Track list, FM program type search, station
+  memory, guidance audio, DVD language settings, video and photo screen
+  fit, MIXTRAX Custom effects, illumination Memo and button assignments
+  for already learned direct steering inputs. The controller tests verify
+  service requests and feedback against synthetic receiver state.
 - The Task-31 bridge (sound.h) uses stock_audio_value and stock_audio_cmd
   for user-initiated EQ, Stage (balance/fader) and subwoofer adjustments,
   including subwoofer level steps. Bass Boost, Loudness, Auto Level and
@@ -466,10 +472,11 @@ Explicit limits and unverified areas:
   at most two channels, ruling out native multichannel Apple Music Atmos
   projection on this firmware.
 - Stock dimmer/illumination service integration (stock_picture_adjust,
-  stock_backlight_duty, stock_dimmer_mode via light.h) and read-only receiver
-  clock binding (stock_datetime_get via clock.h) are connected in software with
-  stock thermal caps preserved and CPU-tested in logs/light-check.log;
-  coordinated automatic dimming activates only after explicit Schedule or
+  stock_backlight_duty, stock_dimmer_mode via light.h) preserves thermal
+  caps. The receiver clock is read through stock_datetime_get. Only a
+  reviewed change while parked may request stock_datetime_set.
+  See logs/light-check.log and logs/native-check.log. The
+  automatic dimmer activates only after explicit Schedule or
   Headlights selection, and physical backlight luminance, sub-MCU step timing,
   thermal sensor response, and live clock/illumination behavior remain
   unverified on real hardware.

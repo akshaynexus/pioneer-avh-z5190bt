@@ -12,6 +12,9 @@ pub const STEP: u32 = 32;
 pub const SCAN: u32 = 64;
 pub const BAND: u32 = 128;
 pub const PRESETS: u32 = 256;
+pub const STORE_PRESET: u32 = 512;
+pub const BEST_STATIONS: u32 = 1024;
+pub const CANCEL_BEST_STATIONS: u32 = 2048;
 pub const READY: u32 = 1;
 pub const PLAYING: u32 = 2;
 pub const PAUSED: u32 = 3;
@@ -31,6 +34,9 @@ pub enum Transport {
     ScanUp,
     Band,
     Recall(u8),
+    Store(u8),
+    BestStations,
+    CancelBestStations,
 }
 /// A snapshot is valid for a single focus grant and source session. The
 /// receiver changes item whenever a track, input or frequency changes.
@@ -79,7 +85,7 @@ impl Now {
         } else if media {
             PLAYBACK | SKIP | SEEK | SHUFFLE | REPEAT
         } else if tuner {
-            STEP | SCAN | BAND | PRESETS
+            STEP | SCAN | BAND | PRESETS | STORE_PRESET | BEST_STATIONS | CANCEL_BEST_STATIONS
         } else {
             0
         };
@@ -99,6 +105,22 @@ impl Now {
             return false;
         }
         if tuner && self.state != 0 {
+            // The receiver changes frequency and fills slots during BSM.
+            // Only cancellation can target that scan while it is active.
+            if self.caps & CANCEL_BEST_STATIONS != 0 {
+                return self.caps == CANCEL_BEST_STATIONS
+                    && self.state == READY
+                    && self.band <= 3
+                    && self.khz == 0
+                    && self.presets == [0; 6];
+            }
+            if self.caps & BEST_STATIONS != 0 && self.caps & STORE_PRESET == 0 {
+                return false;
+            }
+            if self.caps & STORE_PRESET != 0 && (self.state != PLAYING || self.caps & PRESETS == 0)
+            {
+                return false;
+            }
             let valid = |n| {
                 if self.band == 3 {
                     (100..=30000).contains(&n)
@@ -142,6 +164,16 @@ impl Now {
             Recall(slot) if self.presets.get(slot as usize).copied().unwrap_or(0) != 0 => {
                 (PRESETS, 13, u32::from(slot))
             }
+            Store(slot)
+                if self.source == 3
+                    && self.state == PLAYING
+                    && self.caps & PRESETS != 0
+                    && usize::from(slot) < self.presets.len() =>
+            {
+                (STORE_PRESET, 14, u32::from(slot))
+            }
+            BestStations if self.source == 3 && self.valid() => (BEST_STATIONS, 15, 0),
+            CancelBestStations if self.source == 3 && self.valid() => (CANCEL_BEST_STATIONS, 16, 0),
             _ => return None,
         };
         (self.state != 0 && self.caps & cap != 0).then_some((kind, arg))

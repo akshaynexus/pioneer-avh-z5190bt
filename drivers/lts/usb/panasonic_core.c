@@ -108,14 +108,13 @@ static int enable(struct usb_ep *ep, const struct usb_endpoint_descriptor *desc)
 	return rc;
 }
 
-static int halt(struct pan_ep *p, bool value, bool wedge)
+static int halt_locked(struct pan_ep *p, bool value, bool wedge)
 {
 	struct pan_dev *d = p->dev;
-	unsigned long flags;
 	u32 csr;
 	int rc = 0;
 
-	spin_lock_irqsave(&d->lock, flags);
+	lockdep_assert_held(&d->lock);
 	if (!p->active || p->iso)
 		rc = -EINVAL;
 	else if (!d->driver || !d->gadget.speed)
@@ -123,10 +122,8 @@ static int halt(struct pan_ep *p, bool value, bool wedge)
 	else {
 		wr(d, P_INDEX, p->id);
 		csr = rd(d, p->csr);
-		if (value && p->in && ((csr & BIT(1)) || !list_empty(&p->queue))) {
-			rc = -EAGAIN;
-			goto out;
-		}
+		if (value && p->in && ((csr & BIT(1)) || !list_empty(&p->queue)))
+			return -EAGAIN;
 		if (!p->id) {
 			wr(d, P_EP0, csr | 0x22);
 		} else if (value) {
@@ -139,7 +136,17 @@ static int halt(struct pan_ep *p, bool value, bool wedge)
 		p->halted = value;
 		p->wedged = value && (wedge || p->wedged);
 	}
-out:
+	return rc;
+}
+
+static int halt(struct pan_ep *p, bool value, bool wedge)
+{
+	struct pan_dev *d = p->dev;
+	unsigned long flags;
+	int rc;
+
+	spin_lock_irqsave(&d->lock, flags);
+	rc = halt_locked(p, value, wedge);
 	spin_unlock_irqrestore(&d->lock, flags);
 	return rc;
 }
@@ -199,11 +206,13 @@ static struct usb_request *alloc_request(struct usb_ep *ep, gfp_t flags)
 	if (!req)
 		return NULL;
 	INIT_LIST_HEAD(&req->node);
+	atomic_inc(&to_pan(ep)->dev->allocated_requests);
 	return &req->usb;
 }
 
 static void free_request(struct usb_ep *ep, struct usb_request *req)
 {
+	atomic_dec(&to_pan(ep)->dev->allocated_requests);
 	kfree(container_of(req, struct pan_req, usb));
 }
 
@@ -217,14 +226,17 @@ static int queue(struct usb_ep *ep, struct usb_request *req, gfp_t flags)
 
 	if (!req || !req->complete || !req->buf || req->num_sgs)
 		return -EINVAL;
-	if (p->iso)
-		return -EOPNOTSUPP;
 	spin_lock_irqsave(&d->lock, irq);
 	if (!p->active || !list_empty(&r->node) ||
 	    (!p->id && (d->phase != PAN_IDLE || !list_empty(&p->queue))))
 		rc = -EINVAL;
 	else if (!d->driver || !d->gadget.speed)
 		rc = -ESHUTDOWN;
+	/* A service event represents one ISO interval. The bus must never
+	 * split a sample packet across intervals or append a bulk ZLP.
+	 */
+	else if (p->iso && (req->zero || req->length > ep->maxpacket))
+		rc = -EOPNOTSUPP;
 	else {
 		req->status = -EINPROGRESS;
 		req->actual = 0;
@@ -241,15 +253,25 @@ static int queue(struct usb_ep *ep, struct usb_request *req, gfp_t flags)
 static void finish(struct pan_ep *p, struct pan_req *r, int status)
 {
 	struct pan_dev *d = p->dev;
+	u32 index;
 
+	lockdep_assert_held(&d->lock);
 	list_del_init(&r->node);
 	if (r->usb.status == -EINPROGRESS)
 		r->usb.status = status;
 	if (p->id && list_empty(&p->queue))
 		wr(d, P_INTR, rd(d, P_INTR) & ~BIT(p->id));
+	index = rd(d, P_INDEX);
 	spin_unlock(&d->lock);
 	usb_gadget_giveback_request(&p->ep, &r->usb);
 	spin_lock(&d->lock);
+	wr(d, P_INDEX, index);
+}
+
+static void drain_locked(struct pan_ep *p)
+{
+	while (!list_empty(&p->queue))
+		finish(p, list_first_entry(&p->queue, struct pan_req, node), -ESHUTDOWN);
 }
 
 static int dequeue(struct usb_ep *ep, struct usb_request *req)
@@ -280,35 +302,41 @@ static int disable(struct usb_ep *ep)
 	spin_lock_irqsave(&p->dev->lock, flags);
 	if (p->id && p->active) {
 		reset_ep(p);
-		while (!list_empty(&p->queue))
-			finish(p, list_first_entry(&p->queue, struct pan_req, node), -ESHUTDOWN);
+		drain_locked(p);
 		rc = 0;
 	}
 	spin_unlock_irqrestore(&p->dev->lock, flags);
 	return rc;
 }
 
-/* Process one ready packet. The interrupt backend calls again for the next
- * packet. Aligned writes use a bus callback, never a guessed DMA mapping.
- */
-int pan_service(struct pan_ep *p)
+static int setup_locked(struct pan_dev *d);
+
+/* Process one ready packet from an acknowledged endpoint interrupt. */
+static int service_locked(struct pan_ep *p)
 {
 	struct pan_dev *d = p->dev;
 	struct pan_req *r;
 	struct usb_request *req;
-	unsigned long flags;
 	unsigned int remaining, count, i;
 	u8 *buf;
 	u32 csr;
 	int rc = 0;
 
-	spin_lock_irqsave(&d->lock, flags);
+	lockdep_assert_held(&d->lock);
+	wr(d, P_INDEX, p->id);
+	if (p->id && p->csr && (rd(d, p->csr) & BIT(5)))
+		wr(d, p->csr, rd(d, p->csr) & ~BIT(5));
 	if (!p->id) {
 		/* The controller generates a separate interrupt for the status
 		 * stage of exact multiples of the 64-byte control packet.
 		 */
 		u32 status = rd(d, P_EP0);
 
+		if (status & BIT(8))
+			wr(d, P_EP0, rd(d, P_EP0) & ~BIT(8));
+		if (status & BIT(4))
+			wr(d, P_EP0, rd(d, P_EP0) & ~BIT(4));
+		status = rd(d, P_EP0);
 		if (status & (BIT(6) | BIT(9))) {
 			bool aborted = status & BIT(6);
 
@@ -325,6 +353,8 @@ int pan_service(struct pan_ep *p)
 			d->phase = PAN_IDLE;
 			goto out;
 		}
+		if (d->phase == PAN_IDLE && (status & BIT(0)))
+			return setup_locked(d);
 		if (d->phase == PAN_KICK) {
 			wr(d, P_EP0, status | 2);
 			d->phase = p->in ? PAN_TX : PAN_RX;
@@ -415,7 +445,6 @@ int pan_service(struct pan_ep *p)
 		rc = 1;
 	}
 out:
-	spin_unlock_irqrestore(&d->lock, flags);
 	return rc;
 }
 
@@ -432,11 +461,10 @@ static const struct usb_ep_ops ep_ops = {
 	.fifo_flush = fifo_flush,
 };
 
-/* Handle the idle EP0 SETUP transaction. Class requests are the function
- * driver's responsibility. Do not activate test modes or schedule physical
- * transfers before a real interrupt backend exists.
+/* Handle the idle EP0 SETUP transaction. Delegate class requests outside
+ * the controller lock so the function driver can queue the data stage.
  */
-int pan_setup(struct pan_dev *d)
+static int setup_locked(struct pan_dev *d)
 {
 	struct usb_ctrlrequest ctrl;
 	struct pan_ep *p;
@@ -444,7 +472,7 @@ int pan_setup(struct pan_dev *d)
 	u16 idx, value, length;
 	u8 recipient;
 
-	wr(d, P_INDEX, 0);
+	lockdep_assert_held(&d->lock);
 	if (!(rd(d, P_EP0) & 1))
 		return -EAGAIN;
 	if (!d->gadget.speed)
@@ -469,6 +497,9 @@ int pan_setup(struct pan_dev *d)
 		d->address = le16_to_cpu(ctrl.wValue);
 		wr(d, P_ADDR, rd(d, P_ADDR) | BIT(7) | d->address);
 		wr(d, P_EP0, rd(d, P_EP0) | 0x82);
+		if (d->gadget.udc)
+			usb_gadget_set_state(&d->gadget, d->address ?
+					     USB_STATE_ADDRESS : USB_STATE_DEFAULT);
 		return 0;
 	}
 	if (ctrl.bRequest == USB_REQ_GET_STATUS &&
@@ -501,7 +532,7 @@ int pan_setup(struct pan_dev *d)
 		bool set = ctrl.bRequest == USB_REQ_SET_FEATURE;
 
 		if (set || !p->wedged) {
-			rc = halt(p, set, false);
+			rc = halt_locked(p, set, false);
 			wr(d, P_INDEX, 0);
 			if (rc)
 				goto stall;
@@ -510,7 +541,9 @@ int pan_setup(struct pan_dev *d)
 		return 0;
 	}
 delegate:
+	spin_unlock(&d->lock);
 	rc = d->driver && d->driver->setup ? d->driver->setup(&d->gadget, &ctrl) : -EOPNOTSUPP;
+	spin_lock(&d->lock);
 	if (rc >= 0)
 		return rc;
 stall:
@@ -519,10 +552,158 @@ stall:
 	return rc;
 }
 
+/* panasonic_usb_reinit +0x5f4..0x878. This resets only the controller's
+ * internal FIFOs. It neither programs nor starts the external SDMAC.
+ * Bound both loops in IRQ context, including a stuck self-clearing bit.
+ */
+static int reset_dma_fifo(struct pan_dev *d, unsigned int base)
+{
+	unsigned int i, bytes;
+
+	wr(d, base, PAN_DMA_RESET);
+	for (i = 0; i < 1024; i++) {
+		if (!(rd(d, base) & PAN_DMA_RESET))
+			break;
+		cpu_relax();
+	}
+	if (i == 1024)
+		return -ETIMEDOUT;
+	bytes = (rd(d, base + PAN_DMA_STATUS) >> 8) & 0xff;
+	for (i = 0; i < DIV_ROUND_UP(bytes, 2); i++)
+		rd(d, base + PAN_DMA_READ);
+	return 0;
+}
+
+static int rearm(struct pan_dev *d)
+{
+	unsigned int i;
+	int rc;
+
+	for (i = 1; i < ARRAY_SIZE(d->eps); i++)
+		reset_ep(&d->eps[i]);
+	rc = reset_dma_fifo(d, P_DMA_FIFO0);
+	if (!rc)
+		rc = reset_dma_fifo(d, P_DMA_FIFO1);
+	if (rc) {
+		wr(d, P_INTR, 0);
+		return rc;
+	}
+	for (i = 1; i < ARRAY_SIZE(d->eps); i++) {
+		wr(d, P_INDEX, i);
+		wr(d, P_MODE, rd(d, P_MODE) & ~BIT(15));
+		wr(d, P_START, (i - 1) * 128);
+		wr(d, P_SIZE, 128);
+	}
+	wr(d, P_CTRL, rd(d, P_CTRL) | 1);
+	wr(d, P_INTR, PAN_EVENT12 | BIT(0));
+	return 0;
+}
+
+static int reset_locked(struct pan_dev *d)
+{
+	struct usb_gadget_driver *driver = d->gadget.speed ? d->driver : NULL;
+	unsigned int i;
+
+	/* stop_activity at .text+0x369c. Prevent requeue during giveback,
+	 * including callbacks on the control endpoint.
+	 */
+	wr(d, P_INTR, 0);
+	d->gadget.speed = USB_SPEED_UNKNOWN;
+	d->address = 0;
+	d->phase = PAN_IDLE;
+	d->suspended = false;
+	for (i = 0; i < ARRAY_SIZE(d->eps); i++) {
+		struct pan_ep *p = &d->eps[i];
+
+		p->halted = true;
+		drain_locked(p);
+		p->halted = p->wedged = false;
+	}
+	spin_unlock(&d->lock);
+	if (driver && d->gadget.udc && driver->reset)
+		usb_gadget_udc_reset(&d->gadget, driver);
+	else if (driver && driver->disconnect)
+		driver->disconnect(&d->gadget);
+	spin_lock(&d->lock);
+	return rearm(d);
+}
+
+static void power_locked(struct pan_dev *d, bool suspend)
+{
+	struct usb_gadget *g = &d->gadget;
+	void (*notify)(struct usb_gadget *);
+
+	if (suspend && !d->suspended)
+		d->resume_state = g->state;
+	if (g->udc && (suspend || d->suspended))
+		usb_gadget_set_state(g, suspend ? USB_STATE_SUSPENDED : d->resume_state);
+	d->suspended = suspend;
+	if (!g->speed || !d->driver)
+		return;
+	notify = suspend ? d->driver->suspend : d->driver->resume;
+	if (notify) {
+		spin_unlock(&d->lock);
+		notify(g);
+		spin_lock(&d->lock);
+	}
+}
+
+/* Stock .text+0x45e8 reads both registers once, acknowledges bus events
+ * regardless of mask, then walks the original enabled endpoint snapshot.
+ * A reset or a completion callback may have changed P_INTR by that point.
+ */
+irqreturn_t pan_irq(int irq, void *data)
+{
+	struct pan_dev *d = data;
+	unsigned long flags;
+	unsigned int i;
+	u32 pending, status;
+
+	spin_lock_irqsave(&d->lock, flags);
+	status = rd(d, P_STATUS);
+	pending = rd(d, P_INTR) & status & PAN_EP_IRQS;
+	d->last_error = 0;
+	if (status & PAN_RESET) {
+		wr(d, P_STATUS, PAN_RESET);
+		d->last_error = reset_locked(d);
+		if (d->last_error)
+			goto out;
+	}
+	if (status & PAN_RESUME) {
+		wr(d, P_STATUS, PAN_RESUME);
+		power_locked(d, false);
+	}
+	if (status & PAN_SUSPEND) {
+		wr(d, P_STATUS, PAN_SUSPEND);
+		power_locked(d, true);
+	}
+	if (status & PAN_EVENT12)
+		wr(d, P_STATUS, PAN_EVENT12);
+	for (i = 0; i < ARRAY_SIZE(d->eps); i++) {
+		int rc;
+
+		if (!(pending & BIT(i)))
+			continue;
+		wr(d, P_STATUS, BIT(i));
+		rc = service_locked(&d->eps[i]);
+		/* The original panasonic_queue calls ep0_kick at +0x41ec.
+		 * Start a delegated request in this same SETUP interrupt,
+		 * after the Linux 6 function's queue call has returned.
+		 */
+		if (!i && rc >= 0 && d->phase == PAN_KICK)
+			rc = service_locked(&d->eps[0]);
+		if (rc < 0 && !d->last_error)
+			d->last_error = rc;
+	}
+out:
+	spin_unlock_irqrestore(&d->lock, flags);
+	return IRQ_HANDLED;
+}
+
 /* Called only on fresh storage, after the backend handles any PHY and
  * DMA reset. The EP list contains exactly eight data endpoints.
  */
-void pan_init(struct pan_dev *d, struct pan_bus bus, struct usb_gadget_driver *driver)
+int pan_init(struct pan_dev *d, struct pan_bus bus, struct usb_gadget_driver *driver)
 {
 	static const char * const names[] = {
 		"ep0", "ep1", "ep2", "ep3", "ep4", "ep5", "ep6", "ep7", "ep8"
@@ -530,6 +711,7 @@ void pan_init(struct pan_dev *d, struct pan_bus bus, struct usb_gadget_driver *d
 	unsigned int i;
 
 	spin_lock_init(&d->lock);
+	atomic_set(&d->allocated_requests, 0);
 	d->bus = bus;
 	d->driver = driver;
 	d->gadget.ops = &gadget_ops;
@@ -555,15 +737,8 @@ void pan_init(struct pan_dev *d, struct pan_bus bus, struct usb_gadget_driver *d
 			continue;
 		}
 		p->ep.caps.type_bulk = p->ep.caps.type_int = 1;
-		reset_ep(p);
+		p->ep.caps.type_iso = 1;
 		list_add_tail(&p->ep.ep_list, &d->gadget.ep_list);
 	}
-	for (i = 1; i < ARRAY_SIZE(d->eps); i++) {
-		wr(d, P_INDEX, i);
-		wr(d, P_MODE, rd(d, P_MODE) & ~BIT(15));
-		wr(d, P_START, (i - 1) * 128);
-		wr(d, P_SIZE, 128);
-	}
-	wr(d, P_CTRL, rd(d, P_CTRL) | 1);
-	wr(d, P_INTR, 0x1001);
+	return rearm(d);
 }

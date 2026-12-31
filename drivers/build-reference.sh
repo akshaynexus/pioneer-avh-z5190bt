@@ -11,7 +11,9 @@ bash ../fetch-archive.sh https://www.mpfr.org/mpfr-3.1.6/mpfr-3.1.6.tar.xz
 bash ../fetch-archive.sh https://mirrors.edge.kernel.org/pub/tools/crosstool/files/bin/x86_64/4.9.4/x86_64-gcc-4.9.4-nolibc-arm-linux-gnueabi.tar.xz
 sha256sum --check ../SHA256SUMS
 # Linux 3.14 makefiles require a path without spaces.
-work=$(mktemp -d /tmp/avh-kbuild-XXXXXXXX)
+base=${TMPDIR:-/tmp}
+[[ $base == /* && $base != *[[:space:]]* ]] || { echo "Kbuild needs a space-free absolute TMPDIR" >&2; exit 1; }
+work=$(mktemp -d "$base/avh-kbuild-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 for archive in linux-3.14.19.tar.xz mpfr-3.1.6.tar.xz x86_64-gcc-4.9.4-nolibc-arm-linux-gnueabi.tar.xz; do
     tar -xf "$archive" -C "$work"

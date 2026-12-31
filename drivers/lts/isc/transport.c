@@ -35,35 +35,85 @@ static struct pending pool[MAX_QUEUED];
 static LIST_HEAD(available);
 static struct list_head inbox[CHANNELS];
 static DEFINE_SPINLOCK(queue_lock);
-DECLARE_WAIT_QUEUE_HEAD(receivers);
 static bool vm;
 module_param(vm, bool, 0400);
 MODULE_PARM_DESC(vm, "Enable an isolated VExpress loopback peer");
 
-/* Copy a frame in at most two spans. Publish the pointer only after the
- * payload. Never overwrite unread bytes or alias a full and empty FIFO. */
+/* Both cursors are below size and each accepted frame is shorter than
+ * the FIFO. One subtraction handles wrap without division on Cortex-A9.
+ */
 static unsigned int advance(unsigned int pos, unsigned int count, unsigned int size)
 {
-	return (pos + count) % size;
+	pos += count;
+	return pos >= size ? pos - size : pos;
 }
 
-static int enqueue(struct ring *r, const struct message *msg)
+static unsigned int queued(unsigned int head, unsigned int tail, unsigned int size)
 {
-	unsigned int n = 2 + msg->length;
-	unsigned int cap = READ_ONCE(r->capacity);
-	unsigned int tail = r->tail, head = smp_load_acquire(&r->head);
-	unsigned int first;
+	return tail >= head ? tail - head : size - head + tail;
+}
 
-	if (cap != peer.tx_bytes || tail >= cap || head >= cap)
+/* Check free space before changing either FIFO. Never leave tail == head
+ * when a record is pending, even for a zero-length payload.
+ */
+static int write_position(struct ring *r, unsigned int cap, unsigned int n)
+{
+	/* Reuse space only after the peer has finished reading it. */
+	unsigned int tail = READ_ONCE(r->tail), head = smp_load_acquire(&r->head);
+
+	if (cap != READ_ONCE(r->capacity) || tail >= cap || head >= cap)
 		return -2;
-	if (msg->length >= cap)
+	if (n - 2 >= cap)
 		return -1;
-	if (n >= cap - ((tail + cap - head) % cap))
+	if (n >= cap - queued(head, tail, cap))
 		return -4;
-	first = min(n, cap - tail);
+	return tail;
+}
+
+static void write_record(struct ring *r, unsigned int cap, unsigned int tail,
+			 const struct message *msg, unsigned int n)
+{
+	unsigned int first = min(n, cap - tail);
+
 	memcpy(r->data + tail, msg, first);
 	memcpy(r->data, (const u8 *)msg + first, n - first);
 	smp_store_release(&r->tail, advance(tail, n, cap));
+}
+
+static void read_record(struct ring *r, unsigned int cap, unsigned int head,
+			struct message *msg, unsigned int n)
+{
+	unsigned int first = min(n, cap - head);
+
+	memcpy(msg, r->data + head, first);
+	memcpy((u8 *)msg + first, r->data, n - first);
+}
+
+/* The VM peer consumes exactly one complete TX record and returns it through
+ * the other CPU's FIFO. A full RX FIFO must leave TX untouched.
+ */
+static int enqueue(struct message *msg)
+{
+	unsigned int n = 2 + msg->length;
+	int tx = write_position(peer.tx, peer.tx_bytes, n);
+	int rx = 0;
+
+	if (tx < 0)
+		return tx;
+	if (peer.loopback) {
+		if (peer.tx->head != tx)
+			return -2;
+		rx = write_position(peer.rx, peer.rx_bytes, n);
+		if (rx < 0)
+			return rx;
+	}
+	write_record(peer.tx, peer.tx_bytes, tx, msg, n);
+	if (peer.loopback) {
+		read_record(peer.tx, peer.tx_bytes, tx, msg, n);
+		/* Release the consumed TX bytes before publishing the reply. */
+		smp_store_release(&peer.tx->head, peer.tx->tail);
+		write_record(peer.rx, peer.rx_bytes, rx, msg, n);
+	}
 	return msg->length;
 }
 
@@ -75,9 +125,9 @@ static int drain(struct ring *r)
 	if (cap != peer.rx_bytes || tail >= cap || head >= cap)
 		return -2;
 	while (head != tail && !list_empty(&available)) {
-		unsigned int bytes = (tail + cap - head) % cap;
+		unsigned int bytes = queued(head, tail, cap);
 		struct pending *p;
-		unsigned int length, n, first;
+		unsigned int length, n;
 		u8 channel;
 
 		if (bytes < 2)
@@ -88,9 +138,7 @@ static int drain(struct ring *r)
 		if (channel >= CHANNELS || length > MAX_DATA || n > bytes)
 			return -2;
 		p = list_first_entry(&available, struct pending, link);
-		first = min(n, cap - head);
-		memcpy(&p->msg, r->data + head, first);
-		memcpy((u8 *)&p->msg + first, r->data, n - first);
+		read_record(r, cap, head, &p->msg, n);
 		if (p->msg.channel != channel || p->msg.length != length)
 			return -2;
 		list_move_tail(&p->link, &inbox[channel]);
@@ -102,7 +150,7 @@ static int drain(struct ring *r)
 
 static bool valid(unsigned int route, const void *buf, unsigned int n)
 {
-	return (route >> 28) <= 5 && (route & 0xfffffff) < CHANNELS &&
+	return (route >> 28) <= ISC_BELLS && (route & 0xfffffff) < CHANNELS &&
 	       n <= MAX_DATA && (!n || buf);
 }
 
@@ -124,15 +172,22 @@ int isc_send(unsigned int dest, unsigned int route, const void *buf, unsigned in
 	spin_lock_irqsave(&queue_lock, flags);
 	result = isc_tx_lock(&peer);
 	if (!result) {
-		result = enqueue(peer.tx, &msg);
+		result = enqueue(&msg);
 		isc_tx_finish(&peer, result < 0 ? 0 : route >> 28);
 	}
 	spin_unlock_irqrestore(&queue_lock, flags);
-	if (result >= 0 && peer.loopback)
-		wake_up_interruptible(&receivers);
 	return result;
 }
 EXPORT_SYMBOL(isc_send);
+
+/* Clients must never connect a hardware buffer to the simulated peer or
+ * send controller requests that refer to a test-only RAM window.
+ */
+bool isc_is_loopback(void)
+{
+	return peer.loopback;
+}
+EXPORT_SYMBOL_GPL(isc_is_loopback);
 
 static int receive_one(unsigned int channel, void *buf, unsigned int length)
 {
@@ -154,28 +209,38 @@ static int receive_one(unsigned int channel, void *buf, unsigned int length)
 	list_move_tail(&p->link, &available);
 out:
 	spin_unlock_irqrestore(&queue_lock, flags);
-	/* A waiter may have found the message pool full before this dequeue.
-	 * Its channel can now be drained without another interrupt. */
-	if (result >= 0 && READ_ONCE(peer.rx->head) != READ_ONCE(peer.rx->tail))
-		wake_up_interruptible(&receivers);
 	return result;
 }
 
 int isc_receive(unsigned int route, void *buf, unsigned int length)
 {
-	int result;
+	struct isc_notice *notice;
 
 	if (!valid(route, buf, length))
 		return -1;
 	if (!(route >> 28))
 		return receive_one(route, buf, length);
 
-	/* Wait on notification routes without polling. The condition consumes a
-	 * record only on success. Waking before the first wait cannot lose data. */
-	if (wait_event_interruptible(receivers,
-			(result = receive_one(route & 31, buf, length)) != -5))
-		return -5;
-	return result;
+	/* .text+0xd0c selects a queue by the high nibble. Snapshot the IRQ
+	 * count before draining so an interrupt between drain and sleep is
+	 * visible. As in isc_notify_wait (+0x608), retry after one jiffy for
+	 * a missed doorbell, an unnotified message or a newly free pool slot.
+	 */
+	notice = &peer.notice[(route >> 28) - 1];
+	for (;;) {
+		int count = atomic_read(&notice->count);
+		int result = receive_one(route & 31, buf, length);
+		long waited;
+
+		if (result != -5)
+			return result;
+		waited = wait_event_interruptible_timeout(notice->wait,
+							  atomic_read(&notice->count) != count, 1);
+		if (waited < 0)
+			return -5;
+		if (!waited && peer.loopback)
+			atomic_inc(&peer.vm_retries);
+	}
 }
 EXPORT_SYMBOL(isc_receive);
 
@@ -225,6 +290,27 @@ static const struct file_operations isc_ops = {
 static int major;
 static struct class *isc_class;
 
+/* VM-only observation point. No payloads, addresses or hardware controls.
+ * The IRQ handler runs synchronously under queue_lock in this mode.
+ */
+static ssize_t vm_state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct isc_notice *n = peer.notice;
+
+	guard(spinlock_irqsave)(&queue_lock);
+	return sysfs_emit(buf, "%u %u %u %u %u %x %x %u %u %u %u %u %u\n",
+			  peer.tx->head, peer.tx->tail, peer.rx->head, peer.rx->tail,
+			  peer.control->lock[0], peer.vm_send, peer.vm_ack,
+			  atomic_read(&n[0].count), atomic_read(&n[1].count),
+			  atomic_read(&n[2].count), atomic_read(&n[3].count),
+			  atomic_read(&n[4].count), atomic_read(&peer.vm_retries));
+}
+static DEVICE_ATTR_RO(vm_state);
+static struct attribute *isc_vm_attrs[] = {
+	&dev_attr_vm_state.attr, NULL,
+};
+ATTRIBUTE_GROUPS(isc_vm);
+
 static int __init isc_init(void)
 {
 	struct device *dev;
@@ -238,11 +324,6 @@ static int __init isc_init(void)
 	rc = isc_link_open(&peer, vm);
 	if (rc)
 		return rc;
-	/* The virtual peer routes outgoing packets back to their channel. */
-	if (peer.loopback) {
-		peer.rx = peer.tx;
-		peer.rx_bytes = peer.tx_bytes;
-	}
 	major = register_chrdev(0, "isc", &isc_ops);
 	if (major < 0) {
 		rc = major;
@@ -253,7 +334,8 @@ static int __init isc_init(void)
 		rc = PTR_ERR(isc_class);
 		goto unregister;
 	}
-	dev = device_create(isc_class, NULL, MKDEV(major, 0), NULL, "isc");
+	dev = device_create_with_groups(isc_class, NULL, MKDEV(major, 0), NULL,
+					peer.loopback ? isc_vm_groups : NULL, "isc");
 	if (!IS_ERR(dev)) {
 		WRITE_ONCE(peer.rx->state, 3);
 		return 0;

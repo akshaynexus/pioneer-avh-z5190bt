@@ -13,6 +13,10 @@ The ARM guest produced `AVH-VPU-PASS` for these operations.
   byte patterns, shared common buffer visibility and private buffer ownership.
   Existing mappings retain their pages after a token is freed. New mappings
   of that token fail.
+* Query the 3 MiB video range with `0x5608`. Query the existing instance pool
+  and common buffer using output-only descriptors. The common buffer and
+  private DMA buffers share the video allocation budget. The instance pool
+  has its own range.
 * Reject a short firmware record, then call `vdi_set_bit_firmware_to_pm` with
   512 synthetic words. The kernel stages a 1036-byte power management record
   for core zero in guest RAM. The test checks the recorded length and verifies
@@ -20,6 +24,25 @@ The ARM guest produced `AVH-VPU-PASS` for these operations.
 * Exercise the VDI clock switch and its shared readback. Check the shadow
   clock mask, reject a bad pointer and confirm the stock reset request returns
   success without changing register state.
+
+## Video memory
+
+The [reference](reference.rs) executes the pinned ARM module's
+`vmem_init`, `vmem_alloc` and `vmem_free` at text offsets `0xb54`,
+`0xce8` and `0xf28`. Unicorn provides RAM for allocator metadata and
+substitutes the kernel's vmalloc and vfree helpers. Each guest run checks
+21 allocations, frees and failures against the resulting relative offsets.
+These cover 16 KiB rounding, best-fit placement, merging adjacent free
+ranges, an exact 3 MiB allocation, exhaustion and reuse.
+When the pool is full the guest also checks the distinct ioctl errors
+for common (`EFAULT`) and private (`ENOMEM`) allocations.
+
+In the original module the jump table at `.text+0x1478` selects
+`.text+0x148c` for the 16-byte `s_video_memory` descriptor. The guest
+reports the same capacity with an aligned token base. Individual allocations
+have separate zeroed backing. A query grants no permission to map the whole
+range across live buffers. A retired allocation keeps its token reserved
+until its final mapping closes.
 
 ## Interrupt path
 
@@ -36,6 +59,12 @@ process dispatches an IRQ while the parent calls the factory
 `VPU_WaitInterrupt`. The wrapper reads back the supplied reason, acknowledges
 it, and `VPU_ClearInterrupt` clears the reason.
 
+The virtual IRQ uses Linux's built-in dummy chip. The descriptor carries
+no reference to the VPU module, so its own IRQ request cannot prevent
+unload. In the ARM guest an open `/dev/vpu` still holds the module in use.
+After the final close, unloading removes the IRQ and sysfs entry. The
+original library passed the buffer and interrupt checks again after reload.
+
 The following offsets are from the 8.11 binaries pinned in
 [build-test.sh](build-test.sh). Module addresses are section relative.
 Library addresses are Thumb instruction addresses.
@@ -50,9 +79,8 @@ Library addresses are Thumb instruction addresses.
 
 ## Hardware boundary
 
-All mapping offsets and cookies are guest tokens. The driver limits a region
-to 8 MiB and total mapped backing allocations to 32 MiB. These limits are lab
-choices. The stock library logs an efuse value of zero after ignoring a failed
+All mapping offsets and cookies are guest tokens. The VM limits the separate
+instance pool to 8 MiB. The stock library logs an efuse value of zero after ignoring a failed
 query. The driver returns `EOPNOTSUPP` for that request.
 
 The stock module hard-codes a 16 KiB register bank at `0x9c170000`, a clock

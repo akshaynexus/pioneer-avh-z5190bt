@@ -2,6 +2,7 @@
 /* Gerda-C ttyS0. The second port (mn-sioext / ttySM0) is different. */
 #include <linux/clk.h>
 #include <linux/io.h>
+#include <linux/kfifo.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/serial_8250.h>
@@ -9,6 +10,7 @@
 
 #define MN_CONTROL	0x10
 #define MN_DIVISOR	0x24
+#define MN_FIFO_SIZE	8
 
 static unsigned int mn_in(struct uart_port *p, unsigned int reg)
 {
@@ -69,22 +71,74 @@ static void mn_write_divisor(struct uart_8250_port *up, u32 divisor)
 	writel(divisor, up->port.membase + MN_DIVISOR);
 }
 
+/* VExpress test fixture. The 8250 core polls IIR when irq == 0. Model
+ * only FIFO and status changes in SRAM, with explicit TIOCM_LOOP.
+ * All register accesses by serial-core still pass through mn_in/mn_out.
+ */
+struct mn_vm {
+	DECLARE_KFIFO(rx, u8, MN_FIFO_SIZE);
+};
+
+static void mn_vm_status(struct uart_port *port)
+{
+	struct mn_vm *vm = port->private_data;
+	unsigned int ier = mn_in(port, UART_IER);
+	u8 iir = UART_IIR_NO_INT;
+	u8 lsr = UART_LSR_THRE | UART_LSR_TEMT;
+
+	if (!kfifo_is_empty(&vm->rx))
+		lsr |= UART_LSR_DR;
+	if ((ier & UART_IER_RDI) && (lsr & UART_LSR_DR))
+		iir = UART_IIR_RDI;
+	else if (ier & UART_IER_THRI)
+		iir = UART_IIR_THRI;
+	writeb(lsr, port->membase + 4 * UART_LSR);
+	writeb(iir, port->membase + 4 * UART_IIR);
+}
+
+static unsigned int mn_vm_in(struct uart_port *port, unsigned int reg)
+{
+	struct mn_vm *vm = port->private_data;
+	u8 ch;
+
+	if (reg == UART_RX && kfifo_get(&vm->rx, &ch)) {
+		writeb(ch, port->membase);
+		mn_vm_status(port);
+	}
+	return mn_in(port, reg);
+}
+
+static void mn_vm_out(struct uart_port *port, unsigned int reg, unsigned int value)
+{
+	struct mn_vm *vm = port->private_data;
+
+	mn_out(port, reg, value);
+	if (reg == UART_FCR && (value & UART_FCR_CLEAR_RCVR))
+		kfifo_reset(&vm->rx);
+	if (reg == UART_TX && (mn_in(port, UART_MCR) & UART_MCR_LOOP))
+		kfifo_put(&vm->rx, readb(port->membase));
+	mn_vm_status(port);
+}
+
 static int mn_uart_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	bool vm = of_device_is_compatible(dev->of_node, "pioneer,gerda-uart-vm");
 	struct uart_8250_port up = {};
 	struct resource *res;
 	struct clk *clk;
 	int irq, line;
 	u32 fifo;
 
-	if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
+	if (!of_machine_is_compatible("panasonic,gerdac-hwe") ||
+	    (vm && !of_machine_is_compatible("arm,vexpress,v2p-ca9")))
 		return -ENODEV;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || res->start != 0x9c01c200 || resource_size(res) != 0x100 ||
-	    of_property_read_u32(dev->of_node, "fifo-size", &fifo) || fifo != 8)
+	if (!res || res->start != (vm ? 0x48001000 : 0x9c01c200) ||
+	    resource_size(res) != 0x100 ||
+	    of_property_read_u32(dev->of_node, "fifo-size", &fifo) || fifo != MN_FIFO_SIZE)
 		return -EINVAL;
-	irq = platform_get_irq(pdev, 0);
+	irq = vm ? 0 : platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
 	clk = devm_clk_get_enabled(dev, NULL);
@@ -107,6 +161,16 @@ static int mn_uart_probe(struct platform_device *pdev)
 	up.port.serial_out = mn_out;
 	up.dl_read = mn_read_divisor;
 	up.dl_write = mn_write_divisor;
+	if (vm) {
+		struct mn_vm *loop = devm_kzalloc(dev, sizeof(*loop), GFP_KERNEL);
+
+		if (!loop)
+			return -ENOMEM;
+		INIT_KFIFO(loop->rx);
+		up.port.private_data = loop;
+		up.port.serial_in = mn_vm_in;
+		up.port.serial_out = mn_vm_out;
+	}
 	line = serial8250_register_8250_port(&up);
 	if (line < 0)
 		return line;
@@ -121,6 +185,7 @@ static void mn_uart_remove(struct platform_device *pdev)
 
 static const struct of_device_id mn_uart_match[] = {
 	{ .compatible = "panasonic,mn-uart" },
+	{ .compatible = "pioneer,gerda-uart-vm" },
 	{}
 };
 

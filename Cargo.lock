@@ -35,6 +35,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
+name = "akcode-progress"
+version = "0.4.1"
+source = "git+https://github.com/akshaynexus/akcode-progress?rev=faa52ab32be2faf982e6789c2d9d1870a6d068b9#faa52ab32be2faf982e6789c2d9d1870a6d068b9"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -229,6 +234,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "avh-progress"
+version = "0.1.0"
+dependencies = [
+ "akcode-progress",
+ "libc",
+]
+
+[[package]]
 name = "avh-receiver"
 version = "0.1.0"
 dependencies = [
@@ -251,7 +264,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "spin",
 ]
 
 [[package]]
@@ -270,6 +282,7 @@ dependencies = [
  "avh-state",
  "libc",
  "livi-setup-codecs",
+ "serde_json",
 ]
 
 [[package]]

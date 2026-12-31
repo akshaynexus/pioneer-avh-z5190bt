@@ -1,5 +1,5 @@
 //! Private per-phone connection to the glibc adapter for Pioneer 8.11.
-use crate::bonjour::helper;
+use crate::adapter::helper;
 use iap2_mfi::{AuthCoprocessor, MfiError};
 use std::{
     io::{Read, Write},

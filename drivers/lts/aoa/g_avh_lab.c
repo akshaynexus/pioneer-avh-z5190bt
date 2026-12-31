@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // A synthetic Android endpoint. Bind only to dummy_hcd on VExpress.
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/usb/composite.h>
+#include <linux/workqueue.h>
 
 static struct usb_function_instance *instance;
 static struct usb_function *loop;
 static unsigned int step;
+static unsigned short product = 0x2d00;
+static unsigned short protocol;
+static bool legacy_hid_index;
 static bool passed;
 module_param(passed, bool, 0444);
+module_param(product, ushort, 0444);
+module_param(protocol, ushort, 0444);
+module_param(legacy_hid_index, bool, 0444);
 
 static struct usb_string names[] = {
 	[USB_GADGET_MANUFACTURER_IDX].s = "AVH lab",
@@ -22,22 +30,82 @@ static struct usb_device_descriptor device = {
 	.bLength = sizeof(device),
 	.bDescriptorType = USB_DT_DEVICE,
 	.bcdUSB = cpu_to_le16(0x0200),
-	.idVendor = cpu_to_le16(0x18d1),
-	.idProduct = cpu_to_le16(0x2d00),
 	.bNumConfigurations = 1,
 };
+
+/* An optional pre-accessory device checks each host request before
+ * disconnecting and re-enumerating with the accessory product ID.
+ */
+static const char * const identification[] = {
+	"AVH lab", "Virtual receiver", "USB transport test",
+	"1.0", "https://example.invalid/avh", "lab-0",
+};
+static struct usb_composite_dev *active;
+static unsigned int phase;
+static bool accessory;
+
+static void switch_mode(struct work_struct *work)
+{
+	if (usb_gadget_disconnect(active->gadget))
+		return;
+	msleep(150);
+	active->desc.idVendor = cpu_to_le16(0x18d1);
+	active->desc.idProduct = cpu_to_le16(product);
+	WRITE_ONCE(accessory, true);
+	usb_gadget_connect(active->gadget);
+}
+static DECLARE_DELAYED_WORK(switch_work, switch_mode);
+
+static void check_handshake(struct usb_ep *ep, struct usb_request *req)
+{
+	if (req->status || req->actual != req->length)
+		return;
+	if (phase >= 1 && phase <= ARRAY_SIZE(identification) &&
+	    memcmp(req->buf, identification[phase - 1], req->length))
+		return;
+	if (++phase == ARRAY_SIZE(identification) + 2)
+		schedule_delayed_work(&switch_work, msecs_to_jiffies(30));
+}
+
+static int handshake(struct usb_configuration *c, const struct usb_ctrlrequest *ctrl)
+{
+	struct usb_request *req = c->cdev->req;
+	unsigned int index = le16_to_cpu(ctrl->wIndex);
+	unsigned int len = le16_to_cpu(ctrl->wLength);
+
+	if (ctrl->wValue)
+		return -EOPNOTSUPP;
+	if (!phase) {
+		if (ctrl->bRequestType != 0xc0 || ctrl->bRequest != 51 || len != 2 || index)
+			return -EOPNOTSUPP;
+		((u8 *)req->buf)[0] = protocol;
+		((u8 *)req->buf)[1] = 0;
+	} else if (phase <= ARRAY_SIZE(identification)) {
+		if (ctrl->bRequestType != 0x40 || ctrl->bRequest != 52 ||
+		    index != phase - 1 || len != strlen(identification[index]) + 1)
+			return -EOPNOTSUPP;
+	} else if (phase != ARRAY_SIZE(identification) + 1 ||
+		   ctrl->bRequestType != 0x40 || ctrl->bRequest != 53 || index || len) {
+		return -EOPNOTSUPP;
+	}
+	req->length = len;
+	req->zero = 0;
+	req->complete = check_handshake;
+	return usb_ep_queue(c->cdev->gadget->ep0, req, GFP_ATOMIC);
+}
 
 static void check_data(struct usb_ep *ep, struct usb_request *req)
 {
 	unsigned int i;
+	unsigned int offset = step >= 1 && step <= 3 ? (step - 1) * 64 : 0;
 	u8 *buf = req->buf;
 
 	if (req->status || req->actual != req->length)
 		return;
 	for (i = 0; i < req->actual; i++)
-		if (buf[i] != (u8)(i + (step == 2 ? 64 : 0)))
+		if (buf[i] != (u8)(i + offset))
 			return;
-	if (++step == 5)
+	if (++step == 6)
 		WRITE_ONCE(passed, true);
 }
 
@@ -46,13 +114,22 @@ static int setup(struct usb_configuration *c, const struct usb_ctrlrequest *ctrl
 	static const struct {
 		u8 request, index, length;
 	} expected[] = {
-		{54, 77, 0}, {56, 0, 64}, {56, 64, 13}, {57, 0, 7}, {55, 0, 0},
+		{54, 141, 0}, {56, 0, 64}, {56, 64, 64}, {56, 128, 13},
+		{57, 0, 7}, {55, 0, 0},
 	};
 	struct usb_request *req = c->cdev->req;
+	unsigned int index;
 
-	if (step >= ARRAY_SIZE(expected) || ctrl->bRequestType != 0x40 ||
+	if (!READ_ONCE(accessory))
+		return handshake(c, ctrl);
+	if (protocol == 1 || step >= ARRAY_SIZE(expected))
+		return -EOPNOTSUPP;
+	index = expected[step].index;
+	if (legacy_hid_index && expected[step].request == 56)
+		index /= 64;
+	if (ctrl->bRequestType != 0x40 ||
 	    ctrl->bRequest != expected[step].request || le16_to_cpu(ctrl->wValue) != 17 ||
-	    le16_to_cpu(ctrl->wIndex) != expected[step].index ||
+	    le16_to_cpu(ctrl->wIndex) != index ||
 	    le16_to_cpu(ctrl->wLength) != expected[step].length)
 		return -EOPNOTSUPP;
 	req->length = expected[step].length;
@@ -84,6 +161,8 @@ static int functions(struct usb_configuration *c)
 
 static int unbind(struct usb_composite_dev *dev)
 {
+	cancel_delayed_work_sync(&switch_work);
+	active = NULL;
 	if (!IS_ERR_OR_NULL(loop))
 		usb_put_function(loop);
 	if (!IS_ERR_OR_NULL(instance))
@@ -100,6 +179,13 @@ static int bind(struct usb_composite_dev *dev)
 	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9") ||
 	    strcmp(dev->gadget->name, "dummy_udc"))
 		return -ENODEV;
+	if (product != 0x2d00 && product != 0x2d01 &&
+	    product != 0x2d04 && product != 0x2d05)
+		return -EINVAL;
+	if (protocol > 2)
+		return -EINVAL;
+	device.idVendor = cpu_to_le16(protocol ? 0xfffe : 0x18d1);
+	device.idProduct = cpu_to_le16(protocol ? 1 : product);
 	rc = usb_string_ids_tab(dev, names);
 	if (rc < 0)
 		return rc;
@@ -108,6 +194,9 @@ static int bind(struct usb_composite_dev *dev)
 	instance = usb_get_function_instance("Loopback");
 	if (IS_ERR(instance))
 		return PTR_ERR(instance);
+	active = dev;
+	phase = 0;
+	accessory = !protocol;
 	step = 0;
 	passed = false;
 	rc = usb_add_config(dev, &config, functions);

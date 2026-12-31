@@ -1,5 +1,7 @@
 # Native Material Home Source Routing (AVH-Z5190BT India 8.11)
 
+Use the [current control inventory](MATERIAL-PARITY.md) for visible actions. See [Files and Track list](NATIVE-FILES.md), [tuner and presets](NATIVE-RADIO.md), [projection guidance](NATIVE-GUIDANCE.md) and [screen fit](NATIVE-VIDEO.md#screen-fit) for actions that stay inside Material. The controller asks the receiver to change sources and follows the resulting report.
+
 This document records the positively verified stock UI source-selection and
 read-only playback feedback bindings for the cooperative Material Home port on
 Pioneer AVH-Z5190BT (`CVJ2791-G /XNID`, India firmware 8.11).

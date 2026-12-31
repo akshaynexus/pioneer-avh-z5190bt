@@ -44,13 +44,15 @@ fi
 case ${1:-} in
     '') lists=(packages.txt qemu-packages.txt);;
     --inspect-only) lists=(packages.txt);;
-    *) echo "Usage: $0 [--inspect-only]" >&2; exit 2;;
+    --unicorn-only) lists=(packages.txt);;
+    *) echo "Usage: $0 [--inspect-only|--unicorn-only]" >&2; exit 2;;
 esac
-work=$(mktemp -d /tmp/avh-tools.XXXXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/avh-tools.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root"
 for list in "${lists[@]}"; do
     while read -r name version url digest; do
+        if [[ ${1:-} == --unicorn-only && $name != unicorn ]];then continue;fi
         file=${url##*/}
         src="$work/$file"
         if [[ -n ${AVH_CACHE:-} && -f $AVH_CACHE/$file ]];then
@@ -77,18 +79,26 @@ for list in "${lists[@]}"; do
 done
 install_local(){
     local source="$work/root/usr/$1" dest=$2 mode=755
-    if [[ "$dest" == *.LICENSE ]]; then mode=644; fi
+    if [[ "$dest" == *.LICENSE || "$dest" == *.h ]]; then mode=644; fi
     if [[ -e "$dest" || -L "$dest" ]];then
         cmp -s "$source" "$dest" || { echo "Existing tool differs at $PWD/$dest" >&2;exit 1; }
     else
         install -D -m "$mode" "$source" "$dest"
     fi
 }
-for exe in binwalk mksquashfs unsquashfs; do install_local "bin/$exe" "bin/$exe";done
-install_local share/licenses/binwalk/LICENSE bin/binwalk.LICENSE
 install_local lib/libunicorn.so.2 lib/libunicorn.so.2
 if [[ ! -e lib/libunicorn.so ]]; then ln -s libunicorn.so.2 lib/libunicorn.so;fi
 cmp lib/libunicorn.so.2 lib/libunicorn.so
+# Keep the VM headers and runtime from the same verified package.
+# Install the top-level header last so an interrupted setup can resume.
+for header in "$work"/root/usr/include/unicorn/*.h;do
+    [[ ${header##*/} == unicorn.h ]] && continue
+    install_local "include/unicorn/${header##*/}" "include/unicorn/${header##*/}"
+done
+install_local include/unicorn/unicorn.h include/unicorn/unicorn.h
+if [[ ${1:-} == --unicorn-only ]];then exit 0;fi
+for exe in binwalk mksquashfs unsquashfs; do install_local "bin/$exe" "bin/$exe";done
+install_local share/licenses/binwalk/LICENSE bin/binwalk.LICENSE
 bin/unsquashfs -version |head -n1 || [[ $? -eq 1 ]]
 bin/binwalk --version
 if [[ ${#lists[@]} -gt 1 ]];then

@@ -1,5 +1,5 @@
-//! Interleaved stereo s16le in, interleaved s16le out. Reload complete panel
-//! snapshots in a worker. Preserve channel count for the lifetime of the stream.
+//! Interleaved stereo S16LE input, S16LE or stereo S24_LE output.
+//! Reload complete panel snapshots in a worker. Keep the output layout fixed.
 use super::{dolby_config, Result, Tuning, HEADROOM};
 use avh_controls::dsp::{
     cabin::{Mixer, Scene, Speakers},
@@ -17,6 +17,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub(crate) enum Routing {
     Stereo,
+    Stereo24,
     Split,
     Sub,
     Cabin,
@@ -25,25 +26,35 @@ impl Routing {
     fn parse(mode: &str) -> Result<Self> {
         match mode {
             "stereo" => Ok(Self::Stereo),
+            "stereo24" => Ok(Self::Stereo24),
             "2.1" => Ok(Self::Split),
             "4.1" => Ok(Self::Cabin),
             "sub" => Ok(Self::Sub),
-            _ => Err("Select stereo, 2.1, 4.1 or sub".into()),
+            _ => Err("Select stereo, stereo24, 2.1, 4.1 or sub".into()),
         }
     }
     pub(crate) fn write(self, s: Speakers, out: &mut [u8]) -> usize {
         fn pack(n: f32) -> [u8; 2] {
-            (n.mul_add(32768., 0.).round().clamp(-32768., 32767.) as i16).to_le_bytes()
+            ((n * 32768.).round().clamp(-32768., 32767.) as i16).to_le_bytes()
         }
         let f = s.stereo_pair();
         let values = match self {
-            Self::Stereo => [f.left + f.sub, f.right + f.sub, 0., 0., 0.],
+            Self::Stereo | Self::Stereo24 => [f.left + f.sub, f.right + f.sub, 0., 0., 0.],
             Self::Split => [f.left, f.right, f.sub, 0., 0.],
             Self::Sub => [f.sub, 0., 0., 0., 0.],
             Self::Cabin => s.0,
         };
         let channels = match self {
             Self::Stereo => 2,
+            Self::Stereo24 => {
+                // Gerda ALSA S24_LE stores each signed sample in the low
+                // 24 bits of a four-byte slot. Quantize only after mixing.
+                for (dst, sample) in out[..8].as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                    let n = (sample * 8_388_608.).round().clamp(-8_388_608., 8_388_607.);
+                    *dst = (n as i32).to_le_bytes();
+                }
+                return 8;
+            }
             Self::Split => 3,
             Self::Sub => 1,
             Self::Cabin => 5,
@@ -146,9 +157,17 @@ fn pump(
 #[path = "airplay.rs"]
 pub mod airplay;
 
+/// PCM is binary. Stdout's line writer scans for 0x0a and may split a
+/// single access unit into two writes. A duplicate of the same descriptor
+/// sends each block immediately without holding any data for the next one.
+pub(crate) fn pcm_output() -> io::Result<fs::File> {
+    use std::os::fd::AsFd;
+    Ok(fs::File::from(io::stdout().as_fd().try_clone_to_owned()?))
+}
+
 pub fn run(path: &str, rate: u32, mode: &str) -> Result<()> {
     run_with(path, rate, mode, |dsp, mode, rx| {
-        pump(io::stdin().lock(), io::stdout().lock(), dsp, mode, rx)
+        pump(io::stdin().lock(), pcm_output()?, dsp, mode, rx)
     })
 }
 
@@ -216,6 +235,22 @@ mod tests {
     impl Read for ByteReader<'_> {
         fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
             self.0.read(&mut b[..1])
+        }
+    }
+    #[test]
+    fn stereo24_saturates_and_sign_extends_each_four_byte_slot() {
+        let route = Routing::parse("stereo24").unwrap();
+        for (l, r, sub, expected) in [
+            (1., -1., 0., [8_388_607, -8_388_608]),
+            (2., -2., 0., [8_388_607, -8_388_608]),
+            (0.25, -0.5, 0.125, [3_145_728, -3_145_728]),
+            (0.5 / 8_388_608., -0.5 / 8_388_608., 0., [1, -1]),
+        ] {
+            let mut out = [0xa5; 10];
+            assert_eq!(route.write(Speakers([l, r, sub, l, r]), &mut out), 8);
+            assert_eq!(&out[..4], &i32::to_le_bytes(expected[0]));
+            assert_eq!(&out[4..8], &i32::to_le_bytes(expected[1]));
+            assert_eq!(out[8..], [0xa5; 2]);
         }
     }
     #[test]

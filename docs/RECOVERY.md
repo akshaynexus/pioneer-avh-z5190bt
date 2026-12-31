@@ -1,7 +1,7 @@
 # Recovery boundaries and return-to-stock guide (Pioneer AVH-Z5190BT)
 
 > [!CAUTION]
-> **No custom build in this repository is ready to install on a physical receiver.** Keep `Builds/native-latest/CVJ2791-G.avh.candidate`, `out/experimental-container/CVJ2791-G.avh`, and all Material build outputs off USB media, and never rename a `.candidate` file to `CVJ2791-G.avh`. Neither custom-image acceptance, same-version (`8.11 → 8.11`) stock reinstallation, nor user-executable pre-Home failure recovery has been established for the AVH-Z5190BT.
+> **No custom build in this repository is qualified for a physical receiver.** Material 07 test exports have run on one unit ([FLASHING.md](FLASHING.md#flashing-a-material-07-test-build)). Keep `Builds/native-latest/CVJ2791-G.avh.candidate`, `out/experimental-container/CVJ2791-G.avh`, and all Material build outputs off USB media, and never rename a `.candidate` file to `CVJ2791-G.avh`. That unit rejects a same-version reinstall. No user-executable recovery from a failure before Home has been established.
 
 This guide summarizes verified official Pioneer India owner documentation, the practical recovery boundaries of a **Pioneer AVH-Z5190BT**, and what cannot be established without physical hardware confirmation and direct confirmation from Pioneer.
 
@@ -131,7 +131,7 @@ Thank you.
 
 ## Preparation and possible bench outcomes
 
-**No custom installation is recommended now.** Keep the engineering candidate off USB and leave the installed receiver out of testing.
+**No custom installation is recommended.** Testing so far used one unit whose owner accepted the risk of losing it.
 
 **Preparation.** Before considering a controlled professional evaluation, identify a matching spare by model, regional suffix, hardware revision and installed firmware. Confirm an independent recovery option for that revision with a qualified service provider, including how it would work if Home and the update menu were unavailable. No such option has been verified here.
 

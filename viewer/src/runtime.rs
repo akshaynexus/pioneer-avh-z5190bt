@@ -13,6 +13,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn check_guest_release(console: &[u8], version: &str) -> Result<()> {
+    let expected = match version {
+        "3" => "AVH-PANEL kernel 3.14.19",
+        "6" => "AVH-PANEL kernel 6.18.71-avh-lab",
+        _ => return Err("Unknown Linux panel guest".into()),
+    };
+    // VExpress emits a leading UART NUL on 3.14 and CRLF on both guests.
+    // Ignore framing bytes only at the edges of a line.
+    let log = String::from_utf8_lossy(console);
+    let mut markers = log
+        .split('\n')
+        .map(|line| line.trim_start_matches('\0').trim_end_matches('\r'))
+        .filter(|line| line.starts_with("AVH-PANEL kernel "));
+    let found = markers.next();
+    if found != Some(expected) || markers.next().is_some() {
+        return Err(format!("Expected one {expected} marker, first was {found:?}").into());
+    }
+    Ok(())
+}
+
 pub struct Program(pub Child);
 impl Program {
     pub fn spawn(cmd: &mut Command) -> Result<Self> {
@@ -52,6 +72,7 @@ enum Link {
     Booted {
         stream: UnixStream,
         profile: PathBuf,
+        packet: Vec<u8>,
     },
 }
 pub struct Panel {
@@ -125,6 +146,11 @@ impl Panel {
         if &hello != transfer::HELLO {
             return Err("Unexpected guest display".into());
         }
+        // The viewer is still hidden. Reject the wrong kernel before
+        // sending a saved profile or allowing any interaction.
+        if let Ok(version) = std::env::var("AVH_PANEL_KERNEL") {
+            check_guest_release(&std::fs::read(work.join("boot.log"))?, &version)?;
+        }
         transfer::send(&mut stream, &initial)?;
         transfer::send_image(&mut stream, profile)?;
         let mut panel = Self::start(
@@ -132,6 +158,7 @@ impl Panel {
             Link::Booted {
                 stream,
                 profile: profile.into(),
+                packet: vec![0; avh_state::uyvy::SIZE],
             },
             avh_state::uyvy::SIZE,
         )?;
@@ -146,7 +173,11 @@ impl Panel {
                 event.write(input)?;
                 Ok(surface::receive(output, &mut self.pixels)?)
             }
-            Link::Booted { stream, profile } => {
+            Link::Booted {
+                stream,
+                profile,
+                packet,
+            } => {
                 event.write(&mut *stream)?;
                 let mut n = [0; 4];
                 stream.read_exact(&mut n)?;
@@ -154,6 +185,13 @@ impl Panel {
                     0 => false,
                     avh_state::uyvy::SIZE => {
                         stream.read_exact(&mut self.pixels)?;
+                        true
+                    }
+                    n if n < avh_state::uyvy::SIZE => {
+                        stream.read_exact(&mut packet[..n])?;
+                        if !avh_state::panel_packet::decode(&packet[..n], &mut self.pixels) {
+                            return Err("Invalid UYVY guest frame".into());
+                        }
                         true
                     }
                     _ => return Err("Unexpected guest frame size".into()),
@@ -181,4 +219,18 @@ impl Panel {
         }
         self.process.success()
     }
+}
+
+#[test]
+fn serial_release_must_match_exactly_once_before_profile_transfer() {
+    let legacy = b"\0AVH-PANEL kernel 3.14.19\r\n";
+    let lts = b"AVH-PANEL kernel 6.18.71-avh-lab\r\n";
+    assert!(check_guest_release(legacy, "3").is_ok());
+    assert!(check_guest_release(lts, "6").is_ok());
+    assert!(check_guest_release(legacy, "6").is_err());
+    assert!(check_guest_release(lts, "test").is_err());
+    assert!(check_guest_release(b"AVH-PANEL kernel 3.14.199\n", "3").is_err());
+    assert!(check_guest_release(b"boot started\n", "6").is_err());
+    assert!(check_guest_release(&[&lts[..], &lts[..]].concat(), "6").is_err());
+    assert!(check_guest_release(&[&legacy[..], &lts[..]].concat(), "3").is_err());
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Gerda-C's non-DT GPIO controller. The 3.14 machine file provides the
- * resource at 0x9c016000. Keep the driver unregistered until ownership of
- * the lines, board startup and IRQ routing are established.
+ * resource at 0x9c016000. Only attach to the explicit VExpress SRAM
+ * fixture. The machine's setup sequence is exercised on scratch SRAM
+ * only. The physical pin owners and backup interrupt routing are unknown.
  */
 #include <linux/gpio/driver.h>
 #include <linux/io.h>
@@ -10,19 +11,59 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 
-#define GERDA_GPIO_PHYS		0x9c016000
-#define GERDA_GPIO_SIZE		0xa0
 #define GERDA_GPIO_COUNT	195
 #define GERDA_INPUT_ENABLE	0x00
 #define GERDA_INPUT_VALUE	0x40
 #define GERDA_OUTPUT_VALUE	0x60
 #define GERDA_OUTPUT_ENABLE	0x80
 
+static const struct resource gerda_gpio_resource __used =
+	DEFINE_RES_MEM_NAMED(0x9c016000, 0xa0, "gerdac-gpio-regs");
+
 struct gerda_gpio {
 	struct gpio_chip chip;
 	void __iomem *base;
 	raw_spinlock_t lock;
 };
+
+/*
+ * The machine file makes five read/modify/writes before setting the backup
+ * latch. Keep the order even where two writes affect the same data word.
+ * The select register is outside the 0xa0-byte GPIO controller.
+ */
+static noinline void gerda_boot_pins(void __iomem *base, void __iomem *select)
+{
+	void __iomem *data = base + GERDA_OUTPUT_VALUE + 0x10;
+	void __iomem *enable = base + GERDA_OUTPUT_ENABLE + 0x10;
+	void __iomem *bank2 = base + GERDA_OUTPUT_VALUE + 0x08;
+
+	writel(readl_relaxed(enable) | BIT(0), enable);
+	writel(readl_relaxed(data) | BIT(0), data);
+	writel(readl_relaxed(bank2) & ~BIT(7), bank2);
+	writel(readl_relaxed(select) | BIT(22), select);
+	writel(readl_relaxed(data) | BIT(16), data);
+	writel(readl_relaxed(data) | BIT(22), data);
+}
+
+static noinline void gerda_backup_off(void __iomem *base)
+{
+	void __iomem *data = base + GERDA_OUTPUT_VALUE + 0x10;
+
+	writel(readl_relaxed(data) & ~BIT(22), data);
+}
+
+/* Exercise one bounded latch clear on VM teardown. The 3.14 power-loss
+ * handler repeats this write forever. Never install that interrupt here.
+ */
+static void gerda_gpio_vm_shutdown(struct platform_device *pdev)
+{
+	struct gerda_gpio *gpio = platform_get_drvdata(pdev);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&gpio->lock, flags);
+	gerda_backup_off(gpio->base);
+	raw_spin_unlock_irqrestore(&gpio->lock, flags);
+}
 
 static void __iomem *gerda_bank(void __iomem *base, unsigned int pin)
 {
@@ -121,12 +162,20 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gerda_gpio *gpio;
-	struct resource *res;
+	struct resource *res, *mux;
+	void __iomem *select;
 
-	if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
+	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9") ||
+	    !of_machine_is_compatible("panasonic,gerdac-hwe") ||
+	    !of_device_is_compatible(dev->of_node, "pioneer,gerda-gpio-vm"))
 		return -ENODEV;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || res->start != GERDA_GPIO_PHYS || resource_size(res) != GERDA_GPIO_SIZE)
+	mux = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	/* Skip the VExpress boot monitor and the two serial fixture pages. */
+	if (!res || res->start != 0x48003000 ||
+	    resource_size(res) != resource_size(&gerda_gpio_resource) ||
+	    !mux || mux->start != 0x48003108 || resource_size(mux) != 4 ||
+	    platform_get_resource(pdev, IORESOURCE_MEM, 2))
 		return -EINVAL;
 
 	gpio = devm_kzalloc(dev, sizeof(*gpio), GFP_KERNEL);
@@ -136,11 +185,17 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	if (IS_ERR(gpio->base))
 		return PTR_ERR(gpio->base);
 
+	select = devm_ioremap_resource(dev, mux);
+	if (IS_ERR(select))
+		return PTR_ERR(select);
+
 	raw_spin_lock_init(&gpio->lock);
+	gerda_boot_pins(gpio->base, select);
+	platform_set_drvdata(pdev, gpio);
 	gpio->chip = (struct gpio_chip) {
 		.label = "gerdac-gpio",
 		.parent = dev,
-		.base = 0,
+		.base = -1, /* Let gpiolib coexist with the VExpress chips. */
 		.ngpio = GERDA_GPIO_COUNT,
 		.get = gerda_gpio_get,
 		.set = gerda_gpio_set,
@@ -151,12 +206,17 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	return devm_gpiochip_add_data(dev, &gpio->chip, gpio);
 }
 
-/* There is no GPIO node in the original Gerda DT. Do not bind a different
- * controller via a fabricated compatible or run power-off pin sequences.
- */
-static struct platform_driver gerda_gpio_driver __used = {
+static const struct of_device_id gerda_gpio_match[] = {
+	{ .compatible = "pioneer,gerda-gpio-vm" },
+	{}
+};
+
+static struct platform_driver gerda_gpio_driver = {
 	.driver = {
 		.name = "gerdac-gpio",
+		.of_match_table = gerda_gpio_match,
 	},
 	.probe = gerda_gpio_probe,
+	.shutdown = gerda_gpio_vm_shutdown,
 };
+builtin_platform_driver(gerda_gpio_driver);

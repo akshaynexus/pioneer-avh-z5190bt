@@ -8,12 +8,26 @@ kernel=$(realpath "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/avh-usb.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-cp "$here"/{Kbuild,usb_f_iap2.c,g_carplay.c,g_iap2.c,avh_composite.h} "$work/"
+lab_flags=()
+cp "$here"/{Kbuild,usb_f_iap2.c,g_carplay.c,g_iap2.c,avh_composite.h,avh_iap2.h} "$work/"
 if [[ $# == 3 ]]; then
     cp "$here"/{panasonic.h,panasonic_core.c,panasonic_lab.c} "$work/"
     bash "$here/udc-reference.sh" "$work" "$3"
 fi
-make -s -C "$kernel" ARCH=arm LLVM=1 M="$work" modules
+make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 M="$work" KCFLAGS=-mno-unaligned-access W=1 modules
+# Inspect every ARM object as well as the linked modules. A combined
+# attribute alone can hide a permissive input object.
+llvm-readelf -A "$work"/*.o "$work"/*.ko | awk '
+    /^File: / { name = $0; files++ }
+    /CPU_unaligned_access/ {
+        tags++
+        if (getline <= 0 || !/Not Permitted/) {
+            print "Unexpected ARM alignment in " name > "/dev/stderr"
+            bad = 1
+        }
+    }
+    END { exit (bad || !files || tags != files) }
+'
 if [[ $# == 3 ]]; then
     bash "$here/check-stock.sh" "$3" "$work"
 fi
@@ -21,7 +35,9 @@ mkdir -p "$root/lib" "$root/bin"
 install -m644 "$work"/{usb_f_iap2,g_carplay,g_iap2}.ko "$root/lib/"
 if [[ $# == 3 ]]; then
     install -m644 "$work/panasonic_udc.ko" "$root/lib/"
+    export AVH_UAC2_CLOCKS="$work/clocks.rs"
+    lab_flags+=(--cfg panasonic)
 fi
 rustc --edition 2021 --target armv7-unknown-linux-musleabihf -C linker=rust-lld \
     -C opt-level=s -C strip=symbols -C panic=abort -D warnings \
-    "$here/lab.rs" -o "$root/bin/avh-usb-lab"
+    "${lab_flags[@]}" "$here/lab.rs" -o "$root/bin/avh-usb-lab"

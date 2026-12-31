@@ -2,6 +2,22 @@
 
 The Material 07 controller build keeps the stock Linux 820 image and wired projection. The separate [AIC8800D80 Linux overlay](../drivers/aic8800/README.md) configures Android Auto and experimental wireless CarPlay. A configured profile does not prove a phone can authenticate or project.
 
+## Linux 6 integrated projection
+
+See [building and configuring the open-source receivers](../drivers/lts/projection/README.md).
+The local CarPlay service now receives the actual local address from the
+accepted Bluetooth connection. It keeps the persistent accessory ID separate
+for the invitation. The board profile selects the provider for both the
+Bluetooth bootstrap and media session. A missing or busy accessory prevents
+the receiver from announcing a usable service. The 8.11 helper remains
+a dependency for the Pioneer provider.
+
+The second Linux 6 wireless guest tests local media and Material focus.
+It requires Android Auto video, stereo, touch, a media key, disconnect and
+return Home, then repeats those checks over USB. CarPlay without provisioning
+must fail. The separate RTSP and media loopbacks cannot test an authorized
+iPhone. The Linux 3.14 guest continues to exercise the original transport.
+
 ## Reuse wired CarPlay on CVJ2791-G 8.11
 
 The [adapter profile](../drivers/aic8800/avh-wireless.json) selects `"carplay": "pioneer_wired"`. The receiver uses its own public identification fields and asks the original CarPlay library to handle a fresh challenge. No certificate, private key, serial number or saved pairing response is bundled in this profile. Apple describes the Bluetooth setup and Wi-Fi handoff in [Developing CarPlay Systems, Part 1](https://developer.apple.com/videos/play/wwdc2016/722/).
@@ -16,6 +32,12 @@ The real receiver must still supply its identity, power the chip, accept the cha
 ## Run the wireless emulator
 
 Run `./build.sh vm-wireless-test` from the repository root with the lab dependencies installed. It boots a read-only Linux 3.14.19 guest with virtual Bluetooth and Wi-Fi radios, then runs the host adapter tests. It does not export an update or access the car. Read [the generated report](../analysis/virtual-tests.json) and [the guest log](../out/vm/boot.log) after a successful run.
+
+After [building Linux 6.18](../drivers/lts/README.md), run `./build.sh vm-wireless-6-test` or `./build.sh vm-wireless-compare`. The comparison builds one SquashFS, boots it on 3.14 first, then boots it on 6.18. Check that the `inputs_sha256` entries for `out/avh-lab.squashfs` match in the two reports. The [6.18 report](../analysis/virtual-tests-lts.json) and [its log](../out/vm/boot-lts.log) are separate from 3.14. The program checks each release, module setup, read-only root, three virtual radios, exact milestones and a clean end to the test.
+
+On 6.18, a [test initramfs](../drivers/lts/wireless-init.sh) loads the matching kernel modules before starting the panel. The 3.14 modules in the shared filesystem are skipped. A USB 2.0 virtual root hub and its USB 3.0 companion can appear together. The Android bridge identifies the high-speed hub by its descriptor and still rejects duplicate high-speed hubs, unavailable ports and unsupported buses. Closing only the session's private socket releases its port. The test reuses the port and cancels before the first packet to verify cleanup.
+
+The 6.18 wireless guest uses periodic timer ticks with `nohz=off highres=off`. Long idle periods occasionally stalled the virtual A9 with one-shot timers. The paired panel tests use periodic ticks on both kernels. The independent CPU and audio comparison keeps normal kernel timer settings.
 
 * **Android Auto** starts the packaged `avh-receiver android` on a paired virtual Bluetooth socket. The simulated phone joins its 5 GHz network. Pioneer’s USB library exchanges AAP version frames through the virtual USB controller. The test checks that the status only changes to connected after two-way traffic and that disconnect releases the port.
 * **CarPlay authentication** uses the packaged receiver with a temporary public identity fixture. It checks the six advertised fields over virtual RFCOMM and verifies rejection when identity or hardware is missing. A locked file in the isolated guest tests wired contention. An unlocked, non-I²C file tests rejection by the stock library. No simulated certificate is accepted.

@@ -442,9 +442,27 @@ pub fn run<B: Read + Write + AsRawFd>(
     bt: &mut B,
     device: &Endpoint,
     authentication: Authentication,
+    connected: impl FnMut(),
+) -> Result<()> {
+    run_with_media(ap, bt, device, authentication, connected, None)
+}
+
+/// An owned receiver may accept the invited phone only once the authenticated
+/// Bluetooth handoff has actually been written. Its callback reports a
+/// presented frame. External receivers retain the legacy TCP observation.
+pub fn run_with_media<B: Read + Write + AsRawFd>(
+    ap: &mut AccessPoint,
+    bt: &mut B,
+    device: &Endpoint,
+    authentication: Authentication,
     mut connected: impl FnMut(),
+    mut media: Option<&mut dyn FnMut() -> Result<bool>>,
 ) -> Result<()> {
     device.validate()?;
+    require(
+        media.is_none() || matches!(device.handoff, Handoff::Invitation(_)),
+        "A local receiver requires an explicit invitation",
+    )?;
     let addr = wifi::link_local(ap.interface())?;
     let port = device.handoff.port();
     let existing = socket_state(port, addr, false)?;
@@ -557,13 +575,15 @@ pub fn run<B: Read + Write + AsRawFd>(
                 } else {
                     bootstrap.sent && listening && server_socket_state(server, port, addr, true)?
                 }
+            } else if let Some(pump) = media.as_mut() {
+                bootstrap.sent && pump()?
             } else {
                 bootstrap.sent && socket_state(port, addr, true)?
             };
             if live {
                 if last_connection.is_none() {
                     connected();
-                    println!("Local AirPlay control socket connected");
+                    println!("CarPlay transport connected");
                 }
                 last_connection = Some(t);
             }

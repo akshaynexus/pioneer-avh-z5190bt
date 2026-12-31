@@ -36,6 +36,45 @@ extern int munmap(void *, u32);
 #define CHECK(c) do { if (!(c)) { SAY("VPU FAIL line " STR(__LINE__) " " #c); _exit(1); } } while (0)
 
 static u16 words[512];
+struct step {
+	u32 index, size, offset;
+};
+#include "vpu-vectors.h"
+
+static void check_allocator(int fd)
+{
+	struct buffer video = {0}, slots[6] = {0};
+
+	CHECK(ioctl(fd, 0x5608, 0) == -1 && *__errno_location() == 14);
+	CHECK(ioctl(fd, 0x5608, &video) == 0);
+	CHECK(video.size == 3 * 1024 * 1024 && video.offset && video.cookie && !video.user);
+	CHECK(!(video.offset & 16383));
+	_Static_assert(sizeof(steps) / sizeof(steps[0]) == 21, "stock allocation cases");
+	for (u32 i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		const struct step *s = &steps[i];
+		struct buffer *b = &slots[s->index];
+
+		if (!s->size) {
+			CHECK(b->offset == video.offset + s->offset);
+			CHECK(ioctl(fd, 0x5601, b) == 0);
+		} else {
+			*b = (struct buffer){ .size = s->size };
+			if (s->offset == 0xffffffffU) {
+				CHECK(ioctl(fd, 0x5600, b) == -1 && *__errno_location() == 12);
+				continue;
+			}
+			CHECK(ioctl(fd, 0x5600, b) == 0);
+			CHECK(b->size == s->size && b->offset == video.offset + s->offset);
+			CHECK(b->cookie && !b->user && b->size <= video.size - s->offset);
+			if (b->size == video.size) {
+				struct buffer common = { .size = 4096 };
+
+				CHECK(ioctl(fd, 0x5606, &common) == -1 && *__errno_location() == 14);
+			}
+		}
+	}
+	SAY("Gerda VPU: 21 stock video memory operations matched");
+}
 
 /* Linux ARM EABI values. These tests link the receiver's libc directly. */
 enum { WAIT_IRQ = 0x5602, ETIME = 62, SIGIO = 29, F_SETOWN = 8, F_SETFL = 4,
@@ -114,7 +153,7 @@ static void check_interrupts(int fd)
 void _start(void)
 {
 	struct buffer a = { .size = 8193 }, b = { .size = 4096 }, common = {0};
-	struct buffer other = {0};
+	struct buffer other = {0}, pool = {0}, video = {0};
 	int fd, param;
 	char text[8];
 	unsigned char *map;
@@ -151,9 +190,15 @@ void _start(void)
 	trigger();
 	CHECK(vdi_read_register(0, CLEAR) == 0); /* no PM record yet */
 	CHECK(ioctl(fd, WAIT_IRQ, 0) == 0);
-	other.size = common.size;
+	/* Repeat descriptor queries take output-only buffers. */
+	CHECK(ioctl(fd, 0x5608, &video) == 0);
+	CHECK(ioctl(fd, 0x5605, &pool) == 0);
+	CHECK(pool.size == 131252 && pool.offset >= video.offset + video.size);
 	CHECK(ioctl(fd, 0x5606, &other) == 0);
-	CHECK(other.offset == common.offset);
+	CHECK(other.offset == common.offset && other.size == common.size);
+	CHECK(common.offset == video.offset && a.offset == common.offset + 156 * 16384);
+	CHECK(b.offset == a.offset + 16384);
+	CHECK(mmap(0, video.size, 3, 1, fd, video.offset) == (void *)-1);
 	map = mmap(0, other.size, 3, 1, fd, other.offset);
 	CHECK(map != (void *)-1);
 	common.user[16] = 0xc3;
@@ -170,8 +215,22 @@ void _start(void)
 	map[0] = 0x5a;
 	CHECK(ioctl(fd, 0x5601, &other) == 0);
 	CHECK(mmap(0, other.size, 3, 1, fd, other.offset) == (void *)-1);
+	struct buffer live = { .size = 4096 };
+	CHECK(ioctl(fd, 0x5600, &live) == 0 && live.offset != other.offset);
+	CHECK(ioctl(fd, 0x5601, &live) == 0);
 	CHECK(map[0] == 0x5a);
 	CHECK(munmap(map, other.size) == 0);
+	/* The old offset becomes available again only after the last unmap.
+	 * Reusing it must never expose data from the previous allocation.
+	 */
+	live = (struct buffer){ .size = 4096 };
+	CHECK(ioctl(fd, 0x5600, &live) == 0 && live.offset == other.offset);
+	map = mmap(0, live.size, 3, 1, fd, live.offset);
+	CHECK(map != (void *)-1);
+	for (u32 i = 0; i < live.size; i++)
+		CHECK(!map[i]);
+	CHECK(munmap(map, live.size) == 0);
+	CHECK(ioctl(fd, 0x5601, &live) == 0);
 	CHECK(write(fd, words, sizeof(words)) == -1);
 
 	for (u32 i = 0; i < 512; i++)
@@ -193,6 +252,7 @@ void _start(void)
 	CHECK(vdi_release(0) == 0);
 	fd = open("/dev/vpu", 2);
 	CHECK(fd >= 0 && ioctl(fd, WAIT_IRQ, 0) == -1 && *__errno_location() == ETIME);
+	check_allocator(fd);
 	CHECK(close(fd) == 0);
 	param = open("/sys/module/vpu/parameters/firmware_bytes", 0);
 	CHECK(param >= 0 && read(param, text, sizeof(text)) == 2 && text[0] == '0');

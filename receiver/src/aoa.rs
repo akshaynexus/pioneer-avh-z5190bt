@@ -1,7 +1,8 @@
 //! Android Open Accessory bulk transport on a private virtual root port.
 //! The only bytes crossing the phone socket are the end-to-end AAP stream.
 //! The local kernel's USB/IP requests and the descriptor table stay local.
-//! References: Linux 3.14.19 drivers/staging/usbip and AOSP AOA 1.0.
+//! References: Linux 3.14.19 drivers/staging/usbip, Linux 6.18 drivers/usb/usbip
+//! and AOSP AOA 1.0.
 use super::{require, Result};
 use std::{
     collections::VecDeque,
@@ -157,6 +158,17 @@ fn pioneer_bus(controller: &Path) -> Result<u8> {
             .trim()
             .parse::<u8>()?;
         require(n == bus, "VHCI root hub name and busnum disagree")?;
+        // VHCI on 6.18 exposes a high-speed hub and a SuperSpeed companion.
+        // The virtual device below is USB 2.0 (speed 3). Match the Linux
+        // root-hub descriptor, never enumeration order or a preferred bus.
+        let vendor = fs::read_to_string(child.path().join("idVendor"))?;
+        let product = fs::read_to_string(child.path().join("idProduct"))?;
+        require(vendor.trim() == "1d6b", "Unrecognized virtual root hub")?;
+        match product.trim() {
+            "0002" => {}
+            "0003" => continue,
+            _ => return Err("Unsupported virtual root hub speed".into()),
+        }
         if !matches!(bus, 1 | 2) && !aap_bus_adapter_loaded(Path::new("/proc")) {
             // Root hubs expose the HCD in their product or manufacturer text.
             let ehci = controller.parent().is_some_and(|platform| {
@@ -222,8 +234,6 @@ fn available_port(number: u8) -> Result<(PathBuf, u8)> {
 /// socket pair leaves no reachable USB/IP port, even on the access point.
 pub struct Port {
     kernel: UnixStream,
-    controller: PathBuf,
-    number: u8,
 }
 impl Port {
     /// Check before offering network details. Recheck at attach because
@@ -242,11 +252,7 @@ impl Port {
             controller.join("attach"),
             format!("{index} {} 65537 3\n", local.as_raw_fd()),
         )?;
-        Ok(Self {
-            kernel,
-            controller,
-            number: index,
-        })
+        Ok(Self { kernel })
     }
 
     pub fn project(self, phone: TcpStream) -> Result<Counts> {
@@ -280,7 +286,10 @@ impl Port {
 }
 impl Drop for Port {
     fn drop(&mut self) {
-        let _ = fs::write(self.controller.join("detach"), self.number.to_string());
+        // Both 3.14 and 6.18 vhci_rx queue VDEV_EVENT_DOWN on EOF.
+        // Signal only this socket. A delayed sysfs detach by port number
+        // could disconnect the next session after the kernel released ours.
+        let _ = self.kernel.shutdown(Shutdown::Both);
     }
 }
 
@@ -463,6 +472,8 @@ mod tests {
             let hub = dir.join(format!("usb{id}"));
             fs::create_dir(&hub).unwrap();
             fs::write(hub.join("busnum"), format!("{id}\n")).unwrap();
+            fs::write(hub.join("idVendor"), "1d6b\n").unwrap();
+            fs::write(hub.join("idProduct"), "0002\n").unwrap();
             assert_eq!(pioneer_bus(&dir).ok(), (id <= 2).then_some(id));
             if id == 3 {
                 let message = pioneer_bus(&dir).unwrap_err().to_string();
@@ -477,12 +488,37 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
     #[test]
+    fn high_speed_hub_is_distinct_from_its_superspeed_companion() {
+        let dir = std::env::temp_dir().join(format!("avh-companion-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (id, product) in [(1, "0003"), (2, "0002")] {
+            let hub = dir.join(format!("usb{id}"));
+            fs::create_dir(&hub).unwrap();
+            fs::write(hub.join("busnum"), id.to_string()).unwrap();
+            fs::write(hub.join("idVendor"), "1d6b").unwrap();
+            fs::write(hub.join("idProduct"), product).unwrap();
+            if id == 1 {
+                assert!(pioneer_bus(&dir).is_err());
+            }
+        }
+        assert_eq!(pioneer_bus(&dir).unwrap(), 2);
+        fs::write(dir.join("usb1/idProduct"), "0002").unwrap();
+        assert!(pioneer_bus(&dir).is_err());
+        fs::write(dir.join("usb2/idProduct"), "0003").unwrap();
+        assert_eq!(pioneer_bus(&dir).unwrap(), 1);
+        fs::write(dir.join("usb2/idVendor"), "1234").unwrap();
+        assert!(pioneer_bus(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn reports_confirmed_ehci_conflict() {
         let root = std::env::temp_dir().join(format!("avh-ehci-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let vhci = root.join("devices/platform/vhci_hcd.0");
         fs::create_dir_all(vhci.join("usb3")).unwrap();
         fs::write(vhci.join("usb3/busnum"), "3").unwrap();
+        fs::write(vhci.join("usb3/idVendor"), "1d6b").unwrap();
+        fs::write(vhci.join("usb3/idProduct"), "0002").unwrap();
         for bus in 1..=2 {
             let node = root.join(format!("bus/usb/devices/usb{bus}"));
             fs::create_dir_all(&node).unwrap();

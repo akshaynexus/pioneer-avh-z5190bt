@@ -4,63 +4,21 @@ use alloc::{
     collections::BTreeMap,
     format,
     string::{String, ToString},
-    vec::Vec,
 };
 use avh_controls::dsp::cabin::{Scene, FIELDS};
-use serde::Deserialize;
-use spin::Once;
+#[path = "catalog_fields.rs"]
+mod fields;
+#[cfg(test)]
+use alloc::vec::Vec;
+pub use fields::Kind;
 
 pub const JSON: &str = include_str!("../pages.json");
 pub const MAX_PINS: usize = 12;
 pub type Values = BTreeMap<String, i16>;
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Category {
-    pub id: String,
-    pub title: String,
-    pub icon: String,
-    pub summary: String,
-    pub sections: Vec<Page>,
-}
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Page {
-    pub id: String,
-    pub title: String,
-    pub icon: String,
-    pub note: String,
-    pub rows: Vec<Row>,
-}
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Toggle,
-    Choice,
-    Range,
-    Action,
-    Read,
-}
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Row {
-    pub id: String,
-    pub label: String,
-    pub kind: Kind,
-    #[serde(default)]
-    pub unit: String,
-    #[serde(default)]
-    pub caption: String,
-    #[serde(default)]
-    pub options: Vec<String>,
-    #[serde(default)]
-    pub initial: i16,
-    #[serde(default)]
-    pub min: i16,
-    #[serde(default)]
-    pub max: i16,
-    #[serde(default)]
-    pub step: i16,
-}
+pub type Category = fields::Category<&'static str, &'static [Page]>;
+pub type Page = fields::Page<&'static str, &'static [Row]>;
+pub type Row = fields::Row<&'static str, &'static [&'static str]>;
+include!(concat!(env!("OUT_DIR"), "/pages.rs"));
 impl Row {
     pub fn valid(&self, v: i16) -> bool {
         match self.kind {
@@ -76,7 +34,7 @@ impl Row {
     }
     pub fn formatted(&self, v: i16) -> String {
         match self.kind {
-            Kind::Choice => self.options[v as usize].clone(),
+            Kind::Choice => self.options[v as usize].into(),
             Kind::Toggle => {
                 if v == 0 {
                     "Off".into()
@@ -84,7 +42,7 @@ impl Row {
                     "On".into()
                 }
             }
-            Kind::Range => match self.unit.as_str() {
+            Kind::Range => match self.unit {
                 "code" => format!("{v:04}"),
                 "clock" => format!("{:02}:{:02}", v / 60, v % 60),
                 "0.1ms" => format!("{}.{} ms", v / 10, v % 10),
@@ -93,13 +51,12 @@ impl Row {
                 "" => v.to_string(),
                 unit => format!("{v} {unit}"),
             },
-            _ => self.caption.clone(),
+            _ => self.caption.into(),
         }
     }
 }
 pub fn groups() -> &'static [Category] {
-    static DATA: Once<Vec<Category>> = Once::new();
-    DATA.call_once(|| serde_json::from_str(JSON).expect("Embedded menu is tested at build time"))
+    GROUPS
 }
 pub fn pages() -> impl Iterator<Item = &'static Page> {
     groups().iter().flat_map(|g| g.sections.iter())
@@ -119,16 +76,10 @@ pub fn page(id: &str) -> Option<&'static Page> {
     pages().find(|p| p.id == id)
 }
 pub fn item(id: &str) -> Option<&'static Row> {
-    static INDEX: Once<BTreeMap<&'static str, &'static Row>> = Once::new();
     INDEX
-        .call_once(|| {
-            pages()
-                .flat_map(|p| p.rows.iter())
-                .map(|r| (r.id.as_str(), r))
-                .collect()
-        })
-        .get(id)
-        .copied()
+        .binary_search_by_key(&id, |r| r.id)
+        .ok()
+        .map(|i| INDEX[i])
 }
 pub fn validate(values: &Values, pins: &[String], offsets: &[i16; 4]) -> Result<()> {
     if values.iter().any(|(id, v)| {
@@ -213,8 +164,8 @@ impl crate::Settings {
         true
     }
     pub fn restore_page(&mut self, p: &Page) {
-        for row in &p.rows {
-            self.details.remove(&row.id);
+        for row in p.rows {
+            self.details.remove(row.id);
         }
         if p.id == "touch" {
             self.calibration = [0; 4];
@@ -286,18 +237,60 @@ impl crate::Settings {
 mod tests {
     use super::*;
     #[test]
+    fn compiled_menu_preserves_text_order_and_lookup() {
+        type RawRow = fields::Row<String, Vec<String>>;
+        type RawPage = fields::Page<String, Vec<RawRow>>;
+        type RawGroup = fields::Category<String, Vec<RawPage>>;
+        let original: Vec<RawGroup> = serde_json::from_str(JSON).unwrap();
+        let mut last = BTreeMap::new();
+        assert_eq!(groups().len(), original.len());
+        for (group, input) in groups().iter().zip(original) {
+            assert_eq!(group.id, input.id);
+            assert_eq!(group.title, input.title);
+            assert_eq!(group.icon, input.icon);
+            assert_eq!(group.summary, input.summary);
+            assert_eq!(group.sections.len(), input.sections.len());
+            for (page, input) in group.sections.iter().zip(input.sections) {
+                assert_eq!(page.id, input.id);
+                assert_eq!(page.title, input.title);
+                assert_eq!(page.icon, input.icon);
+                assert_eq!(page.note, input.note);
+                assert_eq!(page.rows.len(), input.rows.len());
+                for (r, input) in page.rows.iter().zip(input.rows) {
+                    assert_eq!(r.id, input.id);
+                    assert_eq!(r.label, input.label);
+                    assert_eq!(r.kind, input.kind);
+                    assert_eq!(r.unit, input.unit);
+                    assert_eq!(r.caption, input.caption);
+                    assert_eq!(r.options, input.options);
+                    assert_eq!(
+                        (r.initial, r.min, r.max, r.step),
+                        (input.initial, input.min, input.max, input.step)
+                    );
+                    last.insert(r.id, r);
+                }
+            }
+        }
+        assert_eq!(INDEX.len(), last.len());
+        for (id, row) in last {
+            assert!(core::ptr::eq(item(id).unwrap(), row), "{id}");
+        }
+        assert!(item("no_such_setting").is_none());
+    }
+
+    #[test]
     fn all_pages_consistent() {
         let mut ids = std::collections::BTreeSet::new();
         for g in groups() {
             assert!((1..=12).contains(&g.sections.len()));
-            for p in &g.sections {
-                assert!(ids.insert(&p.id));
+            for p in g.sections {
+                assert!(ids.insert(p.id));
                 assert!((1..=6).contains(&p.rows.len()), "{}", p.id);
-                for r in &p.rows {
+                for r in p.rows {
                     if matches!(r.kind, Kind::Choice | Kind::Range | Kind::Toggle) {
                         assert!(r.valid(r.initial), "{}", r.id);
                         assert!(r.options.len() <= 12);
-                        let other = item(&r.id).unwrap();
+                        let other = item(r.id).unwrap();
                         assert_eq!(
                             (other.kind, other.initial, &other.options),
                             (r.kind, r.initial, &r.options)
@@ -328,11 +321,11 @@ mod tests {
                     .unwrap_or_else(|| panic!("Missing or misplaced page {id}"));
             }
         }
-        assert_eq!(seen, pages().map(|p| p.id.clone()).collect());
-        let rows: Vec<_> = pages().flat_map(|p| &p.rows).collect();
+        assert_eq!(seen, pages().map(|p| p.id.to_string()).collect());
+        let rows: Vec<_> = pages().flat_map(|p| p.rows).collect();
         let lists = rows
             .iter()
-            .filter(|r| r.kind == Kind::Choice || matches!(r.id.as_str(), "recipe" | "slot"))
+            .filter(|r| r.kind == Kind::Choice || matches!(r.id, "recipe" | "slot"))
             .count();
         assert_eq!((seen.len(), lists), (65, 79));
     }

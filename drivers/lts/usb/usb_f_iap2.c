@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/usb/composite.h>
 #include <linux/usb/func_utils.h>
+#include "avh_iap2.h"
 
 #define IAP_PACKET 512
 
@@ -22,6 +23,8 @@ struct iap_port {
 	struct usb_request *tx, *rx;
 	wait_queue_head_t wait;
 	spinlock_t lock;
+	u8 intf;
+	bool legacy_poll;
 	bool opened, connected, offline, readable, writable, failed;
 };
 
@@ -92,9 +95,18 @@ static __poll_t iap_events(struct iap_port *p)
 static __poll_t iap_poll(struct file *file, poll_table *wait)
 {
 	struct iap_port *p = file->private_data;
+	__poll_t mask;
 
 	poll_wait(file, &p->wait, wait);
-	return iap_events(p);
+	mask = iap_events(p);
+	if (!p->legacy_poll || (mask & (EPOLLHUP | EPOLLERR)))
+		return mask;
+	/* 8.11 iap2_poll +0x54..0x70 labels events by USB direction:
+	 * a queued host OUT packet sets 0x104 and room for gadget IN
+	 * sets 0x041. Blocking read/write still wait on their own state.
+	 */
+	return (mask & EPOLLIN ? EPOLLOUT | EPOLLWRNORM : 0) |
+	       (mask & EPOLLOUT ? EPOLLIN | EPOLLRDNORM : 0);
 }
 
 static void completed(struct usb_ep *ep, struct usb_request *req)
@@ -217,7 +229,7 @@ static int iap_set_alt(struct usb_function *f, unsigned int intf, unsigned int a
 	unsigned long flags;
 	int rc;
 
-	if (alt)
+	if (intf != p->intf || alt)
 		return -EINVAL;
 	if (p->connected)
 		iap_disable(f);
@@ -329,6 +341,8 @@ static int iap_bind(struct usb_configuration *c, struct usb_function *f)
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
+	p->intf = iface.bInterfaceNumber;
+	p->legacy_poll = iap2_opts(f->fi)->legacy_poll;
 	device_initialize(&p->node);
 	p->node.release = release_port;
 	spin_lock_init(&p->lock);
@@ -421,15 +435,17 @@ static const struct config_item_type iap_type = {
 
 static void iap_free_inst(struct usb_function_instance *fi)
 {
-	kfree(fi);
+	kfree(iap2_opts(fi));
 }
 
 static struct usb_function_instance *iap_alloc_inst(void)
 {
-	struct usb_function_instance *fi = kzalloc(sizeof(*fi), GFP_KERNEL);
+	struct avh_iap2_opts *opts = kzalloc(sizeof(*opts), GFP_KERNEL);
+	struct usb_function_instance *fi;
 
-	if (!fi)
+	if (!opts)
 		return ERR_PTR(-ENOMEM);
+	fi = &opts->instance;
 	fi->free_func_inst = iap_free_inst;
 	config_group_init_type_name(&fi->group, "", &iap_type);
 	return fi;

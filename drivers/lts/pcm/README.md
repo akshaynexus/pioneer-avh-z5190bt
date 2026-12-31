@@ -3,9 +3,11 @@
 The VExpress guest runs an ARM ALSA driver linked to `iscdrv.ko`. It registers five
 cards with 14 playback and eight capture endpoints. Each card permits one open
 stream. Even ISC channels 2 through 10 carry 28-byte commands. The adjacent odd
-channels carry 8-byte replies. A 250 ms prepare timeout bounds the wait for the
-controller. Capture and device 4 playback use the peer's replies to advance
-position. On devices 0–3 the elapsed playback clock schedules complete slots
+channels carry 8-byte replies. Each controller wait during prepare has a
+250 ms timeout. Capture and device 4 playback use the peer's replies to advance
+position. Capture polls once per half period, rounding odd frame counts down
+before converting to nanoseconds. Every data reply updates ALSA. On devices
+0–3 the elapsed playback clock schedules complete slots
 from the ALSA pointer callback. Replies reclaim space in the controller window.
 
 ## Measured compatibility
@@ -19,20 +21,34 @@ normal ALSA ioctls to generate the same packets.
   all 22 endpoints, the 13 playback rates or six capture rates, mono and stereo,
   and S16_LE and S24_LE. The guest also checks exclusive access and rejection
   of invalid rates, formats and channel counts.
-* **Four fragmented capture packets matched** the stock ARM capture copy
-  routine. At 48 kHz with 513-frame mono S24_LE periods, user reads of 512,
+* **Thirteen capture packets matched** the stock ARM capture copy routine.
+  At 48 kHz with 513-frame mono S24_LE periods, user reads of 512,
   1600, 4224 and 2112 bytes release zero, one, two and one complete 2112-byte
-  slots respectively. This includes an ALSA ring wrap. The kernel copy helper
-  is modeled for the stock run. The actual byte pattern is checked in Linux.
+  slots respectively. A second trace checks nine more slots at 48 kHz with
+  8179-frame stereo S24_LE periods. The last reply crosses the 523776-byte
+  aligned window end. The guest checks that the unused 512 bytes are skipped.
+  The reference runs the ARM timer setup and eight data callbacks through
+  their ALSA notifications. The first short reply must be visible to userspace
+  before the next one arrives. The stock copy helper is modeled and its unused
+  route byte starts at zero on an isolated stack. Linux checks every sample.
 * **Ten playback packets matched** the 8.11 ARM paths at text offsets
   `0x1fdc` (copy), `0x2498` (pointer) and `0x2aec` (trigger). On card 0,
   device 0, a 6656-byte stereo S16_LE write at 8 kHz queues no packet before
   start. Pause sends one command. Release restarts the timer without a command.
   Playback and drain send four 2048-byte slots followed by END. The guest
-  preloads stale bytes to verify that the final 1536 bytes become silence.
+  preloads stale bytes to verify that the final 1536 bytes become silence
+  during copy, before playback starts, and stay silent through drain.
   On card 1, device 4, two writes totaling 6144 bytes at 48 kHz queue two
   slots before start. The pointer callback submits the third, and drop sends
   the stop command. The guest also checks both playback byte patterns.
+* **Twelve additional device 4 packets matched** when a period of 24,577
+  stereo S16_LE frames crossed the controller ring boundary. The test
+  compares the 98,304-byte slots, the short tail, zero padding and the
+  skipped remainder of the ring. It checks that a short drain does not
+  invent an END packet and that a drop emits one STOP.
+* A separate device 4 test checks the ARM reply loop at `.text+0x29c`.
+  Four mono S16_LE replies of 2, 510, 514 and 1022 bytes advance ALSA by
+  510 words. The controller discards each partial word independently.
 * The capture test separately checks a 2048-byte pattern, start, stop and
   short and multi-period controller replies.
 
@@ -40,14 +56,90 @@ Run the LTS lab and look for `AVH-PCM-PASS`. The guest test uses
 `/dev/gerda-peer0` through `/dev/gerda-peer4` for RAM access. The lab's ALSA
 card numbers may differ from the receiver because VExpress has its own PL041.
 
+## Stream recovery
+
+The 8.11 playback and capture routines compare ALSA's state with SETUP
+at `.text+0x1d28` and `.text+0x1a38`. Only SETUP sends a PREPARE packet.
+A second prepare on a prepared stream resets the cursors without another
+exchange. After an underrun or overrun (XRUN), the previous transfer must
+finish before the driver reuses the controller window.
+
+The [ARM reference](stock.rs) runs the stop triggers, supplies the matching
+reply at the ISC receive call and follows the timer callbacks at `0xd38`
+and `0xbb4` until the pending flags clear. Both prepare routines then reset
+five cursors and reach timer setup without sending another packet. The
+capture trace assumes START was acknowledged and uses a zeroed stack for
+the unused route byte.
+
+In Linux 6 the timer has already stopped when recovery starts. The VM
+collects the previous playback STOP (`0xffffcccc`) or capture END
+(`0xffffeeee`) reply in prepare. The guest checks the following cases
+on one open handle per route.
+
+* Both projection outputs, `gerda0` devices 2 and 0, underrun after a single
+  48 kHz stereo S16_LE frame. Both restart at the first slot, drain a new
+  frame and leave the rest of the slot silent.
+* A 16 kHz mono S16_LE capture on `gerda3` device 0 uses the ALSA XRUN
+  ioctl after a partial read. A new 1,024-byte pattern starts at offset
+  zero and releases one whole slot.
+* Late data before the stop reply is discarded. On device 2, an unrelated
+  PREPARE reply times out. A subsequent retry succeeds with STOP.
+
+## Decoded stereo playback
+
+The Linux 6.18 guest first checks all 24 bytes from one synthetic ALAC24
+packet independently of ALSA. `AVH-AUDIO24-PASS` identifies that stage.
+The [music test](music-test.c) repeats those three decoded stereo frames
+171 times, crossing a 512-frame period. It opens the USB/local media
+endpoint `hw:2,2` at 48 kHz using the original ARM `libasound.so.2`. A
+guest-only ALSA configuration resolves the card ID `gerda2`.
+
+For each run a separate process sends a DAP2 message and a following
+ordinary byte through stock `libisc.so` and the virtual ISC queue. The
+[receiver bridge](../../../linux-dap/avh_isc_bridge.c) must consume the
+settings message and return the ordinary byte. The playback process checks
+the saved settings and the [DSP interceptor's](../../../linux-dap/avh_dap_alsa.c)
+live format, processing state and close status. The first run uses bypass.
+It first underruns a one-frame write, observes `-EPIPE` from the original
+ARM `snd_pcm_writei` and calls `snd_pcm_recover` after the virtual controller
+returns STOP. The same handle then plays the 513-frame fixture.
+The second sets 0.1 ms left delay and 0.2 ms right delay, which round to
+five and ten samples. Both runs verify the prepare, two data and end
+packets. For each run, all 8,192 bytes from `/dev/gerda-peer2` must match
+the independent fixture with the expected delays and 511 silent frames
+of final padding. Success produces `AVH-AUDIO-BRIDGE-PASS`.
+
+### Compare ARM userspace on both kernels
+
+From the repository root, build each VM kernel once and run the check.
+
+```sh
+./build.sh linux-3
+./build.sh linux-6
+drivers/lts/pcm/check-userspace.sh
+```
+
+The [script](check-userspace.sh) verifies the Linux 6 manifest and makes
+one temporary guest from its decoder, ARM libraries and test program.
+Both kernels use the same guest. ALSA's file plugin writes to RAM with a
+null sink. Each guest checks every sample and the host compares SHA-256
+digests for both 4,104-byte files. This path uses the normal settings
+writer directly. It requires no sound device or ISC kernel module.
+
+The 3.14 VExpress VM lacks the lab's `iscdrv.ko vm=1`, `gerda_pcm.ko vm=1`
+and `/dev/gerda-peer2` RAM interface. The full controller test needs those
+VM implementations and ALSA PCM support compiled for its kernel. The
+receiver's stock modules expect board hardware. Neither VM starts the
+receiver's media clients or a phone session.
+
 ## Remaining board work
 
 Loading requires `vm=1` on VExpress. Packet addresses identify simulated windows.
 Actual board memory reservation, cache coherency, controller interrupts,
 real-time timing, audio routing and speaker output remain unverified. The ARM
-reference uses deterministic elapsed frames and models empty receive queues.
-It stops at the pause reply wait and the final timer callbacks. The VM uses a
+reference uses deterministic elapsed frames and models controller replies.
+The pause trace stops at the reply wait and the final timer callbacks. The VM uses a
 nonblocking submit on pause and preserves elapsed progress on release. Timing,
 pause acknowledgments, post-pause clock phase, a short drain on device 4, and
-wrap of the full controller window still need comparison. The guest checks
+wrap of the playback controller window still need comparison. The guest checks
 packet order and data, without establishing receiver audio quality or 1:1 parity.

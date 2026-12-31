@@ -20,7 +20,11 @@ pub mod boot;
 pub mod catalog;
 pub mod clock;
 pub mod connection;
+#[cfg(not(target_os = "none"))]
+pub mod panel_packet;
 mod picture;
+#[cfg(not(target_os = "none"))]
+pub mod projection_input;
 mod sound;
 pub mod spatial;
 pub mod surface;
@@ -293,7 +297,11 @@ mod tests {
         assert!(s.day_colors.neutral());
         let neutral: serde_json::Value = serde_json::from_slice(&s.encode().unwrap()).unwrap();
         assert!(neutral.get("day_colors").is_none());
-        s.day_colors = DayColors { midtones: 4, contrast: 3, warmth: -4 };
+        s.day_colors = DayColors {
+            midtones: 4,
+            contrast: 3,
+            warmth: -4,
+        };
         let profile = s.encode().unwrap();
         assert_eq!(Settings::parse(&profile).unwrap(), s);
         for (key, value) in [("midtones", -5), ("contrast", -1), ("warmth", 5)] {

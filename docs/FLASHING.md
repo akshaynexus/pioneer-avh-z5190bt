@@ -1,19 +1,51 @@
 # Pioneer firmware and the USB updater
 
 > [!WARNING]
-> **There is no qualified, recommended, or supported custom USB update in this repository.** Keep **all** local build outputs off USB:
+> **There is no qualified or supported custom USB update in this repository.** Material 07 test builds have been installed on one AVH-Z5190BT. That does not make another unit safe, and there is no known recovery if Home will not open. Only the [Material 07 test export](#flashing-a-material-07-test-build) is meant for USB. Keep **every other** local build output off it:
 >
-> * **Material 07 (`Builds/native-latest/CVJ2791-G.avh.candidate`)** is an unqualified engineering candidate linked into the local India 8.11 stock controller image. Do not rename it or copy it to USB ([NATIVE.md](NATIVE.md)).
+> * **Material 07 candidate (`Builds/native-latest/CVJ2791-G.avh.candidate`)** still carries the stock version number. Do not rename it or copy it to USB ([NATIVE.md](NATIVE.md)).
 > * **Material 06 (`Builds/receiver-latest/`)** is a portable ARM application link kit, not a firmware container ([RECEIVER.md](RECEIVER.md)).
 > * **Linux workbench 05 (`out/experimental-container/CVJ2791-G.avh`, `Builds/latest/`)** is an isolated Linux emulator experiment whose filename matches Pioneer's file only for container-layout checks.
 
-This page covers flashing steps **only for Pioneer's unmodified official India `/XNID` 8.11 stock file**. No custom flashing procedure or candidate naming is provided or endorsed. Read [Recovery boundaries](RECOVERY.md) alongside this page.
+This page covers Pioneer's unmodified India `/XNID` 8.11 file and, at your own risk, a Material 07 test build. Read [Recovery boundaries](RECOVERY.md) first.
 
 ## Why UI handback does not reflash a dead unit
 
 Material 07 includes cooperative runtime controls: a **2-second grace window** on Pioneer Home, touching Pioneer's Home screen to stay stock for that boot, a **Pioneer** button to return to factory Home, and automatic abandonment on faults or non-Home windows.
 
 Those controls run **only in RAM after the controller has already booted its kernel and UI task**. They cannot repair a corrupted flash image, recover from an interrupted update, unbrick a receiver that hangs before the UI task starts, or restore Pioneer's update menu. A verified stock copy or local byte round-trip check is not a physical recovery procedure. See [RECOVERY.md](RECOVERY.md).
+
+## Flashing a Material 07 test build
+
+> [!CAUTION]
+> A failed or bad update can leave the receiver unusable. Use a unit you can afford to lose. The controller checks described in [RECOVERY.md](RECOVERY.md) cannot repair flash.
+
+What has been seen on the one test unit: the normal USB updater accepted a Material 07 image and Material appeared after the restart. After switching off with the front button, the unit stayed on Pioneer Home until an ignition off and on. A later `8.12` image also ran. Cold boot in general, abnormal restarts, the reverse camera, call priority and recovery are still unverified.
+
+1. On the receiver, open **Home → Settings → System → System Information → Firmware Information** and note the installed version. Your new image needs a **strictly higher** version ([why](VERSIONING.md)).
+2. Build and check the package:
+
+```sh
+./build.sh receiver-native
+(cd Builds/native-latest && sha256sum --quiet --check SHA256SUMS)
+cargo run --offline --locked --release -p pioneer -- native-original
+```
+
+3. Export with the higher version. Replace `8.13` in both places:
+
+```sh
+cargo run --offline --locked --release -p pioneer -- native-export-version 8.13 Builds/AVH-Z5190BT-Material07-v8.13/CVJ2791-G.avh
+```
+
+4. Copy only that `CVJ2791-G.avh` to the root of an empty FAT32 USB drive (≥ 2 GB). Compare `sha256sum` of the file on the drive with the exported file.
+5. Park with the parking brake on, keep power steady, record your settings, disconnect phones and set the source to **OFF**. Open **System Information → Firmware Update → Continue**, confirm the model and version, then select **Start**.
+6. Do not touch the screen, power or drive until the unit has restarted. Leave Pioneer Home untouched for a few seconds and Material opens. If it stays on Pioneer Home, turn the ignition off and on.
+
+To go back to Pioneer's controller code over USB, export the stock code with a version higher than the installed one. Pioneer's own `8.11` file is rejected on a unit running a later version.
+
+```sh
+cargo run --offline --locked --release -p pioneer -- stock-export-version 8.14 Builds/AVH-Z5190BT-Stock-v8.14/CVJ2791-G.avh
+```
 
 ## Run the earlier Linux workbench locally
 
@@ -42,7 +74,7 @@ printf '%s  %s\n' f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af02
 
 ### Official boundaries
 
-These steps install **Pioneer's original software only**—they do not add Material, wireless projection ([NATIVE-WIRELESS.md](NATIVE-WIRELESS.md)), or Dolby Atmos ([NATIVE-AUDIO.md](NATIVE-AUDIO.md)). Pioneer's guide does **not** document:
+The official steps above install **Pioneer's original software only**—they do not add Material, wireless projection ([NATIVE-WIRELESS.md](NATIVE-WIRELESS.md)), or Dolby Atmos ([NATIVE-AUDIO.md](NATIVE-AUDIO.md)). Pioneer's guide does **not** document:
 
 * Reinstalling `8.11` over an existing `8.11` installation: **confirmed rejected with `Update File Version Error`** (both on physical bench hardware and via disassembly of `0x202e9224`–`0x202e9284`). See [VERSIONING.md](VERSIONING.md) for the exact version-comparison rule and monotonic version-bump offsets required for bench updates.
 * Downgrading to an older release (rejected by the same `score = (uint8_t)(linux_cmp + ver_cmp - 1) <= 1` check).
@@ -52,7 +84,7 @@ Ask [Pioneer India support](https://pioneer-india.in/reach-us/) whether reinstal
 
 ## What can be checked without installing Material
 
-**Do not install a custom image or put a candidate on USB.** You can check the receiver identity, installed version and official file hashes above without starting an update. On a PC, [`native-original`](RECOVERY.md#what-you-can-verify-now) reconstructed the exact India 8.11 file from a tested Material 07 bundle. It cannot back up or restore a receiver. See [NATIVE.md](NATIVE.md) for CPU results and the scope of each build.
+You can check the receiver identity, installed version and official file hashes above without starting an update. On a PC, [`native-original`](RECOVERY.md#what-you-can-verify-now) reconstructed the exact India 8.11 file from a tested Material 07 bundle. It cannot back up or restore a receiver. See [NATIVE.md](NATIVE.md) for CPU results and the scope of each build.
 
 **Before considering a professional bench evaluation**, identify a matching spare and confirm [independent recovery if Home is unavailable](RECOVERY.md#preparation-and-possible-bench-outcomes). Keep the installed unit out of testing.
 

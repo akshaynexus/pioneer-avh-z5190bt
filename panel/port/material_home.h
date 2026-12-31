@@ -96,7 +96,10 @@ enum material_capability {
     MATERIAL_CAN_STEP = 32,
     MATERIAL_CAN_SCAN = 64,
     MATERIAL_CAN_BAND = 128,
-    MATERIAL_CAN_RECALL = 256
+    MATERIAL_CAN_RECALL = 256,
+    MATERIAL_CAN_STORE_PRESET = 512,
+    MATERIAL_CAN_BEST_STATIONS = 1024,
+    MATERIAL_CAN_CANCEL_BEST_STATIONS = 2048
 };
 enum material_command {
     MATERIAL_PREVIOUS = 1,
@@ -111,13 +114,23 @@ enum material_command {
     MATERIAL_SCAN_DOWN,
     MATERIAL_SCAN_UP,
     MATERIAL_BAND,
-    MATERIAL_RECALL
+    MATERIAL_RECALL,
+    MATERIAL_STORE_PRESET,
+    MATERIAL_BEST_STATIONS,
+    MATERIAL_CANCEL_BEST_STATIONS
 };
 /* Echo source and session from SELECT_SOURCE or QUERY. Use a new nonzero
  * item for each track / input / station. Caps specify valid commands.
  * Modes contains active shuffle (8) and repeat (16) flags. Seek argument is
  * milliseconds. Shuffle/repeat argument is 0/1. Band is FM1/2/3/AM = 0..3.
- * Recall uses zero-based preset index. Zero frequency means an empty slot.
+ * Recall and store use a zero-based slot. Zero frequency means an empty slot.
+ * Offer store only with a live, writable bank and CAN_RECALL. Recheck the
+ * displayed item, including band and preset contents, before dispatch.
+ * Best stations requires CAN_STORE_PRESET and explicit confirmation.
+ * During a scan report READY with its band, zero khz and presets, and
+ * CAN_CANCEL_BEST_STATIONS alone. Both requests take a zero argument.
+ * Radio uses title for the station name and artist for the received
+ * program type. A missing program type leaves artist empty.
  * UTF-8 strings are NUL-terminated or occupy the complete array. */
 struct material_now {
     uint32_t session, source, item, state, caps, modes, position_ms, duration_ms;

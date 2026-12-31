@@ -3,6 +3,30 @@ use super::{Act, Area, Command, Frame, Icon, Panel};
 use crate::bridge::{NativeTelemetry, AVH_MUTE_ATT, AVH_MUTE_CLEAR, AVH_MUTE_MUTED};
 use alloc::{format, string::String};
 
+fn android_level_lock(t: &NativeTelemetry) -> Option<&'static str> {
+    if t.front_source != 16
+        || t.aap_connected != 1
+        || t.aap_allowed != 1
+        || !matches!(t.carplay_raw, 0 | 3)
+    {
+        return Some("Play Android Auto");
+    }
+    if t.parking_brake != 2 {
+        return Some("Park to edit");
+    }
+    if t.top_window != 43
+        || t.cam_mode != 0
+        || t.ext_mode != 0
+        || t.vol_osd_active != 0
+        || !t.autoeq_idle()
+        || super::phone::busy(t)
+        || t.proj_audio_focus != crate::bridge::AVH_PROJ_AA_MEDIA
+    {
+        return Some("Music only");
+    }
+    (!(-4..=4).contains(&t.sla_db)).then_some("Waiting for level")
+}
+
 /// SLA has a single current-input register. The catalog also lists inputs for
 /// which the receiver does not expose an unambiguous audio source in telemetry.
 /// IDs are Pioneer system sources (sources.h and docs/SOURCE-ROUTING.md).
@@ -11,14 +35,316 @@ pub(crate) fn active_sla_row(t: &NativeTelemetry) -> Option<&'static str> {
         return None;
     }
     match t.front_source {
+        2 if t.radio_family == 2
+            && t.radio_subband <= 2
+            && super::radio_settings::parked(t).is_ok() =>
+        {
+            Some("src_am")
+        }
         6 if (2..=18).contains(&t.disc_form) => Some("src_disc"),
         13 => Some("src_av"),
         14 => Some("src5"),
         // The controller invalidates sla_db when the USB media type is ineligible.
         // usb_dev_type describes a different getter.
         16 if t.aap_connected == 0 => Some("src4"),
+        16 if android_level_lock(t).is_none() => Some("src1"),
         22 => Some("src2"),
         _ => None,
+    }
+}
+
+// Keyboard code order is independent of the portable language catalog.
+// IDs and labels come from 0x20cd0070 and 0x20cd0090 in the stock UI.
+const KEYBOARD_LANGUAGES: [(u8, &str); 20] = [
+    (15, "Arabic"),
+    (13, "Chinese (Simpl.)"),
+    (14, "Chinese (Trad.)"),
+    (6, "Dutch"),
+    (4, "English"),
+    (5, "English (UK)"),
+    (10, "Finnish"),
+    (0, "French"),
+    (19, "French (Canada)"),
+    (1, "German"),
+    (2, "Greek"),
+    (16, "Hebrew"),
+    (7, "Italian"),
+    (18, "Japanese"),
+    (8, "Norwegian"),
+    (12, "Portuguese"),
+    (3, "Russian"),
+    (11, "Spanish"),
+    (9, "Swedish"),
+    (17, "Thai"),
+];
+
+pub(super) fn keyboard_label(index: i16) -> &'static str {
+    KEYBOARD_LANGUAGES
+        .get(index as usize)
+        .map_or("Unavailable", |&(_, label)| label)
+}
+
+fn input_wire(id: &str, index: i16) -> Option<i32> {
+    let i = index as usize;
+    match id {
+        "signal_av" | "signal_aux" => crate::bridge::CAMERA_FORMATS.get(i).copied().map(i32::from),
+        "keyboard_lang_id" => KEYBOARD_LANGUAGES
+            .get(i)
+            .map(|&(raw, _)| i32::from(raw) + 1),
+        "mute" => [3, 2, 1].get(i).copied(),
+        "duration" => [1, 2, 3, 4, 5, 6, 7].get(i).copied(),
+        "effect" => [1, 2, 3].get(i).copied(),
+        _ => [1, 2].get(i).copied(),
+    }
+}
+
+/// Input switches and choices always render the confirmed snapshot. A local
+/// preference, profile load or reset cannot supply the value for a write.
+impl Panel {
+    pub(super) fn input_control(&self, id: &str) -> Option<Result<i16, &'static str>> {
+        if let Some(value) = self.video_control(id) {
+            return Some(value);
+        }
+        if !self.factory_home
+            || !matches!(
+                id,
+                "av_input"
+                    | "beep"
+                    | "ring"
+                    | "signal_av"
+                    | "signal_aux"
+                    | "app_radio"
+                    | "auto_mix"
+                    | "demo"
+                    | "side"
+                    | "aa_launch"
+                    | "mute"
+                    | "keyboard_lang_id"
+                    | "duration"
+                    | "mix_display"
+                    | "cut_in"
+                    | "effect"
+            )
+        {
+            return None;
+        }
+        Some(self.input_index(id))
+    }
+
+    fn input_index(&self, id: &str) -> Result<i16, &'static str> {
+        let index = self.parked_input_index(id)?;
+        if id == "demo" && self.telemetry.as_ref().is_some_and(|t| t.front_source != 1) {
+            return Err("Source OFF required");
+        }
+        Ok(index)
+    }
+
+    fn parked_input_index(&self, id: &str) -> Result<i16, &'static str> {
+        let t = self.telemetry.as_ref().ok_or("Waiting for Pioneer")?;
+        let value = match id {
+            "av_input" if t.av_input == 3 => return Err("Second camera"),
+            "av_input" if t.av_input == 4 => return Err("Source · Pioneer"),
+            "av_input" => t.av_input,
+            "beep" => t.beep,
+            "ring" => t.bt_ring,
+            "auto_mix" => t.auto_mix,
+            "demo" => t.demo,
+            "signal_av" if t.av_input != 2 => return Err("AV input required"),
+            "signal_aux" if t.aux_en != 2 => return Err("AUX input required"),
+            "signal_av" => t.av_signal,
+            "signal_aux" => t.aux_signal,
+            "app_radio" | "aa_launch" if t.smartphone_mode != 3 => return Err("Select Android"),
+            "app_radio" => t.app_radio,
+            "side" if !matches!(t.smartphone_mode, 2 | 3) => return Err("Select phone type"),
+            "side" => t.driver_side,
+            "aa_launch" => t.aa_launch,
+            "mute" => t.mute_level,
+            "keyboard_lang_id" if t.smartphone_mode != 2 => return Err("Select iPhone"),
+            "keyboard_lang_id" => t.keyboard_lang,
+            "duration" | "mix_display" | "cut_in" | "effect" if t.front_source != 16 => {
+                return Err("Play USB audio")
+            }
+            "duration" | "mix_display" | "cut_in" | "effect" if t.mix_effects & 0x8000 != 0 => {
+                return Err("Waiting for effects")
+            }
+            "duration" => t.mix_duration,
+            "mix_display" => t.mix_display,
+            "cut_in" => t.mix_cut,
+            "effect" => t.mix_style,
+            _ => return Err("Unavailable"),
+        };
+        let index = (0..KEYBOARD_LANGUAGES.len() as i16)
+            .find(|&i| input_wire(id, i) == Some(i32::from(value)))
+            .ok_or("Unavailable")?;
+        if t.parking_brake != 2 {
+            return Err(match id {
+                "signal_av" | "signal_aux" | "app_radio" | "side" | "mute" | "keyboard_lang_id"
+                | "duration" | "effect" => "Park to edit",
+                _ if index == 1 => "On · Park to edit",
+                _ => "Off · Park to edit",
+            });
+        }
+        self.parked_receiver()?;
+        if id == "ring" && t.bt_pin_ready != 1 {
+            return Err("Locked by Pioneer");
+        }
+        if id == "av_input" && t.front_source == 13 {
+            return Err("AV is playing");
+        }
+        Ok(index)
+    }
+
+    pub(super) fn parked_receiver(&self) -> Result<&NativeTelemetry, &'static str> {
+        let t = self.telemetry.as_ref().ok_or("Waiting for Pioneer")?;
+        if t.parking_brake != 2 {
+            return Err("Park to edit");
+        }
+        if super::phone::busy(t)
+            || !t.autoeq_idle()
+            || !(1..=34).contains(&t.front_source)
+            || t.top_window != 43
+            || t.cam_mode != 0
+            || t.ext_mode != 0
+            || !matches!(t.carplay_raw, 0 | 3)
+            || t.aap_connected != 0
+        {
+            return Err("Locked by Pioneer");
+        }
+        Ok(t)
+    }
+
+    pub(crate) fn demo_source_off(&self) -> Option<u8> {
+        if self.menu.current() != Some(super::View::Leaf("general")) {
+            return None;
+        }
+        self.parked_input_index("demo").ok()?;
+        let front = self.telemetry.as_ref()?.front_source;
+        (front != 1).then_some(front)
+    }
+
+    pub(crate) fn input_request(&self, cmd: Command) -> Option<(u32, i32, i32)> {
+        use super::View;
+        use crate::bridge::{
+            AVH_ACT_AA_LAUNCH, AVH_ACT_APP_RADIO, AVH_ACT_AUTO_MIX, AVH_ACT_AUX_SIGNAL,
+            AVH_ACT_AV_INPUT, AVH_ACT_AV_SIGNAL, AVH_ACT_BEEP, AVH_ACT_BT_RING, AVH_ACT_DEMO,
+            AVH_ACT_DRIVER_SIDE, AVH_ACT_KEYBOARD_LANG, AVH_ACT_MIX_CUT, AVH_ACT_MIX_DISPLAY,
+            AVH_ACT_MIX_DURATION, AVH_ACT_MIX_STYLE, AVH_ACT_MUTE_LEVEL,
+        };
+        if !self.factory_home || self.page != crate::ui::Page::Settings {
+            return None;
+        }
+        let (id, op, choice) = match (self.menu.current()?, cmd) {
+            (View::Leaf("input"), Command::Tap("av_input")) => ("av_input", AVH_ACT_AV_INPUT, None),
+            (View::Leaf("general" | "speaker_output"), Command::Tap("beep")) => {
+                ("beep", AVH_ACT_BEEP, None)
+            }
+            (View::Leaf("general"), Command::Tap("demo")) => ("demo", AVH_ACT_DEMO, None),
+            (View::Leaf("mix"), Command::Tap("mix_display")) => {
+                ("mix_display", AVH_ACT_MIX_DISPLAY, None)
+            }
+            (View::Leaf("mix"), Command::Tap("cut_in")) => ("cut_in", AVH_ACT_MIX_CUT, None),
+            (View::Leaf("projection"), Command::Tap("aa_launch")) => {
+                ("aa_launch", AVH_ACT_AA_LAUNCH, None)
+            }
+            (View::Leaf("speaker_output"), Command::Tap("auto_mix")) => {
+                ("auto_mix", AVH_ACT_AUTO_MIX, None)
+            }
+            (View::Leaf("calls") | View::HandsFree, Command::Tap("ring")) => {
+                ("ring", AVH_ACT_BT_RING, None)
+            }
+            (View::Choices(open), Command::Choose(id, index)) if open == id => {
+                let op = match id {
+                    "app_radio" => AVH_ACT_APP_RADIO,
+                    "signal_av" => AVH_ACT_AV_SIGNAL,
+                    "signal_aux" => AVH_ACT_AUX_SIGNAL,
+                    "side" => AVH_ACT_DRIVER_SIDE,
+                    "mute" => AVH_ACT_MUTE_LEVEL,
+                    "duration" => AVH_ACT_MIX_DURATION,
+                    "effect" => AVH_ACT_MIX_STYLE,
+                    "keyboard_lang_id" => AVH_ACT_KEYBOARD_LANG,
+                    _ => return None,
+                };
+                (id, op, Some(index))
+            }
+            _ => return None,
+        };
+        let current = self.input_index(id).ok()?;
+        let target = choice.unwrap_or(1 - current);
+        if id == "effect" && target == 2 && self.telemetry.as_ref()?.mix_needs_cut != 0 {
+            return None;
+        }
+        Some((op, input_wire(id, target)?, input_wire(id, current)?))
+    }
+}
+
+impl Frame {
+    pub(super) fn keyboard_choices(&mut self, m: &Panel) {
+        let id = "keyboard_lang_id";
+        let selected = m.input_index(id);
+        for (i, &(_, label)) in KEYBOARD_LANGUAGES.iter().enumerate() {
+            let hit = Area(
+                116 + 176 * (i % 4) as i32,
+                78 + 68 * (i / 4) as i32,
+                168,
+                68,
+            );
+            let (opacity, lift) = self.motion.settings_reveal(1 + i / 4);
+            let t = self.p.t.reveal(opacity);
+            let r = Area(hit.0, hit.1 + 4 + lift, hit.2, hit.3 - 8);
+            let on = selected == Ok(i as i16);
+            self.p.block(r, 18, if on { t.shade } else { t.rail });
+            let ink = if on {
+                t.on_shade
+            } else if selected.is_ok() {
+                t.text
+            } else {
+                t.hint
+            };
+            self.p.label(r, label, 16, ink);
+            if selected.is_ok() {
+                self.cmd(hit, Command::Choose(id, i as i16));
+            }
+        }
+        self.p.note(
+            Area(116, 428, 696, 39),
+            selected
+                .err()
+                .unwrap_or("Match the AppRadio keyboard to your iPhone language."),
+            15,
+        );
+    }
+
+    pub(super) fn projection_preferences(&mut self, m: &Panel) {
+        let t = self.p.t;
+        let side = Area(116, 286, 220, 60);
+        self.p
+            .left(Area(128, 286, 204, 30), "Driver position", 17, t.text);
+        let value = match m.input_index("side") {
+            Ok(i) => {
+                self.cmd(side, Command::Tap("side"));
+                self.p.icon(Icon::Next, 312, side.cy(), 21, t.key);
+                if i == 0 {
+                    "Left"
+                } else {
+                    "Right"
+                }
+            }
+            Err(reason) => reason,
+        };
+        self.p.left(Area(128, 314, 178, 30), value, 15, t.hint);
+
+        let launch = Area(346, 286, 240, 60);
+        self.p
+            .left(Area(356, 286, 148, 30), "Android Auto", 17, t.text);
+        let value = match m.input_index("aa_launch") {
+            Ok(i) => {
+                self.cmd(launch, Command::Tap("aa_launch"));
+                self.switch(546, launch.cy(), i == 1);
+                "Auto-launch"
+            }
+            Err(reason) => reason,
+        };
+        self.p.left(Area(356, 314, 222, 30), value, 15, t.hint);
     }
 }
 
@@ -111,35 +437,23 @@ impl Panel {
     /// Check both when rendering and on release, including an already open list.
     pub(super) fn native_audio_blocked(&self, id: &str) -> Option<&'static str> {
         if super::PCM_CONTROLS.contains(&id) {
-            let delay = matches!(id, "pcm_left" | "pcm_right");
-            if !self.factory_home {
-                let s = &self.settings;
-                if s.value("speaker_mode") != 0 {
-                    return Some("Standard mode only");
-                }
-                if delay && s.value("time_align") != 0 {
-                    return Some("Turn alignment off");
-                }
-                return (id == "pcm_hp"
-                    && (s.mixer.sub() || s.value("front_hp") >= 2 || s.value("rear_hp") >= 2))
-                    .then_some("Use full range");
-            }
-            return match self.telemetry.as_ref() {
-                None => Some("Waiting for unit"),
-                Some(t) if t.ta_mask & 0x40 == 0 => Some("Linux 822 required"),
-                Some(t) if t.speaker_mode != 1 => Some("Standard mode only"),
-                Some(t) if !t.autoeq_idle() || t.autoeq_en != 1 => Some("Turn Auto EQ off"),
-                Some(t) if delay && t.ta_mode != 1 => Some("Turn alignment off"),
-                Some(t) if !delay && t.ta_mask & 0x20 == 0 => Some("Use full range"),
-                _ => None,
-            };
+            return self.music_lock(id).map(super::music::MusicLock::reason);
         }
         if !self.factory_home {
             return None;
         }
         let t = self.telemetry.as_ref();
         match id {
-            "src0" | "src1" | "src_app" | "src_am" => Some("No verified input"),
+            "src0" | "src_app" => Some("No verified input"),
+            "src1" => t.map_or(Some("Play Android Auto"), android_level_lock),
+            "src_am" => match t {
+                Some(t) if t.front_source == 2 && t.radio_family == 2 && t.radio_subband <= 2 => {
+                    super::radio_settings::parked(t)
+                        .err()
+                        .or_else(|| (active_sla_row(t) != Some(id)).then_some("Waiting for level"))
+                }
+                _ => Some("Tune to AM"),
+            },
             "src2" | "src4" | "src5" | "src_disc" | "src_av" => {
                 (t.and_then(active_sla_row) != Some(id)).then_some("Active input only")
             }
@@ -275,7 +589,12 @@ impl Frame {
             } else {
                 "Mute"
             };
-            self.text_action(Area(620, y - 32, 180, 64), label, Act::MasterMute(m.mute_mode), true);
+            self.text_action(
+                Area(620, y - 32, 180, 64),
+                label,
+                Act::MasterMute(m.mute_mode),
+                true,
+            );
         }
     }
 }

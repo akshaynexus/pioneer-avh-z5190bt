@@ -3,7 +3,7 @@
 Material 07 gives the receiver a dark Home screen with six source tiles, shortcuts for sound and display, and **65 settings pages**. The native build links it into the ARM controller in a local copy of Pioneer India 8.11. You can [explore all 73 screens](docs/native/README.md) without a receiver.
 
 > [!WARNING]
-> **Engineering build. Keep it off USB.** Do not rename or install the candidate. Cold boot, abnormal restarts, reverse camera and call priority, and recovery on a real receiver remain unverified. [Read the recovery limits](docs/RECOVERY.md).
+> **Engineering build. Flash at your own risk.** Test exports have run on one AVH-Z5190BT. Cold boot, abnormal restarts, reverse camera and call priority, and recovery remain unverified. Never install the `.candidate` file directly. [Flashing steps](docs/FLASHING.md#flashing-a-material-07-test-build) · [Recovery limits](docs/RECOVERY.md).
 
 ## Before and after
 
@@ -19,11 +19,11 @@ All 73 Material images are emulated with demo inputs. Seven images come from the
 
 ## What the controls do
 
-**Wireless testing.** Run `./build.sh vm-wireless-test` for the [isolated Android Auto and CarPlay checks](docs/WIRELESS.md#run-the-wireless-emulator). The test uses simulated phones and leaves the USB drive untouched.
+**Wireless testing.** Start with `./build.sh vm-wireless-test` on Linux 3. After `./build.sh linux-6`, run `./build.sh vm-wireless-compare` for the same [Android Auto and CarPlay checks](docs/WIRELESS.md#run-the-wireless-emulator) on both kernels. The tests use simulated phones and leave the USB drive untouched.
 
-**Sources.** After two seconds on an uninterrupted Pioneer Home screen, Material takes over. Bluetooth audio, Radio, USB and AUX open Pioneer’s own screens when available. CarPlay and Android Auto require an existing, allowed **wired USB** session. Stock 8.11 has no enabled Wi-Fi or wireless projection. The physical Wi-Fi chipset is unknown. [Source routing](docs/SOURCE-ROUTING.md) · [Wireless limits](docs/NATIVE-WIRELESS.md)
+**Sources.** After two uninterrupted seconds on an eligible Pioneer Home screen, Material opens. Bluetooth audio, Radio, USB, Disc and AUX use live [source and playback feedback](docs/SOURCE-ROUTING.md). Use [Files or Track list](docs/NATIVE-FILES.md) for ordinary USB music, CDs and supported data discs. For CarPlay and Android Auto, stock Linux 820 requires a permitted wired session. The [wireless overlay](docs/NATIVE-WIRELESS.md) requires separate Linux support and hardware.
 
-**Return to Pioneer.** Touch Pioneer Home during the wait or tap **Pioneer** on Sources or Settings to stay with factory Home for this boot. Pioneer handles pairing approval, priority screens, direct file selection, microphone calibration and installation. See [Material controls and handoffs](docs/MATERIAL-PARITY.md) for what works from the new interface.
+**Switch interfaces.** Tap **Pioneer** to open the factory interface. Tap **Material UI** on factory Home or the AV grid, or use the Home button, to return. Touching factory Home during the startup delay bypasses Material for that boot. Pairing consent, priority screens, initial steering calibration, microphone measurement and installation still have factory steps. The [control inventory](docs/MATERIAL-PARITY.md) lists the boundaries.
 
 | 13-band equalizer | Subwoofer |
 | --- | --- |
@@ -39,17 +39,21 @@ All 73 Material images are emulated with demo inputs. Seven images come from the
 
 **Day colors.** Open **Display → Day colors** to adjust midtones, contrast and warmth against a gray ramp. Reset colors restores neutral settings. This affects Material in Day mode only.
 
-**Music.** Bass Enhancer rolls off deep rumble below 40 Hz in the processed stereo path. It leaves Pioneer Bass Boost, Loudness and your EQ alone. If an older preset raised them, check those values separately.
+**Music.** Bass Enhancer rolls off deep rumble below 40 Hz in the processed stereo path. It needs the separate Linux audio overlay. It leaves Pioneer Bass Boost, Loudness and your EQ alone. If an older preset raised them, check those values separately.
 
 ## Linux 6.18 ARM lab
 
 Use [the Linux 6.18 build and driver guide](drivers/lts/README.md) to boot a VExpress guest, compare driver behavior with 8.11 and inspect the remaining Gerda board work. The normal firmware build still uses the original Linux payload.
+
+[Linux 6 phone projection](drivers/lts/projection/README.md) includes the LIVI-based Android Auto and CarPlay services. Run `./build.sh vm-wireless-6-test` for the virtual radio and USB sessions or `./build.sh vm-wireless-gerda-6-test` to use the one-core Gerda configuration. Android Auto has a simulated phone test. The CarPlay checks cover discovery, media and refusal without a usable accessory. A real iPhone still requires authorized hardware.
 
 ## LIVI interoperability
 
 Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
 
 See [the comparison and ARM tests](docs/LIVI-PORTS.md) for wireless setup, display calibration, audio processing and the optional buffered stereo decoder. A standalone AirPlay 2 receiver and live Atmos playback remain unavailable.
+
+**Test order.** Run `./build.sh vm` for the Material 07 controller. On Linux, start the 3.14 panel with `./build.sh vm-linux-3`. After it works, build `./build.sh linux-6` and run `./build.sh vm-linux-6`. Use `./build.sh vm-linux-compare` to check both guests automatically. The [comparison](docs/KERNEL-BENCHMARKS.md) covers latency, driver gaps, and how the controller differs from the Linux workbench.
 
 ## Run the firmware emulator on macOS
 
@@ -108,8 +112,8 @@ The [native build guide](docs/NATIVE.md) covers parallel builds, offline rebuild
 * `./build.sh release` builds the separate [Linux workbench 05](docs/INSTALL.md) for QEMU/VExpress in `Builds/latest/`. [Local restore](docs/RESTORE.md) · [Earlier images and credits](docs/screenshots/README.md)
 * For a browser preview of shared settings and stereo audition, run `rustup target add wasm32-unknown-unknown && ./build.sh ui` and open `headunit.html`.
 
-## Official stock updates only
+## Updating a receiver
 
-The stock reference is [Pioneer India’s AVH-Z5190BT/XNID 8.11](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) (`CVJ2791-G.avh`). The physical unit’s suffix and installed version are unknown. The [official stock checks and instructions](docs/FLASHING.md) apply only to Pioneer’s unmodified download on a confirmed `/XNID` unit running an older version. No custom install, downgrade or same-version reinstall is established.
+The stock reference is [Pioneer India’s AVH-Z5190BT/XNID 8.11](https://pioneer-india.in/download-center/259/av-receivers-firmware-update-ver-811/) (`CVJ2791-G.avh`). The [official stock checks and instructions](docs/FLASHING.md) apply to Pioneer’s unmodified download on a confirmed `/XNID` unit running an older version. Pioneer's updater rejects downgrades and same-version reinstalls. [Material test builds](docs/FLASHING.md#flashing-a-material-07-test-build) are a separate, at-your-own-risk path.
 
 [Build details](docs/BUILD.md) · [Startup](docs/NATIVE-STARTUP.md) · [Engineering](docs/ENGINEERING.md) · [Sources and licenses](docs/PROJECTS.md) · [Changes](CHANGELOG.md)

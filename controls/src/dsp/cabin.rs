@@ -168,12 +168,7 @@ impl Mixer {
     pub fn new(rate: u32, t: Tuning, scene: Scene) -> Option<Self> {
         Self::new_with_dolby(rate, t, scene, DolbyConfig::default())
     }
-    pub fn new_with_dolby(
-        rate: u32,
-        t: Tuning,
-        scene: Scene,
-        dolby: DolbyConfig,
-    ) -> Option<Self> {
+    pub fn new_with_dolby(rate: u32, t: Tuning, scene: Scene, dolby: DolbyConfig) -> Option<Self> {
         if !scene.valid() || !dolby.valid() {
             return None;
         }
@@ -181,7 +176,13 @@ impl Mixer {
         let [fl, fr, rl, rr, _, _, _, _, _, ta, bal, fade, seat, space, front, rear, hp, lp, boost, loud, leveler, detail, pre, src, rear_ms, volume, muted, cut, shape, slope, dl, dr, network] =
             scene.0;
         let butter = network == 0 && shape == 1;
-        let fourth = |order| if network != 0 || slope == 0 { order == 1 } else { slope == 2 };
+        let fourth = |order| {
+            if network != 0 || slope == 0 {
+                order == 1
+            } else {
+                slope == 2
+            }
+        };
         // The stereo input trim is for full-range outputs only. Never pre-cut
         // the signal feeding a real subwoofer or another speaker high-pass.
         let music_hp = (network == 0 && cut > 0 && !t.sub_enabled && front < 2 && rear < 2)
@@ -351,7 +352,10 @@ mod tests {
     }
     #[test]
     fn crossover_routes_the_selected_curve_to_both_buses_once() {
-        let t = Tuning { sub_enabled: true, ..Tuning::FLAT };
+        let t = Tuning {
+            sub_enabled: true,
+            ..Tuning::FLAT
+        };
         for shape in [0, 1] {
             for slope in [1, 2] {
                 let mut scene = Scene::FLAT;
@@ -369,7 +373,11 @@ mod tests {
                         }
                     }
                 }
-                let corner = if shape == 0 { 0.5 } else { core::f64::consts::FRAC_1_SQRT_2 };
+                let corner = if shape == 0 {
+                    0.5
+                } else {
+                    core::f64::consts::FRAC_1_SQRT_2
+                };
                 for (e, target) in energy.into_iter().zip([corner, corner, corner * 2.]) {
                     assert!((libm::sqrt(e / 3000.) - target).abs() < 0.0002);
                 }

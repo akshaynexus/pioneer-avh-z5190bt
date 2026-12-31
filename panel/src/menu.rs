@@ -17,14 +17,28 @@ use avh_state::{
     connection::Mode,
 };
 
-#[path = "ui/phone.rs"]
-mod phone;
+#[path = "ui/guidance.rs"]
+mod guidance;
+#[path = "ui/mix.rs"]
+mod mix;
+#[path = "ui/music.rs"]
+mod music;
 #[path = "ui/pairing.rs"]
 mod pairing;
+#[path = "ui/phone.rs"]
+mod phone;
+#[path = "ui/radio.rs"]
+mod radio;
+#[path = "ui/radio_settings.rs"]
+mod radio_settings;
+#[path = "ui/receiver_clock.rs"]
+mod receiver_clock;
 #[path = "ui/settings.rs"]
 mod settings;
 #[path = "ui/steering.rs"]
 mod steering;
+#[path = "ui/video.rs"]
+mod video;
 pub(crate) use settings::active_sla_row;
 use settings::ta_channel;
 
@@ -42,6 +56,21 @@ pub enum View {
     Calibrate,
     AutoEqReview,
     UpdateReview,
+    ClockReview {
+        expected: u32,
+        target: u32,
+    },
+    WheelKey {
+        slot: u8,
+        mode: u8,
+        from: u8,
+        to: u8,
+    },
+    RadioScan {
+        session: u32,
+        item: u32,
+        stop: bool,
+    },
     PairPhone,
     BluetoothPin,
     HandsFree,
@@ -88,6 +117,7 @@ pub(crate) fn stage_center_editable(flags: u8) -> bool {
 #[derive(Default, Clone)]
 pub struct Menu {
     stack: Vec<View>,
+    wheel_page: u8,
     points: Vec<(i16, i16)>,
     fine_cal: bool,
     digits: String,
@@ -131,6 +161,9 @@ impl Menu {
         self.stack.len()
     }
     fn push(&mut self, view: View) {
+        if view == View::Leaf("wheel_learn") {
+            self.wheel_page = 0;
+        }
         if let Some(index) = self.stack.iter().position(|&v| v == view) {
             self.stack.truncate(index + 1);
             return;
@@ -154,12 +187,7 @@ fn options(id: Id) -> Vec<&'static str> {
     match id {
         "recipe" => vec!["Super Bass", "Powerful", "Todoroki", "Vocal", "Flat"],
         "slot" => vec!["A", "B"],
-        _ => item(id)
-            .unwrap()
-            .options
-            .iter()
-            .map(String::as_str)
-            .collect(),
+        _ => item(id).unwrap().options.to_vec(),
     }
 }
 pub(crate) const PCM_CONTROLS: [&str; 5] =
@@ -222,7 +250,9 @@ impl Panel {
     }
     pub(crate) fn camera_can_open(&self) -> bool {
         self.telemetry.as_ref().is_some_and(|t| {
-            t.cam_en == 2 && t.cam_allowed == 1 && matches!(t.cam_mode, 0 | 2)
+            t.cam_en == 2
+                && t.cam_allowed == 1
+                && matches!(t.cam_mode, 0 | 2)
                 && t.front_source != 7
         })
     }
@@ -241,7 +271,11 @@ impl Panel {
             return Err("Unavailable");
         }
         if t.cam_mode != 0 || t.front_source == 7 || t.parking_brake != 2 {
-            return Err(if value == 2 { "On · Locked" } else { "Off · Locked" });
+            return Err(if value == 2 {
+                "On · Locked"
+            } else {
+                "Off · Locked"
+            });
         }
         Ok(value == 2)
     }
@@ -249,14 +283,19 @@ impl Panel {
     pub(crate) fn camera_choice(&self, id: &str) -> Result<i16, &'static str> {
         let t = self.telemetry.as_ref().ok_or("Waiting for Pioneer")?;
         if t.cam_en != 2 {
-            return Err(if t.cam_en == 1 { "Camera off" } else { "Unavailable" });
+            return Err(if t.cam_en == 1 {
+                "Camera off"
+            } else {
+                "Unavailable"
+            });
         }
         if t.cam_mode != 0 || t.front_source == 7 || t.parking_brake != 2 {
             return Err("Locked by Pioneer");
         }
         match id {
             "polarity" if matches!(t.cam_polarity, 1 | 2) => Ok(i16::from(t.cam_polarity - 1)),
-            "signal_camera" => crate::bridge::CAMERA_FORMATS.iter()
+            "signal_camera" => crate::bridge::CAMERA_FORMATS
+                .iter()
                 .position(|&format| format == t.cam_signal)
                 .map(|index| index as i16)
                 .ok_or("Unavailable"),
@@ -298,11 +337,75 @@ impl Panel {
         | Open(View::Choices(id))
         | AcceptCode(id) = cmd
         {
-            if self.factory_home && matches!(id, "camera_input" | "guides") {
+            if let Some(reading) = self.input_control(id).or_else(|| self.tuner_control(id)) {
+                // Only opening a verified choice list is local. Home owns the requests.
+                if reading.is_err()
+                    || !matches!(
+                        id,
+                        "signal_av"
+                            | "signal_aux"
+                            | "app_radio"
+                            | "side"
+                            | "mute"
+                            | "keyboard_lang_id"
+                            | "duration"
+                            | "effect"
+                            | "aspect"
+                            | "subtitles"
+                            | "dub"
+                            | "dvd_menu"
+                            | "interval"
+                            | "zoom"
+                            | "code_0"
+                            | "code_1"
+                            | "code_2"
+                            | "fm_step"
+                            | "am_step"
+                            | "local_fm"
+                            | "local_am"
+                    )
+                    || !matches!(cmd, Tap(_) | Open(View::Choices(_)))
+                {
+                    return;
+                }
+            }
+            if self.factory_home
+                && matches!(
+                    id,
+                    "illumination"
+                        | "key_r"
+                        | "key_g"
+                        | "key_b"
+                        | "key_mode"
+                        | "key_tone"
+                        | "key_level"
+                        | "key_memo"
+                        | "pattern"
+                        | "flash_number"
+                        | "random"
+                        | "mix_flash"
+                        | "mix_effect"
+                )
+            {
                 return;
             }
-            if self.factory_home && matches!(id, "polarity" | "signal_camera")
-                && (!matches!(cmd, Tap(_) | Open(View::Choices(_))) || self.camera_choice(id).is_err())
+            if self.factory_home
+                && matches!(
+                    id,
+                    "cp_guidance" | "aa_guidance" | "guide_mute" | "app_volume" | "app_mute"
+                )
+            {
+                return;
+            }
+            if self.factory_home
+                && matches!(id, "camera_input" | "guides" | "radio_band" | "bsm" | "pty")
+            {
+                return;
+            }
+            if self.factory_home
+                && matches!(id, "polarity" | "signal_camera")
+                && (!matches!(cmd, Tap(_) | Open(View::Choices(_)))
+                    || self.camera_choice(id).is_err())
             {
                 return;
             }
@@ -316,7 +419,9 @@ impl Panel {
         if self.factory_home {
             match cmd {
                 Open(View::BluetoothPin) if !self.bt_pin_ready() => return,
-                Back if self.menu.current() == Some(View::BluetoothPin) => return self.cancel_bt_pin(),
+                Back if self.menu.current() == Some(View::BluetoothPin) => {
+                    return self.cancel_bt_pin()
+                }
                 Open(View::ForgetPhone(slot)) => return self.confirm_forget(slot),
                 Tap("bt_purge") => return self.confirm_forget(None),
                 Tap("bt_audio") if self.bt_blocked("bt_audio").is_some() => return,
@@ -329,6 +434,12 @@ impl Panel {
         let preserve_slope = self.preserve_native_slope(cmd);
         let s = &mut self.settings;
         match cmd {
+            Delta("wheel_page", delta) if self.factory_home => {
+                if self.menu.current() == Some(View::Leaf("wheel_learn")) {
+                    self.menu.wheel_page =
+                        (i16::from(self.menu.wheel_page).saturating_add(delta)).clamp(0, 4) as u8;
+                }
+            }
             Open(view) => self.menu.push(view),
             Back => {
                 self.menu.stack.pop();
@@ -353,6 +464,9 @@ impl Panel {
                 }
                 let r = item(id).unwrap();
                 s.set(id, s.value(id) + d * r.step);
+            }
+            Slide("pcm_hp") => {
+                s.set("pcm_hp", music::cutoff_at(x));
             }
             Slide(id) => {
                 if self.time_unset
@@ -421,7 +535,8 @@ impl Panel {
                     }
                 }
                 // The native preset grid stays open for A/B listening.
-                if !(self.factory_home && id == "dolby_profile"
+                if !(self.factory_home
+                    && id == "dolby_profile"
                     && self.menu.current() == Some(View::Leaf("joc_render")))
                 {
                     self.menu.stack.pop();
@@ -545,8 +660,19 @@ impl Panel {
                 // session copy as relative gain steps or output changes could
                 // apply it twice, or to a different set of physical speakers.
                 const LIVE_AUDIO: [Id; 13] = [
-                    "balance", "fader", "speaker_mode", "rear_output", "seat", "time_align",
-                    "gain0", "gain1", "gain2", "gain3", "front_hp", "rear_hp", "hp_order",
+                    "balance",
+                    "fader",
+                    "speaker_mode",
+                    "rear_output",
+                    "seat",
+                    "time_align",
+                    "gain0",
+                    "gain1",
+                    "gain2",
+                    "gain3",
+                    "front_hp",
+                    "rear_hp",
+                    "hp_order",
                 ];
                 let live = (self.factory_home
                     && matches!(id, "load_audio" | "reset_audio" | "reset_all"))
@@ -576,12 +702,20 @@ impl Panel {
                     "reset_all" => {
                         // An unchanged receiver snapshot may not be sent again.
                         const INPUTS: [Id; 10] = [
-                            "bt_audio", "visible", "auto_connect", "answer",
-                            "aux", "camera_input", "guides", "polarity", "signal_camera", "usb_mtp",
+                            "bt_audio",
+                            "visible",
+                            "auto_connect",
+                            "answer",
+                            "aux",
+                            "camera_input",
+                            "guides",
+                            "polarity",
+                            "signal_camera",
+                            "usb_mtp",
                         ];
-                        let inputs = self.factory_home.then(|| {
-                            (s.mixer.active_source(), INPUTS.map(|key| s.value(key)))
-                        });
+                        let inputs = self
+                            .factory_home
+                            .then(|| (s.mixer.active_source(), INPUTS.map(|key| s.value(key))));
                         *s = Default::default();
                         if let Some((active, values)) = inputs {
                             s.mixer.choose_source(usize::from(active));
@@ -638,13 +772,13 @@ impl Panel {
 
 // Retain the catalog IDs for existing favorites and persisted settings.
 fn section_title(m: &Panel, p: &'static catalog::Page) -> &'static str {
-    match (m.factory_home, p.id.as_str()) {
+    match (m.factory_home, p.id) {
         (true, "joc_render") => "Listening presets",
         (true, "formats") => "Phone audio",
         (true, "paired") => "Saved phones",
         (true, "pairing") => "Pairing",
         (true, "calls") => "Phone",
-        _ => &p.title,
+        _ => p.title,
     }
 }
 
@@ -677,7 +811,6 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "profiles" => "Save and load request Pioneer sound memory. Profile status is local.",
         "volume" => "One step per tap. Volume and mute follow receiver feedback.",
         "atmos" => "These effects adjust the stereo EQ and tone for all sources.",
-        "music_filters" => "Stereo music only. Auto uses 24 dB/oct. Delays pause during alignment.",
         "stereo" => {
             "Rear delay is local. Open time alignment to adjust receiver distances."
         }
@@ -706,7 +839,7 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         }
         "filters" => "High-pass requires Standard mode. Sub and high-pass edits request DSP changes.",
         "speaker_output" => {
-            "Change speaker mode only via Pioneer Restore Settings. Mute, mix and beep are local."
+            "Mute level applies to navigation prompts. Speaker mode requires a Pioneer reset."
         }
         "network" => "Preview only. Never drives individual tweeters without hardware.",
         "brightness" if m.time_unset => {
@@ -723,24 +856,21 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         }
         "theme" => "Theme, accent and Home clock apply now. Not saved across reboot.",
         "touch" => "Touch filter and calibration apply now. Not saved across reboot.",
-        "screen" => "The panel shows 800 × 480 pixels. Screen fit is a local preference.",
-        "keys" => "Local color preview only. Physical keys use Pioneer settings.",
+        "screen" => "Screen fit applies to the current video input or USB photos.",
         "wallpaper" => "Background tint and clock style apply now. Image import is unavailable.",
-        "projection" => "Smartphone setup and USB MTP apply directly to Pioneer hardware.",
+        "projection" => "Driver position and auto-launch apply on the next phone connection.",
         "bluetooth" => {
             "Auto connect and Visibility apply directly to Pioneer. Tap Connection to manage devices."
         }
         "device" => "Live Bluetooth MAC, firmware and Wi-Fi status from Pioneer 8.11 telemetry.",
         "pairing" => "Search for the receiver from your phone. Check matching codes on both screens.",
         "bt_clear" => "Clear Bluetooth memory resets Pioneer's paired devices and Bluetooth PIN.",
-        "guidance" => "Local preference only. Guidance mix requires Pioneer.",
-        "input" => "Bluetooth audio, USB MTP and AUX toggles apply directly to Pioneer hardware.",
-        "radio" => "Tuner preferences are local. Tap Radio on Home to control the tuner.",
-        "rds" => "Local preference only. RDS uses Pioneer’s tuner.",
-        "mix" => "Local preference only. MIXTRAX uses Pioneer.",
-        "flash" => "Local preference only. Flash effects use Pioneer.",
-        "interrupt" => "Local preference only. Interrupts use Pioneer.",
-        "stations" => "Tap Radio on Home for live presets, seek, step and band switching.",
+        "input" => "Park to edit AV and AppRadio sound. AV changes follow receiver feedback.",
+        "radio" => "Turn the source off to set tuning steps. Tune to FM or AM to adjust Local.",
+        "rds" => "Tune to FM for RDS and traffic alerts. Turn the source off to set Auto PI.",
+        "mix" => "Play USB audio while parked. Open Effect style to build a custom mix.",
+        "interrupt" => "Tune to FM to change alerts. Reception depends on the station.",
+        "stations" => "In Radio, tap a preset to tune or hold it for two seconds to save a station.",
         "rear" | "camera_view" => match &m.telemetry {
             Some(t) if t.cam_mode == 2 => "Camera View is on standby. Pioneer controls automatic return.",
             Some(t) if t.parking_brake != 2 => "Apply the parking brake to change camera settings.",
@@ -749,12 +879,12 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
             _ => "Waiting for Pioneer camera settings.",
         },
         "guide" | "parent" | "licence" => return None,
-        "signal" => "Rear camera format follows Pioneer. AV and AUX are local previews.",
-        "dvd" => "Local preference only. Disc playback uses Pioneer.",
-        "languages" => "Local preference only. Disc languages use Pioneer.",
-        "photos" => "Local preference only. Photo playback uses Pioneer.",
-        "codes" => "Local four-digit codes only. Disc player uses Pioneer.",
-        "general" => "Local preference only. System options use Pioneer.",
+        "signal" => "Park and enable the input to change its Pioneer video format.",
+        "dvd" => "Park and select Disc to edit DVD settings. Some discs override these choices.",
+        "languages" => "Choose a language or enter a four-digit code. The disc must include that language.",
+        "photos" => "The slideshow interval applies to all photos. Screen fit follows the active input.",
+        "codes" => "Use two digits per letter, from 01 to 26. English is 0514.",
+        "general" => "Park to edit receiver settings. Keyboard layout is local.",
         "info" => "Firmware update shows the running receiver version and USB update requirements.",
         "update" => "Park safely and turn Source OFF. You confirm installation in Pioneer after its USB check.",
         "diagnostics" => match m.source_settings {
@@ -770,11 +900,10 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         },
         "debug_log" => "Live controller event ring buffer (latest 32 events).",
         "reset" => "Resetting Material may change Pioneer brightness, EQ or subwoofer settings.",
-        "date_time" if m.time_unset => "No valid receiver clock. Use Pioneer to check unit time.",
-        "date_time" => "Reads receiver clock. Time edits offset Material only, not Pioneer.",
-        "set_clock" if m.time_unset => "No valid receiver clock. Set date and time in Pioneer.",
-        "set_clock" => "Adjusts Material’s clock offset only. Pioneer’s RTC is unchanged.",
-        "keyboard_lang" => "Local preference only. AppRadio uses Pioneer.",
+        "date_time" if m.time_unset => "Waiting for a valid time from the receiver.",
+        "date_time" => "Set date and time to adjust Material or update the receiver while parked.",
+        "set_clock" => m.receiver_clock_note(),
+        "keyboard_lang" => "Language applies to AppRadio on iPhone. Keyboard layout is local.",
         _ => return None,
     })
 }
@@ -830,13 +959,15 @@ impl Frame {
                     .unwrap_or('?'),
             };
             let category = matches!(view, View::Category(_) | View::Favorites);
-            self.p.block(Area(r.0, r.1 + 4, r.2, h - 8), 20 + lift, t.rail);
+            self.p
+                .block(Area(r.0, r.1 + 4, r.2, h - 8), 20 + lift, t.rail);
             if category {
                 self.p.dot(r.0 + 38, r.cy(), 23., t.shade);
             }
             let ink = if category { t.on_shade } else { t.key };
             let inset = if category { 76 } else { 60 };
-            self.p.icon(Icon::Symbol(ch), r.0 + inset / 2, r.cy(), 28, ink);
+            self.p
+                .icon(Icon::Symbol(ch), r.0 + inset / 2, r.cy(), 28, ink);
             self.p.left(
                 Area(r.0 + inset, r.1, r.2 - inset - 42, h),
                 name,
@@ -848,10 +979,26 @@ impl Frame {
         }
     }
     fn choices(&mut self, m: &Panel, id: Id) {
-        self.header(&item(id).unwrap().label, true, m.factory_home);
+        self.header(item(id).unwrap().label, true, m.factory_home);
         self.choice_grid(m, id);
     }
     fn choice_grid(&mut self, m: &Panel, id: Id) {
+        if m.factory_home && id == "zoom" {
+            self.screen_fit_choices(m);
+            return;
+        }
+        if m.factory_home && id == "effect" {
+            self.mix_effects(m);
+            return;
+        }
+        if m.factory_home && video::language(id) {
+            self.dvd_languages(m, id);
+            return;
+        }
+        if m.factory_home && id == "keyboard_lang_id" {
+            self.keyboard_choices(m);
+            return;
+        }
         let mut entries = if m.receiver_build && id == "atmos_mode" {
             vec!["Multichannel", "Stereo only"]
         } else {
@@ -864,7 +1011,9 @@ impl Frame {
         if id == "seat" && m.settings.value("speaker_mode") == 1 {
             entries.pop();
         }
+        let input = m.input_control(id).or_else(|| m.tuner_control(id));
         let selected = match id {
+            _ if input.is_some() => input.and_then(Result::ok).unwrap_or(-1),
             "polarity" | "signal_camera" if m.factory_home => m.camera_choice(id).unwrap_or(-1),
             "recipe" => -1,
             "dolby_profile" if m.settings.value("dolby_enable") == 0 => 0,
@@ -878,7 +1027,9 @@ impl Frame {
         } else {
             (388 / entries.len().div_ceil(2) as i32).min(93)
         };
-        let choice_block = if m.factory_home && matches!(id, "polarity" | "signal_camera") {
+        let choice_block = if let Some(reading) = input {
+            reading.err()
+        } else if m.factory_home && matches!(id, "polarity" | "signal_camera") {
             m.camera_choice(id).err()
         } else {
             m.tone_blocked(id).or_else(|| m.native_audio_blocked(id))
@@ -903,7 +1054,11 @@ impl Frame {
             let text = if m.factory_home && m.time_unset && id == "trigger" && i == 1 {
                 "Schedule · No clock"
             } else if m.factory_home && matches!(id, "front_hp" | "rear_hp") && i == 0 {
-                if m.settings.mixer.sub() { "Use current sub cutoff" } else { "Sub off · Full range" }
+                if m.settings.mixer.sub() {
+                    "Use current sub cutoff"
+                } else {
+                    "Sub off · Full range"
+                }
             } else if m.factory_home && id == "picture_source" && i == 0 {
                 "Current input"
             } else {
@@ -976,7 +1131,7 @@ impl Frame {
     fn row(&mut self, m: &Panel, r: &'static Row, b: Area) {
         let t = self.p.t;
         let s = &m.settings;
-        let id = r.id.as_str();
+        let id = r.id;
         if m.factory_home {
             match id {
                 "monitor_db" => return self.receiver_volume_row(m, b),
@@ -984,7 +1139,10 @@ impl Frame {
                 _ => (),
             }
         }
-        let v = if m.factory_home && matches!(id, "polarity" | "signal_camera") {
+        let input = m.input_control(id).or_else(|| m.tuner_control(id));
+        let v = if let Some(reading) = input {
+            reading.unwrap_or(0)
+        } else if m.factory_home && matches!(id, "polarity" | "signal_camera") {
             m.camera_choice(id).unwrap_or(0)
         } else {
             s.value(id)
@@ -1010,7 +1168,9 @@ impl Frame {
             "guides" if m.factory_home => "Show guides in reverse",
             "guide" if m.factory_home => "Preview guide layout",
             "guide_default" if m.factory_home => "Reset guide preview",
-            "source_picture" if m.factory_home && m.menu.current() == Some(View::Leaf("camera_view")) => {
+            "source_picture"
+                if m.factory_home && m.menu.current() == Some(View::Leaf("camera_view")) =>
+            {
                 "Camera picture (preview)"
             }
             "seat" if m.factory_home => "Listening position",
@@ -1027,8 +1187,8 @@ impl Frame {
             "bt_pin" if m.factory_home => "Pair with a PIN",
             "ssp" if m.factory_home => "Confirm matching codes",
             "bt_name" if m.factory_home => "Receiver model",
-            "side" if m.factory_home => "Driver position (local)",
-            "aa_launch" if m.factory_home => "Android Auto auto-launch (local)",
+            "keyboard" if m.factory_home => "Keyboard layout (local)",
+            "keyboard_lang_id" if m.factory_home => "AppRadio language",
             "sync_clock" if m.factory_home => "Use receiver clock",
             "atmos_mode" if m.receiver_build => "Decoded input",
             "raw_joc" if m.receiver_build => "Multichannel input",
@@ -1037,9 +1197,9 @@ impl Frame {
                 "gain1" | "dist1" | "lag1" => "High right",
                 "gain2" | "dist2" | "lag2" => "Mid left",
                 "gain3" | "dist3" | "lag3" => "Mid right",
-                _ => r.label.as_str(),
+                _ => r.label,
             },
-            _ => r.label.as_str(),
+            _ => r.label,
         };
         if m.factory_home {
             if let Some(ch) = ta_channel(id) {
@@ -1047,12 +1207,17 @@ impl Frame {
             }
             if id == "time_align" && m.ta_request(Command::Tap(id)).is_some() {
                 self.p.left(Area(122, y - 25, 365, 50), label, 18, t.text);
-                self.switch(778, y, m.telemetry.as_ref().is_some_and(|tel| tel.ta_mode == 2));
+                self.switch(
+                    778,
+                    y,
+                    m.telemetry.as_ref().is_some_and(|tel| tel.ta_mode == 2),
+                );
                 self.cmd(b, Command::Tap(id));
                 return;
             }
         }
         let blocked = match id {
+            _ if input.is_some() => input.and_then(Result::err),
             "polarity" | "signal_camera" if m.factory_home => m.camera_choice(id).err(),
             "camera_input" | "guides" if m.factory_home => match m.camera_toggle(id) {
                 Ok(on) => {
@@ -1124,12 +1289,13 @@ impl Frame {
                     None
                 }
             }
-            "auto_connect" | "visible" | "answer" | "bt_purge" | "bt_audio"
-                if m.factory_home => m.bt_blocked(id),
+            "auto_connect" | "visible" | "answer" | "bt_purge" | "bt_audio" if m.factory_home => {
+                m.bt_blocked(id)
+            }
             "time_align" if m.factory_home => match m.telemetry.as_ref().map(|t| t.ta_mode) {
                 Some(1) => Some("Off · Locked"),
                 Some(2) => Some("On · Locked"),
-                _ => None,
+                _ => Some("Waiting for receiver"),
             },
             "speaker_mode" if m.factory_home => Some(match &m.telemetry {
                 Some(tel) if tel.speaker_mode == 2 => "Network · Read-only",
@@ -1174,14 +1340,22 @@ impl Frame {
             self.p.block(Area(marker - 3, y - 18, 6, 36), 3, t.key);
             let height = b.3.min(68);
             // Area excludes its right edge. The drawn maximum at z must accept a tap.
-            self.cmd(Area(a, y - height / 2, z - a + 1, height), Command::Slide(id));
+            self.cmd(
+                Area(a, y - height / 2, z - a + 1, height),
+                Command::Slide(id),
+            );
             for (x, d, i) in [(a - 34, -1, Icon::Minus), (z + 34, 1, Icon::Plus)] {
                 let live = r.valid(v + d * r.step) && v + d * r.step <= max;
                 let radius = ((height - 10) / 2).min(25);
-                self.p.dot(x, y, radius as f32, if live { t.shade } else { t.canvas });
-                self.p.icon(i, x, y, 28, if live { t.on_shade } else { t.edge });
+                self.p
+                    .dot(x, y, radius as f32, if live { t.shade } else { t.canvas });
+                self.p
+                    .icon(i, x, y, 28, if live { t.on_shade } else { t.edge });
                 if live {
-                    self.cmd(Area(x - 32, y - height / 2, 64, height), Command::Delta(id, d))
+                    self.cmd(
+                        Area(x - 32, y - height / 2, 64, height),
+                        Command::Delta(id, d),
+                    )
                 }
             }
             let right_edge = if m.factory_home { 814 } else { 820 };
@@ -1200,8 +1374,7 @@ impl Frame {
             self.cmd(b, Command::Tap(id));
             return;
         }
-        if (r.kind == Kind::Toggle && !(m.factory_home && id == "time_align")) || id == "contrast"
-        {
+        if (r.kind == Kind::Toggle && !(m.factory_home && id == "time_align")) || id == "contrast" {
             self.switch(
                 778,
                 y,
@@ -1218,21 +1391,25 @@ impl Frame {
         }
         let actual = m.menu_readout(r, v);
         let native_bt_action = m.factory_home
-            && matches!(id, "bt_scan" | "bt_connect" | "bt_remove" | "bt_purge" | "bt_pin" | "ssp");
-        let native_ta_action = m.factory_home && id == "time_align";
+            && matches!(
+                id,
+                "bt_scan" | "bt_connect" | "bt_remove" | "bt_purge" | "bt_pin" | "ssp"
+            );
         let native_autoeq_action = m.factory_home
             && ((id == "run_measure" && m.autoeq_setup_blocked().is_none())
                 || (id == "autoeq_load" && m.autoeq_load_allowed()));
-        let active = (r.kind != Kind::Read
+        let radio = m.factory_home && matches!(id, "radio_band" | "bsm" | "pty");
+        let radio_action = radio.then(|| m.radio_action(id)).flatten();
+        let active = ((!radio && r.kind != Kind::Read)
+            || radio_action.is_some()
             || (id == "updater" && m.update_blocked().is_none())
             || native_bt_action
-            || native_ta_action
             || native_autoeq_action)
             && (id != "load_audio" || m.factory_home || s.has_sound())
             && (id != "undo" || s.mixer.undo_ready());
         if active {
             self.p.icon(Icon::Next, 794, y, 24, t.hint);
-            self.cmd(b, Command::Tap(id))
+            self.add(b, radio_action.unwrap_or(Act::Menu(Command::Tap(id))))
         }
         let end = if active { 764 } else { 805 };
         let max_span = if id.starts_with("diag_") { 440 } else { 260 };
@@ -1251,7 +1428,7 @@ impl Frame {
 impl Panel {
     pub(crate) fn menu_readout(&self, r: &Row, v: i16) -> String {
         let s = &self.settings;
-        let id = r.id.as_str();
+        let id = r.id;
         match id {
             "front_hp" | "rear_hp" if self.factory_home && v == 0 => "Use sub at edit".into(),
             "lp_order" if self.factory_home && !self.native_slope_known => {
@@ -1268,7 +1445,7 @@ impl Panel {
                 |hz| format!("{}.{:03} Hz", hz / 1000, hz % 1000),
             ),
             "frame_rate" | "resolution" if self.factory_home => "Not measured".into(),
-            "firmware" if self.factory_home => r.caption.clone(),
+            "firmware" if self.factory_home => r.caption.into(),
             "version" if self.factory_home => match &self.telemetry {
                 Some(t) if !t.fw_main_str().is_empty() && !t.fw_bt_str().is_empty() => {
                     format!("{} · BT {}", t.fw_main_str(), t.fw_bt_str())
@@ -1276,14 +1453,21 @@ impl Panel {
                 Some(t) if !t.fw_main_str().is_empty() => t.fw_main_str().into(),
                 _ => "Waiting for telemetry".into(),
             },
-            "bt_name" if self.factory_home => r.caption.clone(),
+            "bt_name" if self.factory_home => r.caption.into(),
+            "keyboard_lang_id" if self.factory_home => settings::keyboard_label(v).into(),
+            "subtitles" | "dub" | "dvd_menu" | "code_0" | "code_1" | "code_2"
+                if self.factory_home =>
+            {
+                self.dvd_label(id)
+            }
             "bt_address" if self.factory_home => match &self.telemetry {
                 Some(t) if !t.bt_local_mac_str().is_empty() => t.bt_local_mac_str().into(),
                 _ => "Waiting for BT".into(),
             },
             "net_id" if self.factory_home => self.wireless_report().label().into(),
-            "wifi" | "wifi_status" if self.factory_home || self.wireless.state != 0 =>
-                self.wireless_report().label().into(),
+            "wifi" | "wifi_status" if self.factory_home || self.wireless.state != 0 => {
+                self.wireless_report().label().into()
+            }
             "paired" | "bt_list" | "bt_store" if self.factory_home => match &self.telemetry {
                 Some(t) if !phone::active_name(t).is_empty() => {
                     format!("{} · {}/5", phone::active_name(t), t.bt_paired_count)
@@ -1300,7 +1484,7 @@ impl Panel {
             "time_align" if self.factory_home => match self.telemetry.as_ref().map(|t| t.ta_mode) {
                 Some(1) => "Off".into(),
                 Some(2) => "On".into(),
-                _ => "Open Pioneer TA".into(),
+                _ => "Waiting for receiver".into(),
             },
             "distances" if self.factory_home => "Receiver distances".into(),
             "delayview" if self.factory_home => "Estimate".into(),
@@ -1325,14 +1509,26 @@ impl Panel {
             "run_measure" if self.factory_home => {
                 self.autoeq_setup_blocked().unwrap_or("Review setup").into()
             }
-            "bsm" if self.factory_home => "Scan unavailable".into(),
+            "bsm" | "radio_band" | "pty" if self.factory_home => self.radio_readout(id),
             "updater" if self.factory_home && self.update_blocked().is_some() => "Locked".into(),
             "updater" if self.factory_home => "Review setup".into(),
             "diag_fw" => match &self.telemetry {
                 Some(t) => {
-                    let main = if t.fw_main_str().is_empty() { "--" } else { t.fw_main_str() };
-                    let bt = if t.fw_bt_str().is_empty() { "--" } else { t.fw_bt_str() };
-                    let mecha = if t.fw_mecha_str().is_empty() { "--" } else { t.fw_mecha_str() };
+                    let main = if t.fw_main_str().is_empty() {
+                        "--"
+                    } else {
+                        t.fw_main_str()
+                    };
+                    let bt = if t.fw_bt_str().is_empty() {
+                        "--"
+                    } else {
+                        t.fw_bt_str()
+                    };
+                    let mecha = if t.fw_mecha_str().is_empty() {
+                        "--"
+                    } else {
+                        t.fw_mecha_str()
+                    };
                     format!("M:{main}  B:{bt}  D:{mecha}")
                 }
                 None => "Waiting for telemetry".into(),
@@ -1356,7 +1552,11 @@ impl Panel {
                         format!(
                             "Idle · {}/5 paired · Audio {}",
                             t.bt_paired_count,
-                            match t.bt_audio_en { 1 => "Off", 2 => "On", _ => "--" }
+                            match t.bt_audio_en {
+                                1 => "Off",
+                                2 => "On",
+                                _ => "--",
+                            }
                         )
                     }
                 }
@@ -1408,12 +1608,11 @@ impl Panel {
                     } else {
                         ""
                     };
-                    format!(
-                        "{vol} {zone} {cap} H:{}K{disc}",
-                        t.stock_heap_free / 1024
-                    )
+                    format!("{vol} {zone} {cap} H:{}K{disc}", t.stock_heap_free / 1024)
                 }
-                None if self.master_vol.is_some() || self.mute_mode != 0 => self.diagnostic_volume(),
+                None if self.master_vol.is_some() || self.mute_mode != 0 => {
+                    self.diagnostic_volume()
+                }
                 None => "Waiting for telemetry".into(),
             },
             "export_logs" => {
@@ -1427,9 +1626,10 @@ impl Panel {
                 Some(t) if !t.fw_main_str().is_empty() => t.fw_main_str().into(),
                 _ => "Check requirements".into(),
             },
-            "custom_ready" if self.factory_home => {
-                self.update_blocked().unwrap_or("Brake set · Source OFF").into()
-            }
+            "custom_ready" if self.factory_home => self
+                .update_blocked()
+                .unwrap_or("Brake set · Source OFF")
+                .into(),
             "firmware" if self.receiver_build => "8.11 reference".into(),
             "raw_joc" if self.receiver_build => "Decoded PCM".into(),
             "cabin_route" if self.receiver_build => "4.1 or stereo".into(),
@@ -1578,12 +1778,22 @@ impl Frame {
         self.header("Auto EQ setup", true, m.factory_home);
         let t = self.p.t;
         let (position, select) = if m.settings.value("measure_seat") == 1 {
-            ("Front right headrest", "Choose Front Right on the Pioneer screen.")
+            (
+                "Front right headrest",
+                "Choose Front Right on the Pioneer screen.",
+            )
         } else {
-            ("Front left headrest", "Choose Front Left on the Pioneer screen.")
+            (
+                "Front left headrest",
+                "Choose Front Left on the Pioneer screen.",
+            )
         };
         let steps = [
-            (position, "Center the mic on the headrest, facing forward.", select),
+            (
+                position,
+                "Center the mic on the headrest, facing forward.",
+                select,
+            ),
             (
                 "Quiet cabin",
                 "Disconnect your phone. Turn off the fan and close all windows.",
@@ -1602,7 +1812,12 @@ impl Frame {
             self.p.left(Area(128, y + 35, 664, 27), line, 17, t.text);
             self.p.left(Area(128, y + 62, 664, 27), detail, 17, t.text);
         }
-        self.text_action(Area(110, 388, 206, 72), "Cancel", Act::Menu(Command::Back), false);
+        self.text_action(
+            Area(110, 388, 206, 72),
+            "Cancel",
+            Act::Menu(Command::Back),
+            false,
+        );
         let next = Area(334, 388, 478, 72);
         if let Some(reason) = m.autoeq_setup_blocked() {
             self.p.label(next, reason, 18, t.hint);
@@ -1613,25 +1828,47 @@ impl Frame {
     fn update_review(&mut self, m: &Panel) {
         self.header("Firmware update", true, m.factory_home);
         let t = self.p.t;
-        self.p.label(Area(114, 95, 694, 46), "Open Pioneer System Information?", 25, t.text);
+        self.p.label(
+            Area(114, 95, 694, 46),
+            "Open Pioneer System Information?",
+            25,
+            t.text,
+        );
         for (i, line) in [
             "Disconnect phones. Use only the official file for your model and region.",
             "Place it alone at the root of a FAT32 USB drive. Updates reset settings.",
             "Choose Firmware Update in Pioneer. Check model and version before Start.",
             "During the update, leave power and USB connected and avoid touching the screen.",
             "To cancel before Start, close Pioneer settings to return here.",
-        ].into_iter().enumerate() {
-            self.p.left(Area(126, 160 + i as i32 * 39, 676, 36), line, 17, t.text);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.p
+                .left(Area(126, 160 + i as i32 * 39, 676, 36), line, 17, t.text);
         }
-        self.text_action(Area(110, 388, 206, 72), "Cancel", Act::Menu(Command::Back), false);
+        self.text_action(
+            Area(110, 388, 206, 72),
+            "Cancel",
+            Act::Menu(Command::Back),
+            false,
+        );
         let open = Area(334, 388, 478, 72);
         if let Some(reason) = m.update_blocked() {
             self.p.label(open, reason, 18, t.hint);
         } else {
-            self.text_action(open, "Open Pioneer menu", Act::Menu(Command::Confirm("updater")), true);
+            self.text_action(
+                open,
+                "Open System Information",
+                Act::Menu(Command::Confirm("updater")),
+                true,
+            );
         }
     }
     fn detail(&mut self, m: &Panel, id: Id) {
+        if id == "stations" && self.radio_pty_panel(m) {
+            return;
+        }
         let p = page(id).unwrap();
         let t = self.p.t;
         let s = &m.settings;
@@ -1639,7 +1876,11 @@ impl Frame {
             self.header(
                 &format!(
                     "{} · {} · {}",
-                    if m.factory_home && s.value("picture_source") != 0 { "Preview" } else { "Picture" },
+                    if m.factory_home && s.value("picture_source") != 0 {
+                        "Preview"
+                    } else {
+                        "Picture"
+                    },
                     s.picture_label(),
                     if s.mixer.night() { "Night" } else { "Day" }
                 ),
@@ -1667,13 +1908,27 @@ impl Frame {
         if !full {
             self.cmd(Area(star_x - 32, 7, 64, 64), Command::Pin(id))
         }
-        if m.factory_home && matches!(id, "bluetooth" | "pairing") {
+        if m.factory_home && id == "set_clock" {
+            if m.review_clock().is_ok() {
+                self.text_action(
+                    Area(574, 10, 166, 60),
+                    "Review",
+                    Act::Menu(Command::Tap("apply_clock")),
+                    true,
+                );
+            }
+        } else if m.factory_home && matches!(id, "bluetooth" | "pairing") {
             let (name, view) = if id == "bluetooth" {
                 ("Phone", View::HandsFree)
             } else {
                 ("Pair phone", View::PairPhone)
             };
-            self.text_action(Area(574, 10, 166, 60), name, Act::Menu(Command::Open(view)), true);
+            self.text_action(
+                Area(574, 10, 166, 60),
+                name,
+                Act::Menu(Command::Open(view)),
+                true,
+            );
         } else if m.factory_home && matches!(id, "camera_view" | "rear") {
             let r = Area(596, 10, 146, 60);
             if m.camera_can_open() {
@@ -1704,24 +1959,20 @@ impl Frame {
                     self.add(r, Act::DiscOpen);
                 }
             }
-        } else if m.factory_home
-            && (matches!(id, "distances" | "delayview")
-                || (id == "stereo" && m.telemetry.as_ref().is_some_and(|t| matches!(t.ta_mode, 1 | 2))))
-        {
+        } else if m.factory_home && matches!(id, "distances" | "delayview" | "stereo") {
             self.text_action(
                 Area(574, 10, 166, 60),
                 "Time alignment",
                 Act::Menu(Command::Open(View::Leaf("timing"))),
                 true,
             );
-        } else if m.factory_home && id == "stereo" {
-            let r = Area(574, 10, 166, 60);
-            self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.shade);
-            self.p.label(r, "Pioneer TA", 17, t.on_shade);
-            self.cmd(r, Command::Tap("time_align"));
         } else if m.factory_home
             && ((matches!(id, "speaker_output" | "measure")
-                && m.telemetry.as_ref().is_some_and(|tel| tel.front_source != 1))
+                && m.telemetry
+                    .as_ref()
+                    .is_some_and(|tel| tel.front_source != 1))
+                || m.demo_source_off().is_some()
+                || m.tuner_source_off().is_some()
                 || (id == "update" && m.update_source().is_ok_and(|source| source != 1)))
         {
             let r = Area(574, 10, 166, 60);
@@ -1731,11 +1982,19 @@ impl Frame {
                 self.add(r, Act::SourceOff(tel.front_source));
             }
         }
+        if id == "music_filters" {
+            self.music_filters(m, full);
+            return;
+        }
         if id == "debug_log" {
             self.debug_log_view(m, full);
             return;
         }
-        if m.factory_home && matches!(id, "wheel" | "wheel_learn") {
+        if m.factory_home && id == "wheel_learn" {
+            self.wheel_assignments(m);
+            return;
+        }
+        if m.factory_home && id == "wheel" {
             self.steering_controls(m);
             return;
         }
@@ -1747,13 +2006,29 @@ impl Frame {
             self.native_paired_view(m, full);
             return;
         }
+        if m.factory_home && id == "guidance" {
+            self.guidance(m, full);
+            return;
+        }
         if m.factory_home && id == "projection" {
             self.native_projection_view(m, full);
             return;
         }
         if m.factory_home && id == "joc_render" {
             self.choice_grid(m, "dolby_profile");
-            self.p.note(Area(116, 424, 696, 40), "Presets change stereo EQ and tone across all sources.", 16);
+            self.p.note(
+                Area(116, 424, 696, 40),
+                "Presets change stereo EQ and tone across all sources.",
+                16,
+            );
+            return;
+        }
+        if m.factory_home && id == "keys" {
+            self.key_lights(m);
+            return;
+        }
+        if m.factory_home && id == "flash" {
+            self.mix_flash(m);
             return;
         }
         if m.factory_home && id == "formats" {
@@ -1796,7 +2071,12 @@ impl Frame {
         let h = ((422 - y) / p.rows.len() as i32).min(88);
         for (i, r) in p.rows.iter().enumerate() {
             self.p.t = t.reveal(self.motion.settings_reveal(i + 1).0);
-            self.group_item(Area(x - 10, y + 2, 828 - x, h - 4), i == 0, i + 1 == p.rows.len(), self.p.t.rail);
+            self.group_item(
+                Area(x - 10, y + 2, 828 - x, h - 4),
+                i == 0,
+                i + 1 == p.rows.len(),
+                self.p.t.rail,
+            );
             self.row(m, r, Area(x, y, 812 - x, h));
             self.p.t = t;
             y += h;
@@ -1810,7 +2090,7 @@ impl Frame {
                     "12 favorites saved. Unpin one to add another."
                 }
             } else if m.factory_home {
-                native_note(id, m).unwrap_or(&p.note)
+                native_note(id, m).unwrap_or(p.note)
             } else if m.time_unset && id == "date_time" {
                 "No board clock connected. Waiting for receiver time."
             } else if m.time_unset && id == "set_clock" {
@@ -1818,7 +2098,7 @@ impl Frame {
             } else if m.receiver_build && id == "info" {
                 "Display processor build. Installed firmware unknown."
             } else {
-                &p.note
+                p.note
             },
             15,
         )
@@ -1993,15 +2273,31 @@ impl Frame {
             17,
             t.on_shade,
         );
-        let r = Area(112, 215, 700, 83);
-        self.p.block(r, 24, t.rail);
-        self.p
-            .left(Area(138, r.1, 395, r.3), "Auto answer", 20, t.text);
-        if let Some(reason) = m.bt_blocked("answer") {
-            self.p.label(Area(574, r.1, 226, r.3), reason, 16, t.hint);
-        } else {
-            self.switch(752, r.cy(), m.bt_switch("answer") == Some(true));
-            self.cmd(r, Command::Tap("answer"));
+        let answer = match m.bt_blocked("answer") {
+            Some(reason) => Err(reason),
+            None => Ok(m.bt_switch("answer") == Some(true)),
+        };
+        let ring = m
+            .input_control("ring")
+            .unwrap_or(Err("Unavailable"))
+            .map(|v| v == 1);
+        for (x, id, title, state) in [
+            (112, "answer", "Auto answer", answer),
+            (470, "ring", "Ring tone", ring),
+        ] {
+            let r = Area(x, 215, 342, 83);
+            self.p.block(r, 24, t.rail);
+            match state {
+                Ok(enabled) => {
+                    self.p.left(Area(x + 24, r.1, 195, r.3), title, 20, t.text);
+                    self.switch(x + 282, r.cy(), enabled);
+                    self.cmd(r, Command::Tap(id));
+                }
+                Err(reason) => {
+                    self.p.left(Area(x + 24, 222, 294, 34), title, 19, t.text);
+                    self.p.left(Area(x + 24, 257, 294, 32), reason, 16, t.hint);
+                }
+            }
         }
         for (x, label, view) in [
             (112, "Saved phones", View::Leaf("paired")),
@@ -2012,10 +2308,11 @@ impl Frame {
             self.p.label(r, label, 19, t.on_shade);
             self.cmd(r, Command::Open(view));
         }
-        self.p.note(
-            Area(116, 410, 696, 48),
-            "Use the receiver’s call controls to answer or end a call.",
-            16,
+        self.text_action(
+            Area(112, 407, 700, 60),
+            "Phone & guidance audio",
+            Act::Menu(Command::Open(View::Leaf("guidance"))),
+            false,
         );
     }
     fn native_paired_view(&mut self, m: &Panel, full: bool) {
@@ -2078,7 +2375,11 @@ impl Frame {
                     false,
                 );
                 if phone::busy(tel) || tel.bt_generation == 0 {
-                    let status = if phone::busy(tel) { "Phone busy" } else { "Refreshing devices" };
+                    let status = if phone::busy(tel) {
+                        "Phone busy"
+                    } else {
+                        "Refreshing devices"
+                    };
                     self.p.label(Area(544, y, 268, 56), status, 16, t.hint);
                     shown += 1;
                     continue;
@@ -2168,12 +2469,20 @@ impl Frame {
         let cp_status = m.menu_readout(item("carplay").unwrap(), 0);
         let aa_status = m.menu_readout(item("android").unwrap(), 0);
         for (r, title, status, id) in [
-            (Area(116, 78, 340, 62), "Apple CarPlay", cp_status, "carplay"),
+            (
+                Area(116, 78, 340, 62),
+                "Apple CarPlay",
+                cp_status,
+                "carplay",
+            ),
             (Area(472, 78, 340, 62), "Android Auto", aa_status, "android"),
         ] {
             let connected = status == "Session ready";
-            self.p
-                .block(Area(r.0, r.1 + 2, r.2, r.3 - 4), 16, if connected { t.shade } else { t.rail });
+            self.p.block(
+                Area(r.0, r.1 + 2, r.2, r.3 - 4),
+                16,
+                if connected { t.shade } else { t.rail },
+            );
             self.p.left(
                 Area(r.0 + 16, r.1 + 6, r.2 - 32, 26),
                 title,
@@ -2196,14 +2505,16 @@ impl Frame {
         self.p.block(Area(116, 148, 696, 58), 14, t.rail);
         let (phone_label, focus_label, wifi_label, hfp_label) = match &m.telemetry {
             Some(tel) => {
-                let active = m.connection
+                let active = m
+                    .connection
                     .filter(|s| s.step == avh_state::connection::Step::Transport)
                     .and_then(|s| s.active.filter(|mode| s.allowed(*mode)));
                 let p = match active {
                     Some(Mode::Apple) => "Apple CarPlay".to_string(),
                     Some(Mode::Android) => "Android Auto".to_string(),
-                    None if !phone::active_name(tel).is_empty() =>
-                        format!("Bluetooth · {}", phone::active_name(tel)),
+                    None if !phone::active_name(tel).is_empty() => {
+                        format!("Bluetooth · {}", phone::active_name(tel))
+                    }
                     None if tel.bt_hfp_state != 0 => "Bluetooth hands-free".into(),
                     None => "No active phone session".into(),
                 };
@@ -2223,8 +2534,10 @@ impl Frame {
                 "Unknown".into(),
             ),
         };
-        self.p.left(Area(132, 152, 340, 26), &phone_label, 16, t.text);
-        self.p.note(Area(132, 178, 340, 22), "Connected session", 13);
+        self.p
+            .left(Area(132, 152, 340, 26), &phone_label, 16, t.text);
+        self.p
+            .note(Area(132, 178, 340, 22), "Connected session", 13);
         self.p.label(
             Area(478, 150, 320, 54),
             &format!("Focus: {focus_label}"),
@@ -2238,8 +2551,14 @@ impl Frame {
         } else {
             m.telemetry.as_ref().map_or(0, |tel| tel.smartphone_mode)
         };
-        self.p
-            .text(Area(116, 220, 208, 52), "Smartphone setup", 17, t.text, false, false);
+        self.p.text(
+            Area(116, 220, 208, 52),
+            "Smartphone setup",
+            17,
+            t.text,
+            false,
+            false,
+        );
         for (r, label, mode) in [
             (Area(332, 216, 154, 60), "iPhone", 2u8),
             (Area(494, 216, 154, 60), "Android", 3u8),
@@ -2256,11 +2575,11 @@ impl Frame {
             self.add(r, Act::SmartphoneMode(mode));
         }
 
-        // Row 4: USB MTP toggle (emits AVH_ACT_USB_MTP 1=Off / 2=On)
-        let mtp_r = Area(116, 286, 696, 60);
         self.rule(284);
+        self.projection_preferences(m);
+        let mtp_r = Area(596, 286, 216, 60);
         self.p
-            .text(Area(122, mtp_r.cy() - 22, 390, 44), "USB MTP", 18, t.text, false, false);
+            .left(Area(610, mtp_r.cy() - 22, 122, 44), "USB MTP", 17, t.text);
         self.switch(778, mtp_r.cy(), m.settings.value("usb_mtp") == 1);
         self.cmd(mtp_r, Command::Tap("usb_mtp"));
         self.rule(350);
@@ -2355,23 +2674,25 @@ impl Frame {
             None => {
                 self.header("Settings", false, m.factory_home);
                 self.tiles((0..groups().len() + 1).map(|i| match groups().get(i) {
-                    Some(g) => (g.title.as_str(), g.icon.as_str(), View::Category(i)),
+                    Some(g) => (g.title, g.icon, View::Category(i)),
                     None => ("Favorites", "f09a", View::Favorites),
                 }))
             }
             Some(View::Category(i)) => {
                 let g = &groups()[i];
                 self.back_button(m.factory_home);
-                self.p.left(Area(178, 6, 624, 36), &g.title, 24, t.text);
-                let summary = match (m.factory_home, g.id.as_str()) {
+                self.p.left(Area(178, 6, 624, 36), g.title, 24, t.text);
+                let summary = match (m.factory_home, g.id) {
                     (true, "spatial") => "Presets, stereo effects and phone audio",
                     (true, "phones") => "Phone, pairing and calls",
-                    _ => &g.summary,
+                    _ => g.summary,
                 };
                 self.p.note(Area(178, 41, 624, 30), summary, 16);
-                self.tiles(g.sections.iter().map(|p| {
-                    (section_title(m, p), p.icon.as_str(), View::Leaf(&p.id))
-                }))
+                self.tiles(
+                    g.sections
+                        .iter()
+                        .map(|p| (section_title(m, p), p.icon, View::Leaf(p.id))),
+                )
             }
             Some(View::Favorites) => {
                 self.header("Favorites", true, m.factory_home);
@@ -2392,9 +2713,15 @@ impl Frame {
                         true,
                     )
                 } else {
-                    self.tiles(m.settings.favorites.iter().filter_map(|k| page(k))
-                        .map(|p| (section_title(m, p), p.icon.as_str(), View::Leaf(&p.id)))
-                        .collect::<Vec<_>>().into_iter())
+                    self.tiles(
+                        m.settings
+                            .favorites
+                            .iter()
+                            .filter_map(|k| page(k))
+                            .map(|p| (section_title(m, p), p.icon, View::Leaf(p.id)))
+                            .collect::<Vec<_>>()
+                            .into_iter(),
+                    )
                 }
             }
             Some(View::PairPhone) => self.pair_phone(m),
@@ -2406,10 +2733,18 @@ impl Frame {
             Some(View::ForgetPhone(slot)) => self.forget_phone(m, slot),
             Some(View::AutoEqReview) => self.autoeq_review(m),
             Some(View::UpdateReview) => self.update_review(m),
+            Some(View::ClockReview { expected, target }) => self.clock_review(m, expected, target),
+            Some(View::WheelKey {
+                slot,
+                mode,
+                from,
+                to,
+            }) => self.wheel_key(m, slot, mode, from, to),
+            Some(View::RadioScan { .. }) => self.radio_review(m),
             Some(View::Leaf(id)) => self.detail(m, id),
             Some(View::Choices(id)) => self.choices(m, id),
             Some(View::Reset(id)) => {
-                self.header(&item(id).unwrap().label, true, m.factory_home);
+                self.header(item(id).unwrap().label, true, m.factory_home);
                 let (title, detail, button) = match (m.factory_home, id) {
                     (true, "reset_picture") => (
                         "Clear this picture profile?",
@@ -2484,6 +2819,7 @@ impl Frame {
                 );
             }
             Some(View::Code(id)) => {
+                let disc = m.factory_home && matches!(id, "code_0" | "code_1" | "code_2");
                 self.header(
                     &format!("{} language code", item(id).unwrap().label),
                     true,
@@ -2495,7 +2831,15 @@ impl Frame {
                     let (name, cmd, live) = match i {
                         9 => ("Erase".into(), Command::Erase, !digits.is_empty()),
                         10 => ("0".into(), Command::Digit(0), digits.len() < 4),
-                        11 => ("Apply".into(), Command::AcceptCode(id), digits.len() == 4),
+                        11 => (
+                            "Apply".into(),
+                            Command::AcceptCode(id),
+                            if disc {
+                                m.language_entry(id).is_some()
+                            } else {
+                                digits.len() == 4
+                            },
+                        ),
                         _ => (
                             (i + 1).to_string(),
                             Command::Digit((i + 1) as u8),
@@ -2520,27 +2864,35 @@ impl Frame {
                         self.cmd(r, cmd);
                     }
                 }
-                self.p
-                    .label(Area(470, 138, 330, 45), "Enter four digits", 19, t.hint);
+                let prompt = if disc {
+                    match m.video_control(id) {
+                        Some(Err(reason)) => reason,
+                        _ if digits.len() == 4 && m.language_entry(id).is_none() => {
+                            "Use 01–26 per letter"
+                        }
+                        _ => "Language code",
+                    }
+                } else {
+                    "Enter four digits"
+                };
+                self.p.label(Area(470, 138, 330, 45), prompt, 19, t.hint);
                 self.p.label(
                     Area(470, 196, 330, 64),
                     &format!("{digits:_<4}"),
                     40,
                     t.text,
                 );
-                self.p.note(
-                    Area(530, 280, 270, 45),
-                    &format!(
-                        "{}   {:04}",
-                        if m.factory_home {
-                            "Session code"
-                        } else {
-                            "Saved code"
-                        },
-                        m.settings.value(id)
-                    ),
-                    17,
-                );
+                let current = if disc {
+                    format!("Receiver   {}", m.dvd_label(id))
+                } else {
+                    let label = if m.factory_home {
+                        "Session code"
+                    } else {
+                        "Saved code"
+                    };
+                    format!("{label}   {:04}", m.settings.value(id))
+                };
+                self.p.note(Area(485, 280, 320, 45), &current, 17);
             }
             Some(View::Calibrate) => {
                 let targets = m.menu.targets();

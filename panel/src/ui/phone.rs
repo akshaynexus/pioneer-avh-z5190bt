@@ -10,7 +10,9 @@ use alloc::{boxed::Box, format};
 
 pub(super) fn busy(t: &NativeTelemetry) -> bool {
     // All call phases block changes to paired phones and connection settings.
-    t.bt_hfp_state >= 2 || t.front_source == 7 || t.proj_audio_focus & AVH_PROJ_AA_CALL != 0
+    t.bt_hfp_state >= 2
+        || t.front_source == 7
+        || t.proj_audio_focus & AVH_PROJ_AA_CALL != 0
         || t.bt_pin_ready == 2
 }
 
@@ -69,14 +71,12 @@ impl Panel {
 
     fn can_forget(&self, slot: Option<u8>) -> bool {
         self.menu.current() == Some(View::ForgetPhone(slot))
-            && self
-                .telemetry
-                .as_ref()
-                .is_some_and(|t| {
-                    !busy(t) && t.bt_generation != 0
-                        && self.menu.forget_generation == t.bt_generation
-                        && self.menu.forget_names.as_deref() == Some(&t.bt_names)
-                })
+            && self.telemetry.as_ref().is_some_and(|t| {
+                !busy(t)
+                    && t.bt_generation != 0
+                    && self.menu.forget_generation == t.bt_generation
+                    && self.menu.forget_names.as_deref() == Some(&t.bt_names)
+            })
     }
 
     // Recheck the action at dispatch. Keep the displayed switch and settings
@@ -103,7 +103,8 @@ impl Panel {
                 (op, i32::from(!self.bt_switch(id)?))
             }
             Act::BtSelectDevice(slot) | Act::BtConnect(slot) | Act::BtDisconnect(slot)
-                if t.bt_generation != 0 && registered(t, slot)
+                if t.bt_generation != 0
+                    && registered(t, slot)
                     && self.menu.current() == Some(View::Leaf("paired")) =>
             {
                 let active = t.bt_connected != 0 && t.bt_active_slot == slot
@@ -148,22 +149,30 @@ impl Frame {
             self.p.dot(420, 131, 64., t.rail);
         }
         self.p.dot(420, 131, 51., t.shade);
-        self.p.icon(Icon::Symbol('\u{e0cd}'), 420, 131, 54, t.on_shade);
+        self.p
+            .icon(Icon::Symbol('\u{e0cd}'), 420, 131, 54, t.on_shade);
         self.p.label(
             Area(64, 201, 712, 60),
-            if ringing { "Incoming call" } else { "Phone call" },
+            if ringing {
+                "Incoming call"
+            } else {
+                "Phone call"
+            },
             38,
             t.text,
         );
-        self.p.text(Area(64, 261, 712, 38), &line, 21, t.hint, false, true);
+        self.p
+            .text(Area(64, 261, 712, 38), &line, 21, t.hint, false, true);
         if pending {
-            self.p.label(Area(64, 320, 712, 88), "Waiting for phone…", 23, t.hint);
+            self.p
+                .label(Area(64, 320, 712, 88), "Waiting for phone…", 23, t.hint);
             return;
         }
         let end = if ringing { 176 } else { 420 };
         let r = Area(end - 116, 320, 232, 88);
         self.p.block(r, 44, 0xb3261e);
-        self.p.icon(Icon::Symbol('\u{e14c}'), end - 70, r.cy(), 32, 0xffffff);
+        self.p
+            .icon(Icon::Symbol('\u{e14c}'), end - 70, r.cy(), 32, 0xffffff);
         self.p.label(
             Area(r.0 + 62, r.1, 148, r.3),
             if ringing { "Decline" } else { "Hang up" },
@@ -175,8 +184,10 @@ impl Frame {
             // Keep Answer disjoint from Hang up even across a rapid second tap.
             let r = Area(548, 320, 232, 88);
             self.p.block(r, 44, 0x146c43);
-            self.p.icon(Icon::Symbol('\u{e0b0}'), 594, r.cy(), 32, 0xffffff);
-            self.p.label(Area(r.0 + 62, r.1, 148, r.3), "Answer", 25, 0xffffff);
+            self.p
+                .icon(Icon::Symbol('\u{e0b0}'), 594, r.cy(), 32, 0xffffff);
+            self.p
+                .label(Area(r.0 + 62, r.1, 148, r.3), "Answer", 25, 0xffffff);
             self.add(r, Act::BtAnswer(token));
         }
     }

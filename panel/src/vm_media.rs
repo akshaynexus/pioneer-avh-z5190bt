@@ -203,7 +203,11 @@ impl Stream {
         }
         Snapshot {
             now,
-            album: if available { text(&v["album"]) } else { [0; 96] },
+            album: if available {
+                text(&v["album"])
+            } else {
+                [0; 96]
+            },
             at,
             rate,
             art_revision: self.revision,

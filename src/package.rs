@@ -88,7 +88,10 @@ pub(crate) fn parse_version(spec: &str) -> Result<(u8, u8)> {
     )?;
     let major: u8 = maj.parse()?;
     let minor: u8 = min.parse()?;
-    check(major <= 99 && minor <= 99, "Version out of 00.00..99.99 range")?;
+    check(
+        major <= 99 && minor <= 99,
+        "Version out of 00.00..99.99 range",
+    )?;
     Ok((major, minor))
 }
 
@@ -479,7 +482,10 @@ mod tests {
         assert_eq!(word(&bumped, PART0_OUTER_VER), 812);
         assert_eq!(word(&bumped, PART0_INNER_VER), 812);
         assert_eq!(&bumped[PART0_META_VER..PART0_META_VER + 5], b"08.12");
-        assert_ne!(word(&bumped, PART0_BLOCK30_SUM), word(&original, PART0_BLOCK30_SUM));
+        assert_ne!(
+            word(&bumped, PART0_BLOCK30_SUM),
+            word(&original, PART0_BLOCK30_SUM)
+        );
         verify_version(&bumped, 8, 12).unwrap();
         assert!(verify(&bumped).is_err());
     }

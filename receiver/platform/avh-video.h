@@ -34,6 +34,22 @@ int avh_video_configure(struct _GstAppSrc *source, unsigned stride);
 int avh_video_send(struct _GstAppSrc *source, unsigned event,
                    uint16_t x, uint16_t y, uint64_t timestamp_ns);
 
+/* Zero-initialize once per owner. Same contract as avh_video_send.
+ * RESUME negotiates read-only shared frames on kernels supporting seals.
+ * Always clear on error/teardown, even if the owner cannot send CLOSE.
+ * Keep this library loaded until the pipeline releases all frames.
+ * Downstream may retain up to three buffers. A full pool returns -2 before
+ * accepting another edit. CLOSE and SUSPEND never need a free buffer. */
+struct avh_video_session {
+    void *private_mapping;
+    int private_fd;
+    void *private_pool[3];
+};
+int avh_video_session_send(struct avh_video_session *session,
+                           struct _GstAppSrc *source, unsigned event,
+                           uint16_t x, uint16_t y, uint64_t timestamp_ns);
+void avh_video_session_clear(struct avh_video_session *session);
+
 /* H.264 for a projection owner with a separate, exclusive video grant.
  * The stock ScreenStream and aap_manager already own their decoders.
  * Never start a competing pipeline or pass USB/Bluetooth packets here.

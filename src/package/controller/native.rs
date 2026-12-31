@@ -39,7 +39,7 @@ const CALLS: [(usize, usize, &str); 4] = [
     (0x231080, 0x22c784, "avh_present"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 183] = [
+const SERVICES: [(&str, usize); 259] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -52,6 +52,7 @@ const SERVICES: [(&str, usize); 183] = [
     ("stock_backlight_duty", 0x284e44),
     ("stock_dimmer_mode", 0x27406c),
     ("stock_datetime_get", 0x285064),
+    ("stock_datetime_set", 0x2855a0),
     ("stock_balance", 0x286104),
     ("stock_fader", 0x286138),
     ("stock_rear_out", 0x2859b0),
@@ -103,9 +104,14 @@ const SERVICES: [(&str, usize); 183] = [
     ("stock_ext_mode", 0x27402c),
     ("stock_idl_state", 0x3b58d4),
     ("stock_radio_band_type", 0x2843e8),
+    ("stock_radio_setting", 0x28da84),
     ("stock_radio_subband", 0x2843d0),
     ("stock_radio_freq", 0x28432c),
     ("stock_radio_ps", 0x2842c8),
+    ("stock_radio_pty", 0x284314),
+    ("stock_radio_pty_group", 0x2842fc),
+    ("stock_wheel_table", 0x361fc8),
+    ("stock_wheel_assign", 0x3631f4),
     ("stock_bt_connected", 0x26d070),
     ("stock_bt_play_state", 0x2e2fe0),
     ("stock_bt_title", 0x2e2e58),
@@ -115,6 +121,10 @@ const SERVICES: [(&str, usize); 183] = [
     ("stock_usb_play_state", 0x28a9a0),
     ("stock_master_vol", 0x285ed4),
     ("stock_main_mute", 0x285f54),
+    ("stock_guidance_volume", 0x285fc8),
+    ("stock_guidance_mute", 0x285f1c),
+    ("stock_app_mix_kind", 0x2e1efc),
+    ("stock_mix_channel", 0x42a9f4),
     ("stock_btaudio_cmd", 0x2e2ef8),
     ("stock_bt_elapsed", 0x2e2fc8),
     ("stock_bt_total", 0x2e2fb0),
@@ -143,6 +153,63 @@ const SERVICES: [(&str, usize); 183] = [
     ("stock_sla_level", 0x285c1c),
     ("stock_aux_setting", 0x284b64),
     ("stock_aux_set", 0x28d650),
+    ("stock_av_setting", 0x284b74),
+    ("stock_av_options", 0x3da4fc),
+    ("stock_beep_setting", 0x28d364),
+    ("stock_bt_ring", 0x26eb00),
+    ("stock_bt_ring_toggle", 0x26da04),
+    ("stock_av_signal", 0x327a24),
+    ("stock_av_signal_saved", 0x28d454),
+    ("stock_av_signal_set", 0x328060),
+    ("stock_aux_signal", 0x327a44),
+    ("stock_aux_signal_saved", 0x28d434),
+    ("stock_aux_signal_set", 0x328030),
+    ("stock_app_radio_sound", 0x284b14),
+    ("stock_app_radio_sound_set", 0x2851a8),
+    ("stock_app_radio_link", 0x2e1f1c),
+    ("stock_auto_mix", 0x327914),
+    ("stock_auto_mix_saved", 0x285424),
+    ("stock_auto_mix_set", 0x2854b0),
+    ("stock_auto_mix_cache_set", 0x327904),
+    ("stock_demo_setting", 0x28d324),
+    ("stock_demo_set", 0x28d72c),
+    ("stock_demo_event", 0x26cc3c),
+    ("stock_driver_side", 0x2744d4),
+    ("stock_driver_side_set", 0x274530),
+    ("stock_aa_launch", 0x2744b4),
+    ("stock_aa_launch_set", 0x275bd4),
+    ("stock_mute_level", 0x284a34),
+    ("stock_keyboard_lang", 0x3279b4),
+    ("stock_keyboard_lang_saved", 0x28d414),
+    ("stock_keyboard_lang_set", 0x328128),
+    ("stock_mix_time", 0x28b370),
+    ("stock_mix_profile", 0x1e6c94),
+    ("stock_mix_duration_set", 0x28b9dc),
+    ("stock_mix_display", 0x327a64),
+    ("stock_mix_display_set", 0x327ffc),
+    ("stock_mix_display_saved", 0x28d29c),
+    ("stock_mix_settings_set", 0x28b3d4),
+    ("stock_mix_flag", 0x28b2cc),
+    ("stock_mix_flag_set", 0x28cfb8),
+    ("stock_mix_transition_set", 0x28b6ac),
+    ("stock_mix_profile_set", 0x1e6d40),
+    ("stock_mix_style", 0x28b3c0),
+    ("stock_mix_style_set", 0x28be84),
+    ("stock_mix_custom", 0x28b4b8),
+    ("stock_mix_flash", 0x284a54),
+    ("stock_system_value", 0x284c68),
+    ("stock_key_mode", 0x2850f0),
+    ("stock_key_tone", 0x284f44),
+    ("stock_key_level", 0x284f2c),
+    ("stock_dvd_aspect", 0x284f8c),
+    ("stock_dvd_angle", 0x284f74),
+    ("stock_dvd_auto", 0x284f5c),
+    ("stock_photo_interval", 0x284fa4),
+    ("stock_dvd_subtitle", 0x284fec),
+    ("stock_dvd_audio", 0x285004),
+    ("stock_dvd_menu", 0x284fd4),
+    ("stock_key_notify", 0x293c00),
+    ("stock_mix_status", 0x29b9b4),
     ("stock_ta_fl", 0x285d84),
     ("stock_ta_fr", 0x285d6c),
     ("stock_ta_rl", 0x285d54),
@@ -216,7 +283,16 @@ const SERVICES: [(&str, usize); 183] = [
     ("stock_usb_filename", 0x28c8e8),
     ("stock_usb_repeat", 0x28b11c),
     ("stock_usb_shuffle", 0x28b0a4),
-    ("stock_usb_list_req", 0x28c43c),
+    ("stock_media_begin", 0x2e740c),
+    ("stock_media_scroll", 0x2e73e8),
+    ("stock_media_enter", 0x2e7368),
+    ("stock_media_up", 0x2e7390),
+    ("stock_media_text", 0x29b998),
+    ("stock_disc_track_no", 0x2e4da8),
+    ("stock_disc_folder_no", 0x2e4e84),
+    ("stock_usb_pick", 0x28d124),
+    ("stock_disc_pick", 0x2e5664),
+    ("stock_cd_pick", 0x2e5610),
     ("stock_disc_form", 0x2e510c),
     ("stock_disc_state", 0x2e512c),
     ("stock_disc_text", 0x2e5288),
@@ -326,7 +402,9 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         ("avh_construct", XIP),
     ]) {
         let mut matches = elf.symbols().filter(|sym| sym.name().ok() == Some(name));
-        let sym = matches.next().ok_or_else(|| format!("Link missing {name}"))?;
+        let sym = matches
+            .next()
+            .ok_or_else(|| format!("Link missing {name}"))?;
         check(
             matches.next().is_none() && !sym.is_undefined() && sym.address() == expected as u64,
             &format!("Wrong binding for {name}"),
@@ -361,6 +439,7 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         "material_native_telemetry",
         "material_native_log",
         "material_native_action_take",
+        "material_native_catalog",
         "MATERIAL_SOURCE",
         "state",
     ] {
@@ -546,26 +625,22 @@ fn json_u64(root: &Value, path: &[&str]) -> Result<u64> {
         .ok_or_else(|| format!("image.json field {} must be an integer", path.join(".")).into())
 }
 
-fn check_existing_reconstruction(
-    dest: &Path,
-    original: &[u8],
-    sums_text: &str,
-) -> Result<()> {
+fn check_existing_reconstruction(dest: &Path, original: &[u8], sums_text: &str) -> Result<()> {
     let meta = fs::symlink_metadata(dest)?;
     check(
         meta.is_dir() && !meta.file_type().is_symlink(),
         "Reconstruction destination exists and is not a local directory",
     )?;
-    let got_avh = file(&dest.join(super::NAME), original.len() as u64, original.len() as u64)?;
+    let got_avh = file(
+        &dest.join(super::NAME),
+        original.len() as u64,
+        original.len() as u64,
+    )?;
     check(
         got_avh == original && sha(&got_avh) == crate::SHA,
         "Existing reconstructed stock file differs; refusing to overwrite",
     )?;
-    let got_doc = file(
-        &dest.join("STOCK-RECONSTRUCTION.txt"),
-        1,
-        64 * 1024,
-    )?;
+    let got_doc = file(&dest.join("STOCK-RECONSTRUCTION.txt"), 1, 64 * 1024)?;
     check(
         got_doc == RECONSTRUCT_DOC.as_bytes(),
         "Existing STOCK-RECONSTRUCTION.txt differs; refusing to overwrite",
@@ -669,7 +744,11 @@ fn reconstruct_in(builds: &Path) -> Result<(PathBuf, bool)> {
         return Ok((dest, true));
     }
 
-    let stage = builds.join(format!(".reconstruct-{}-{}", std::process::id(), &expected_cand_sha[..8]));
+    let stage = builds.join(format!(
+        ".reconstruct-{}-{}",
+        std::process::id(),
+        &expected_cand_sha[..8]
+    ));
     fs::create_dir(&stage)?;
     #[cfg(unix)]
     {
@@ -778,7 +857,8 @@ pub fn export_version() -> Result<()> {
         _ => return Err("Refusing out-of-tree Builds/native-latest target".into()),
     };
     let bundle = builds.join(name);
-    let manifest: Value = serde_json::from_slice(&file(&bundle.join("image.json"), 2, 1024 * 1024)?)?;
+    let manifest: Value =
+        serde_json::from_slice(&file(&bundle.join("image.json"), 2, 1024 * 1024)?)?;
     let expected_sha = json_str(&manifest, &["sha256"])?;
     let expected_len = json_u64(&manifest, &["bytes"])?;
     let candidate = file(&bundle.join(CANDIDATE), expected_len, expected_len)?;
@@ -853,7 +933,8 @@ pub fn export_linux_dap() -> Result<()> {
         _ => return Err("Refusing out-of-tree Builds/native-latest target".into()),
     };
     let bundle = builds.join(name);
-    let manifest: Value = serde_json::from_slice(&file(&bundle.join("image.json"), 2, 1024 * 1024)?)?;
+    let manifest: Value =
+        serde_json::from_slice(&file(&bundle.join("image.json"), 2, 1024 * 1024)?)?;
     let expected_sha = json_str(&manifest, &["sha256"])?;
     let expected_len = json_u64(&manifest, &["bytes"])?;
     let candidate = file(&bundle.join(CANDIDATE), expected_len, expected_len)?;
@@ -1039,7 +1120,16 @@ mod tests {
                 PF_R | PF_W,
                 16,
             ],
-            [PT_LOAD, 0, bss_va, bss_va, 0, BSS_LEN as u32, PF_R | PF_W, 16],
+            [
+                PT_LOAD,
+                0,
+                bss_va,
+                bss_va,
+                0,
+                BSS_LEN as u32,
+                PF_R | PF_W,
+                16,
+            ],
             [PT_GNU_STACK, 0, 0, 0, 0, 0, PF_R | PF_W, 0],
         ];
         for (i, vals) in phdrs.into_iter().enumerate() {
@@ -1099,6 +1189,7 @@ mod tests {
             "material_native_telemetry",
             "material_native_log",
             "material_native_action_take",
+            "material_native_catalog",
         ];
         assert!(funcs.len() * 4 <= TEXT_LEN);
         for (i, name) in funcs.into_iter().enumerate() {
@@ -1132,8 +1223,7 @@ mod tests {
             buf[s + 12] = *info;
             buf[s + 13] = 0;
             buf[s + 14..s + 16].copy_from_slice(&shndx.to_le_bytes());
-            buf[STR_OFF + str_pos..STR_OFF + str_pos + name.len()]
-                .copy_from_slice(name.as_bytes());
+            buf[STR_OFF + str_pos..STR_OFF + str_pos + name.len()].copy_from_slice(name.as_bytes());
             str_pos += name.len() + 1;
         }
         let symtab_len = (syms.len() + 1) * 16;
@@ -1142,9 +1232,42 @@ mod tests {
 
         // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.data, 4=.bss, 5=.symtab, 6=.strtab
         let shdrs: [[u32; 10]; 6] = [
-            [1, 1, 6, text_va, TEXT_OFF as u32, TEXT_LEN as u32, 0, 0, 16, 0],
-            [7, 1, 2, rodata_va, RODATA_OFF as u32, RODATA_LEN as u32, 0, 0, 64, 0],
-            [15, 1, 3, data_va, DATA_OFF as u32, DATA_LEN as u32, 0, 0, 16, 0],
+            [
+                1,
+                1,
+                6,
+                text_va,
+                TEXT_OFF as u32,
+                TEXT_LEN as u32,
+                0,
+                0,
+                16,
+                0,
+            ],
+            [
+                7,
+                1,
+                2,
+                rodata_va,
+                RODATA_OFF as u32,
+                RODATA_LEN as u32,
+                0,
+                0,
+                64,
+                0,
+            ],
+            [
+                15,
+                1,
+                3,
+                data_va,
+                DATA_OFF as u32,
+                DATA_LEN as u32,
+                0,
+                0,
+                16,
+                0,
+            ],
             [21, 8, 3, bss_va, 0, BSS_LEN as u32, 0, 0, 16, 0],
             [26, 2, 0, 0, SYMS_OFF as u32, symtab_len as u32, 6, 2, 4, 16],
             [34, 3, 0, 0, STR_OFF as u32, str_pos as u32, 0, 0, 1, 0],
@@ -1189,7 +1312,7 @@ mod tests {
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
         assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 183);
+        assert_eq!(SERVICES.len(), 259);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -1204,6 +1327,7 @@ mod tests {
         assert_eq!(app.symbols["stock_backlight_duty"], 0x2038_3444);
         assert_eq!(app.symbols["stock_dimmer_mode"], 0x2037_266c);
         assert_eq!(app.symbols["stock_datetime_get"], 0x2038_3664);
+        assert_eq!(app.symbols["stock_datetime_set"], 0x2038_3ba0);
         assert_eq!(app.symbols["stock_balance"], 0x2038_4704);
         assert_eq!(app.symbols["stock_fader"], 0x2038_4738);
         assert_eq!(app.symbols["stock_rear_out"], 0x2038_3fb0);
@@ -1253,9 +1377,14 @@ mod tests {
             ("stock_ext_mode", 0x2037_262c),
             ("stock_idl_state", 0x204b_3ed4),
             ("stock_radio_band_type", 0x2038_29e8),
+            ("stock_radio_setting", 0x2038_c084),
             ("stock_radio_subband", 0x2038_29d0),
             ("stock_radio_freq", 0x2038_292c),
             ("stock_radio_ps", 0x2038_28c8),
+            ("stock_radio_pty", 0x2038_2914),
+            ("stock_radio_pty_group", 0x2038_28fc),
+            ("stock_wheel_table", 0x2046_05c8),
+            ("stock_wheel_assign", 0x2046_17f4),
             ("stock_bt_connected", 0x2036_b670),
             ("stock_bt_play_state", 0x203e_15e0),
             ("stock_bt_title", 0x203e_1458),
@@ -1265,6 +1394,10 @@ mod tests {
             ("stock_usb_play_state", 0x2038_8fa0),
             ("stock_master_vol", 0x2038_44d4),
             ("stock_main_mute", 0x2038_4554),
+            ("stock_guidance_volume", 0x2038_45c8),
+            ("stock_guidance_mute", 0x2038_451c),
+            ("stock_app_mix_kind", 0x203e_04fc),
+            ("stock_mix_channel", 0x2052_8ff4),
             ("stock_btaudio_cmd", 0x203e_14f8),
             ("stock_bt_elapsed", 0x203e_15c8),
             ("stock_bt_total", 0x203e_15b0),
@@ -1316,7 +1449,16 @@ mod tests {
             ("stock_usb_filename", 0x2038_aee8),
             ("stock_usb_repeat", 0x2038_971c),
             ("stock_usb_shuffle", 0x2038_96a4),
-            ("stock_usb_list_req", 0x2038_aa3c),
+            ("stock_media_begin", 0x203e_5a0c),
+            ("stock_media_scroll", 0x203e_59e8),
+            ("stock_media_enter", 0x203e_5968),
+            ("stock_media_up", 0x203e_5990),
+            ("stock_media_text", 0x2039_9f98),
+            ("stock_disc_track_no", 0x203e_33a8),
+            ("stock_disc_folder_no", 0x203e_3484),
+            ("stock_usb_pick", 0x2038_b724),
+            ("stock_disc_pick", 0x203e_3c64),
+            ("stock_cd_pick", 0x203e_3c10),
             ("stock_disc_form", 0x203e_370c),
             ("stock_disc_state", 0x203e_372c),
             ("stock_disc_text", 0x203e_3888),
@@ -1325,6 +1467,63 @@ mod tests {
             ("stock_disc_shuffle", 0x203e_2dd0),
             ("stock_aux_setting", 0x2038_3164),
             ("stock_aux_set", 0x2038_bc50),
+            ("stock_av_setting", 0x2038_3174),
+            ("stock_av_options", 0x204d_8afc),
+            ("stock_beep_setting", 0x2038_b964),
+            ("stock_bt_ring", 0x2036_d100),
+            ("stock_bt_ring_toggle", 0x2036_c004),
+            ("stock_av_signal", 0x2042_6024),
+            ("stock_av_signal_saved", 0x2038_ba54),
+            ("stock_av_signal_set", 0x2042_6660),
+            ("stock_aux_signal", 0x2042_6044),
+            ("stock_aux_signal_saved", 0x2038_ba34),
+            ("stock_aux_signal_set", 0x2042_6630),
+            ("stock_app_radio_sound", 0x2038_3114),
+            ("stock_app_radio_sound_set", 0x2038_37a8),
+            ("stock_app_radio_link", 0x203e_051c),
+            ("stock_auto_mix", 0x2042_5f14),
+            ("stock_auto_mix_saved", 0x2038_3a24),
+            ("stock_auto_mix_set", 0x2038_3ab0),
+            ("stock_auto_mix_cache_set", 0x2042_5f04),
+            ("stock_demo_setting", 0x2038_b924),
+            ("stock_demo_set", 0x2038_bd2c),
+            ("stock_demo_event", 0x2036_b23c),
+            ("stock_driver_side", 0x2037_2ad4),
+            ("stock_driver_side_set", 0x2037_2b30),
+            ("stock_aa_launch", 0x2037_2ab4),
+            ("stock_aa_launch_set", 0x2037_41d4),
+            ("stock_mute_level", 0x2038_3034),
+            ("stock_keyboard_lang", 0x2042_5fb4),
+            ("stock_keyboard_lang_saved", 0x2038_ba14),
+            ("stock_keyboard_lang_set", 0x2042_6728),
+            ("stock_mix_time", 0x2038_9970),
+            ("stock_mix_profile", 0x202e_5294),
+            ("stock_mix_duration_set", 0x2038_9fdc),
+            ("stock_mix_display", 0x2042_6064),
+            ("stock_mix_display_set", 0x2042_65fc),
+            ("stock_mix_display_saved", 0x2038_b89c),
+            ("stock_mix_settings_set", 0x2038_99d4),
+            ("stock_mix_flag", 0x2038_98cc),
+            ("stock_mix_flag_set", 0x2038_b5b8),
+            ("stock_mix_transition_set", 0x2038_9cac),
+            ("stock_mix_profile_set", 0x202e_5340),
+            ("stock_mix_style", 0x2038_99c0),
+            ("stock_mix_style_set", 0x2038_a484),
+            ("stock_mix_custom", 0x2038_9ab8),
+            ("stock_mix_flash", 0x2038_3054),
+            ("stock_system_value", 0x2038_3268),
+            ("stock_key_mode", 0x2038_36f0),
+            ("stock_key_tone", 0x2038_3544),
+            ("stock_key_level", 0x2038_352c),
+            ("stock_dvd_aspect", 0x2038_358c),
+            ("stock_dvd_angle", 0x2038_3574),
+            ("stock_dvd_auto", 0x2038_355c),
+            ("stock_photo_interval", 0x2038_35a4),
+            ("stock_dvd_subtitle", 0x2038_35ec),
+            ("stock_dvd_audio", 0x2038_3604),
+            ("stock_dvd_menu", 0x2038_35d4),
+            ("stock_key_notify", 0x2039_2200),
+            ("stock_mix_status", 0x2039_9fb4),
             ("stock_ta_fl", 0x2038_4384),
             ("stock_ta_fr", 0x2038_436c),
             ("stock_ta_rl", 0x2038_4354),
@@ -1375,6 +1574,7 @@ mod tests {
         assert_eq!(app.symbols["material_native_telemetry"], XIP + 24 * 4);
         assert_eq!(app.symbols["material_native_log"], XIP + 25 * 4);
         assert_eq!(app.symbols["material_native_action_take"], XIP + 26 * 4);
+        assert_eq!(app.symbols["material_native_catalog"], XIP + 27 * 4);
 
         // Source digest mismatches must be rejected.
         assert!(application(&valid, &"b1".repeat(32)).is_err());
@@ -1458,6 +1658,7 @@ mod tests {
             "material_native_telemetry",
             "material_native_log",
             "material_native_action_take",
+            "material_native_catalog",
         ] {
             let off = sym_offset(name);
             let mut thumb_export = valid.clone();
@@ -1509,21 +1710,37 @@ mod tests {
         for pos in [SLOT, SLOT + app.bytes.len(), LIMIT - 1] {
             let mut dirty_stock = stock.clone();
             dirty_stock[pos] = 0xfe;
-            assert!(integrate(&dirty_stock, &app).is_err(), "accepted dirty slot at {pos:#x}");
+            assert!(
+                integrate(&dirty_stock, &app).is_err(),
+                "accepted dirty slot at {pos:#x}"
+            );
         }
 
         // Fail-closed: wrong preimage at constructor or any call site is rejected.
         for site in [CTOR, CALLS[0].0, CALLS[1].0, CALLS[2].0, CALLS[3].0] {
             let mut bad_site = stock.clone();
             bad_site[site] ^= 1;
-            assert!(integrate(&bad_site, &app).is_err(), "accepted bad preimage at {site:#x}");
+            assert!(
+                integrate(&bad_site, &app).is_err(),
+                "accepted bad preimage at {site:#x}"
+            );
         }
 
         // Fail-closed: tampered candidate bytes are rejected on rollback.
-        for pos in [SLOT, SLOT + app.bytes.len() - 1, CTOR, CALLS[0].0, LIMIT - 1, STOP + 5000] {
+        for pos in [
+            SLOT,
+            SLOT + app.bytes.len() - 1,
+            CTOR,
+            CALLS[0].0,
+            LIMIT - 1,
+            STOP + 5000,
+        ] {
             let mut bad_cand = candidate.clone();
             bad_cand[pos] ^= 1;
-            assert!(undo(&bad_cand, &app).is_err(), "undo accepted tamper at {pos:#x}");
+            assert!(
+                undo(&bad_cand, &app).is_err(),
+                "undo accepted tamper at {pos:#x}"
+            );
         }
 
         // Fail-closed: even with recomputed container word-sums, stray tail edits fail undo.

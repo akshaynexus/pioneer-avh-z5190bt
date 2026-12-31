@@ -15,9 +15,9 @@ fn member(key: &str) -> bool {
     !matches!(key, "beep" | "monitor_db" | "monitor_mute")
         && catalog::groups()
             .iter()
-            .filter(|g| matches!(g.id.as_str(), "sound" | "spatial" | "tuning"))
-            .flat_map(|g| &g.sections)
-            .flat_map(|p| &p.rows)
+            .filter(|g| matches!(g.id, "sound" | "spatial" | "tuning"))
+            .flat_map(|g| g.sections)
+            .flat_map(|p| p.rows)
             .any(|r| r.id == key)
 }
 impl Sound {

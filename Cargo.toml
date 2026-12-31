@@ -6,8 +6,8 @@ edition = "2021"
 publish = false
 
 [workspace]
-members = ["controls", "radio-check", "audio", "wireless", "receiver", "state", "panel", "viewer"]
-default-members = [".", "controls", "radio-check", "audio", "wireless", "receiver", "state", "panel", "viewer"]
+members = ["controls", "radio-check", "audio", "wireless", "receiver", "state", "panel", "viewer", "progress"]
+default-members = [".", "controls", "radio-check", "audio", "wireless", "receiver", "state", "panel", "viewer", "progress"]
 exclude = ["third_party/livi"]
 resolver = "2"
 
@@ -33,8 +33,19 @@ strip = "debuginfo"
 
 [profile.arm-lab]
 inherits = "release"
+# Share code across crates and keep the ARM binaries small on the XZ root.
+lto = "thin"
+codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Optimize the per-pixel loops in the Linux compositor and BT.601 converter.
+# The separate freestanding controller and codec packages keep their profiles.
+[profile.arm-lab.package.avh-panel]
+opt-level = 3
+
+[profile.arm-lab.package.avh-state]
+opt-level = 3
 
 [profile.receiver]
 inherits = "release"

@@ -106,9 +106,7 @@ impl NativeStageSeed {
 }
 
 fn gains_valid(gains: &[i8; 13]) -> bool {
-    gains
-        .iter()
-        .all(|&g| (-12..=12).contains(&g) && g % 2 == 0)
+    gains.iter().all(|&g| (-12..=12).contains(&g) && g % 2 == 0)
 }
 
 impl NativeSoundSeed {
@@ -123,7 +121,13 @@ impl NativeSoundSeed {
             return false;
         }
         if (self.flags & SEED_EQ_ONLY) != 0
-            && (self.flags & (SEED_HAS_SUB_EN | SEED_HAS_CUTOFF | SEED_HAS_SLOPE | SEED_HAS_PHASE | SEED_HAS_LEVEL)) != 0
+            && (self.flags
+                & (SEED_HAS_SUB_EN
+                    | SEED_HAS_CUTOFF
+                    | SEED_HAS_SLOPE
+                    | SEED_HAS_PHASE
+                    | SEED_HAS_LEVEL))
+                != 0
         {
             return false;
         }
@@ -218,9 +222,8 @@ pub(super) fn seed_home(home: &mut Home, seed: NativeSoundSeed) -> Reply<i32> {
         }
     }
 
-    let has_sub = (seed.flags
-        & (SEED_HAS_SUB_EN | SEED_HAS_CUTOFF | SEED_HAS_PHASE | SEED_HAS_LEVEL))
-        != 0;
+    let has_sub =
+        (seed.flags & (SEED_HAS_SUB_EN | SEED_HAS_CUTOFF | SEED_HAS_PHASE | SEED_HAS_LEVEL)) != 0;
     if !eq_only && has_sub {
         for slot_i in 0..2 {
             home.panel.settings.mixer.select_slot(slot_i);
@@ -307,10 +310,7 @@ pub unsafe extern "C" fn material_native_sound(
 /// For the cooperative controller port only. `src` must point to a readable,
 /// initialized `NativeSoundSeed` of `size_of::<NativeSoundSeed>()` (21) bytes.
 #[no_mangle]
-pub unsafe extern "C" fn material_native_seed(
-    src: *const NativeSoundSeed,
-    bytes: usize,
-) -> i32 {
+pub unsafe extern "C" fn material_native_seed(src: *const NativeSoundSeed, bytes: usize) -> i32 {
     if src.is_null() || !src.is_aligned() || bytes != size_of::<NativeSoundSeed>() {
         return INVALID;
     }
@@ -322,7 +322,11 @@ pub unsafe extern "C" fn material_native_seed(
     with(|home| seed_home(home, seed))
 }
 
-pub(super) fn stage_snapshot(home: &mut Home, revision: u32, sound_revision: u32) -> Reply<NativeStage> {
+pub(super) fn stage_snapshot(
+    home: &mut Home,
+    revision: u32,
+    sound_revision: u32,
+) -> Reply<NativeStage> {
     if !home.panel.factory_home {
         return Err(STATE);
     }
@@ -341,7 +345,8 @@ pub(super) fn stage_snapshot(home: &mut Home, revision: u32, sound_revision: u32
     Ok(NativeStage {
         balance: bal as i8,
         fader: fad as i8,
-        intent: home.stage_intent & (STAGE_INTENT_BALANCE | STAGE_INTENT_FADER | STAGE_INTENT_CENTER),
+        intent: home.stage_intent
+            & (STAGE_INTENT_BALANCE | STAGE_INTENT_FADER | STAGE_INTENT_CENTER),
         _pad: 0,
     })
 }
@@ -845,7 +850,11 @@ mod tests {
         assert_eq!(st_fad.intent, STAGE_INTENT_FADER);
 
         // Profile reset_audio must NOT emit stage intent.
-        home.apply(Act::Menu(crate::menu::Command::Confirm("reset_audio")), 0, 0);
+        home.apply(
+            Act::Menu(crate::menu::Command::Confirm("reset_audio")),
+            0,
+            0,
+        );
         let (r, sr) = (home.revision, home.sound_revision);
         let after_reset = stage_snapshot(&mut home, r, sr).unwrap();
         assert_eq!(after_reset.intent, 0);

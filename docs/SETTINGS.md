@@ -8,9 +8,12 @@ The [receiver audit](MATERIAL-PARITY.md) covers all 65 settings pages. It distin
 
 **Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Material keeps preferences, up to 12 starred **Favorites** and source tile order in memory for this boot only. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
 
-For factory-only options, tap **Pioneer** on **Sources** or **Settings**. To return from Pioneer Home after a normal handoff, tap **Material** or press Home. Wait for calls and priority screens to clear first. The boot-time bypass is separate. See [native behavior](NATIVE.md).
+Tap **Pioneer** for the factory interface. Tap **Material UI** on factory Home or the expanded AV grid, or press **Home** to return after priority screens clear. Touching Home during the boot delay is a separate bypass. See [native behavior](NATIVE.md).
 
 ### Sound and speaker setup
+
+* **Sound → Source levels → Android Auto** adjusts music from −4 to +4 dB relative to FM while parked. Keep the music playing and return to Material. Phone calls, navigation prompts and the full projection screen pause editing. Android Auto and ordinary USB playback share one input. The active row follows the receiver’s confirmed level.
+* **Sound → More source levels → AM radio** adjusts the active AM source from −4 to +4 dB while parked. The receiver supplies the starting value. Changing bands cancels a pending adjustment. FM is fixed at 0 dB.
 
 * **Equalizer** on the rail and **Sound → Equalizer & presets → Graphic equalizer** open the same graph. Tap a band to select it without changing gain. Drag vertically and release, or nudge **Gain** with −/+ in 2 dB steps. Use **Quick controls** to move a group together. If you edit again or tap **Undo** before Pioneer confirms the previous gains, Material waits for confirmation, then merges the edit with the latest curve. Untouched bands keep their live values.
 * **Active preset** maps A to Custom1 and B to Custom2. Switching selects the preset and reads its confirmed curve without overwriting it. Edits from a factory preset first select the chosen Custom slot. **Flat** zeros all 13 bands. Choosing a curve in **Sound profiles** replaces all bands with a Material approximation. **Copy to other preset** overwrites the other curve and selects it. **Undo**, when available, reverses one tuning edit and can update Pioneer.
@@ -28,7 +31,7 @@ Material starts in **Dark** with Day at 48/48 and Night at 14/48. **Display & to
 
 1. Open **Display** on the rail. Select **Day** or **Night** and adjust each level. Either button selects **Manual**. Brightness edits request a new level from Pioneer. **Sunlight** temporarily requests 48 with a light, high-contrast palette. **Exit sunlight** restores your choices. Night mode or a Night illumination report disables Sunlight.
 2. Under **Display & touch → Brightness & dimmer → Dimmer trigger**, choose **Headlights** to follow Pioneer’s reported Day/Night mode or **Schedule** to follow Material time. Give **Night starts** and **Day starts** different times. Selecting either trigger requests the current level. Reselect it after returning from Pioneer to resume automatic requests.
-3. Tap the Home clock if enabled or open **System → Date & time**. Receiver time is read-only. **Set date and time** offsets Material’s display and schedule only. **Use receiver clock** clears the offset. If time is invalid or the minute stays unchanged for over 90 seconds, the clock disappears and scheduling pauses without changing brightness. Correct receiver time in Pioneer.
+3. Open **System → Date & time → Set date and time**. Adjust the local offset, then choose **Review → Keep local** or [**Set receiver**](LIGHT.md#setting-receiver-time) while parked. **Use receiver clock** clears the offset. An invalid clock or a minute that stays unchanged for over 90 seconds pauses scheduling without changing brightness.
 
 **Set maximum** selects Manual Day and requests Pioneer’s highest stock step, **48/48**, even when the slider already shows 48. **Backlight request** shows Material’s target. **Reported backlight** shows Pioneer’s live drive duty or **No readback** if unavailable. Material cannot force a higher output or change the panel refresh rate, which remains unknown.
 
@@ -40,9 +43,11 @@ The label appears only after the dimmer has initialized and the brightness ramp 
 
 ### Sources and phone projection
 
-Choose **Bluetooth**, **FM radio**, **USB**, **Disc** (when present) or **AUX** on **Sources**. Material follows the active input and shows the controls reported by the receiver. USB and disc lists still use the Pioneer browser. AUX playback is controlled on the connected device.
+On **Phone**, open [**Phone & guidance audio**](NATIVE-GUIDANCE.md) to change the receiver's prompt volume for CarPlay or Android Auto. During an active AppRadio mix, the same controls adjust app audio. Each step or mute change waits for the receiver's reply. Other sources keep their existing master volume.
 
-**System → Steering wheel** shows receiver volume, mute and playback feedback. Press a wheel button and check whether the level, track, station or active source changes. The receiver handles the physical button once. Material follows the result. Button assignment and adapter learning still require Pioneer.
+Select **Bluetooth**, **Radio**, **USB**, **Disc** or **AUX** on Sources. Material follows the active input and displays the available transport controls. AUX playback stays on the attached device. [Radio](NATIVE-RADIO.md) supports preset recall, hold to store, Best Stations Memory and FM program type search.
+
+**System → Steering wheel** shows volume, mute, playback and tuning feedback. The receiver handles each physical key once. For a learned direct input, open [**Button assignments**](NATIVE-INPUTS.md#steering-button-assignments), select a key and function, then hold for two seconds and release to apply. The initial learning procedure and an external adapter have their own setup.
 
 **Phone & Bluetooth** lets you change the [Bluetooth PIN](NATIVE-PAIRING.md) while parked. Enter it twice and confirm. Start pairing on your phone and approve the matching request in Pioneer. Material shows **Answer**, **Decline** and **Hang up** for a single hands-free call when it owns the screen. If the phone or call changes, release and tap again. Pioneer retains priority for its own call windows.
 
@@ -60,13 +65,15 @@ On builds with the optional Linux stereo processor (Linux 821 or later), **Intel
 
 See the [complete settings inventory](MATERIAL-PARITY.md#settings-inventory) for receiver support and limits by category. **Sound → Playback volume** follows receiver volume and mute. Source trim applies to the active input only.
 
-**USB or disc → Browse** shows the current folder or album and track. The arrows change what is playing. Use the Pioneer list to choose a specific file.
+**USB → Files** and **Disc → Track list** let you open folders, page through results and select tracks. The [browser](NATIVE-FILES.md) supports ordinary USB audio, audio CDs and eligible data discs. For photos or video use [**Screen fit**](NATIVE-VIDEO.md#screen-fit) on either **Display & touch → Screen format** or **Video & DVD → Photos & screen fit**.
+
+**Sources & radio → MIXTRAX** has ten editable effects. Play or pause USB music, choose an effect and wait for its check mark. **Save custom** stores confirmed choices. For the physical buttons, tap **Memo** to recall or hold for two seconds to save a Custom color. See [receiver settings](NATIVE-INPUTS.md).
 
 **Speaker setup → Time alignment** lets you select a front seat and adjust [speaker distances](TIME-ALIGNMENT.md) in 2.5 cm steps. Wait for the reading to change. For Auto EQ, park, apply the brake, switch the source off and connect the measurement mic. Review the setup in Material. Confirm the seat and control the measurement in Pioneer.
 
 **Camera** controls the input, polarity, video format and guide visibility. Live video uses the factory camera screen. Reverse takes priority. The guide layout is an illustration.
 
-**System → System information → Firmware update** shows readiness and a review screen. **Open Pioneer menu** opens System Information after the brake and Source OFF checks pass. You can return without starting an update. The Pioneer updater owns USB validation and installation. Keep engineering candidates off USB.
+**System → System information → Firmware update** shows readiness and a review screen. **Open System Information** opens Pioneer’s System Information after the brake and Source OFF checks pass. You can return without starting an update. The Pioneer updater owns USB validation and installation. Keep engineering candidates off USB.
 
 ## Material 06, browser preview, and earlier Linux workbench (05)
 

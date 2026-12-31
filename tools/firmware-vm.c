@@ -768,6 +768,8 @@ static void display(bool test, bool bench) {
   if (!surface)
     goto fail;
   if (bench) {
+    printf("AVH-STEP 1/1 Controller render benchmark\n");
+    fflush(stdout);
     benchmark(win, surface);
     goto done;
   }

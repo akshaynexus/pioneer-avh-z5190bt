@@ -103,6 +103,7 @@ extern uint32_t stock_radio_band_type(void);
 extern uint32_t stock_radio_subband(void);
 extern void stock_radio_freq(uint8_t digits[6], uint8_t *dot_pos, uint8_t *flag);
 extern void stock_radio_ps(uint8_t ps[8]);
+extern uint32_t stock_radio_pty(void);
 extern uint32_t stock_bt_connected(void);
 extern uint32_t stock_bt_play_state(void);
 extern const uint8_t *stock_bt_title(void);
@@ -118,6 +119,7 @@ extern uint32_t stock_bt_shuffle(void);
 extern uint32_t stock_btaudio_cmd(uint32_t op);
 extern uint32_t stock_radio_cmd(uint32_t op, uint32_t arg);
 extern void stock_radio_presets(uint8_t *buf);
+extern const uint8_t *stock_bt_control_bank(void);
 extern uint32_t stock_usb_cmd(uint32_t op, uint32_t arg);
 extern const uint8_t *stock_usb_elapsed_min(uint32_t type);
 extern const uint8_t *stock_usb_elapsed_sec(uint32_t type);
@@ -137,7 +139,6 @@ extern const struct stock_text *stock_usb_folder(void);
 extern const struct stock_text *stock_usb_filename(void);
 extern uint32_t stock_usb_repeat(uint32_t type);
 extern uint32_t stock_usb_shuffle(uint32_t type);
-extern uint32_t stock_usb_list_req(void);
 extern uint32_t stock_disc_form(void);
 extern uint32_t stock_disc_state(void);
 extern const struct stock_text *stock_disc_text(uint32_t form, uint32_t row);
@@ -501,45 +502,11 @@ static inline uint32_t avh_folder_step(int32_t step, uint32_t front) {
     }
 }
 
-/* 8.11 0x2038aa3c sends a zero-length class 71/op 16 request on USB
- * (0x2038aa60..0x2038aad8). The return is dispatch status, not rows.
- * Disc 0x203e3888 indexes fields of the current track, never list entries.
- * Keep full selection in Pioneer and only hand off on an explicit tap. */
-static inline uint32_t avh_media_list(uint32_t front) {
-    if (avh_overlay_state() != 0 || (front == AVH_SYS_DISC && !avh_disc_browsable(0)) ||
-        !avh_media_route_live(front)) return 0;
-    switch (front) {
-    case AVH_SYS_USB: return stock_usb_list_req();
-    case AVH_SYS_DISC:
-        stock_win_close(AVH_WIN_HOME, 0);
-        return AVH_SOURCE_DISPATCHED;
-    default: return 0;
-    }
-}
 
-/* Commands are scoped to the current front source. A late tap must never
- * control another source or override a call, speech or priority window. */
+/* Radio has a separate station and preset-bank check in avh_radio_transport. */
 static inline int avh_source_transport(uint32_t source, uint32_t cmd, uint32_t arg,
                                        uint32_t front) {
     uint32_t op;
-    if (source == MATERIAL_RADIO && front == AVH_SYS_RADIO) {
-        switch (cmd) {
-        case MATERIAL_STEP_DOWN: op = 1; break;
-        case MATERIAL_STEP_UP: op = 0; break;
-        case MATERIAL_SCAN_DOWN: op = 3; break;
-        case MATERIAL_SCAN_UP: op = 2; break;
-        case MATERIAL_BAND:
-            if (arg > 3) return 0;
-            op = arg == 3 ? 10 : 9;
-            break;
-        case MATERIAL_RECALL:
-            if (arg >= 6) return 0;
-            op = 12 + arg;
-            break;
-        default: return 0;
-        }
-        return avh_media_route_live(front) && stock_radio_cmd(op, 1) == 1;
-    }
     int bt = source == MATERIAL_BLUETOOTH && front == AVH_SYS_BTAUDIO;
     /* Disc shares the existing Material USB media player ABI. */
     int disc = source == MATERIAL_USB && front == AVH_SYS_DISC;
@@ -785,16 +752,170 @@ static inline uint32_t avh_parse_radio_khz(const uint8_t digits[6], uint8_t dot_
  * is needed only while sampling radio. The stock renderer at 0x20544df0
  * reads six digits at +8 and the decimal point at +0x14 in each row. */
 __attribute__((noinline))
-static void avh_radio_presets(struct material_now *out, int fm) {
-    _Alignas(4) uint8_t buf[0x16b4];
+static int avh_radio_presets(struct material_now *out, int fm, uint32_t sub) {
+    uint32_t words[0x16b4 / sizeof(uint32_t)];
+    uint8_t *buf = (uint8_t *)words;
     buf[0x70] = 0;
     stock_radio_presets(buf);
-    if (buf[0x70] != 2) return;
+    if (buf[0x70] != 2) return 0;
+    /* 0x203e539c derives the bank from the first visible row. The copy at
+     * 0x203e53fc can stop early. Never treat a partial, unaligned or old
+     * bank as six empty slots on the newly selected subband. */
+    if (!sub || sub > (fm ? 3u : 2u) || buf[0x19] != sub || words[1] != 6u * sub - 5u ||
+        words[0] > words[1] || words[2] < words[1] + 5u) return 0;
     for (unsigned i = 0; i < 6; ++i) {
         const uint8_t *row = buf + 0x284 + 0x110 * i;
-        if (row[0] == 1 || row[0] == 3)
-            out->presets[i] = avh_parse_radio_khz(row + 8, row[0x14], fm);
+        if (row[0] == 0) continue;
+        if (row[0] != 1 && row[0] != 3) return 0;
+        out->presets[i] = avh_parse_radio_khz(row + 8, row[0x14], fm);
+        if (!out->presets[i]) return 0;
     }
+    return 1;
+}
+
+/* 0x203bf820 and 0x203bf84c update distinct fields. PTY can take
+ * ownership of the tuner while the ordinary operation still reads idle. */
+static inline uint32_t avh_radio_pty_mode(void) {
+    const volatile uint8_t *bank = stock_bt_control_bank();
+    return bank ? bank[0x268] : UINT32_MAX;
+}
+
+static inline uint32_t avh_radio_raw_operation(void) {
+    const volatile uint8_t *bank = stock_bt_control_bank();
+    return bank ? bank[0x25f] : UINT32_MAX;
+}
+
+/* A submitted PTY request can precede the new mode in the status bank.
+ * Keep the old transport unavailable until the next report or timeout. */
+static struct { uint32_t ticket, ms; } radio_pty_wait;
+
+static inline uint32_t avh_radio_operation(void) {
+    uint32_t mode = avh_radio_pty_mode();
+    if (mode == 145 || mode == 9 || mode == UINT32_MAX || radio_pty_wait.ticket)
+        return UINT32_MAX;
+    return avh_radio_raw_operation();
+}
+
+static inline int avh_radio_route_live(void) {
+    return stock_ext_mode() == 0 && avh_media_route_live(AVH_SYS_RADIO);
+}
+
+static inline uint32_t avh_radio_frequency(int fm) {
+    uint8_t digits[6] = {0}, dot = 0, flag = 0;
+    stock_radio_freq(digits, &dot, &flag);
+    return avh_parse_radio_khz(digits, dot, fm);
+}
+
+/* 0x20542030 indexes the station PTY table at 0xa00950b0. The four
+ * PTY search groups use a different getter. Codes 0 and 32 are blank. */
+static inline void avh_radio_program_type(struct material_now *out, uint32_t code) {
+    static const char labels[32][16] = {
+        "", "News", "Affairs", "Information", "Sport", "Education", "Drama", "Culture",
+        "Science", "Varied", "Pop music", "Rock music", "Easy music", "Light classics",
+        "Classical", "Other music", "Weather", "Finance", "Children", "Social", "Religion",
+        "Phone in", "Travel", "Leisure", "Jazz", "Country", "National music", "Oldies",
+        "Folk music", "Documentary", "Test", "Alarm"
+    };
+    if (code && code < 32 && !out->artist[0])
+        avh_copy_ascii(out->artist, sizeof out->artist, (const uint8_t *)labels[code],
+                       sizeof labels[code]);
+}
+
+/* The caller supplies a zeroed report with source and session filled in.
+ * Bracket the stock list copy with station reads. Never combine an old
+ * frequency and bank with the controls for a newly selected station. */
+static inline void avh_radio_snapshot(struct material_now *out) {
+    if (stock_front_source() != AVH_SYS_RADIO || !avh_source_eligible(MATERIAL_RADIO))
+        return;
+    uint32_t type = stock_radio_band_type(), sub = stock_radio_subband();
+    int fm = type == 1;
+    if (!type || type > 4 || (fm && (!sub || sub > 3))) return;
+    uint32_t operation = avh_radio_operation();
+    uint32_t hash = avh_fnv1a_u32(2166136261u, MATERIAL_RADIO);
+    hash = avh_fnv1a_u32(hash, type);
+    hash = avh_fnv1a_u32(hash, sub);
+    if (operation == 2) {
+        /* 0x205431e8 opens the BSM cancellation dialog for operation 2.
+         * Its target is this band, independent of each frequency scanned. */
+        if (stock_radio_band_type() != type || stock_radio_subband() != sub ||
+            avh_radio_operation() != 2 || !avh_radio_route_live()) return;
+        out->state = MATERIAL_READY;
+        out->band = fm ? sub - 1 : 3;
+        out->caps = MATERIAL_CAN_CANCEL_BEST_STATIONS;
+        hash = avh_fnv1a_u32(hash, out->caps);
+        out->item = hash ? hash : 1u;
+        return;
+    }
+    uint32_t khz = avh_radio_frequency(fm);
+    if (!khz) return;
+    uint8_t ps[8] = {0};
+    stock_radio_ps(ps);
+    uint32_t pty = fm && operation == 0 ? stock_radio_pty() : 0;
+    int ready = type <= 2 && avh_radio_presets(out, fm, sub);
+    if (!ready) avh_zero_bytes((uint8_t *)out->presets, sizeof out->presets);
+    if (stock_radio_band_type() != type || stock_radio_subband() != sub ||
+        avh_radio_frequency(fm) != khz || avh_radio_operation() != operation ||
+        stock_front_source() != AVH_SYS_RADIO || avh_source_interrupt_blocked(AVH_SYS_RADIO)) {
+        avh_zero_bytes((uint8_t *)out->presets, sizeof out->presets);
+        return;
+    }
+    avh_copy_ascii(out->title, sizeof out->title, ps, sizeof ps);
+    if (pty && pty == stock_radio_pty()) avh_radio_program_type(out, pty);
+    out->band = fm ? sub - 1 : 3;
+    out->khz = khz;
+    out->state = MATERIAL_PLAYING;
+    if (operation == 0 && stock_ext_mode() == 0) {
+        out->caps = MATERIAL_CAN_STEP | MATERIAL_CAN_SCAN | MATERIAL_CAN_BAND;
+        if (ready) out->caps |= MATERIAL_CAN_RECALL | MATERIAL_CAN_STORE_PRESET |
+                                MATERIAL_CAN_BEST_STATIONS;
+    }
+    hash = avh_fnv1a_u32(hash, khz);
+    hash = avh_fnv1a_u32(hash, out->caps);
+    for (unsigned i = 0; i < 6; ++i)
+        hash = avh_fnv1a_u32(hash, out->presets[i]);
+    hash = avh_fnv1a_text(hash, out->title, sizeof out->title);
+    out->item = hash ? hash : 1u;
+}
+
+/* 8.11 0x2053d1ec and 0x2053d27c use the source-2 tables at
+ * 0x20cd7830 (tap) and 0x20cd7870 (two-second hold). */
+__attribute__((noinline))
+static int avh_radio_transport(uint32_t cmd, uint32_t arg, uint32_t front, uint32_t item) {
+    if (!item || front != AVH_SYS_RADIO || !avh_radio_route_live()) return 0;
+    struct material_now live;
+    avh_zero_bytes((uint8_t *)&live, sizeof live);
+    avh_radio_snapshot(&live);
+    if (live.item != item || !live.caps) return 0;
+    /* BSM cancel at 0x2053d340 is the sole command allowed while scanning. */
+    if (live.caps == MATERIAL_CAN_CANCEL_BEST_STATIONS)
+        return cmd == MATERIAL_CANCEL_BEST_STATIONS && !arg && avh_radio_route_live() &&
+               avh_radio_operation() == 2 && stock_radio_cmd(6, 0) == 1;
+    uint32_t op;
+    switch (cmd) {
+    case MATERIAL_STEP_DOWN: op = 1; break;
+    case MATERIAL_STEP_UP: op = 0; break;
+    case MATERIAL_SCAN_DOWN: op = 3; break;
+    case MATERIAL_SCAN_UP: op = 2; break;
+    case MATERIAL_BAND:
+        if (arg != ((live.band + 1) & 3u)) return 0;
+        op = arg == 3 ? 10 : 9;
+        break;
+    case MATERIAL_RECALL:
+        if (arg >= 6 || !(live.caps & MATERIAL_CAN_RECALL) || !live.presets[arg]) return 0;
+        op = 12 + arg;
+        break;
+    case MATERIAL_STORE_PRESET:
+        if (arg >= 6 || !(live.caps & MATERIAL_CAN_STORE_PRESET)) return 0;
+        op = 18 + arg;
+        break;
+    case MATERIAL_BEST_STATIONS:
+        if (arg || !(live.caps & MATERIAL_CAN_BEST_STATIONS)) return 0;
+        op = 5; /* BSM button, 0x20541a48. */
+        break;
+    default: return 0;
+    }
+    if (cmd < MATERIAL_BAND && arg) return 0;
+    return avh_radio_route_live() && avh_radio_operation() == 0 && stock_radio_cmd(op, 1) == 1;
 }
 
 /* Stock USB time fields are pointers to unpacked decimal digits, with
@@ -840,43 +961,7 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
     hash = avh_fnv1a_u32(hash, source);
 
     if (source == MATERIAL_RADIO) {
-        if (cur != AVH_SYS_RADIO)
-            return 1;
-        uint32_t btype = stock_radio_band_type();
-        uint32_t band = 0u;
-        int is_fm = 0;
-        if (btype == 1u) {
-            uint32_t sub = stock_radio_subband();
-            if (sub < 1u || sub > 3u)
-                return 1;
-            band = sub - 1u;
-            is_fm = 1;
-        } else if (btype >= 2u && btype <= 4u) {
-            band = 3u;
-        } else {
-            return 1;
-        }
-        uint8_t digits[6];
-        uint8_t dot = 0u;
-        uint8_t flag = 0u;
-        avh_zero_bytes(digits, sizeof digits);
-        stock_radio_freq(digits, &dot, &flag);
-        uint32_t khz = avh_parse_radio_khz(digits, dot, is_fm);
-        if (khz == 0u)
-            return 1;
-        uint8_t ps[8];
-        avh_zero_bytes(ps, sizeof ps);
-        stock_radio_ps(ps);
-        avh_copy_ascii(out->title, sizeof out->title, ps, sizeof ps);
-        out->band = band;
-        out->khz = khz;
-        avh_radio_presets(out, is_fm);
-        out->caps = MATERIAL_CAN_STEP | MATERIAL_CAN_SCAN | MATERIAL_CAN_BAND | MATERIAL_CAN_RECALL;
-        out->state = MATERIAL_PLAYING;
-        hash = avh_fnv1a_u32(hash, band);
-        hash = avh_fnv1a_u32(hash, khz);
-        hash = avh_fnv1a_text(hash, out->title, sizeof out->title);
-        out->item = hash ? hash : 1u;
+        avh_radio_snapshot(out);
         return 1;
     }
 

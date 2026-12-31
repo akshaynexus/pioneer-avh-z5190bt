@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// AVH-Z5190BT 8.11 PCM interface for Linux 6.18, with VExpress RAM windows.
-// No physical address from the receiver is mapped or accessed in the guest.
+// AVH-Z5190BT 8.11 PCM interface for Linux 6.18. Only a board-owned
+// reserved region can back hardware streams. VM peers use private RAM.
 #include <linux/delay.h>
 #include <linux/hrtimer.h>
+#include <linux/io.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -11,14 +12,16 @@
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
+#include "gerda-memory.h"
 
+extern bool isc_is_loopback(void);
 extern int isc_send(unsigned int dest, unsigned int channel,
 		    const void *data, unsigned int len);
 extern int isc_receive(unsigned int channel, void *data, unsigned int len);
 
 static bool vm;
 module_param(vm, bool, 0444);
-MODULE_PARM_DESC(vm, "Use VExpress RAM and a userspace controller peer");
+MODULE_PARM_DESC(vm, "Isolated VExpress RAM with a test controller peer");
 
 #define START_CAPTURE 0xffffaaaaU
 #define PREPARE_STREAM 0xffffbbbbU
@@ -81,7 +84,12 @@ static const struct snd_pcm_hardware gerda_hw[] = {
 	},
 };
 
-/* Addresses identify PCM packets only. Each guest window lives in vmalloc. */
+/* These addresses are the original controller tokens. Only the physical
+ * DT binding may map them. The Gerda fixture uses a separate translated
+ * guest address. Plain VExpress retains its allocated test buffers.
+ */
+#define VM_WINDOW_BASE 0x6a000000
+#define PCM_POOL_SIZE SZ_4M
 static const u32 window_base[] = {
 	0xa5a00000, 0xa5b00000, 0xa5c00000, 0xa5d00000, 0xa5d80000,
 };
@@ -92,6 +100,7 @@ struct gerda {
 	struct miscdevice peer;
 	char peer_name[24];
 	void *window;
+	void __iomem *io;
 	unsigned int size;
 	atomic_t open;
 	struct snd_pcm_substream *sub;
@@ -112,6 +121,53 @@ struct gerda {
 };
 static struct gerda cards[ARRAY_SIZE(window_base)];
 static struct device *parent;
+
+/* One exact, explicitly reserved no-map pool. Never use a token as a
+ * pointer or create an alias of System RAM. A missing binding is fatal
+ * on Gerda, including the one-CPU QEMU fixture.
+ */
+static void __iomem *map_pool(void)
+{
+	struct device_node *np;
+	int rc;
+	struct resource res;
+	u32 base = vm ? VM_WINDOW_BASE : window_base[0];
+	const char *compatible = vm ? "avh,gerda-pcm-vexpress" : "panasonic,gerda-pcm";
+
+	if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
+		return vm ? NULL : ERR_PTR(-ENODEV);
+	np = of_find_compatible_node(NULL, NULL, compatible);
+	if (!np)
+		return ERR_PTR(-ENODEV);
+	rc = gerda_reserved_window(np, base, PCM_POOL_SIZE, &res);
+	of_node_put(np);
+	if (rc)
+		return ERR_PTR(rc);
+	res.name = "gerda-pcm";
+	return devm_ioremap_resource(parent, &res);
+}
+
+static size_t write_window(struct gerda *g, unsigned int offset, size_t n,
+			   struct iov_iter *iter)
+{
+	return g->io ? copy_from_iter_toio(g->io + offset, n, iter) :
+		       copy_from_iter(g->window + offset, n, iter);
+}
+
+static size_t read_window(struct gerda *g, unsigned int offset, size_t n,
+			  struct iov_iter *iter)
+{
+	return g->io ? copy_to_iter_fromio(g->io + offset, n, iter) :
+		       copy_to_iter(g->window + offset, n, iter);
+}
+
+static void silence(struct gerda *g, unsigned int offset, size_t n)
+{
+	if (g->io)
+		memset_io(g->io + offset, 0, n);
+	else
+		memset(g->window + offset, 0, n);
+}
 
 static int gerda_send(struct gerda *g, u32 addr, u32 len)
 {
@@ -137,6 +193,9 @@ static int gerda_send(struct gerda *g, u32 addr, u32 len)
 	}
 	if (capture && addr != PREPARE_STREAM)
 		packet.stride = cpu_to_le32(stride);
+	/* Finish all sample accesses before handing a slot to the peer. */
+	if (g->io)
+		mb();
 	ret = isc_send(0, 2 + g->id * 2, &packet, sizeof(packet));
 	return ret == sizeof(packet) ? 0 : (ret == -4 ? -ENOSPC : -EIO);
 }
@@ -150,6 +209,30 @@ static int receive(struct gerda *g, struct gerda_reply *reply)
 	return ret == sizeof(*reply) ? 0 : -EIO;
 }
 
+/* Called from .prepare with polling stopped. Older data replies can still
+ * precede the expected command. Consume them without sleeping between
+ * queued records, but bound the entire wait even if a peer keeps sending.
+ */
+static int wait_for_reply(struct gerda *g, u32 command)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(250);
+	struct gerda_reply reply;
+
+	do {
+		int ret = receive(g, &reply);
+
+		if (ret == -EAGAIN)
+			usleep_range(500, 1000);
+		else if (ret)
+			return ret;
+		else if (le32_to_cpu(reply.addr) == command)
+			return 0;
+		else
+			cond_resched();
+	} while (time_before(jiffies, end));
+	return -ETIMEDOUT;
+}
+
 /* Stock playback schedules from .pointer on timer notifications. Capture
  * advances only when the peer has actually filled the next block. */
 static void gerda_poll(struct work_struct *work)
@@ -157,8 +240,7 @@ static void gerda_poll(struct work_struct *work)
 	struct gerda *g = container_of(work, struct gerda, poll);
 	struct snd_pcm_substream *sub = g->sub;
 	struct gerda_reply reply;
-	u32 addr, len, offset, old, size = snd_pcm_lib_buffer_bytes(sub);
-	u32 period = snd_pcm_lib_period_bytes(sub);
+	u32 addr, len, offset, size = snd_pcm_lib_buffer_bytes(sub);
 
 	if (!atomic_read(&g->running))
 		return;
@@ -166,27 +248,33 @@ static void gerda_poll(struct work_struct *work)
 		snd_pcm_period_elapsed(sub);
 		return;
 	}
-	if (receive(g, &reply))
-		return;
+	/* Serialize the capture dequeue with .trigger so an in-flight tick
+	 * cannot consume the END reply needed by XRUN recovery.
+	 */
+	scoped_guard(pcm_stream_lock_irq, sub) {
+		if (!atomic_read(&g->running) || receive(g, &reply))
+			return;
+	}
 
 	addr = le32_to_cpu(reply.addr);
 	len = le32_to_cpu(reply.len);
 	if (addr >= START_CAPTURE)
 		return; /* command acknowledgment */
 	offset = addr - window_base[g->id];
+	/* The stock producer may span the aligned window end in one reply.
+	 * The copy path splits it into two spans, skipping the unused tail.
+	 */
 	if (!len || offset != g->peer_pos || offset >= g->limit ||
-	    len > g->limit - offset || len >= size || !frame_aligned(sub->runtime, len)) {
+	    len > g->limit || len >= size || !frame_aligned(sub->runtime, len)) {
 		snd_pcm_stop_xrun(sub);
 		return;
 	}
 	spin_lock_irq(&g->cursor_lock);
 	g->peer_pos = (offset + len) % g->limit;
-	old = READ_ONCE(g->pos);
-	WRITE_ONCE(g->pos, (old + len) % size);
+	WRITE_ONCE(g->pos, (g->pos + len) % size);
 	spin_unlock_irq(&g->cursor_lock);
-	/* ALSA expects one notification even if multiple periods elapsed. */
-	if (old % period + len >= period)
-		snd_pcm_period_elapsed(sub);
+	/* .text+0xd00 reports each data reply, including a short first one. */
+	snd_pcm_period_elapsed(sub);
 }
 
 static enum hrtimer_restart gerda_tick(struct hrtimer *timer)
@@ -249,12 +337,21 @@ static int gerda_prepare(struct snd_pcm_substream *sub)
 {
 	struct gerda *g = snd_pcm_substream_chip(sub);
 	struct snd_pcm_runtime *rt = sub->runtime;
-	struct gerda_reply reply;
-	unsigned long end;
 	u32 period = snd_pcm_lib_period_bytes(sub);
+	u32 tick_frames = rt->period_size;
 	int i, ret;
 
 	gerda_sync_stop(sub);
+	/* The ARM timer callbacks clear the pending stop before last_wait
+	 * can finish. The VM timer is already stopped, so collect that
+	 * acknowledgment here before reusing the window after an XRUN.
+	 */
+	if (rt->state == SNDRV_PCM_STATE_XRUN) {
+		ret = wait_for_reply(g, sub->stream == SNDRV_PCM_STREAM_CAPTURE ?
+				     END_STREAM : STOP_PLAYBACK);
+		if (ret)
+			return ret;
+	}
 	for (i = 0; i < ARRAY_SIZE(playback_rates); i++)
 		if (rt->rate == playback_rates[i])
 			break;
@@ -271,24 +368,22 @@ static int gerda_prepare(struct snd_pcm_substream *sub)
 	g->written = g->sent = g->acked = g->played = 0;
 	g->prefetched = 0;
 	g->ended = false;
-	g->interval = ns_to_ktime(DIV_ROUND_UP_ULL((u64)rt->period_size * NSEC_PER_SEC,
+	/* gerda_hrtimer_capture_prepare halves the frame count before rounding
+	 * up to nanoseconds, including for odd-sized ALSA periods.
+	 */
+	if (sub->stream == SNDRV_PCM_STREAM_CAPTURE)
+		tick_frames >>= 1;
+	g->interval = ns_to_ktime(DIV_ROUND_UP_ULL((u64)tick_frames * NSEC_PER_SEC,
 						 rt->rate));
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK && sub->pcm->device == 4)
 		g->interval = ms_to_ktime(5);
+	/* .text+0x1d28 (playback) and +0x1a38 (capture) negotiate only
+	 * from SETUP. A repeat prepare still resets all cursors and timers.
+	 */
+	if (rt->state != SNDRV_PCM_STATE_SETUP)
+		return 0;
 	ret = gerda_send(g, PREPARE_STREAM, 0);
-	if (ret)
-		return ret;
-	/* A stalled peer must not leave a task spinning in prepare forever. */
-	end = jiffies + msecs_to_jiffies(250);
-	do {
-		ret = receive(g, &reply);
-		if (!ret && le32_to_cpu(reply.addr) == PREPARE_STREAM)
-			return 0;
-		if (ret && ret != -EAGAIN)
-			return ret;
-		usleep_range(500, 1000);
-	} while (time_before(jiffies, end));
-	return -ETIMEDOUT;
+	return ret ?: wait_for_reply(g, PREPARE_STREAM);
 }
 
 static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
@@ -378,6 +473,11 @@ static int playback_replies(struct gerda *g)
 			return -EIO;
 		g->acked += len;
 		g->peer_pos = (g->peer_pos + len) % g->limit;
+		/* .text+0x3f8 counts 32-bit words independently per reply,
+		 * even on the mono S16_LE route where frames are two bytes.
+		 */
+		if (g->sub->pcm->device == 4)
+			g->pos = (g->pos + (len >> 2)) % g->sub->runtime->buffer_size;
 	}
 	return 0;
 }
@@ -399,7 +499,7 @@ static snd_pcm_uframes_t playback_pointer(struct gerda *g)
 		if (submit_playback(g, g->written, UINT_MAX) || playback_replies(g))
 			return SNDRV_PCM_POS_XRUN;
 		g->played = g->acked;
-		frames = g->acked >> 2;
+		return g->pos;
 	} else {
 		u64 us = ktime_us_delta(ktime_get(), g->started);
 
@@ -414,7 +514,7 @@ static snd_pcm_uframes_t playback_pointer(struct gerda *g)
 			u32 tail = g->written - g->sent;
 
 			if (tail) {
-				memset(g->window + g->slot + tail, 0, g->stride - tail);
+				silence(g, g->slot + tail, g->stride - tail);
 				if (submit_playback(g, g->sent + g->stride, 1))
 					return SNDRV_PCM_POS_XRUN;
 			}
@@ -439,7 +539,7 @@ static snd_pcm_uframes_t gerda_pointer(struct snd_pcm_substream *sub)
 
 static int playback_copy(struct gerda *g, struct iov_iter *iter, unsigned long bytes)
 {
-	u32 cursor, first;
+	u32 cursor, first, space, tail;
 	u64 before;
 
 	scoped_guard(spinlock_irqsave, &g->cursor_lock) {
@@ -449,11 +549,18 @@ static int playback_copy(struct gerda *g, struct iov_iter *iter, unsigned long b
 		if (before + bytes - g->acked > g->limit)
 			return -EAGAIN;
 		cursor = ring_pos(before, g->limit);
+		space = g->limit - (before + bytes - g->acked);
 	}
 	first = min_t(unsigned long, bytes, g->limit - cursor);
-	if (copy_from_iter(g->window + cursor, first, iter) != first ||
-	    copy_from_iter(g->window, bytes - first, iter) != bytes - first)
+	if (write_window(g, cursor, first, iter) != first ||
+	    write_window(g, 0, bytes - first, iter) != bytes - first)
 		return -EFAULT;
+	/* gerda_pcm_playback_copy clears to the next boundary as soon as a
+	 * write enters a slot. Never clear bytes still owned by the peer.
+	 */
+	tail = (cursor + bytes) % g->limit;
+	if (!cursor || bytes >= g->stride - cursor % g->stride)
+		silence(g, tail, min(space, g->stride - tail % g->stride));
 	guard(spinlock_irqsave)(&g->cursor_lock);
 	if (g->written != before || g->ended || g->transfer_failed)
 		return -EPIPE;
@@ -486,8 +593,10 @@ static int gerda_copy(struct snd_pcm_substream *sub, int channel,
 	 */
 	cursor = g->slot + g->partial;
 	first = min_t(unsigned long, bytes, g->limit - cursor);
-	if (copy_to_iter(g->window + cursor, first, iter) != first ||
-	    copy_to_iter(g->window, bytes - first, iter) != bytes - first) {
+	if (g->io)
+		rmb();
+	if (read_window(g, cursor, first, iter) != first ||
+	    read_window(g, 0, bytes - first, iter) != bytes - first) {
 		return -EFAULT;
 	}
 	available = g->partial + bytes;
@@ -521,8 +630,8 @@ static int gerda_fill_silence(struct snd_pcm_substream *sub, int channel,
 		  (pos + size - frames_to_bytes(sub->runtime, g->pos)) % size) % g->limit;
 	spin_unlock_irqrestore(&g->cursor_lock, flags);
 	first = min_t(unsigned long, bytes, g->limit - offset);
-	memset(g->window + offset, 0, first);
-	memset(g->window, 0, bytes - first);
+	silence(g, offset, first);
+	silence(g, 0, bytes - first);
 	return 0;
 }
 
@@ -539,14 +648,24 @@ static const struct snd_pcm_ops ops = {
 	.fill_silence = gerda_fill_silence,
 };
 
-/* QEMU controller peer. Root-only, limited to allocated RAM. */
+/* QEMU controller peer. Root-only, limited to the simulated slot range. */
 static ssize_t peer_read(struct file *file, char __user *buf, size_t n, loff_t *pos)
 {
 	struct gerda *g = container_of(file->private_data, struct gerda, peer);
 
 	if (g->id >= 3)
 		return -EINVAL;
-	return simple_read_from_buffer(buf, n, pos, g->window, g->size);
+	if (!g->io)
+		return simple_read_from_buffer(buf, n, pos, g->window, g->size);
+	if (*pos < 0)
+		return -EINVAL;
+	if (*pos >= g->size)
+		return 0;
+	n = min_t(size_t, n, g->size - *pos);
+	if (copy_to_user_fromio(buf, g->io + *pos, n))
+		return -EFAULT;
+	*pos += n;
+	return n;
 }
 
 static ssize_t peer_write(struct file *file, const char __user *buf, size_t n,
@@ -556,7 +675,18 @@ static ssize_t peer_write(struct file *file, const char __user *buf, size_t n,
 
 	if (g->id < 3)
 		return -EINVAL;
-	return simple_write_to_buffer(g->window, g->size, pos, buf, n);
+	if (!g->io)
+		return simple_write_to_buffer(g->window, g->size, pos, buf, n);
+	if (*pos < 0)
+		return -EINVAL;
+	if (*pos >= g->size)
+		return 0;
+	n = min_t(size_t, n, g->size - *pos);
+	if (copy_from_user_toio(g->io + *pos, buf, n))
+		return -EFAULT;
+	wmb();
+	*pos += n;
+	return n;
 }
 
 static const struct file_operations peer_ops = {
@@ -566,7 +696,7 @@ static const struct file_operations peer_ops = {
 	.llseek = default_llseek,
 };
 
-static int create_card(struct gerda *g, int id)
+static int create_card(struct gerda *g, int id, void __iomem *pool)
 {
 	bool capture = id >= 3;
 	unsigned int dev;
@@ -576,9 +706,17 @@ static int create_card(struct gerda *g, int id)
 	g->id = id;
 	spin_lock_init(&g->cursor_lock);
 	g->size = capture ? SZ_512K : SZ_1M;
-	g->window = vzalloc(g->size);
-	if (!g->window)
-		return -ENOMEM;
+	if (pool) {
+		u32 offset = window_base[id] - window_base[0];
+
+		if (offset > PCM_POOL_SIZE - g->size)
+			return -EINVAL;
+		g->io = pool + offset;
+	} else {
+		g->window = vzalloc(g->size);
+		if (!g->window)
+			return -ENOMEM;
+	}
 	hrtimer_setup(&g->timer, gerda_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 	INIT_WORK(&g->poll, gerda_poll);
 	snprintf(name, sizeof(name), "gerda%d", id);
@@ -599,6 +737,8 @@ static int create_card(struct gerda *g, int id)
 		snd_pcm_set_ops(pcm, capture ? SNDRV_PCM_STREAM_CAPTURE :
 				SNDRV_PCM_STREAM_PLAYBACK, &ops);
 	}
+	if (!vm)
+		return snd_card_register(g->card);
 	snprintf(g->peer_name, sizeof(g->peer_name), "gerda-peer%d", id);
 	g->peer.name = g->peer_name;
 	g->peer.fops = &peer_ops;
@@ -628,15 +768,22 @@ static void gerda_exit(void)
 
 static int __init gerda_init(void)
 {
+	void __iomem *pool;
 	int i, ret;
 
-	if (!vm || !of_machine_is_compatible("arm,vexpress,v2p-ca9"))
+	if (vm != of_machine_is_compatible("arm,vexpress,v2p-ca9") ||
+	    vm != isc_is_loopback())
 		return -ENODEV;
 	parent = root_device_register("gerda-pcm");
 	if (IS_ERR(parent))
 		return PTR_ERR(parent);
+	pool = map_pool();
+	if (IS_ERR(pool)) {
+		root_device_unregister(parent);
+		return PTR_ERR(pool);
+	}
 	for (i = 0; i < ARRAY_SIZE(cards); i++) {
-		ret = create_card(&cards[i], i);
+		ret = create_card(&cards[i], i, pool);
 		if (ret) {
 			gerda_exit();
 			return ret;
@@ -648,4 +795,4 @@ static int __init gerda_init(void)
 module_init(gerda_init);
 module_exit(gerda_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Gerda ALSA PCM and ISC transport (VExpress only)");
+MODULE_DESCRIPTION("Gerda ALSA PCM and ISC transport with separate VExpress fixtures");

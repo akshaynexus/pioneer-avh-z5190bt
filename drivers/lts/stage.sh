@@ -12,7 +12,8 @@ export PATH="$repo/tools/bin:$PATH"
 echo "f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269  $avh" | sha256sum --quiet -c -
 unsquashfs -no-progress -processors 2 -o $((0x225f400)) -d "$stock" "$avh" \
     bin/busybox lib/{ld,libc,librt,libm,libpthread,libdl}-2.19-2014.04.so \
-    usr/lib/{libisc.so,libvpu.so.0.0.0,libomxil-bellagio.so.0.0.0} lib/modules/3.14.19 >/dev/null
+    usr/lib/{libisc.so,libasound.so.2.0.0,libvpu.so.0.0.0,libomxil-bellagio.so.0.0.0} \
+    lib/modules/3.14.19 >/dev/null
 cp "$stock/bin/busybox" "$root/bin/"
 ln -s busybox "$root/bin/sh"
 cp "$stock/lib/libc-2.19-2014.04.so" "$root/lib/libc.so.6"
@@ -20,13 +21,21 @@ cp "$stock/lib/ld-2.19-2014.04.so" "$root/lib/ld-linux-armhf.so.3"
 cp "$stock/usr/lib/libisc.so" "$root/lib/"
 cp "$work"/wireless-regdb-2026.09.03/regulatory.db{,.p7s} "$root/lib/firmware/"
 cp "$here/guest-init" "$root/init"
-cp "$kernel"/arch/arm/boot/{zImage,dts/arm/vexpress-v2p-ca9.dtb} "$out/"
+cp "$here/board/check-guest.sh" "$root/bin/check-guest.sh"
+cp "$kernel/arch/arm/boot/zImage" "$out/"
+cp "$kernel/arch/arm/boot/dts/arm/avh-vexpress-v2p-ca9.dtb" "$out/vexpress-v2p-ca9.dtb"
+# Keep the packed kernel for size checks and cold boots. The interactive
+# emulator can load the identical uncompressed code directly into its RAM.
+rustc -O --edition=2021 "$here/vexpress_image.rs" -o "$work/wrap-image"
+"$work/wrap-image" "$kernel/arch/arm/boot/Image" "$out/vexpress.uImage"
+cmp "$kernel/arch/arm/boot/Image" <(tail -c +65 "$out/vexpress.uImage")
 # Account for the package's zImage field independently from the much larger
 # raw NOR partition. This is a size check only. No AVH bytes are written.
 limit=$((0x225ea00 - 0x1f02c00))
 bytes=$(stat -c '%s' "$out/zImage")
 printf 'zImage_bytes=%d\nstock_slot_bytes=%d\nremaining_bytes=%d\n' \
     "$bytes" "$limit" "$((limit - bytes))" | tee "$out/size.txt"
+((bytes <= limit)) || { echo 'Compressed kernel exceeds the original size budget' >&2; exit 1; }
 cp "$kernel/.config" "$out/kernel.config"
 cp "$kernel/Module.symvers" "$out/"
 while read -r object; do
@@ -34,19 +43,34 @@ while read -r object; do
     [[ -f $kernel/$module && ! -e $root/lib/${module##*/} ]]
     install -m644 "$kernel/$module" "$root/lib/"
 done < "$kernel/modules.order"
-"$here/radio.sh" "$kernel" "$work" "$root"
+# The controller transport goes first: the sound and video modules link to it.
 "$here/isc/build.sh" "$root" "$kernel" "$work/isc" "$stock"
-for component in pcm vpu; do
-    mkdir "$work/$component"
-    cp "$here/$component/"{Makefile,*.c} "$work/$component/"
-    make -s -C "$kernel" ARCH=arm LLVM=1 M="$work/$component" \
-        KBUILD_EXTRA_SYMBOLS="$work/isc/Module.symvers" modules
-    install -m644 "$work/$component/"*.ko "$root/lib/"
-    "$here/$component/build-test.sh" "$root" "$stock"
-done
-"$here/usb/build.sh" "$root" "$kernel" "$stock"
-"$here/i2c/build.sh" "$root" "$kernel" "$stock" "$avh"
-"$here/aoa/build.sh" "$root" "$kernel" "$work/aoa" "$avh"
+# These steps share guest libraries or build on each other, so keep their order.
+media() {
+    local component
+    for component in pcm vpu; do
+        mkdir "$work/$component"
+        cp "$here/board/gerda-memory.h" "$here/$component/"{Makefile,*.c} "$work/$component/"
+        make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 M="$work/$component" \
+            KBUILD_EXTRA_SYMBOLS="$work/isc/Module.symvers" modules
+        install -m644 "$work/$component/"*.ko "$root/lib/"
+        "$here/$component/build-test.sh" "$root" "$stock"
+    done
+    "$here/pcm/build-music.sh" "$root" "$stock" "$work/music"
+    "$here/projection/audio/build.sh" "$root" "$stock"
+    "$here/projection/build.sh" "$root" "$work" "$kernel"
+}
+# The rest touch only their own files and can run beside it.
+. "$here/jobs.sh"
+avh_logs=$work/stage-logs
+mkdir "$avh_logs"
+trap 'avh_stop; exit 130' INT TERM HUP
+avh_start media media
+avh_start radio "$here/radio.sh" "$kernel" "$work" "$root"
+avh_start usb "$here/usb/build.sh" "$root" "$kernel" "$stock"
+avh_start i2c "$here/i2c/build.sh" "$root" "$kernel" "$stock" "$avh"
+avh_start aoa "$here/aoa/build.sh" "$root" "$kernel" "$work/aoa" "$avh"
+avh_join
 for module in "$root"/lib/*.ko; do
     llvm-strip --strip-debug "$module"
     llvm-readelf -h "$module" | grep -E 'Machine: +ARM$' >/dev/null
@@ -58,6 +82,11 @@ done > "$out/modules.txt"
     cd "$root"
     # Stable ordering, timestamps, numeric ownership and inode numbers.
     find . -exec touch -h -d @1798019100 {} +
+    # Keep both panel storage transports available. Each boot loads only
+    # its own drivers. Keep test programs and vendor libraries separate.
+    printf '%s\0' sys lib lib/{mmc_core,mmc_block,armmmci,vfb,virtio_ring,virtio,virtio_mmio,virtio_console,virtio-rng,virtio_blk}.ko |
+        LC_ALL=C sort -z | cpio --reproducible --null --quiet -o -H newc --owner 0:0 |
+        gzip -n -1 > "$out/panel.cpio.gz"
     find . -print0 | LC_ALL=C sort -z | cpio --reproducible --null --quiet -o \
         -H newc --owner 0:0 | gzip -n > "$out/lab.cpio.gz"
 )

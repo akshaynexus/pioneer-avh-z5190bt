@@ -66,15 +66,32 @@ fn pack(r: u8, g: u8, b: u8) -> [u8; 2] {
     let scale = |v: u8, m: u16| (v as u16 * m + 127) / 255;
     (scale(r, 31) | (scale(g, 63) << 5) | (scale(b, 31) << 11)).to_le_bytes()
 }
-fn gst_command() -> std::process::Command {
+fn gst_command() -> Result<std::process::Command> {
+    // This observer needs only the video factories, never the receiver's
+    // other hardware plug-ins. Scope the registry to its private tmpfs.
+    let plugins = Path::new("/mnt/material-plugins");
+    fs::create_dir(plugins)?;
+    for factory in [
+        "app",
+        "coreelements",
+        "coreindexers",
+        "omx",
+        "videoparsersbad",
+    ] {
+        let name = format!("libgst{factory}.so");
+        std::os::unix::fs::symlink(
+            Path::new("/usr/lib/gstreamer-0.10").join(&name),
+            plugins.join(name),
+        )?;
+    }
     let mut cmd = std::process::Command::new("/mnt/video-check");
     cmd.env("HOME", "/tmp")
         .env("GST_REGISTRY", "/tmp/avh-gst.bin")
         .env("GST_REGISTRY_FORK", "no")
-        .env("GST_PLUGIN_SYSTEM_PATH", "/usr/lib/gstreamer-0.10")
+        .env("GST_PLUGIN_SYSTEM_PATH", plugins)
         .env("OMX_BELLAGIO_REGISTRY", "/.omxregister")
         .env("BELLAGIO_SEARCH_PATH", "/usr/lib:/usr/lib/gstreamer-0.10");
-    cmd
+    Ok(cmd)
 }
 fn video(frame: &mut [u8]) -> Result<()> {
     use avh_state::uyvy::{self, SIZE};
@@ -93,7 +110,7 @@ fn video(frame: &mut [u8]) -> Result<()> {
     }
     const REF: &str = "/tmp/avh-video-test.ref";
     fs::write(REF, &reference)?;
-    let mut worker = crate::Service(gst_command().stdin(File::open(REF)?).spawn()?);
+    let mut worker = crate::Service(gst_command()?.stdin(File::open(REF)?).spawn()?);
     eprintln!(
         "AVH-DISPLAY started original GStreamer worker {}",
         worker.0.id()
@@ -123,15 +140,36 @@ fn linux_init() -> Result<()> {
         },
         "virtual framebuffer discovery",
     )?;
-    if fs::read_link("/dev/random")? != Path::new("/dev/urandom")
-        || !fs::read_to_string("/proc/mounts")?
-            .lines()
-            .any(|s| s.contains(" /lib/modules tmpfs ro,"))
+    if !fs::read_to_string("/proc/mounts")?
+        .lines()
+        .any(|s| s.contains(" /lib/modules tmpfs ro,"))
     {
-        return Err("Missing Panasonic init side effect or peripheral isolation".into());
+        return Err("Missing isolation from physical modules".into());
     }
     // The stock logging script prints its prefix without a newline.
-    println!("\nAVH-BOOT original Panasonic init handed off to BusyBox on read-only AVH root");
+    let cmd = fs::read_to_string("/proc/cmdline")?;
+    let has = |item: &str| cmd.split_ascii_whitespace().any(|s| s == item);
+    if has("avh_lts_init=1") {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if !has("avh_lts_panel=1")
+            || !has("avh_live=1")
+            || fs::read_to_string("/proc/sys/kernel/osrelease")?.trim() != "6.18.71-avh-lab"
+        {
+            return Err("Unexpected kernel for live Linux 6 init".into());
+        }
+        for (name, minor) in [("/dev/random", 8), ("/dev/urandom", 9)] {
+            let node = fs::symlink_metadata(name)?;
+            if !node.file_type().is_char_device() || node.rdev() != libc::makedev(1, minor) as u64 {
+                return Err(format!("Missing Linux device {name}").into());
+            }
+        }
+        println!("\nAVH-BOOT Linux 6 init handed off to BusyBox with kernel random devices");
+    } else {
+        if fs::read_link("/dev/random")? != Path::new("/dev/urandom") {
+            return Err("Missing Panasonic init side effect".into());
+        }
+        println!("\nAVH-BOOT original Panasonic init handed off to BusyBox on read-only AVH root");
+    }
     Ok(())
 }
 
@@ -187,7 +225,6 @@ fn factory() -> Result<()> {
 }
 
 fn installed() -> Result<u32> {
-    linux_init()?;
     let first = status("display=awaiting-owner page=Home paints=0")?;
     let pid = first
         .split_whitespace()
@@ -205,6 +242,31 @@ fn installed() -> Result<u32> {
     Ok(pid)
 }
 fn interactive() -> Result<()> {
+    use avh_state::transfer;
+    use std::{
+        io::{Read, Write},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    linux_init()?;
+    // Scan the five video factories in parallel with stock rcS. The worker
+    // waits for an event. It cannot open a panel session or draw before the
+    // installed service and the host have acknowledged the selected profile.
+    wait_for(
+        || {
+            fs::read_to_string("/proc/mounts")
+                .is_ok_and(|mounts| mounts.lines().any(|s| s.contains(" /tmp tmpfs rw,")))
+        },
+        "factory temporary filesystem",
+    )?;
+    if fs::read_to_string("/proc/cmdline")?
+        .split_ascii_whitespace()
+        .any(|s| s == "avh_panel_retain=1")
+    {
+        crate::save("/tmp/avh-video-retain", "")?;
+    }
+    crate::save("/tmp/avh-video-interactive", "")?;
+    let (mut media, child) = UnixStream::pair()?;
+    let mut worker = crate::Service(gst_command()?.stdin(OwnedFd::from(child)).spawn()?);
     let pid = installed()?;
     // Linux 3.14 numbers even the empty MMIO slots on VExpress. Match the
     // advertised port name instead of assuming a particular bus index.
@@ -239,11 +301,6 @@ fn interactive() -> Result<()> {
         .read(true)
         .write(true)
         .open(port.ok_or("Missing display port")?)?;
-    use avh_state::transfer;
-    use std::{
-        io::{Read, Write},
-        os::{fd::OwnedFd, unix::net::UnixStream},
-    };
     device.write_all(transfer::HELLO)?;
     transfer::receive(&mut device)?.save(SETTINGS)?;
     if let Some(rgb) = transfer::receive_image(&mut device)? {
@@ -253,37 +310,67 @@ fn interactive() -> Result<()> {
     if !loaded.contains(&format!(" pid={pid} display=awaiting-owner page=Home ")) {
         return Err("No profile acknowledgement from the running Material service".into());
     }
-    crate::save("/tmp/avh-video-interactive", "")?;
     println!("AVH-LIVE using the booted Material service through Pioneer GStreamer");
-    // Keep the original GStreamer verifier protocol intact. Interleave a
-    // bounded settings snapshot at commit boundaries on the host port only.
-    let (mut media, child) = UnixStream::pair()?;
-    let mut worker = crate::Service(gst_command().stdin(OwnedFd::from(child)).spawn()?);
+    // Relay complete packets from the GStreamer sink. Interleave a bounded
+    // settings snapshot at commit boundaries on the host port only.
     let mut header = [0; 4];
     media.read_exact(&mut header)?;
-    if &header != b"AVH3" {
+    if &header != transfer::HELLO {
         return Err("No 8.11 video worker".into());
     }
-    let mut bytes = vec![0; avh_state::uyvy::SIZE];
+    let mut bytes = vec![0; avh_state::uyvy::SIZE + 4];
+    let profile = fs::read_to_string("/proc/cmdline")?
+        .split_ascii_whitespace()
+        .any(|s| s == "avh_panel_profile=1");
+    let mut perf = [0u64; 5];
+    let mut snapshots = transfer::ProfileWriter::default();
     loop {
         let event = Event::read(&mut device)?.ok_or("Host display closed unexpectedly")?;
+        let begin = profile.then(std::time::Instant::now);
         event.write(&mut media)?;
         media.read_exact(&mut header)?;
+        if let Some(t) = begin {
+            perf[0] += t.elapsed().as_micros() as u64;
+        }
         let n = u32::from_le_bytes(header) as usize;
-        if n != 0 && n != bytes.len() {
+        if n > avh_state::uyvy::SIZE {
             return Err("Unexpected media frame size".into());
         }
-        media.read_exact(&mut bytes[..n])?;
-        device.write_all(&header)?;
-        device.write_all(&bytes[..n])?;
+        bytes[..4].copy_from_slice(&header);
+        let begin = profile.then(std::time::Instant::now);
+        media.read_exact(&mut bytes[4..4 + n])?;
+        if let Some(t) = begin {
+            perf[1] += t.elapsed().as_micros() as u64;
+        }
+        let begin = profile.then(std::time::Instant::now);
+        device.write_all(&bytes[..4 + n])?;
+        if let Some(t) = begin {
+            perf[2] += t.elapsed().as_micros() as u64;
+        }
+        perf[4] += n as u64;
         if event.commits_profile(n != 0) {
-            transfer::send(&mut device, &Settings::load(SETTINGS)?)?;
+            let begin = profile.then(std::time::Instant::now);
+            snapshots.send(&mut device, File::open(SETTINGS)?)?;
+            if let Some(t) = begin {
+                perf[3] += t.elapsed().as_micros() as u64;
+            }
         }
         if event == Event::Close {
             break;
         }
     }
     let exit = worker.0.wait()?;
+    if profile {
+        println!(
+            "AVH-PROFILE {} to_header_us={} to_payload_us={} virtio_us={} settings_us={} bytes={}",
+            fs::read_to_string("/tmp/panel-timing")?,
+            perf[0],
+            perf[1],
+            perf[2],
+            perf[3],
+            perf[4]
+        );
+    }
     if !exit.success() {
         return Err(format!("Video worker exited {exit}").into());
     }
@@ -338,13 +425,13 @@ fn spatial(frame: &mut [u8]) -> Result<()> {
     };
     tap(44, 423)?; // Settings
     tap(601, 118)?; // Spatial audio
-    tap(226, 117)?; // Dolby Atmos
+    tap(601, 117)?; // JOC speaker render
     tap(335, 316)?; // Height -12 dB
     tap(335, 384)?; // Surround -12 dB
     tap(671, 248)?; // Center +6 dB
     tap(130, 36)?;
-    tap(601, 117)?; // Stereo soundstage
-    tap(459, 248)?; // Rear lag 3 ms
+    tap(226, 222)?; // Stereo soundstage
+    tap(459, 277)?; // Rear lag 3 ms
     let s = Settings::load(SETTINGS)?;
     if !s.dark()
         || s.request() != 100
@@ -388,6 +475,7 @@ fn spatial(frame: &mut [u8]) -> Result<()> {
     Ok(())
 }
 fn observe() -> Result<()> {
+    linux_init()?;
     let pid = installed()?;
     paneltest::configure_virtual()?;
     let mut d = paneltest::make_touch()?;
@@ -510,6 +598,7 @@ pub(super) fn check() -> Result<()> {
         Err(e) => println!("{prefix} FAIL {e}"),
     }
     test_machine()?;
+    crate::drain_console()?;
     run("/sbin/poweroff", &["-f"])?;
     Ok(())
 }

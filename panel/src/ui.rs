@@ -1,7 +1,5 @@
 mod daylight;
 mod player;
-pub use daylight::DayTone;
-pub(crate) use player::map_seek_x;
 use crate::{
     draw::{tint, Area, Canvas, Theme},
     icons::Icon,
@@ -19,6 +17,8 @@ use avh_state::{
     connection::{Mode, Status, Step},
     Settings,
 };
+pub use daylight::DayTone;
+pub(crate) use player::map_seek_x;
 
 const SOURCES: [&str; 6] = [
     "Apple CarPlay",
@@ -35,6 +35,13 @@ const GROUPS: [(&str, usize, usize); 3] = [("Bass", 0, 3), ("Mids", 4, 8), ("Tre
 const EQ_MODE: Area = Area(314, 420, 300, 60);
 const EQ_GAIN: Area = Area(110, 325, 700, 72);
 const EQ_HINT: Area = Area(273, 13, 190, 56);
+
+// A band affects only its two adjacent curve segments. Include both neighboring
+// lanes so the handles can be repainted whole, including antialiased edges.
+fn eq_columns(x: i32, step: i32, drag: Option<usize>) -> core::ops::Range<i32> {
+    let Some(i) = drag else { return 0..840 };
+    x + step * i.saturating_sub(1) as i32..x + step * (i + 2).min(13) as i32
+}
 
 #[derive(Default, Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Page {
@@ -115,6 +122,8 @@ pub enum Act {
     ResetDayColors,
     MasterVol(i8),
     PhoneVolume(i8, u32),
+    GuidanceStep(i8, u32),
+    GuidanceMute(u8, u32),
     MasterMute(u8),
     OpenPioneerSource,
     OpenCamera,
@@ -135,6 +144,10 @@ pub enum Act {
     FolderStep(i8),
     DiscOpen,
     MediaList,
+    FileBack,
+    FilePage(i8, u32),
+    FilePlay(u8, u32),
+    FileUp(u32),
     AutoEqToggle,
     AutoEqMeasure,
     SourceOff(u8),
@@ -197,7 +210,7 @@ pub struct Panel {
     pub vol_hud_active: bool,
     /// Waiting for fresh call telemetry after a deliberate tap.
     pub call_pending: bool,
-    /// Live 404-byte hardware telemetry snapshot from Pioneer 8.11 controller.
+    /// Live 500-byte hardware telemetry snapshot from Pioneer 8.11 controller.
     pub telemetry: Option<crate::bridge::NativeTelemetry>,
     /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
     pub smartphone_mode: u8,
@@ -207,6 +220,7 @@ pub struct Panel {
     pub disc_view: bool,
     /// A live player subview. Never restore it across receiver sessions.
     pub media_browser: bool,
+    pub files: Option<Arc<crate::bridge::MediaPage>>,
     /// Ring-buffer debug log (up to 32 timestamped lines) + viewer scroll offset.
     pub debug_log: VecDeque<String>,
     pub log_scroll: usize,
@@ -228,9 +242,9 @@ impl Panel {
         if !self.factory_home {
             return self.settings.value("speaker_mode") == 0;
         }
-        self.telemetry.as_ref().is_some_and(|t| {
-            t.speaker_mode == 1 && t.front_source == 1 && t.ext_mode == 0
-        })
+        self.telemetry
+            .as_ref()
+            .is_some_and(|t| t.speaker_mode == 1 && t.front_source == 1 && t.ext_mode == 0)
     }
     pub(crate) fn update_source(&self) -> Result<u8, &'static str> {
         let Some(t) = self.telemetry.as_ref().filter(|_| self.factory_home) else {
@@ -272,12 +286,16 @@ impl Panel {
     pub(crate) fn autoeq_toggle_allowed(&self) -> bool {
         self.factory_home
             && self.telemetry.as_ref().is_some_and(|t| {
-                t.autoeq_idle() && (t.autoeq_en == 2 || (t.autoeq_en == 1 && t.autoeq_measured == 2))
+                t.autoeq_idle()
+                    && (t.autoeq_en == 2 || (t.autoeq_en == 1 && t.autoeq_measured == 2))
             })
     }
     pub(crate) fn autoeq_load_allowed(&self) -> bool {
         self.factory_home
-            && self.telemetry.as_ref().is_some_and(|t| t.autoeq_idle() && t.autoeq_measured == 2)
+            && self
+                .telemetry
+                .as_ref()
+                .is_some_and(|t| t.autoeq_idle() && t.autoeq_measured == 2)
     }
     pub(crate) fn autoeq_setup_blocked(&self) -> Option<&'static str> {
         match &self.telemetry {
@@ -356,6 +374,7 @@ impl Panel {
         }
         if matches!(act, Show(_) | Source(_) | OpenSourceSetting(_) | Return) {
             self.media_browser = false;
+            self.files = None;
             self.day_colors_open = false;
         }
         let c = &mut self.settings.mixer;
@@ -366,7 +385,9 @@ impl Panel {
                     if let Some(origin) = self.source_settings.take() {
                         let source = self.settings.mixer.active_source();
                         self.page = match origin {
-                            Page::Player if source < 2 || !self.source_enabled(source) => Page::Home,
+                            Page::Player if source < 2 || !self.source_enabled(source) => {
+                                Page::Home
+                            }
                             other => other,
                         };
                     }
@@ -374,7 +395,8 @@ impl Panel {
             }
             OpenSourceSetting(id) => {
                 self.pressed_area = None;
-                self.source_settings = matches!(self.page, Page::Player | Page::Phone(_)).then_some(self.page);
+                self.source_settings =
+                    matches!(self.page, Page::Player | Page::Phone(_)).then_some(self.page);
                 self.page = Page::Settings;
                 self.menu = Default::default();
                 let view = match id {
@@ -389,6 +411,7 @@ impl Panel {
             }
             BrowseMedia(open) => {
                 self.media_browser = open && self.can_browse_media();
+                self.files = None;
             }
             Media(_) => (), // Only the board can confirm a playback change.
             Return => {
@@ -477,6 +500,8 @@ impl Panel {
             MasterVol(_)
             | MasterMute(_)
             | PhoneVolume(_, _)
+            | GuidanceStep(_, _)
+            | GuidanceMute(_, _)
             | OpenPioneerSource
             | OpenCamera
             | DisplayOff
@@ -495,6 +520,10 @@ impl Panel {
             | FolderStep(_)
             | DiscOpen
             | MediaList
+            | FileBack
+            | FilePage(_, _)
+            | FilePlay(_, _)
+            | FileUp(_)
             | AutoEqToggle
             | AutoEqMeasure
             | SourceOff(_) => return None,
@@ -550,7 +579,9 @@ impl Panel {
         None
     }
     pub fn wireless_report(&self) -> avh_state::wireless::Report {
-        self.telemetry.as_ref().map_or(self.wireless, |t| t.wireless())
+        self.telemetry
+            .as_ref()
+            .map_or(self.wireless, |t| t.wireless())
     }
     pub fn current_cover(&self) -> Option<&crate::artwork::Cover> {
         let now = self.now.as_ref()?;
@@ -627,7 +658,11 @@ impl Panel {
         }
         let (dx, dy) = self.motion.content_offset();
         if dx != 0 || dy != 0 {
-            let (rail_w, right_edge) = if self.factory_home { (96, 820) } else { (88, 840) };
+            let (rail_w, right_edge) = if self.factory_home {
+                (96, 820)
+            } else {
+                (88, 840)
+            };
             f.p.shift_content(dx, dy, t.canvas, rail_w, right_edge);
         }
         if !f.expanded_eq {
@@ -750,8 +785,13 @@ impl Frame {
         let r = Area(x - 26, y - 16, 52, 32);
         // The top-left corner lies outside the round track. Retain the
         // row's actual surface color, including grouped Settings surfaces.
-        let bg = self.p.pixels.pixel(r.0 as u32, r.1 as u32).map_or(self.p.t.canvas, |c|
-            u32::from_be_bytes([0, c.red(), c.green(), c.blue()]));
+        let bg = self
+            .p
+            .pixels
+            .pixel(r.0 as u32, r.1 as u32)
+            .map_or(self.p.t.canvas, |c| {
+                u32::from_be_bytes([0, c.red(), c.green(), c.blue()])
+            });
         self.p.block(r, 0, bg);
         self.draw_switch(x, y, on);
         r
@@ -810,7 +850,8 @@ impl Frame {
                 tint(t.on_shade, t.hint, emphasis)
             };
             self.p.icon(icon, cx, r.cy() - 12, size, ink);
-            self.p.label(Area(cx - 30, r.cy() + 5, 60, 22), name, 14, ink);
+            self.p
+                .label(Area(cx - 30, r.cy() + 5, 60, 22), name, 14, ink);
         }
     }
     fn nav(&mut self, m: &Panel) {
@@ -860,18 +901,21 @@ impl Frame {
             && m.telemetry
                 .as_ref()
                 .is_some_and(|tel| tel.disc_avail != 0 || tel.front_source == 6);
-        let native_disc_playing = m
-            .telemetry
-            .as_ref()
-            .is_some_and(|tel| tel.disc_active());
+        let native_disc_playing = m.telemetry.as_ref().is_some_and(|tel| tel.disc_active());
         let heading = match (m.arranging, m.first) {
             (false, _) => "Audio sources",
             (true, None) => "Move a source",
             (true, Some(_)) => "Swap with…",
         };
         if native_clock && native_disc_ready {
-            self.p.text(Area(116, 8, 120, 68), "Sources", 27, t.text, true, false);
-            self.text_action(Area(238, 10, 80, 64), "Disc", Act::DiscOpen, native_disc_playing);
+            self.p
+                .text(Area(116, 8, 120, 68), "Sources", 27, t.text, true, false);
+            self.text_action(
+                Area(238, 10, 80, 64),
+                "Disc",
+                Act::DiscOpen,
+                native_disc_playing,
+            );
         } else if native_clock || native_disc_ready {
             self.p
                 .text(Area(116, 8, 200, 68), heading, 30, t.text, true, false);
@@ -1049,7 +1093,9 @@ impl Frame {
                     })
                 } else {
                     !(id == 4 && native_disc_playing)
-                        && m.now.as_ref().is_some_and(|v| v.state != 0 && v.source == u32::from(id))
+                        && m.now
+                            .as_ref()
+                            .is_some_and(|v| v.state != 0 && v.source == u32::from(id))
                 }
             } else {
                 id == c.active_source() && (!m.receiver_build || m.source_enabled(id))
@@ -1170,7 +1216,12 @@ impl Frame {
                     self.p.label(Area(r.0, y + 76, r.2, 24), note, 15, ink);
                 } else if !m.arranging {
                     let report = m.wireless_report();
-                    self.p.label(Area(r.0, y + 76, r.2, 24), report.for_mode(mode), 15, t.hint);
+                    self.p.label(
+                        Area(r.0, y + 76, r.2, 24),
+                        report.for_mode(mode),
+                        15,
+                        t.hint,
+                    );
                 }
             }
             self.add(r, Act::Source(i));
@@ -1272,16 +1323,19 @@ impl Frame {
         let k = Knob::Equalize(a, b);
         let y = row.cy();
         let height = row.3;
-        self.p.block(Area(row.0, row.1 + 2, row.2, height - 4), 18, t.rail);
+        self.p
+            .block(Area(row.0, row.1 + 2, row.2, height - 4), 18, t.rail);
         self.p.left(Area(128, row.1, 98, height), name, 19, t.text);
-        self.p.label(Area(712, row.1, 94, height), &db(gain as i8), 18, t.key);
+        self.p
+            .label(Area(712, row.1, 94, height), &db(gain as i8), 18, t.key);
 
         // Keep the calibrated 296..640 sweep. The two buttons have their
         // own full-height targets, separated from the track by a small gap.
         let marker = 296 + (gain + 12) * 344 / 24;
         self.p.block(Area(296, y - 6, 344, 12), 6, t.track);
         let width = (marker - 468).abs();
-        self.p.block(Area(marker.min(468), y - 6, width, 12), 6, t.key);
+        self.p
+            .block(Area(marker.min(468), y - 6, width, 12), 6, t.key);
         self.p.block(Area(467, y - 11, 2, 22), 1, t.hint);
         self.p.dot(marker, y, 15., t.rail);
         self.p.dot(marker, y, 12., t.key);
@@ -1292,7 +1346,8 @@ impl Frame {
             let enabled = (a..=b).all(|band| i32::from(mixer.gain(band)) * d < 12);
             let fill = if enabled { t.shade } else { t.canvas };
             self.p.block(Area(x - 29, y - 24, 58, 48), 20, fill);
-            self.p.icon(icon, x, y, 32, if enabled { t.on_shade } else { t.hint });
+            self.p
+                .icon(icon, x, y, 32, if enabled { t.on_shade } else { t.hint });
             if enabled {
                 self.add(Area(x - 34, row.1, 68, height), Act::Adjust(k, d));
             }
@@ -1346,20 +1401,20 @@ impl Frame {
         next.apply(Act::TuneBand(band), travel);
         next.held_band = Some(band);
         let t = self.p.t;
-        if next.receiver_build {
-            self.p.block(EQ_HINT, 0, t.canvas);
-            self.eq_hint(&next);
-        }
         self.p.block(Area(724, 14, 88, 56), 0, t.canvas);
-        // At +12 dB the 18 px thumb extends one row above its hit area.
-        self.p.block(Area(101, 76, 702, 158), 0, t.canvas);
-        self.p.block(EQ_GAIN, 0, t.canvas);
-        // Keep the preset buttons. Rebuild the remaining hits in their
-        // original order, including +/- at either end of the gain range.
+        // Keep the static controls. Rebuild the remaining hits in their original
+        // order, including +/- at either end of the gain range.
         self.hits
-            .retain(|(_, act)| matches!(act, Act::Preset(_) | Act::Flat));
+            .retain(|(_, act)| matches!(act, Act::Preset(_) | Act::Flat | Act::ExpandEq(false)));
         self.undo_action(next.settings.mixer.undo_ready());
-        self.eq_curve(&next);
+        if next.expanded_eq {
+            self.graphic_bands(&next, Some(band));
+            return;
+        }
+        self.p.block(EQ_HINT, 0, t.canvas);
+        self.eq_hint(&next);
+        self.p.block(EQ_GAIN, 0, t.canvas);
+        self.eq_curve(&next, Some(band));
         self.eq_band_controls(&next, false);
         self.add(EQ_MODE, Act::Detail(false));
         self.nav_hits(&next);
@@ -1372,7 +1427,7 @@ impl Frame {
         self.title("Equalizer");
         self.eq_hint(m);
         self.presets(m, true);
-        self.eq_curve(m);
+        self.eq_curve(m, None);
         if m.fine {
             self.eq_band_controls(m, true);
         } else {
@@ -1399,46 +1454,93 @@ impl Frame {
         } else {
             self.p.block(Area(292, 16, 148, 52), 26, t.shade);
             self.p.icon(Icon::Bands, 323, 42, 24, t.on_shade);
-            self.p.label(Area(337, 10, 94, 64), "Expand", 18, t.on_shade);
+            self.p
+                .label(Area(337, 10, 94, 64), "Expand", 18, t.on_shade);
             self.add(Area(284, 10, 164, 64), Act::ExpandEq(true));
         }
     }
     fn graphic_eq(&mut self, m: &Panel) {
         let t = self.p.t;
-        let c = &m.settings.mixer;
-        let selected = m.held_band.unwrap_or(m.band);
-        let gain = c.gain(selected);
         self.p.block(Area(36, 16, 122, 52), 26, t.rail);
         self.p.icon(Icon::Back, 62, 42, 26, t.key);
         self.p.label(Area(76, 10, 72, 64), "Back", 18, t.text);
         self.add(Area(28, 10, 138, 64), Act::ExpandEq(false));
-        self.p.text(Area(178, 8, 280, 68), "Graphic EQ", 30, t.text, true, false);
+        self.p
+            .text(Area(178, 8, 280, 68), "Graphic EQ", 30, t.text, true, false);
         self.presets(m, true);
+        self.graphic_bands(m, None);
+    }
+
+    fn graphic_bands(&mut self, m: &Panel, drag: Option<usize>) {
+        let t = self.p.t;
+        let c = &m.settings.mixer;
+        let selected = m.held_band.unwrap_or(m.band);
+        let gain = c.gain(selected);
+        let columns = eq_columns(56, 58, drag);
+        if drag.is_some() {
+            self.p.block(
+                Area(columns.start, 84, columns.end - columns.start, 290),
+                0,
+                t.canvas,
+            );
+            self.p.block(Area(178, 392, 124, 68), 0, t.canvas);
+            self.p.block(Area(538, 392, 124, 68), 0, t.canvas);
+            self.p.block(Area(310, 419, 220, 44), 0, t.canvas);
+        }
 
         // 13 continuous, finger-width lanes. The response and faders share
         // a zero line and each two-decibel step is exactly 18 pixels.
         let mut pts = [(0, 0); 13];
         for (i, pt) in pts.iter_mut().enumerate() {
             let r = Area(56 + 58 * i as i32, 84, 58, 290);
+            *pt = (r.cx(), 208 - 9 * i32::from(c.gain(i)));
+            self.add(r, Act::Band(i));
+            if !columns.contains(&r.cx()) {
+                continue;
+            }
             let active = i == selected;
             if active {
                 self.p.block(r, 22, tint(t.key, t.canvas, 15));
             }
-            self.p.text(Area(r.0, 332, 58, 40), BANDS[i], 16,
-                        if active { t.key } else { t.hint }, active, true);
-            *pt = (r.cx(), 208 - 9 * i32::from(c.gain(i)));
-            self.add(r, Act::Band(i));
+            self.p.text(
+                Area(r.0, 332, 58, 40),
+                BANDS[i],
+                16,
+                if active { t.key } else { t.hint },
+                active,
+                true,
+            );
         }
-        for (y, label) in [(100, "+12"), (154, "+6"), (208, "0"), (262, "-6"), (316, "-12")] {
-            self.p.label(Area(22, y - 15, 34, 30), label, 15, t.hint);
-            self.p.block(Area(67, y, 732, 1), 0, if y == 208 { t.hint } else { t.edge });
+        for (y, label) in [
+            (100, "+12"),
+            (154, "+6"),
+            (208, "0"),
+            (262, "-6"),
+            (316, "-12"),
+        ] {
+            if drag.is_none() {
+                self.p.label(Area(22, y - 15, 34, 30), label, 15, t.hint);
+            }
+            let x = columns.start.max(67);
+            self.p.block(
+                Area(x, y, columns.end.min(799) - x, 1),
+                0,
+                if y == 208 { t.hint } else { t.edge },
+            );
         }
         for &(x, y) in &pts {
+            if !columns.contains(&x) {
+                continue;
+            }
             self.p.block(Area(x - 3, 97, 6, 222), 3, t.track);
-            self.p.block(Area(x - 3, y.min(208), 6, (y - 208).abs()), 3, t.key);
+            self.p
+                .block(Area(x - 3, y.min(208), 6, (y - 208).abs()), 3, t.key);
         }
-        self.p.response(&pts);
+        self.p.response_in(&pts, columns.clone());
         for (i, &(x, y)) in pts.iter().enumerate() {
+            if !columns.contains(&x) {
+                continue;
+            }
             if i == selected {
                 self.p.dot(x, y, 16., t.key);
                 self.p.dot(x, y, 7., t.on_key);
@@ -1461,22 +1563,46 @@ impl Frame {
             } else {
                 (t.shade, t.on_shade)
             };
-            self.p.block(Area(x - 62, 392, 124, 68), 30, fill);
-            self.p.icon(icon, x, 426, 32, ink);
+            if drag.is_none() || knob == k {
+                self.p.block(Area(x - 62, 392, 124, 68), 30, fill);
+                self.p.icon(icon, x, 426, 32, ink);
+            }
             if enabled {
                 self.add(Area(x - 68, 384, 136, 84), Act::Adjust(knob, step));
             }
         }
-        self.p.label(Area(310, 383, 220, 38), &format!("{} Hz", HZ[selected]), 20, t.hint);
-        self.p.text(Area(310, 419, 220, 44), &db(gain), 28, t.key, true, true);
+        if drag.is_none() {
+            self.p.label(
+                Area(310, 383, 220, 38),
+                &format!("{} Hz", HZ[selected]),
+                20,
+                t.hint,
+            );
+        }
+        self.p
+            .text(Area(310, 419, 220, 44), &db(gain), 28, t.key, true, true);
     }
-    fn eq_curve(&mut self, m: &Panel) {
+    fn eq_curve(&mut self, m: &Panel, drag: Option<usize>) {
         let c = &m.settings.mixer;
         let t = self.p.t;
         let (band_start, band_step) = if m.factory_home { (101, 54) } else { (100, 56) };
+        let columns = eq_columns(band_start, band_step, drag);
+        if drag.is_some() {
+            // At +12 dB a held thumb extends above the band's hit area.
+            self.p.block(
+                Area(columns.start, 76, columns.end - columns.start, 158),
+                0,
+                t.canvas,
+            );
+        }
         let mut pts = [(0, 0); 13];
         for (i, pt) in pts.iter_mut().enumerate() {
             let r = Area(band_start + band_step * i as i32, 78, band_step, 156);
+            *pt = (r.cx(), 141 - (i32::from(c.gain(i)) * 27 / 7));
+            self.add(r, Act::Band(i));
+            if !columns.contains(&r.cx()) {
+                continue;
+            }
             let held = m.factory_home && m.held_band == Some(i);
             let selected = m.fine && i == m.band;
             if held {
@@ -1493,15 +1619,17 @@ impl Frame {
                 held || selected,
                 true,
             );
-            *pt = (r.cx(), 141 - (i32::from(c.gain(i)) * 27 / 7));
-            self.add(r, Act::Band(i));
         }
-        let guide_w = 12 * band_step;
+        let guide_x = columns.start.max(128);
+        let guide_w = columns.end.min(128 + 12 * band_step) - guide_x;
         for y in [95, 141, 187] {
-            self.p.block(Area(128, y, guide_w, 1), 0, t.edge)
+            self.p.block(Area(guide_x, y, guide_w, 1), 0, t.edge)
         }
-        self.p.response(&pts);
+        self.p.response_in(&pts, columns.clone());
         for (i, &(x, y)) in pts.iter().enumerate() {
+            if !columns.contains(&x) {
+                continue;
+            }
             let held = m.factory_home && m.held_band == Some(i);
             let selected = m.fine && m.band == i;
             if held {
@@ -1521,7 +1649,8 @@ impl Frame {
             let enabled = if d < 0 { m.band > 0 } else { m.band < 12 };
             if paint_labels {
                 self.p.block(Area(x - 54, 251, 108, 56), 24, t.rail);
-                self.p.icon(i, x, 279, 32, if enabled { t.key } else { t.edge });
+                self.p
+                    .icon(i, x, 279, 32, if enabled { t.key } else { t.edge });
             }
             if enabled {
                 self.add(Area(x - 62, 241, 124, 76), Act::Adjust(Knob::Band, d))
@@ -1638,11 +1767,7 @@ impl Frame {
             if m.can_use_sunlight() {
                 self.text_action(
                     Area(296, 10, 126, 64),
-                    if m.sunlight {
-                        "Exit sun"
-                    } else {
-                        "Sunlight"
-                    },
+                    if m.sunlight { "Exit sun" } else { "Sunlight" },
                     Act::Sunlight,
                     m.sunlight,
                 );
@@ -1845,14 +1970,18 @@ impl Frame {
         // Subtle quarter-scale tick dividers along the track (avoiding x=270 / x=570).
         for frac in [1, 2, 3] {
             let tx = track.0 + (track.2 * frac) / 4;
-            self.p
-                .block(Area(tx, track.1 + 2, 2, track.3 - 4), 1, tint(t.rail, t.track, 55));
+            self.p.block(
+                Area(tx, track.1 + 2, 2, track.3 - 4),
+                1,
+                tint(t.rail, t.track, 55),
+            );
         }
         if !muted {
             let vol = i32::from(m.master_vol.unwrap_or(0).min(40));
             let fill = (track.2 * vol + 20) / 40;
             if fill > 0 {
-                self.p.block(Area(track.0, track.1, fill, track.3), 5, t.key);
+                self.p
+                    .block(Area(track.0, track.1, fill, track.3), 5, t.key);
                 if fill >= 10 && fill <= track.2 - 6 {
                     let tip_x = track.0 + fill;
                     self.p.dot(tip_x, track.1 + 5, 6.5, t.key);

@@ -113,9 +113,9 @@ fn details(root: Option<&Path>, fb: Option<&Display>) -> Result<()> {
             hit(&mut ui, Act::Show(Page::Settings))?;
             hit(&mut ui, Act::Menu(Cmd::Open(View::Category(i))))?;
             capture(&ui, Some(&menus), &format!("group-{}", g.id), None)?;
-            for p in &g.sections {
-                hit(&mut ui, Act::Menu(Cmd::Open(View::Leaf(&p.id))))?;
-                capture(&ui, Some(&menus), &p.id, None)?;
+            for p in g.sections {
+                hit(&mut ui, Act::Menu(Cmd::Open(View::Leaf(p.id))))?;
+                capture(&ui, Some(&menus), p.id, None)?;
                 hit(&mut ui, Act::Menu(Cmd::Back))?;
             }
         }
@@ -439,8 +439,18 @@ mod tests {
     #[test]
     fn stage_slider_endpoints_accept_the_guest_touch_sequence() {
         let mut ui = Panel::default();
-        for (x, y) in [(44, 423), (244, 123), (538, 110), (334, 112), (672, 180), (786, 39)] {
-            let action = ui.render().pick(x, y).unwrap_or_else(|| panic!("Missed tap at {x},{y}"));
+        for (x, y) in [
+            (44, 423),
+            (244, 123),
+            (538, 110),
+            (334, 112),
+            (672, 180),
+            (786, 39),
+        ] {
+            let action = ui
+                .render()
+                .pick(x, y)
+                .unwrap_or_else(|| panic!("Missed tap at {x},{y}"));
             ui.apply_position(action, x, y);
         }
         assert_eq!(ui.settings.value("balance"), -15);
@@ -459,18 +469,18 @@ mod tests {
             check(&ui);
             hit(&mut ui, Act::Menu(Cmd::Open(View::Category(i)))).unwrap();
             check(&ui);
-            for p in &g.sections {
-                hit(&mut ui, Act::Menu(Cmd::Open(View::Leaf(&p.id)))).unwrap();
+            for p in g.sections {
+                hit(&mut ui, Act::Menu(Cmd::Open(View::Leaf(p.id)))).unwrap();
                 check(&ui);
                 count += 1;
-                for r in &p.rows {
+                for r in p.rows {
                     let mut test = ui.clone();
                     match r.kind {
                         Kind::Choice | Kind::Action | Kind::Toggle => {
-                            if matches!(r.id.as_str(), "undo" | "load_audio") {
+                            if matches!(r.id, "undo" | "load_audio") {
                                 continue;
                             }
-                            let a = Act::Menu(Cmd::Tap(&r.id));
+                            let a = Act::Menu(Cmd::Tap(r.id));
                             hit(&mut test, a).unwrap();
                             check(&test);
                             if let Some(View::Choices(id)) = test.menu.current() {
@@ -480,16 +490,16 @@ mod tests {
                         }
                         Kind::Range => {
                             if r.unit == "code" {
-                                hit(&mut test, Act::Menu(Cmd::Tap(&r.id))).unwrap();
+                                hit(&mut test, Act::Menu(Cmd::Tap(r.id))).unwrap();
                                 check(&test);
                                 for digit in [0, 5, 1, 4] {
                                     hit(&mut test, Act::Menu(Cmd::Digit(digit))).unwrap();
                                 }
                                 check(&test);
-                                hit(&mut test, Act::Menu(Cmd::AcceptCode(&r.id))).unwrap();
-                                assert_eq!(test.settings.value(&r.id), 514);
+                                hit(&mut test, Act::Menu(Cmd::AcceptCode(r.id))).unwrap();
+                                assert_eq!(test.settings.value(r.id), 514);
                             } else {
-                                hit(&mut test, Act::Menu(Cmd::Slide(&r.id))).unwrap();
+                                hit(&mut test, Act::Menu(Cmd::Slide(r.id))).unwrap();
                             }
                         }
                         Kind::Read => (),

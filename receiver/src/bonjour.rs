@@ -5,28 +5,11 @@ use std::{
     fs,
     io::Write,
     os::unix::process::CommandExt,
-    path::PathBuf,
     process::{Child, Command, Output, Stdio},
     time::Duration,
 };
 
-pub(crate) fn helper(name: &str) -> Result<PathBuf> {
-    // Use sibling ARM adapters in the private installation. The 8.11 shared
-    // libraries themselves are always resolved by the platform dynamic loader.
-    let executable = std::env::current_exe()?;
-    let directory =
-        if std::process::id() == 1 && executable == std::path::Path::new("/mnt/wireless") {
-            std::path::Path::new("/opt/avh-lab")
-        } else {
-            executable.parent().ok_or("Missing program directory")?
-        };
-    let path = directory.join(name);
-    require(
-        fs::symlink_metadata(&path)?.is_file(),
-        "Invalid media adapter",
-    )?;
-    Ok(path)
-}
+pub(crate) use crate::adapter::helper;
 
 /// One 8.11 media runtime per authorized accessory link.
 pub struct PioneerServer(Child);

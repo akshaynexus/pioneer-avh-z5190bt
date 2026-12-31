@@ -1,6 +1,6 @@
 # CVJ2791-G 8.11 Brightness Service Integration
 
-This document records the verified stock brightness/dimmer and read-only RTC/date-time service ABIs in the pinned Indian `CVJ2791-G.avh` 8.11 controller image (`SHA-256: f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269`), the bounded C adapters in [light.h](../panel/port/avh811/light.h) and [clock.h](../panel/port/avh811/clock.h), their ARM32 CPU verification in [light-check.rs](../tools/light-check.rs) and [native_clock.rs](../tools/native_clock.rs), and explicit integration notes for `controller.c` and `controller.ld`.
+This document records the verified stock brightness/dimmer and RTC/date-time service ABIs in the pinned Indian `CVJ2791-G.avh` 8.11 controller image (`SHA-256: f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269`), the bounded C adapters in [light.h](../panel/port/avh811/light.h) and [clock.h](../panel/port/avh811/clock.h), their ARM32 CPU verification in [light-check.rs](../tools/light-check.rs) and [native_clock.rs](../tools/native_clock.rs), and explicit integration notes for `controller.c` and `controller.ld`.
 
 ## Verified 8.11 Controller Brightness Path
 
@@ -94,6 +94,14 @@ The 60% cap is illustrative. The AVH-Z5190BT reference table allows 100% in all 
   * **STSMNG double-buffer consistency**: reads the volatile selector byte at `0xa0415160` before and after `stock_datetime_get()`, retrying up to 3 times on a mid-read flip and returning `0` if still torn.
   * **Wrap-safe staleness (`> 90000 ms`)**: if the decoded minute does not change for `> 90000 ms` (using unsigned `uint32_t` subtraction across rollover), `state->stale` latches and `avh_clock_read()` continues returning `0` across further rollovers until a real minute change occurs. Transient invalid/torn reads return `0` without resetting `last_change_ms` or reviving a frozen timestamp.
 
+## Setting receiver time
+
+The polling adapter above stays read-only. To change the clock, park, adjust **System → Date & time → Set date and time** and tap **Review**. Compare the two dates and times, then choose **Keep local** or **Set receiver**. If the receiver minute changes during review, review the new reading before applying. Only years 2000–2099 are eligible.
+
+[Material](../panel/src/ui/receiver_clock.rs) sends action 90 with the target minute and the exact reading it showed. [Task 31](../panel/port/avh811/controller.c) checks permission, the active input and the current minute again. The stock editor at `206066d4` and handlers `20606a84` and `20606b20` establish the calendar arguments and direction sent to `stock_datetime_set` at `20383ba0`. A request clears the local offset to avoid applying it twice. The display follows subsequent readings even if the receiver declines the request.
+
+[ARM clock tests](../tools/native_clock.rs) check the outgoing request. A successful dispatch cannot establish physical RTC retention.
+
 ## Integration Directions for `controller.c` and `controller.ld`
 
 1. **`panel/port/avh811/controller.ld`**: Add the verified stock XIP symbol definitions:
@@ -102,6 +110,7 @@ The 60% cap is illustrative. The AVH-Z5190BT reference table allows 100% in all 
    stock_backlight_duty = 0x20383444;
    stock_dimmer_mode    = 0x2037266c;
    stock_datetime_get   = 0x20383664;
+   stock_datetime_set   = 0x20383ba0;
    ```
 2. **`panel/port/avh811/controller.c`** (call only from Task 31 `avh_drain` on its stock stack, never from `avh_present` — which stock's `0x20333154` dispatcher executes synchronously on Task 31, nor hypothetically Task 30 — interrupts, or inside `avh_call`):
    * `#include "light.h"` and `#include "clock.h"`; store `struct avh_light_state light;` (initialized via `avh_light_reset(&state.light)`) and zero-initialized `struct avh_clock_state clock;` in `state`.

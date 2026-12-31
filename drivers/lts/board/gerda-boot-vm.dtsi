@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * VExpress fixture only. Select the Gerda machine descriptor before the
+ * VExpress fallback. Keep the emulated GIC, SP804, diagnostic PL011 and
+ * power controller. The boot CPU has MPIDR 1. CPU 0 stays parked in
+ * the VExpress boot monitor throughout this test.
+ */
+/delete-node/ &{/cpus/cpu@0};
+
+/ {
+	compatible = "panasonic,gerdac-hwe", "arm,vexpress,v2p-ca9", "arm,vexpress";
+	model = "Gerda-C boot test on VExpress";
+
+	aliases {
+		serial0 = &{/serial@48001000};
+		/delete-property/ serial1;
+		/delete-property/ serial2;
+		/delete-property/ serial3;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		linux,usable-memory-range = <0x60000000 0x09c00000>;
+	};
+
+	memory@60000000 {
+		/* QEMU offers 256 MiB. Only the requested 156 MiB may appear
+		 * as System RAM in Linux, even with a larger backing store.
+		 */
+		reg = <0x60000000 0x10000000>;
+	};
+
+	/* The VM has another 100 MiB beyond Linux's RAM limit. Use 4 MiB
+	 * there as device memory. Packet addresses stay in the controller's
+	 * original namespace and must never be dereferenced in this guest.
+	 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		gerda_vm_video: video@6a800000 {
+			reg = <0x6a800000 0x300000>;
+			no-map;
+		};
+
+		gerda_vm_isc: isc@6a400000 {
+			reg = <0x6a400000 0x4000>;
+			no-map;
+		};
+
+		gerda_vm_audio: audio@6a000000 {
+			reg = <0x6a000000 0x00400000>;
+			no-map;
+		};
+	};
+
+	/* One page of the unused VExpress SRAM backs the doorbells. */
+	isc@48004000 {
+		compatible = "avh,gerda-isc-vexpress";
+		reg = <0x48004000 0x1000>;
+		memory-region = <&gerda_vm_isc>;
+	};
+
+	/* The clock word and codec registers are scratch SRAM. */
+	vpu@48008000 {
+		compatible = "avh,gerda-vpu-vexpress";
+		reg = <0x48008000 0x4000>, <0x48006010 4>;
+		memory-region = <&gerda_vm_video>;
+	};
+
+	gerda-pcm {
+		compatible = "avh,gerda-pcm-vexpress";
+		memory-region = <&gerda_vm_audio>;
+	};
+
+	timer@1e000600 {
+		/* The stock interrupt tuple and the emulated 100 MHz rate. */
+		interrupts = <1 13 0x104>;
+		clocks = <&gerda_pclk>;
+	};
+};

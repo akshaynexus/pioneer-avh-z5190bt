@@ -232,6 +232,15 @@ static struct {
     /* Last accepted DAP2 request. Task 31 may withdraw conflicting stages
      * while stock owns the screen, never start one outside a Material grant. */
     uint32_t music_bits, music_pair, music_checked;
+    uint32_t transport_radio_item;
+    uint32_t radio_press_operation;
+    uint32_t radio_settings_contact;
+    uint32_t guide_sample, guide_before, guide_since;
+    uint8_t guide_revision, guide_wait;
+    uint8_t input_contact, mix_contact, disc_contact;
+    uint16_t mix_pending, mix_edited;
+    uint32_t mix_sent;
+    uint32_t usb_level_contact;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -393,7 +402,11 @@ static void invalidate(void) {
     uint16_t rect[4];
     stock_invalidate(rect);
 }
+static void catalog_reset(void);
+static void catalog_poll(uint32_t now);
+
 static void deactivate_services(void) {
+    catalog_reset();
     state.sound_blocked = 0;
     avh_sound_cancel();
     state.light_armed = 0;
@@ -408,6 +421,7 @@ static void deactivate_services(void) {
     state.volume_key = 0;
     state.osd_active = 0;
     state.telemetry_valid = 0;
+    state.guide_sample = 0;
     state.call_route = 0;
     state.want_query = 0;
     state.proj_packed = 0;
@@ -500,7 +514,7 @@ enum {
     PLAYBACK = 104,
     PROJECTION = 105,
     SEED = 106,
-    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM
+    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG
 };
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
@@ -583,6 +597,8 @@ static int32_t application(void *arg) {
     } else if (r->op == VOLUME) {
         flags = material_native_volume(load(&state.focus), (uint8_t)r->value,
                                        (uint8_t)(r->value >> 8), (uint8_t)(r->value >> 16));
+    } else if (r->op == CATALOG) {
+        flags = material_native_catalog(load(&state.focus), r->payload, sizeof(struct avh_catalog));
     } else if (r->op == TELEMETRY) {
         flags = material_native_telemetry(load(&state.focus), r->payload, sizeof(struct avh_telemetry));
     } else if (r->op == FLUSH_LOG) {
@@ -649,6 +665,12 @@ static int32_t application(void *arg) {
         state.transport_bt_generation = state.last_fb_bt_generation;
         state.transport_source = s.source;
         state.transport_session = s.session;
+        /* Use the releasing gesture's item even if feedback advances before
+         * dispatch. A transient interruption invalidates the entire hold. */
+        state.transport_radio_item = s.item;
+        if (s.source == MATERIAL_RADIO && r->op == MATERIAL_UP &&
+            state.radio_press_operation != (s.transport == MATERIAL_CANCEL_BEST_STATIONS ? 2u : 0u))
+            state.transport_radio_item = 0;
         state.transport_cmd = s.transport;
         state.transport_arg = s.argument;
     }
@@ -815,6 +837,26 @@ static void cancel_contact(uint32_t now) {
     }
 }
 
+#include "guidance.h"
+
+static uint32_t radio_settings_route(void);
+static void check_input_permission(int down);
+static void check_usb_level_contact(int down);
+static void check_fit_contact(int down);
+static void check_wheel_contact(int down);
+
+/* A contact may target the idle tuner or the current BSM scan. Keep an
+ * interruption sticky even if the route is restored before release. */
+static void check_radio_permission(void) {
+    if (state.radio_settings_contact && state.radio_settings_contact != UINT32_MAX &&
+        state.radio_settings_contact != radio_settings_route())
+        state.radio_settings_contact = UINT32_MAX;
+    if (state.radio_press_operation != UINT32_MAX &&
+        (state.source != MATERIAL_RADIO || !avh_radio_route_live() ||
+         avh_radio_operation() != state.radio_press_operation))
+        state.radio_press_operation = UINT32_MAX;
+}
+
 /* On Task 31 under visible ownership, check the shared Stage/tone gate
  * during a hold and again before UP. Value changes can be acknowledgements. */
 static void check_sound_permission(void) {
@@ -896,6 +938,19 @@ static void dispatch_contacts(uint32_t ms) {
             } else if (pressed || op == MATERIAL_DOWN) {
                 if (op == MATERIAL_DOWN && pressed)
                     op = MATERIAL_MOVE;
+                if (op == MATERIAL_DOWN) {
+                    state.radio_press_operation = state.source == MATERIAL_RADIO ?
+                                                  avh_radio_operation() : UINT32_MAX;
+                    state.radio_settings_contact = state.page == MATERIAL_PAGE_SETTINGS ||
+                                                   state.page == MATERIAL_PAGE_PLAYER ?
+                                                   radio_settings_route() : 0;
+                }
+                check_radio_permission();
+                check_guidance_permission();
+                check_input_permission(op == MATERIAL_DOWN);
+                check_usb_level_contact(op == MATERIAL_DOWN);
+                check_fit_contact(op == MATERIAL_DOWN);
+                check_wheel_contact(op == MATERIAL_DOWN);
                 if (op == MATERIAL_UP)
                     check_sound_permission();
                 store(&state.pressed, op != MATERIAL_UP);
@@ -1247,12 +1302,55 @@ static void read_projection(struct avh_telemetry *t) {
     if (label) avh_copy_utf8(t->proj_phone_name, sizeof t->proj_phone_name, label, 64);
 }
 
+/* Source 16 also carries Android Auto music. Pioneer's selector at
+ * 0x205da018 chooses group 24 before examining the USB media type.
+ * Keep the signed level bound to that group, including the idle CarPlay
+ * state. No authority here to open projection, change prompts or select USB. */
+static uint32_t android_level_ticket(void) {
+    uint32_t root = load(&state.root);
+    if (stock_front_source() != AVH_SYS_USB || stock_aap_connected() != 1 ||
+        stock_aap_media_focus() != 1 || stock_aap_nav_audio() ||
+        stock_aap_call_active() || stock_parking_brake() != 2 ||
+        !grant_live(root) || owner() != root ||
+        guidance_route() != ((AVH_SYS_USB << 24) | (AVH_EXT_AAP << 16))) return 0;
+    const uint8_t *bt = stock_bt_control_bank();
+    uint32_t cp = stock_carplay_active();
+    int32_t db = stock_sla_level();
+    if (!bt || bt[0x480] == 3 || word(0xa0475398) || (cp && cp != 3) ||
+        db < -4 || db > 4 || stock_front_source() != AVH_SYS_USB ||
+        stock_aap_connected() != 1 || stock_ext_mode()) return 0;
+    return AVH_SYS_USB | (24u << 8) | (cp << 16) | ((uint32_t)(uint8_t)db << 24);
+}
+
+/* Ordinary telemetry pauses while a button is held. A lost route stays
+ * invalid until the next press, including when playback resumes on USB. */
+static uint32_t usb_level_ticket(void) {
+    if (state.page != MATERIAL_PAGE_SETTINGS || state.detail != 4 ||
+        stock_front_source() != AVH_SYS_USB || stock_ext_mode()) return 0;
+    if (stock_aap_connected()) return android_level_ticket();
+    uint32_t type = stock_usb_media_type();
+    int32_t db = stock_sla_level();
+    if (type < 1 || type > 2 || db < -4 || db > 4 || stock_aap_connected()) return 0;
+    return AVH_SYS_USB | (type << 8) | ((uint32_t)(uint8_t)db << 24);
+}
+
+static void check_usb_level_contact(int down) {
+    if (down) state.usb_level_contact = usb_level_ticket();
+    else if (state.usb_level_contact && state.usb_level_contact != usb_level_ticket())
+        state.usb_level_contact = 0;
+}
+
 /* The stock SLA group switch at 0x205d9e40 checks Disc form and USB
  * media type (not USB device type). All its getters return the signed byte
  * at display + 0x1c4b2. Report an unavailable value outside the UI range. */
 static int32_t read_source_level(uint32_t front, uint32_t ext) {
     if (ext != 0) return INT8_MAX;
     switch (front) {
+    case AVH_SYS_RADIO:
+        /* The group at 0x205d9f78 maps AM to 1. FM is the reference
+         * and shares front source 2, so a front-source check alone is unsafe. */
+        if (stock_radio_band_type() != 2 || stock_radio_subband() > 2) return INT8_MAX;
+        break;
     case AVH_SYS_BTAUDIO:
     case AVH_SYS_AUX:
     case 13: /* Composite AV, distinct from AUX */
@@ -1289,6 +1387,11 @@ static uint32_t camera_signal(void) {
 }
 
 #include "phone_volume.h"
+#include "inputs.h"
+#include "mix.h"
+#include "video.h"
+#include "radio_settings.h"
+#include "steering.h"
 
 static int camera_can_open(uint32_t input, uint32_t mode) {
     /* 0x20408250 is the outstanding one-shot request, not video lock. */
@@ -1307,7 +1410,8 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     phone_volume_poll(now, front, ext);
     if (state.telemetry_valid && front == state.telemetry_front && ext == state.telemetry_ext &&
         now - state.telemetry_ms < (ta_wait.field && now - ta_wait.since < TA_TIMEOUT_MS ?
-                                     TA_REFRESH_MS : TELEMETRY_POLL_MS))
+                                     TA_REFRESH_MS : state.guide_wait || state.mix_pending ? GUIDE_REFRESH_MS :
+                                     radio_pty_poll(now, front) ? 175u : TELEMETRY_POLL_MS))
         return;
     /* TEL can supply the call screen but never creates a playback session.
      * Defer other interrupted routes while Home owns the display. */
@@ -1337,6 +1441,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     t.ext_mode = ext;
     t.usb_dev_type = stock_usb_device_type();
     read_projection(&t);
+    guidance_telemetry(&t, now);
     t.speaker_mode = stock_speaker_mode();
     t.rear_out = stock_rear_out();
     t.master_vol = (uint8_t)state.vol_last_packed;
@@ -1355,6 +1460,11 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
         avh_zero_bytes(t.avail_mask, sizeof t.avail_mask);
     avh_media_telemetry(&t);
     t.aux_en = stock_aux_setting();
+    input_telemetry(&t);
+    mix_telemetry(&t);
+    video_telemetry(&t);
+    radio_settings_telemetry(&t);
+    wheel_telemetry(&t);
     t.cam_en = camera_input();
     t.cam_polarity = t.cam_en ? stock_cam_polarity() : 0;
     t.cam_signal = camera_signal();
@@ -1371,7 +1481,14 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
         t.ta_mask |= 0x40;
         if (music_full_range()) t.ta_mask |= 0x20;
     }
-    t.sla_db = read_source_level(front, ext);
+    if (front == AVH_SYS_USB && t.aap_connected) {
+        uint32_t ticket = android_level_ticket();
+        t.sla_db = ticket && t.carplay_raw == ((ticket >> 16) & 255u) &&
+                   t.proj_audio_focus == AVH_PROJ_AA_MEDIA ?
+                   (int8_t)(ticket >> 24) : INT8_MAX;
+    } else {
+        t.sla_db = read_source_level(front, ext);
+    }
     t.autoeq_en = stock_autoeq_enabled();
     t.autoeq_mic = stock_autoeq_mic();
     t.autoeq_measured = stock_autoeq_measured();
@@ -1436,6 +1553,7 @@ static void sync_services(uint32_t now) {
     sync_telemetry(now, root);
     if (osd || !grant_live(root) || owner() != root)
         return;
+    catalog_poll(now);
     /* Consume the most recent LIGHT from this batch, including MOVE while
      * pressed and the final UP. A pending repaint must not stall a drag. */
     if (state.light_armed && state.light_dirty && state.light_retries == 0)
@@ -1502,8 +1620,15 @@ static void sync_services(uint32_t now) {
         sync_source_feedback(now, root);
     if (!load(&state.disabled) && !load(&state.lost) && !load(&state.bypass) &&
         load(&state.focus) && load(&state.visible) && owner() == root && back()) {
-        if (load(&state.pressed))
+        if (load(&state.pressed)) {
+            check_radio_permission();
+            check_guidance_permission();
+            check_input_permission(0);
+            check_usb_level_contact(0);
+            check_fit_contact(0);
+            check_wheel_contact(0);
             check_sound_permission();
+        }
         if (avh_sound_pending())
             avh_sound_sync(now);
         if (!load(&state.pressed) && !state.ignoring && !avh_sound_pending())
@@ -1644,7 +1769,7 @@ static void gate_music(uint32_t *bits, uint32_t *pair) {
 
 /* Execute only explicit native requests. All arguments originate in the
  * shared ABI and are checked before narrowing to the stock command widths. */
-static int update_eligible(uint32_t front) {
+static int parked_action_eligible(uint32_t front) {
     uint32_t cp = stock_carplay_active(), root = load(&state.root);
     return (cp == 0 || cp == 3) && !stock_aap_connected() &&
            !stock_ext_mode() && !stock_cam_mode() && !phone_busy() &&
@@ -1652,6 +1777,35 @@ static int update_eligible(uint32_t front) {
            grant_live(root) && owner() == root && !avh_vol_osd_flags() &&
            stock_front_source() == front;
 }
+
+/* The 8.11 date editor at 0x206066d4 forwards calendar fields to the stock
+ * six-byte BCD service. Its + and - handlers at 0x20606a84 and 0x20606b20
+ * pass 1 and 2. The service returns 1 on dispatch, before RTC feedback. */
+extern uint32_t stock_datetime_set(uint32_t year, uint32_t month, uint32_t day,
+                                   uint32_t hour, uint32_t minute, uint32_t direction);
+static uint32_t apply_receiver_clock(uint32_t target, uint32_t expected) {
+    const uint32_t jan_2000 = 10957u * 1440u;
+    uint32_t front = stock_front_source();
+    if (target < jan_2000 || target > AVH_CLOCK_MINUTES_MAX || !expected ||
+        target == expected || expected != state.local || front < 1 || front > 34 ||
+        !state.clock_sampled || !state.clock.has_sample || state.clock.stale ||
+        !input_contact_valid(front) || !autoeq_idle() || !parked_action_eligible(front)) return 0;
+    uint32_t days = (target - jan_2000) / 1440u, year = 2000, month = 1, n;
+    while (days >= (n = 337u + avh_clock_days_in_month(year, 2))) {
+        days -= n;
+        ++year;
+    }
+    while (month < 12 && days >= (n = avh_clock_days_in_month(year, month))) {
+        days -= n;
+        ++month;
+    }
+    if (avh_clock_read(&state.clock, stock_tick()) != expected ||
+        !input_contact_valid(front) || !autoeq_idle() || !parked_action_eligible(front)) return 0;
+    return stock_datetime_set(year, month, days + 1, target / 60u % 24u,
+                              target % 60u, target > expected ? 1 : 2);
+}
+
+#include "catalog.h"
 
 static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_action) {
     uint32_t arg = (uint32_t)a;
@@ -1674,20 +1828,39 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
     case AVH_ACT_SLA: {
         /* The wire value at 0x20ce2290 is signed +4..-4, used at 0x205da97c.
          * The payload carries no source, so revalidate the sender's route. */
-        if (a < -4 || a > 4 || (uint32_t)b != stock_front_source())
-            return 0;
-        int32_t current = read_source_level((uint32_t)b, stock_ext_mode());
-        if (current == INT8_MAX || current == a ||
-            stock_front_source() != (uint32_t)b || stock_ext_mode()) return 0;
+        uint32_t stamp = (uint32_t)b, front = stamp & 255u;
+        if (a < -4 || a > 4 || front != stock_front_source()) return 0;
+        if (front == AVH_SYS_USB && stamp != front) {
+            if (state.page != MATERIAL_PAGE_SETTINGS || state.detail != 4 ||
+                stamp != state.usb_level_contact || stamp != android_level_ticket() ||
+                (int8_t)(stamp >> 24) == a) return 0;
+            state.usb_level_contact = 0;
+            uint8_t db = (uint8_t)a;
+            return stock_audio_value(AVH_VAL_SLA, 1, &db, 0);
+        }
+        int32_t current = read_source_level(front, stock_ext_mode());
+        if (current == INT8_MAX || current == a) return 0;
+        if (front == AVH_SYS_USB && state.page == MATERIAL_PAGE_SETTINGS && state.detail == 4) {
+            uint32_t ticket = state.usb_level_contact;
+            state.usb_level_contact = 0;
+            if (!ticket || ticket != usb_level_ticket() || ((ticket >> 8) & 255u) > 2 ||
+                (int8_t)(ticket >> 24) != current) return 0;
+        }
+        if (front == AVH_SYS_RADIO) {
+            uint32_t sub = (stamp >> 16) & 255u;
+            uint32_t route = front | (2u << 8) | (sub << 16);
+            if (stamp != (route | ((uint32_t)(uint8_t)current << 24)) ||
+                (state.radio_settings_contact && state.radio_settings_contact != route) ||
+                !input_granted(front) || !radio_settings_live(front, 2, sub) ||
+                radio_settings_route() != route || stock_sla_level() != current) return 0;
+        } else if (stamp != front) return 0;
+        if (stock_front_source() != front || stock_ext_mode()) return 0;
         uint8_t db = (uint8_t)a;
         return stock_audio_value(AVH_VAL_SLA, 1, &db, 0);
     }
     case AVH_ACT_TA_SET:
     case AVH_ACT_TA_STEP:
         return ta_action(op, arg, (uint32_t)b, stock_tick());
-    case AVH_ACT_TA_MODE:
-        stock_win_open(63, AVH_WIN_EMPTY, 0, 0);
-        break;
     case AVH_ACT_CROSSOVER_HP: return avh_high_pass(arg, (uint32_t)b);
     case AVH_ACT_REAR_OUT:
         if (arg > 1 || stock_ext_mode() != 0 || stock_front_source() != 1 ||
@@ -1709,6 +1882,55 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         if (arg == 1 && (b || !autoeq_idle() || stock_autoeq_measured() != 2)) return 0;
         return arg <= 2 ? stock_audio_cmd(55 + arg, 0) : 0;
     case AVH_ACT_DIMMER_PERSIST: return avh_dimmer_persist(arg, b);
+    case AVH_ACT_AV_INPUT:
+    case AVH_ACT_BEEP:
+    case AVH_ACT_BT_RING:
+    case AVH_ACT_AV_SIGNAL:
+    case AVH_ACT_AUX_SIGNAL:
+    case AVH_ACT_APP_RADIO:
+    case AVH_ACT_AUTO_MIX:
+    case AVH_ACT_DEMO:
+    case AVH_ACT_DRIVER_SIDE:
+    case AVH_ACT_AA_LAUNCH:
+    case AVH_ACT_MUTE_LEVEL:
+    case AVH_ACT_KEYBOARD_LANG:
+        return autoeq_idle() ? input_action(op, arg, (uint32_t)b) : 0;
+    case AVH_ACT_DVD_ASPECT:
+    case AVH_ACT_DVD_ANGLE:
+    case AVH_ACT_DVD_AUTO:
+    case AVH_ACT_PHOTO_INTERVAL:
+    case AVH_ACT_DVD_SUBTITLE:
+    case AVH_ACT_DVD_AUDIO:
+    case AVH_ACT_DVD_MENU:
+        return video_action(op, arg, (uint32_t)b);
+    case AVH_ACT_SCREEN_FIT:
+        return fit_action(arg, (uint32_t)b);
+    case AVH_ACT_MIX_DURATION:
+    case AVH_ACT_MIX_DISPLAY:
+    case AVH_ACT_MIX_CUT:
+    case AVH_ACT_MIX_STYLE:
+    case AVH_ACT_MIX_FLASH:
+    case AVH_ACT_MIX_EFFECT:
+    case AVH_ACT_KEY_MEMO:
+    case AVH_ACT_KEY_MODE:
+    case AVH_ACT_KEY_TONE:
+    case AVH_ACT_KEY_LEVEL:
+        return autoeq_idle() ? mix_action(op, arg, (uint32_t)b) : 0;
+    case AVH_ACT_RADIO_FM_STEP:
+    case AVH_ACT_RADIO_AM_STEP:
+    case AVH_ACT_RADIO_LOCAL_FM:
+    case AVH_ACT_RADIO_LOCAL_AM:
+    case AVH_ACT_RADIO_REGIONAL:
+    case AVH_ACT_RADIO_ALTERNATE:
+    case AVH_ACT_RADIO_AUTO_PI:
+    case AVH_ACT_RADIO_ALARM:
+    case AVH_ACT_RADIO_TRAFFIC:
+    case AVH_ACT_RADIO_NEWS:
+        return autoeq_idle() ? radio_settings_action(op, arg, (uint32_t)b) : 0;
+    case AVH_ACT_RADIO_PTY:
+        return autoeq_idle() ? radio_pty_action(arg, (uint32_t)b) : 0;
+    case AVH_ACT_WHEEL_ASSIGN:
+        return wheel_action(arg, (uint32_t)b);
     case AVH_ACT_SMARTPHONE_MODE:
         if (arg < 2 || arg > 4) return 0;
         stock_smartphone_mode_set(arg);
@@ -1728,8 +1950,15 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         return perform_bt_action(op, arg, (uint32_t)b);
     case AVH_ACT_FOLDER_STEP: return avh_folder_step(a, (uint32_t)b);
     case AVH_ACT_DISC_OPEN: return avh_disc_open();
-    case AVH_ACT_MEDIA_LIST: return avh_media_list((uint32_t)b);
+    case AVH_ACT_MEDIA_LIST:
+    case AVH_ACT_LIST_SCROLL:
+    case AVH_ACT_LIST_PLAY:
+    case AVH_ACT_LIST_BACK:
+    case AVH_ACT_LIST_UP:
+        return catalog_action(op, a, (uint32_t)b);
     case AVH_ACT_PHONE_VOLUME: return phone_volume_step(a, (uint32_t)b);
+    case AVH_ACT_GUIDANCE_STEP:
+    case AVH_ACT_GUIDANCE_MUTE: return guidance_action(op, a, (uint32_t)b);
     case AVH_ACT_DAP_SYNC: {
         /* Normal Linux version from ISC startup (0x202ea040). Stock 820
          * must never receive the private SYSTEM opcode. */
@@ -1818,8 +2047,9 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         if (!front || !avh_media_route_live(front)) return 0;
         return avh_source_open_pioneer(arg);
     }
+    case AVH_ACT_SET_CLOCK: return apply_receiver_clock(arg, (uint32_t)b);
     case AVH_ACT_SYSTEM_INFO: {
-        if (arg || b || !update_eligible(1)) return 0;
+        if (arg || b || !parked_action_eligible(1)) return 0;
         /* Window 44 reads its page separately at 0x20514880. Reset to
          * System as in 0x2050ae14, then push System Information as in
          * 0x205060cc (row 0x79b). Its renderer rechecks brake and source
@@ -1844,8 +2074,12 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         return rc;
     }
     case AVH_ACT_SOURCE_OFF:
-        if (arg <= 1 || arg > AVH_SYS_MAX || stock_front_source() != arg ||
-            (b != 0 && (b != AVH_ACT_SYSTEM_INFO || !update_eligible(arg)))) return 0;
+        if (arg <= 1 || arg > AVH_SYS_MAX || stock_front_source() != arg) return 0;
+        if (b == AVH_ACT_RADIO_FM_STEP) {
+            if (arg != AVH_SYS_RADIO || state.radio_settings_contact == UINT32_MAX ||
+                !autoeq_idle() || !input_granted(arg) ||
+                !radio_settings_live(arg, stock_radio_band_type(), stock_radio_subband())) return 0;
+        } else if (b != 0 && (b != AVH_ACT_SYSTEM_INFO || !parked_action_eligible(arg))) return 0;
         stock_select_source(1, 0);
         break;
     case AVH_ACT_EQ_PRESET:
@@ -1875,6 +2109,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
                          state.transport_source == state.source;
     uint32_t cmd = state.transport_cmd, arg = state.transport_arg;
     uint32_t expected_front = state.transport_front;
+    uint32_t radio_item = state.transport_radio_item;
     uint32_t expected_phone = state.transport_bt_generation;
     state.want_select = state.want_transport = 0;
     if (transport) source = state.source;
@@ -1914,7 +2149,9 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         if (selecting)
             rc = avh_source_select(source);
         else if (transport) {
-            if (source != MATERIAL_BLUETOOTH ||
+            if (source == MATERIAL_RADIO)
+                rc = avh_radio_transport(cmd, arg, expected_front, radio_item);
+            else if (source != MATERIAL_BLUETOOTH ||
                 (expected_phone && expected_phone == state.bt_generation &&
                  state.bt_audio && state.bt_occupied && read_bt_devices(0)))
                 rc = avh_source_transport(source, cmd, arg, expected_front);
@@ -1946,11 +2183,19 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         log_event(now, AVH_LOG_SYS_ACTION, action.op, action.a, rc);
     }
     if (ready() && load(&state.focus) == focus) {
-        int handoff = selecting || action.op == AVH_ACT_OPEN_PIONEER_SRC ||
-                      action.op == AVH_ACT_MEDIA_LIST;
-        int dialog = action.op == AVH_ACT_AUTOEQ_MEASURE || action.op == AVH_ACT_TA_MODE ||
+        int handoff = selecting || action.op == AVH_ACT_OPEN_PIONEER_SRC;
+        int dialog = action.op == AVH_ACT_AUTOEQ_MEASURE ||
                      action.op == AVH_ACT_OPEN_CAMERA || action.op == AVH_ACT_SYSTEM_INFO;
-        if (action.op == AVH_ACT_CAM_EN || action.op == AVH_ACT_CAM_GUIDES ||
+        if ((action.op >= AVH_ACT_AV_INPUT && action.op <= AVH_ACT_DEMO) ||
+            (action.op >= AVH_ACT_DRIVER_SIDE && action.op <= AVH_ACT_KEY_MODE) ||
+            (action.op >= AVH_ACT_KEY_TONE && action.op <= AVH_ACT_KEY_LEVEL) ||
+            action.op == AVH_ACT_MIX_EFFECT || action.op == AVH_ACT_KEY_MEMO ||
+            (action.op >= AVH_ACT_DVD_ASPECT && action.op <= AVH_ACT_DVD_MENU) ||
+            (action.op >= AVH_ACT_RADIO_FM_STEP && action.op <= AVH_ACT_RADIO_NEWS) ||
+            action.op == AVH_ACT_RADIO_PTY || action.op == AVH_ACT_WHEEL_ASSIGN ||
+            action.op == AVH_ACT_SCREEN_FIT ||
+            action.op == AVH_ACT_GUIDANCE_STEP || action.op == AVH_ACT_GUIDANCE_MUTE ||
+            action.op == AVH_ACT_CAM_EN || action.op == AVH_ACT_CAM_GUIDES ||
             action.op == AVH_ACT_CAM_POLARITY || action.op == AVH_ACT_CAM_SIGNAL ||
             action.op == AVH_ACT_OPEN_CAMERA || action.op == AVH_ACT_SYSTEM_INFO)
             state.telemetry_ms = now - TELEMETRY_POLL_MS;

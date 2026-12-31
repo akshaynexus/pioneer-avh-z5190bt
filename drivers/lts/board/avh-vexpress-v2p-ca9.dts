@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* QEMU vexpress-a9 only. Real CoreTile and Gerda boards use separate DTs. */
+#include "vexpress-v2p-ca9.dts"
+
+/ {
+	/*
+	 * QEMU 11.2 hw/timer/arm_mptimer.c, timerblock_scale().
+	 * With zero prescaler the MPCore private timer counts every 10 ns.
+	 */
+	qemu_twd_clock: clock-twd {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+	};
+};
+
+&{/timer@1e000600} {
+	clocks = <&qemu_twd_clock>;
+};
+
+/*
+ * QEMU leaves the motherboard SP810 address at 0x10001000 unmapped.
+ * Both inputs of each emulated SP804 at 0x10011000 and 0x10012000
+ * take a fixed 1 MHz (QEMU hw/timer/arm_timer.c, sp804_properties).
+ * Keep the original APB clock and interrupt lines.
+ */
+&v2m_sysctl {
+	status = "disabled";
+};
+
+&v2m_timer01 {
+	clocks = <&v2m_refclk1mhz>, <&v2m_refclk1mhz>, <&smbclk>;
+};
+
+&v2m_timer23 {
+	clocks = <&v2m_refclk1mhz>, <&v2m_refclk1mhz>, <&smbclk>;
+};

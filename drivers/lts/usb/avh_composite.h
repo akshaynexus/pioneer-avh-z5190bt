@@ -4,6 +4,7 @@
  * the stock USB descriptor override parameters supplied by funcmng.
  */
 #include <linux/usb/composite.h>
+#include "avh_iap2.h"
 
 USB_GADGET_COMPOSITE_OPTIONS();
 
@@ -65,6 +66,10 @@ static int avh_add_functions(struct usb_configuration *config)
 		if (rc)
 			return rc;
 	}
+#ifdef COMPANION_DESCRIPTORS
+	COMPANION_DESCRIPTORS(functions[1]->fs_descriptors);
+	COMPANION_DESCRIPTORS(functions[1]->hs_descriptors);
+#endif
 	return 0;
 }
 
@@ -79,6 +84,7 @@ static int avh_bind(struct usb_composite_dev *cdev)
 			goto fail;
 		}
 	}
+	iap2_opts(instances[0])->legacy_poll = true;
 	rc = configure_companion(instances[1]);
 	if (rc)
 		goto fail;

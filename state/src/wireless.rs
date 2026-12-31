@@ -36,6 +36,8 @@ pub const ERR_PHONE: u8 = 5;
 pub const ERR_LINK: u8 = 6;
 pub const ERR_ACCESSORY: u8 = 7;
 pub const ERR_IDENTITY: u8 = 8;
+pub const ERR_ANDROID_IDENTITY: u8 = 9;
+pub const ERR_MFI_HELPER: u8 = 10;
 
 /// Keep the shared network status independent of the requested phone app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +67,11 @@ impl Report {
                 || (self.platform == Mode::Apple.mask()
                     && matches!(
                         (self.error, self.state),
-                        (ERR_ACCESSORY, ENDED) | (ERR_IDENTITY, ENDED | PAIR)
-                    )))
+                        (ERR_ACCESSORY | ERR_MFI_HELPER, ENDED) | (ERR_IDENTITY, ENDED | PAIR)
+                    ))
+                || (self.platform == Mode::Android.mask()
+                    && self.error == ERR_ANDROID_IDENTITY
+                    && self.state == ENDED))
             && self.platform & !self.configured == 0
             && (self.state != ACTIVE || self.platform != 0)
             && (!self.session_in_progress() || self.error == 0)
@@ -103,6 +108,9 @@ impl Report {
             _ if self.error == ERR_AP => ("Setup failed", Failed),
             _ if self.error == ERR_RADIO => ("Check failed", Failed),
             _ if self.error == ERR_LINK => ("Connection lost", Failed),
+            ENDED if matches!(self.error, ERR_ANDROID_IDENTITY | ERR_MFI_HELPER) => {
+                ("Adapter detected", Waiting)
+            }
             ENDED => ("Disconnected", Unknown),
             _ => ("Status unknown", Unknown),
         };
@@ -134,6 +142,8 @@ impl Report {
                 ERR_BRIDGE => "Android Auto couldn’t start",
                 ERR_ACCESSORY => "CarPlay authentication failed",
                 ERR_IDENTITY => "CarPlay setup needed",
+                ERR_ANDROID_IDENTITY => "Android Auto setup needed",
+                ERR_MFI_HELPER => "CarPlay setup needed",
                 _ => "Wireless connection failed",
             }
         } else {
@@ -169,6 +179,7 @@ impl Report {
             _ if self.other(mode) => "Wi-Fi in use",
             _ if self.error == ERR_ACCESSORY => "CarPlay auth failed",
             _ if self.error == ERR_IDENTITY => "Connect USB first",
+            _ if matches!(self.error, ERR_ANDROID_IDENTITY | ERR_MFI_HELPER) => "Setup needed",
             _ if self.error != 0 => "Wireless failed",
             PAIR => "Pair via Bluetooth",
             AP => "5 GHz network ready",
@@ -195,6 +206,9 @@ impl Report {
             PAIR => "Waiting for Bluetooth",
             JOIN => "Wi-Fi connecting",
             ACTIVE => "Wireless projection active",
+            ENDED if matches!(self.error, ERR_ANDROID_IDENTITY | ERR_MFI_HELPER) => {
+                "Wi-Fi detected"
+            }
             ENDED if self.error != 0 => "Wireless session failed",
             ENDED => "Wi-Fi disconnected",
             DETECTED => "Wi-Fi detected",
@@ -238,6 +252,8 @@ impl Report {
             ERR_BRIDGE => "Check the Android Auto USB bridge and retry.",
             ERR_ACCESSORY => "Disconnect wired CarPlay and retry, or use USB.",
             ERR_IDENTITY => "Start CarPlay by USB, then unplug and try again.",
+            ERR_ANDROID_IDENTITY => "Check the receiver certificate and phone trust store.",
+            ERR_MFI_HELPER => "Check the CarPlay authorization service on this receiver.",
             ERR_PHONE if mode == Mode::Apple => {
                 "Confirm CarPlay is enabled on your iPhone and retry."
             }
@@ -394,6 +410,44 @@ mod tests {
         assert_eq!(r.view(Mode::Android).title, "Pair your phone");
         r.platform = Mode::Android.mask();
         assert!(r.validated().is_none());
+    }
+
+    #[test]
+    fn local_receiver_setup_failures_stay_with_their_platform() {
+        for (mode, other, error, title) in [
+            (
+                Mode::Android,
+                Mode::Apple,
+                ERR_ANDROID_IDENTITY,
+                "Android Auto setup needed",
+            ),
+            (
+                Mode::Apple,
+                Mode::Android,
+                ERR_MFI_HELPER,
+                "CarPlay setup needed",
+            ),
+        ] {
+            let mut report = Report {
+                configured: 3,
+                platform: mode.mask(),
+                state: ENDED,
+                error,
+            };
+            assert_eq!(report.validated(), Some(report));
+            assert!(report.view(mode).failed);
+            assert_eq!(report.view(mode).title, title);
+            assert_eq!(report.view(mode).wifi, "Adapter detected");
+            assert_eq!(report.for_mode(mode), "Setup needed");
+            assert!(!report.view(other).failed);
+            assert_eq!(report.for_mode(other), "Wi-Fi idle");
+            assert_ne!(report.detail(mode), report.detail(other));
+            report.state = ACTIVE;
+            assert!(report.validated().is_none());
+            report.state = ENDED;
+            report.platform = other.mask();
+            assert!(report.validated().is_none());
+        }
     }
 
     #[test]

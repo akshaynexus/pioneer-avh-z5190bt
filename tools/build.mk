@@ -18,7 +18,7 @@ LOCAL := tools/bin/unsquashfs tools/bin/mksquashfs tools/bin/binwalk tools/lib/l
 .PHONY: receiver receiver-native receiver-image home-arm home-host unicorn \
   native-package-tests native-light-check native-sound-check native-sources-check \
   native-compact-stress-bin native-compact-stress
-NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs tools/native_services.rs tools/native_ports.rs tools/native_sources.rs tools/native_touch.rs tools/native_clock.rs tools/native_crop.rs tools/build.mk
+NATIVE_CHECK_DEPS := tools/native-check.rs tools/arm_cpu.rs $(wildcard tools/native_*.rs) tools/build.mk
 # Cross-compile the freestanding display task and the independent host tools.
 # No Linux image, driver build or system VM is needed.
 # Serialize the two Cargo builds for the desktop controller emulator.
@@ -27,10 +27,32 @@ vm-stock vm-stock-test: stock
 	tools/firmware-vm.sh $(if $(filter vm-stock-test,$@),--test)
 
 # Isolated Linux guest with virtual radios. This target never builds a USB update.
-.PHONY: vm-wireless-test
-vm-wireless-test: host stock tools kernel out/radios-armv7
-	+target/release/pioneer vm
+.PHONY: vm-wireless-test vm-wireless-6-test vm-wireless-gerda-6-test vm-wireless-compare
+vm-wireless-test: VM_CASE = vm
+vm-wireless-6-test: VM_CASE = vm-lts
+vm-wireless-gerda-6-test: VM_CASE = vm-gerda
+vm-wireless-compare: VM_CASE = vm-both
+vm-wireless-test vm-wireless-6-test vm-wireless-gerda-6-test vm-wireless-compare: host stock tools kernel out/radios-armv7
+	@if [[ "$(VM_CASE)" != vm && ! -s out/lts/SHA256SUMS ]]; then echo "Build the 6.18 lab first with ./build.sh linux-6" >&2; exit 1; fi
+	+target/release/pioneer $(VM_CASE)
 	+$(MAKE) -C linux-dap wireless-test
+
+# The interactive VExpress guests start the Linux panel from rcS. They share
+# the verified ARM filesystem. No firmware container is created or installed.
+PANEL_VMS := vm-linux-3 vm-linux-6 vm-linux-3-test vm-linux-6-test vm-gerda-6 vm-gerda-6-test vm-linux-compare
+.PHONY: $(PANEL_VMS)
+vm-linux-3 vm-linux-3-test: PANEL_KERNELS = 3
+vm-linux-6 vm-linux-6-test vm-gerda-6 vm-gerda-6-test: PANEL_KERNELS = 6
+vm-gerda-6 vm-gerda-6-test: export AVH_PANEL_GERDA := 1
+vm-linux-3 vm-linux-6 vm-linux-3-test vm-linux-6-test vm-linux-compare: export AVH_PANEL_GERDA := 0
+vm-linux-compare: PANEL_KERNELS = 3 6
+# Exercise slot lifetime and backpressure outside the timed comparison.
+vm-linux-6-test vm-gerda-6-test: export AVH_PANEL_RETAIN := 1
+$(PANEL_VMS): desktop stock tools kernel out/radios-armv7
+	@if [[ "$(PANEL_KERNELS)" == *6* && ! -s out/lts/SHA256SUMS ]]; then echo "Build the 6.18 lab first with ./build.sh linux-6" >&2; exit 1; fi
+	+target/release/pioneer vm-root
+	tools/make-bench.sh
+	$(if $(filter vm-linux-compare,$@),tools/compare-panels.sh,tools/run-boot.sh --linux-$(PANEL_KERNELS) $(if $(filter %-test,$@),--self-test))
 
 vm-material vm-test: out/native/controller-vm
 vm-test vm-material vm-native vm-native-test vm-native-bench: stock host
@@ -117,7 +139,7 @@ native-compact-stress-bin: home-host
 	+cargo build --locked --release -p avh-panel --example compact_stress
 .PHONY: vm-render-bench
 native-compact-stress: native-compact-stress-bin
-vm-render-bench native-compact-stress: home-arm panel/tests/compact_harness.c panel/examples/compact_stress.rs
+vm-render-bench native-compact-stress: home-arm panel/tests/compact_harness.c panel/port/avh811/bridge.h panel/examples/compact_stress.rs
 ifeq ($(MAKECMDGOALS),vm-render-bench)
 	+cargo build --locked --release -p avh-panel --example compact_stress
 endif
@@ -140,6 +162,7 @@ endif
 		ld.lld -m armelf -static -e _start --no-undefined --gc-sections \
 			"$$tmp/compact_harness.o" "$$input" -o "$$tmp/compact-stress"; \
 		if [[ "$@" == vm-render-bench ]]; then \
+			echo 'AVH-STEP 1/1 Rendering benchmark'; \
 			target/release/examples/compact_stress "$$tmp/compact-stress" --render-bench; \
 			exit 0; \
 		fi; \
@@ -207,6 +230,26 @@ $(LOCAL) &: tools/get-tools.sh tools/packages.txt tools/qemu-packages.txt
 probe: stock host tools kernel
 	target/release/pioneer probe
 kernel: $(KERNEL)
+# Same ARM guest, audio fixtures and IPC on each reference board.
+.PHONY: linux-3-test linux-compare kernel-tools
+kernel-tools:
+	@test -x tools/bin/unsquashfs && test -x tools/qemu/qemu-system-arm || tools/get-tools.sh
+linux-3-test: kernel stock kernel-tools
+	+tools/compare-kernels.sh out/vm
+linux-compare: kernel stock kernel-tools
+	@test -s out/lts/SHA256SUMS || { echo "Build the 6.18 lab first with ./build.sh linux-6" >&2; exit 1; }
+	(cd out/lts && sha256sum --check --quiet SHA256SUMS)
+	+AVH_RUNS=$${AVH_RUNS:-6} tools/compare-kernels.sh out/vm out/lts
+
+# Both comparisons at once. Everything is built before the first timed run.
+.PHONY: all-compare
+all-compare: desktop stock tools kernel kernel-tools out/radios-armv7
+	@test -s out/lts/SHA256SUMS || { echo "Build the 6.18 lab first with ./build.sh linux-6" >&2; exit 1; }
+	(cd out/lts && sha256sum --check --quiet SHA256SUMS)
+	+target/release/pioneer vm-root
+	tools/make-bench.sh
+	+tools/compare-all.sh
+
 $(KERNEL) &: drivers/build-reference.sh drivers/SHA256SUMS $(SHARED)
 	+drivers/build-reference.sh
 out/radios-armv7: drivers/build-virtual.sh drivers/bluez.mk drivers/VIRTUAL-SHA256SUMS tools/radios.rs $(SHARED)

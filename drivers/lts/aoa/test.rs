@@ -1,13 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Exercise the stock userspace ABI only through the VExpress dummy controller.
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    path::{Path, PathBuf},
+    process::Command,
     thread::sleep,
     time::{Duration, Instant},
 };
 
+const SYS_ACS: &str = "/sys/class/usbmisc/aoaACS0";
+const SYS_HID: &str = "/sys/class/aoahid/aoaHID0";
+const DUMMY: &str = "/sys/devices/platform/dummy_hcd.0";
+const IN: i16 = 1;
+const OUT: i16 = 4;
+const ERR: i16 = 8;
+const HUP: i16 = 16;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
 unsafe extern "C" {
     fn ioctl(fd: i32, request: u32, ...) -> i32;
+    fn poll(fd: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
+}
+
+#[repr(C)]
+struct Control {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
+    timeout_ms: u32,
+    data: *mut u8,
+}
+
+const _: () = assert!(size_of::<Control>() == 16);
+
+fn control(usb: &File, request: u8, index: u16, data: &mut [u8]) -> io::Result<()> {
+    let mut ctrl = Control {
+        request_type: if request == 51 { 0xc0 } else { 0x40 },
+        request,
+        value: 0,
+        index,
+        length: data.len().try_into().unwrap(),
+        timeout_ms: 2000,
+        data: data.as_mut_ptr(),
+    };
+    // USBDEVFS_CONTROL on ARM32. The synchronous ioctl holds the slice
+    // for the complete transfer, including the two-byte protocol reply.
+    let n = unsafe { ioctl(usb.as_raw_fd(), 0xc0105500, &mut ctrl) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    assert_eq!(n as usize, data.len());
+    Ok(())
+}
+
+fn usbfs(dev: &Path) -> io::Result<File> {
+    assert!(dev.starts_with(DUMMY));
+    let number = |key: &str| {
+        fs::read_to_string(dev.join(key))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+    OpenOptions::new().write(true).read(true).open(format!(
+        "/dev/bus/usb/{:03}/{:03}",
+        number("busnum"),
+        number("devnum")
+    ))
+}
+
+fn negotiate(protocol: u16) -> io::Result<()> {
+    let mut found = None;
+    until(|| {
+        found = fs::read_dir("/sys/bus/usb/devices")
+            .unwrap()
+            .flatten()
+            .find_map(|d| {
+                let dev = d.path().canonicalize().ok()?;
+                if !dev.starts_with(DUMMY) {
+                    return None;
+                }
+                for (name, value) in [
+                    ("idVendor", "fffe"),
+                    ("idProduct", "0001"),
+                    ("product", "Accessory fixture"),
+                    ("manufacturer", "AVH lab"),
+                    ("bConfigurationValue", "1"),
+                ] {
+                    if fs::read_to_string(dev.join(name)).ok()?.trim() != value {
+                        return None;
+                    }
+                }
+                Some(dev)
+            });
+        found.is_some()
+    });
+    let usb = usbfs(&found.unwrap())?;
+    assert!(!Path::new(SYS_ACS).exists() && !Path::new(SYS_HID).exists());
+    assert_eq!(
+        control(&usb, 53, 0, &mut []).unwrap_err().raw_os_error(),
+        Some(32)
+    );
+    let mut bytes = [0; 2];
+    control(&usb, 51, 0, &mut bytes)?;
+    assert_eq!(u16::from_le_bytes(bytes), protocol);
+    for (index, field) in [
+        c"AVH lab",
+        c"Virtual receiver",
+        c"USB transport test",
+        c"1.0",
+        c"https://example.invalid/avh",
+        c"lab-0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        control(
+            &usb,
+            52,
+            index as u16,
+            &mut field.to_bytes_with_nul().to_vec(),
+        )?;
+    }
+    control(&usb, 53, 0, &mut [])
 }
 
 #[track_caller]
@@ -19,40 +144,100 @@ fn until(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-fn main() -> io::Result<()> {
-    let path = "/sys/class/misc/aoaACS0";
+#[track_caller]
+fn events(file: &File, events: i16, timeout_ms: i32) -> i16 {
+    let mut p = PollFd {
+        fd: file.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    assert!(unsafe { poll(&mut p, 1, timeout_ms) } >= 0);
+    p.revents
+}
+
+fn fixture(product: u16) -> io::Result<PathBuf> {
     until(|| {
-        fs::canonicalize(path).is_ok_and(|p| p.starts_with("/sys/devices/platform/dummy_hcd.0"))
+        [SYS_ACS, SYS_HID]
+            .iter()
+            .all(|s| fs::canonicalize(s).is_ok_and(|p| p.starts_with(DUMMY)))
     });
-    let mut acs = OpenOptions::new()
+    assert_eq!(
+        fs::read_to_string(format!("{SYS_ACS}/dev"))?.trim(),
+        "180:192"
+    );
+    let devices = fs::read_to_string("/proc/devices")?;
+    let major = devices
+        .lines()
+        .find_map(|line| line.strip_suffix(" aoahid"))
+        .unwrap()
+        .trim();
+    assert_eq!(
+        fs::read_to_string(format!("{SYS_HID}/dev"))?.trim(),
+        format!("{major}:0")
+    );
+    let node = fs::canonicalize(SYS_ACS)?;
+    let dev = node
+        .ancestors()
+        .find(|p| p.join("idProduct").exists())
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dev.join("idProduct"))?.trim(),
+        format!("{product:04x}")
+    );
+    assert_eq!(fs::read_to_string(dev.join("idVendor"))?.trim(), "18d1");
+    Ok(dev.to_owned())
+}
+
+fn open() -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .read(true)
         .custom_flags(2048)
-        .open("/dev/aoaACS0")?;
-    let mut data = [0u8; 512];
-    assert_eq!(
-        acs.read(&mut data).unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-    for len in [1, 63, 64, 511, 512, 513, 2048] {
-        let bytes: Vec<_> = (0..len).map(|i| (i * 19 + 1) as u8).collect();
-        acs.write_all(&bytes)?;
-        let mut offset = 0;
-        until(|| {
-            match acs.read(&mut data[..97]) {
-                Ok(n) => {
-                    assert_eq!(data[..n], bytes[offset..offset + n]);
-                    offset += n;
-                }
-                Err(e) => assert_eq!(e.kind(), ErrorKind::WouldBlock),
-            }
-            offset == len
-        });
+        .open("/dev/aoaACS0")
+}
+
+fn remove() -> io::Result<()> {
+    assert!(Command::new("/bin/busybox")
+        .args(["rmmod", "g_avh_lab"])
+        .status()?
+        .success());
+    until(|| !Path::new(SYS_ACS).exists() && !Path::new(SYS_HID).exists());
+    Ok(())
+}
+
+fn bulk(acs: &mut File, len: usize, chunk: usize) -> io::Result<()> {
+    let bytes: Vec<_> = (0..len).map(|i| (i * 19 + len) as u8).collect();
+    assert_eq!(events(acs, IN | OUT, 0), OUT);
+    assert_eq!(acs.write(&bytes)?, len);
+    let mut data = vec![0; chunk];
+    let mut offset = 0;
+    while offset < len {
+        assert_eq!(events(acs, IN, 2000), IN, "poll for {len} at {offset}");
+        let n = acs.read(&mut data)?;
+        assert!(n > 0);
+        assert_eq!(data[..n], bytes[offset..offset + n]);
+        if chunk >= len && len <= 5120 {
+            assert_eq!(n, len, "ten-packet bulk read");
+        }
+        offset += n;
     }
-    let mut hid = OpenOptions::new().write(true).open("/dev/aoaHID0")?;
-    let payload: Vec<u8> = (0..77).collect();
-    let fields = [17u16, 77];
-    let hdr = [17u32 | (77 << 16), payload.as_ptr() as u32];
+    Ok(())
+}
+
+fn reset(dev: &Path, acs: &mut File) -> io::Result<()> {
+    let usb = usbfs(dev)?;
+    // USBDEVFS_RESET on the enumerated dummy device, with ACS still open.
+    let rc = unsafe { ioctl(usb.as_raw_fd(), 0x5514, 0) };
+    assert_eq!(rc, 0, "USBDEVFS_RESET: {}", io::Error::last_os_error());
+    assert_eq!(events(acs, IN, 2000), ERR);
+    assert_eq!(acs.read(&mut [0; 4]).unwrap_err().raw_os_error(), Some(32));
+    bulk(acs, 1025, 2048)
+}
+
+fn check_hid(hid: &mut File) -> io::Result<()> {
+    let payload: Vec<u8> = (0..141).collect();
+    let fields = [17u16, 141];
+    let hdr = [17u32 | (141 << 16), payload.as_ptr() as u32];
     let id = 17u32;
     assert_eq!(
         unsafe { ioctl(hid.as_raw_fd(), 0x40045000, fields.as_ptr()) },
@@ -71,17 +256,144 @@ fn main() -> io::Result<()> {
             .trim()
             == "Y"
     });
+    Ok(())
+}
+
+fn shared_read(acs: &mut File) -> io::Result<()> {
+    let mut other = open()?;
+    acs.write_all(b"two opens")?;
+    assert_eq!(events(&other, IN, 2000), IN);
+    let mut prefix = [0; 4];
+    other.read_exact(&mut prefix)?;
+    assert_eq!(&prefix, b"two ");
+    drop(other);
+    assert_eq!(events(acs, IN, 0), IN);
+    let mut suffix = [0; 5];
+    acs.read_exact(&mut suffix)?;
+    assert_eq!(&suffix, b"opens");
+    Ok(())
+}
+
+fn unplug_while_reading() -> io::Result<()> {
+    let mut blocking = File::open("/dev/aoaACS0")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let reader = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        blocking.read(&mut [0; 1])
+    });
+    rx.recv().unwrap();
+    sleep(Duration::from_millis(25));
+    assert!(!reader.is_finished());
+    remove()?;
+    until(|| reader.is_finished());
+    // The dummy host can complete a pending URB with EPROTO before the
+    // hub reports unplug. Stock read maps this to EIO. A reader woken
+    // after the hub disconnect gets ENODEV directly.
+    let error = reader.join().unwrap().unwrap_err().raw_os_error();
+    assert!(
+        matches!(error, Some(5) | Some(19)),
+        "blocked read: {error:?}"
+    );
+    Ok(())
+}
+
+fn standard() -> io::Result<()> {
+    let dev = fixture(0x2d00)?;
+    let mut acs = open()?;
+    shared_read(&mut acs)?;
+    assert_eq!(events(&acs, IN | OUT, 0), OUT);
     assert_eq!(
-        acs.read(&mut data).unwrap_err().kind(),
+        acs.read(&mut [0; 4]).unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
-    assert!(std::process::Command::new("/bin/busybox")
-        .args(["rmmod", "g_avh_lab"])
+    for len in [1, 63, 64, 511, 512, 513, 2048, 4096, 5120, 5121, 16384] {
+        bulk(&mut acs, len, 97)?;
+    }
+    for len in [1024, 2049, 4096, 5120] {
+        bulk(&mut acs, len, 8192)?;
+    }
+    let mut hid = OpenOptions::new().write(true).open("/dev/aoaHID0")?;
+    check_hid(&mut hid)?;
+    println!("AVH-AOA USB major, HID class, shared opens, poll and ten-packet RX PASS");
+    reset(&dev, &mut acs)?;
+    drop(acs);
+    let mut acs = open()?;
+    bulk(&mut acs, 513, 600)?;
+    println!("AVH-AOA reset error, recovery and close/reopen PASS");
+    // Stop consuming the loopback stream. Once all 32 gadget buffers
+    // fill, the host's 16 bounded asynchronous writes must back up.
+    let block = vec![0x5a; 65536];
+    let mut count = 0;
+    loop {
+        match acs.write(&block) {
+            Ok(n) => {
+                assert_eq!(n, block.len());
+                count += 1;
+                assert!(count <= 18);
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::WouldBlock);
+                break;
+            }
+        }
+    }
+    assert!(count >= 16);
+    // Let the last completions run before testing the steady-state queue.
+    while events(&acs, OUT, 100) == OUT {
+        assert_eq!(acs.write(&block)?, block.len());
+        count += 1;
+        assert!(count <= 18);
+    }
+    assert_eq!(events(&acs, OUT, 0), 0);
+    remove()?;
+    assert_eq!(events(&acs, IN | OUT, 2000), ERR | HUP);
+    assert_eq!(acs.read(&mut [0; 4]).unwrap_err().raw_os_error(), Some(19));
+    assert_eq!(hid.write(&[17, 0, 0]).unwrap_err().raw_os_error(), Some(19));
+    for (product, protocol) in [(0x2d01, 1), (0x2d04, 2), (0x2d05, 2)] {
+        assert!(Command::new("/bin/busybox")
+            .args([
+                "insmod",
+                "/lib/g_avh_lab.ko",
+                &format!("product=0x{product:04x}"),
+                &format!("protocol={protocol}")
+            ])
+            .status()?
+            .success());
+        negotiate(protocol)?;
+        fixture(product)?;
+        println!("AVH-AOA protocol {protocol} control negotiation and 18d1:{product:04x} re-enumeration PASS");
+        let mut next = open()?;
+        assert_eq!(acs.write(&[1]).unwrap_err().raw_os_error(), Some(19));
+        assert_eq!(hid.write(&[17, 0, 0]).unwrap_err().raw_os_error(), Some(19));
+        bulk(&mut next, 512, 1024)?;
+        if protocol == 2 {
+            let mut next_hid = OpenOptions::new().write(true).open("/dev/aoaHID0")?;
+            check_hid(&mut next_hid)?;
+        }
+        unplug_while_reading()?;
+        assert_eq!(events(&next, IN | OUT, 2000), ERR | HUP);
+        assert_eq!(next.read(&mut [0; 4]).unwrap_err().raw_os_error(), Some(19));
+    }
+    println!("AVH-AOA bounded TX, disconnect, stale descriptors and four product IDs PASS");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    standard()?;
+    assert!(Command::new("/bin/busybox")
+        .args(["rmmod", "aoa_acs"])
         .status()?
         .success());
-    until(|| !std::path::Path::new(path).exists());
-    until(|| acs.read(&mut data).unwrap_err().raw_os_error() == Some(19));
-    assert_eq!(hid.write(&[17, 0, 0]).unwrap_err().raw_os_error(), Some(19));
+    for module in ["aoa-acs", "g_avh_lab"] {
+        assert!(Command::new("/bin/busybox")
+            .args(["insmod", &format!("/lib/{module}.ko"), "legacy_hid_index=1"])
+            .status()?
+            .success());
+    }
+    fixture(0x2d00)?;
+    check_hid(&mut OpenOptions::new().write(true).open("/dev/aoaHID0")?)?;
+    remove()?;
+    println!("AVH-AOA HID descriptor byte offsets and stock packet numbers PASS");
     println!("AVH-AOA-PASS");
     Ok(())
 }

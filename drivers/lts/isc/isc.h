@@ -29,6 +29,7 @@ struct isc_memory {
 #define ISC_ATTACH_POST _IOWR(0x5c, 0x15, struct isc_memory)
 #define ISC_DETACH_POST _IOWR(0x5c, 0x16, struct isc_memory)
 
+bool isc_is_loopback(void);
 int isc_send(unsigned int dest, unsigned int route, const void *buf, unsigned int length);
 int isc_receive(unsigned int route, void *buf, unsigned int length);
 long isc_memory_ioctl(struct file *file, unsigned int cmd, void __user *arg);

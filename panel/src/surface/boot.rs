@@ -1,5 +1,7 @@
 //! Material is a first-class BusyBox service. It renders its own Home screen
 //! before any display client connects. No direct accesses to panel registers.
+use super::mapped::Channel;
+use super::phone::Frames;
 use super::{open, refresh, reply, Event, Page, Result, Session};
 use crate::screen::{Display, Touch};
 use avh_state::{
@@ -9,7 +11,7 @@ use avh_state::{
 };
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -20,7 +22,6 @@ use std::{
     },
     path::Path,
     process::{self, Command, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 const APP: &str = "/opt/avh-lab/avh-panel";
@@ -82,6 +83,37 @@ struct Output {
     fb: Display,
     touch: Touch,
 }
+struct Projection {
+    client: UnixStream,
+    ready: bool,
+    ticket: Option<[u8; 16]>,
+    frames: Option<Frames>,
+    gesture: avh_state::projection_input::Gesture,
+}
+impl Projection {
+    // The receiver acknowledges actual frame presentation once. Fail closed
+    // on any other message and repaint Material when the receiver goes away.
+    fn active(&mut self, touch: &mut Touch) -> io::Result<bool> {
+        let mut byte = [0];
+        match self.client.read(&mut byte) {
+            Ok(1)
+                if !self.ready
+                    && byte == [1]
+                    && self.ticket.is_none()
+                    && self.frames.as_ref().is_none_or(|f| f.presented) =>
+            {
+                touch.cancel_contact();
+                self.ready = true;
+                self.gesture = Default::default();
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
 impl Output {
     fn open(fb: u8, event: u8) -> Result<Self> {
         let fb = Display::open(&format!("/dev/fb{fb}"))?;
@@ -106,6 +138,11 @@ fn vexpress() -> bool {
             .any(|id| id == b"arm,vexpress,v2p-ca9")
     })
 }
+enum Reply<'a> {
+    Rgba(UnixStream),
+    Uyvy(UnixStream),
+    Mapped(&'a mut Channel),
+}
 struct Desktop {
     ui: Session,
     route: Route,
@@ -114,6 +151,9 @@ struct Desktop {
     paints: u64,
     changed: bool,
     yuv: Vec<u8>,
+    mapped: Option<Channel>,
+    projection: Option<Projection>,
+    profile: Option<[u64; 5]>,
 }
 impl Desktop {
     fn new(ui: Session, virtual_board: bool) -> Self {
@@ -131,11 +171,21 @@ impl Desktop {
             paints: 0,
             changed: true,
             yuv: Vec::new(),
+            mapped: None,
+            projection: None,
+            profile: (virtual_board
+                && fs::read_to_string("/proc/cmdline").is_ok_and(|v| {
+                    v.split_ascii_whitespace()
+                        .any(|s| s == "avh_panel_profile=1")
+                }))
+            .then_some([0; 5]),
         }
     }
     fn state(&self) -> String {
         let output = if self.paused {
             "suspended"
+        } else if self.projection.is_some() {
+            "projection"
         } else if self.display.is_some() {
             "framebuffer"
         } else {
@@ -162,8 +212,11 @@ impl Desktop {
         )
     }
     fn present(&mut self) -> Result<()> {
+        if self.projection.is_some() {
+            return Ok(());
+        }
         if let Some(screen) = &self.display {
-            screen.fb.show(&self.ui.frame)?;
+            screen.fb.show(self.ui.frame())?;
             self.paints += 1;
         }
         Ok(())
@@ -191,6 +244,14 @@ impl Desktop {
     }
     fn owner(&mut self, request: Request) -> Result<bool> {
         let path = Path::new(SETTINGS);
+        if matches!(request, Request::Stop | Request::Suspend | Request::Release) {
+            self.projection = None;
+        }
+        if matches!(request, Request::Stop | Request::Suspend | Request::Release)
+            && self.mapped.take().is_some()
+        {
+            self.route = Route::Released;
+        }
         match request {
             Request::Status => (),
             Request::LoadVirtualProfile => {
@@ -209,7 +270,7 @@ impl Desktop {
                 self.ui.panel.headlights = Some(night);
                 if self.ui.panel.sync_illumination() {
                     self.ui.panel.settings.save(path)?;
-                    self.ui.frame = self.ui.panel.render();
+                    self.ui.redraw(None);
                     self.changed = true;
                     if !self.paused {
                         self.present()?;
@@ -242,6 +303,8 @@ impl Desktop {
                     return Err("Panel suspended".into());
                 }
                 let output = Output::open(f, e)?;
+                self.mapped = None;
+                self.projection = None;
                 self.ui.cancel();
                 self.display = Some(output);
                 self.route = Route::Granted(f, e);
@@ -251,15 +314,100 @@ impl Desktop {
                     return Err(e);
                 }
             }
-            Request::Surface(_) | Request::Video(_) => {
-                return Err("Expected a control message".into())
-            }
+            Request::Project
+            | Request::ProjectManaged
+            | Request::ProjectVideo
+            | Request::MapVideo
+            | Request::Surface(_)
+            | Request::Video(_) => return Err("Expected a control message".into()),
         }
         Ok(true)
     }
     fn request(&mut self, mut client: UnixStream) -> Result<bool> {
         local(&client)?;
         let req = Request::read(&mut client)?;
+        if req == Request::ProjectVideo {
+            let projection = self.projection.as_mut().ok_or("No projection owner")?;
+            let ticket = projection
+                .ticket
+                .ok_or("Video already bound or unavailable")?;
+            let format = self
+                .display
+                .as_ref()
+                .and_then(|d| d.fb.phone_format())
+                .ok_or("Unsupported phone display")?;
+            // The ticket travels separately from the command header, so a
+            // decoder left over from a revoked lease cannot claim its successor.
+            client.set_read_timeout(Some(Duration::from_millis(40)))?;
+            let mut supplied = [0; 16];
+            client.read_exact(&mut supplied)?;
+            if supplied != ticket {
+                return Err("Stale projection video client".into());
+            }
+            projection.frames = Some(Frames::offer(client, format)?);
+            projection.ticket = None;
+            return Ok(true);
+        }
+        if matches!(req, Request::Project | Request::ProjectManaged) {
+            let managed = req == Request::ProjectManaged;
+            // A managed decoder gets a staging buffer only. It never opens
+            // the screen. Direct framebuffer access remains VExpress-only.
+            let available = !self.paused
+                && self.projection.is_none()
+                && if managed {
+                    matches!(self.route, Route::Granted(_, _) | Route::Virtual)
+                        && self
+                            .display
+                            .as_ref()
+                            .is_some_and(|d| d.fb.phone_format().is_some())
+                } else {
+                    self.route == Route::Virtual
+                        && vexpress()
+                        && matches!(Output::virtual_pair(), Some((0, _)))
+                };
+            if let Some(display) = self.display.as_mut().filter(|_| available) {
+                let mut grant = [1; 17];
+                let ticket = if managed {
+                    let mut id = [0; 16];
+                    File::open("/dev/urandom")?.read_exact(&mut id)?;
+                    grant[1..].copy_from_slice(&id);
+                    Some(id)
+                } else {
+                    None
+                };
+                client.write_all(if managed { &grant } else { &grant[..1] })?;
+                client.set_nonblocking(true)?;
+                self.ui.cancel();
+                display.touch.cancel_contact();
+                self.projection = Some(Projection {
+                    client,
+                    ready: false,
+                    ticket,
+                    frames: None,
+                    gesture: Default::default(),
+                });
+            } else {
+                client.write_all(&[0])?;
+            }
+            return Ok(true);
+        }
+        if req == Request::MapVideo {
+            if self.paused
+                || self.display.is_some()
+                || matches!(self.route, Route::Surface | Route::Video)
+            {
+                client.write_all(&[0])?;
+            } else {
+                // Negotiation carries no event. An older kernel can reject the
+                // descriptor offer and the owner can still use the byte protocol.
+                if let Ok(channel) = Channel::offer(client) {
+                    self.mapped = Some(channel);
+                    self.route = Route::Video;
+                    self.ui.cancel();
+                }
+            }
+            return Ok(true);
+        }
         if let Request::Surface(event) | Request::Video(event) = req {
             let route = if matches!(req, Request::Video(_)) {
                 Route::Video
@@ -270,6 +418,7 @@ impl Desktop {
             // can acquire a surface, and a priority suspension always wins.
             if self.paused
                 || self.display.is_some()
+                || self.mapped.is_some()
                 || self.route != route
                     && (event != Event::Resume
                         || matches!(self.route, Route::Surface | Route::Video))
@@ -277,31 +426,76 @@ impl Desktop {
                 reply(client, None)?;
                 return Ok(true);
             }
-            if matches!(event, Event::Close | Event::Suspend) {
-                self.ui.cancel();
-                self.route = Route::Released;
-                self.yuv = Vec::new();
-                reply(client, None)?;
-                return Ok(true);
-            }
             self.route = route;
-            self.changed |= self.ui.event(event, Path::new(SETTINGS))?;
             client.set_write_timeout(Some(Duration::from_millis(500)))?;
-            if self.changed && route == Route::Video {
-                self.yuv.resize(uyvy::SIZE, 0);
-                uyvy::convert(self.ui.frame.p.pixels.data(), &mut self.yuv)?;
-                client.write_all(&(uyvy::SIZE as u32).to_le_bytes())?;
-                client.write_all(&self.yuv)?;
-            } else {
-                reply(client, self.changed.then(|| self.ui.frame.p.pixels.data()))?;
-            }
-            self.changed = false;
+            self.respond(
+                event,
+                if route == Route::Video {
+                    Reply::Uyvy(client)
+                } else {
+                    Reply::Rgba(client)
+                },
+            )?;
             return Ok(true);
         }
         let keep = self.owner(req)?;
         // The caller closing early must not turn a stop into a restart.
         let _ = client.write_all(self.state().as_bytes());
         Ok(keep)
+    }
+    fn respond(&mut self, event: Event, mut dest: Reply<'_>) -> Result<()> {
+        if matches!(event, Event::Close | Event::Suspend) {
+            if let (Event::Close, Some([events, frames, render, convert, transfer])) =
+                (event, self.profile)
+            {
+                let _ = fs::write("/tmp/panel-timing",format!(
+                    "events={events} frames={frames} render_us={render} convert_us={convert} socket_us={transfer}"
+                ));
+            }
+            self.ui.cancel();
+            self.route = Route::Released;
+            self.yuv = Vec::new();
+            match dest {
+                Reply::Mapped(c) => c.reply(false)?,
+                Reply::Uyvy(s) | Reply::Rgba(s) => reply(s, None)?,
+            }
+            return Ok(());
+        }
+        let start = self.profile.as_ref().map(|_| Instant::now());
+        self.changed |= self.ui.event(event, Path::new(SETTINGS))?;
+        if let (Some(p), Some(t)) = (&mut self.profile, start) {
+            p[0] += 1;
+            p[2] += t.elapsed().as_micros() as u64;
+        }
+        let rgba = self.ui.frame().p.pixels.data();
+        if self.changed && !matches!(dest, Reply::Rgba(_)) {
+            let start = self.profile.as_ref().map(|_| Instant::now());
+            if let Reply::Mapped(c) = &mut dest {
+                c.convert(rgba)?;
+            } else {
+                self.yuv.resize(uyvy::SIZE, 0);
+                uyvy::convert(rgba, &mut self.yuv)?;
+            }
+            if let (Some(p), Some(t)) = (&mut self.profile, start) {
+                p[1] += 1;
+                p[3] += t.elapsed().as_micros() as u64;
+            }
+        }
+        let start = self.profile.as_ref().map(|_| Instant::now());
+        match dest {
+            Reply::Mapped(c) => c.reply(self.changed)?,
+            Reply::Uyvy(mut s) if self.changed => {
+                s.write_all(&(uyvy::SIZE as u32).to_le_bytes())?;
+                s.write_all(&self.yuv)?;
+            }
+            Reply::Uyvy(s) => reply(s, None)?,
+            Reply::Rgba(s) => reply(s, self.changed.then_some(rgba))?,
+        }
+        if let (Some(p), Some(t)) = (&mut self.profile, start) {
+            p[4] += t.elapsed().as_micros() as u64;
+        }
+        self.changed = false;
+        Ok(())
     }
     fn tick(&mut self) -> Result<()> {
         if self.ui.event(Event::Poll, Path::new(SETTINGS))? {
@@ -313,20 +507,70 @@ impl Desktop {
         }
         Ok(())
     }
-    fn input(&mut self) -> Result<()> {
-        let timeout = Duration::from_millis(20);
+    fn input(&mut self, listener: &UnixListener, timeout: Duration) -> Result<()> {
+        if let Some(projection) = &mut self.projection {
+            let display = self.display.as_mut().ok_or("Missing projection input")?;
+            let touch = &mut display.touch;
+            let live = projection.active(touch)?
+                && projection.frames.as_mut().is_none_or(|frames| {
+                    if let Err(e) = frames.step(|pixels| display.fb.phone_frame(pixels)) {
+                        eprintln!("Phone video stopped: {e}");
+                        return false;
+                    }
+                    true
+                });
+            if live {
+                touch.input.configure(&self.ui.panel.settings, false);
+                let event = touch.project(
+                    listener,
+                    &mut projection.gesture,
+                    projection.frames.as_ref().and_then(Frames::wake),
+                    display.fb.size().0,
+                    timeout.min(Duration::from_millis(20)),
+                )?;
+                if let Some(input) = event.filter(|_| projection.ready) {
+                    // A slow or dead receiver cannot hold the screen. End the
+                    // lease on a short write, never split or replay a gesture.
+                    if projection.client.write(&input.packet()).ok() == Some(5) {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+            touch.cancel_contact();
+            self.projection = None;
+            self.ui.redraw(None);
+            return self.present();
+        }
+        if let Some(mut channel) = self.mapped.take() {
+            if let Some(event) = channel.wait(listener, timeout)? {
+                if event == Event::Resume {
+                    channel.resumed = true;
+                } else if !channel.resumed && !matches!(event, Event::Close | Event::Suspend) {
+                    return Err("Mapped surface must resume first".into());
+                }
+                self.respond(event, Reply::Mapped(&mut channel))?;
+            }
+            if self.route == Route::Video {
+                self.mapped = Some(channel);
+            }
+            return Ok(());
+        }
         let Some(screen) = &mut self.display else {
-            thread::sleep(timeout);
+            Touch::wait_with_control(None, listener, self.ui.frame(), timeout)?;
             return Ok(());
         };
-        let m = &mut self.ui.panel;
+        let m = &self.ui.panel;
         screen.touch.input.configure(
             &m.settings,
             m.page == Page::Settings && m.menu.calibrating(),
         );
         let previous = screen.touch.input.preview();
-        let action = screen.touch.wait(&self.ui.frame, timeout)?;
+        let action =
+            Touch::wait_with_control(Some(&mut screen.touch), listener, self.ui.frame(), timeout)?;
         if let Some((a, x)) = action {
+            let m = &mut self.ui.panel;
             let old = m.settings.clone();
             if let Some(policy) = m.apply_position(a, x, screen.touch.input.last_y()) {
                 let _ = refresh(m, Some(policy));
@@ -337,7 +581,7 @@ impl Desktop {
         }
         let preview = screen.touch.input.preview();
         if action.is_some() || preview != previous {
-            self.ui.frame = m.preview(preview);
+            self.ui.redraw(preview);
             self.changed = true;
             self.present()?;
         }
@@ -373,8 +617,10 @@ fn serve() -> Result<()> {
             }
             tick = Instant::now();
         }
-        if let Err(e) = desktop.input() {
+        let until_tick = Duration::from_millis(500).saturating_sub(tick.elapsed());
+        if let Err(e) = desktop.input(&listener, until_tick) {
             eprintln!("Panel released: {e}");
+            desktop.projection = None;
             desktop.display = None;
             desktop.ui.cancel();
             if desktop.route != Route::Virtual {
@@ -415,6 +661,32 @@ pub fn command(args: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Panel;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapped_video_does_not_keep_or_steal_focus() {
+        use std::io::Read;
+        fn offer(desk: &mut Desktop, expected: u8) -> UnixStream {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            Request::MapVideo.write(&mut client).unwrap();
+            assert!(desk.request(server).unwrap());
+            let mut tag = [0];
+            client.read_exact(&mut tag).unwrap();
+            assert_eq!(tag, [expected]);
+            client
+        }
+        let mut desk = Desktop::new(Session::new(Panel::default()), false);
+        let mut stream = offer(&mut desk, 1);
+        assert!(!desk.mapped.as_ref().unwrap().resumed);
+        drop(offer(&mut desk, 0));
+        desk.owner(Request::Suspend).unwrap();
+        assert!(desk.mapped.is_none());
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        drop(offer(&mut desk, 0));
+        desk.owner(Request::Resume).unwrap();
+        drop(offer(&mut desk, 1));
+        desk.owner(Request::Release).unwrap();
+        assert!(desk.mapped.is_none());
+    }
     #[test]
     fn no_implicit_hardware_takeover() {
         let mut desk = Desktop::new(Session::new(Panel::default()), false);

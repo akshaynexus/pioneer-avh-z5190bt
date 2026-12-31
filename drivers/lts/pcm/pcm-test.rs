@@ -137,6 +137,14 @@ fn playback(isc: &File, reference: &[u8]) {
     command(&play, 0x4140).unwrap();
     packet(isc, 0);
     play.write_all(&data).unwrap();
+    // The ARM copy routine clears the newly entered slot before START.
+    let mut copy = [0u8; 8192];
+    File::open("/dev/gerda-peer0")
+        .unwrap()
+        .read_exact(&mut copy)
+        .unwrap();
+    assert_eq!(&copy[..6656], &data);
+    assert_eq!(&copy[6656..], &[0u8; 1536]);
     empty(isc, 0);
     command(&play, 0x4142).unwrap();
     assert_eq!(unsafe { ioctl(play.as_raw_fd(), 0x40044145, 1u32) }, 0);
@@ -154,7 +162,6 @@ fn playback(isc: &File, reference: &[u8]) {
         assert_eq!(next_packet(isc, 0), expected.next().unwrap());
     }
     empty(isc, 0);
-    let mut copy = [0u8; 8192];
     File::open("/dev/gerda-peer0")
         .unwrap()
         .read_exact(&mut copy)
@@ -191,56 +198,268 @@ fn playback(isc: &File, reference: &[u8]) {
     println!("Gerda PCM: 10 stock playback packets matched, pause, restart, padded drain and device 4 prefetch");
 }
 
-fn fragments(isc: &File, reference: &[u8]) {
-    let data: Vec<u8> = (0..8448).map(|i| (i % 251) as u8).collect();
+// Compare all sends plus the two pieces of a write that straddles the
+// controller's last usable slot. The ALSA ring has a different boundary.
+fn playback_wrap(isc: &File, reference: &[u8]) {
+    const PERIOD: u32 = 24577;
+    const STRIDE: usize = 98304;
+    const BASE: u32 = 0xa5b00000;
+    let mut expected = reference.chunks_exact(28);
+    let play = pcm(1, 4).unwrap();
+    params_period(&play, 48000, 2, 2, PERIOD).unwrap();
+    manual_start(&play, PERIOD);
+    ack(isc, 1, 0xffffbbbb, 0);
+    command(&play, 0x4140).unwrap();
+    packet(isc, 1);
+    let reply = |slot: u32| {
+        ack(isc, 1, BASE + (slot % 10) * STRIDE as u32, STRIDE as u32);
+        wait_for_position(&play, (slot + 1) * (STRIDE as u32 / 4));
+    };
+    let filler = vec![0xa5u8; 2 * STRIDE];
+    (&play).write_all(&filler).unwrap();
+    for _ in 0..2 {
+        assert_eq!(packet(isc, 1), expected.next().unwrap());
+    }
+    command(&play, 0x4142).unwrap();
+    for slot in 2..9 {
+        reply(slot - 2);
+        (&play).write_all(&filler[..STRIDE]).unwrap();
+        assert_eq!(next_packet(isc, 1), expected.next().unwrap());
+    }
+    reply(7);
+    let data: Vec<u8> = (0..2 * STRIDE + 512).map(|v| (v % 251) as u8).collect();
+    (&play).write_all(&data).unwrap();
+    for _ in 0..2 {
+        assert_eq!(next_packet(isc, 1), expected.next().unwrap());
+    }
+    let mut ring = vec![0; 10 * STRIDE];
+    File::open("/dev/gerda-peer1")
+        .unwrap()
+        .read_exact(&mut ring)
+        .unwrap();
+    assert_eq!(&ring[9 * STRIDE..], &data[..STRIDE]);
+    assert_eq!(&ring[..STRIDE + 512], &data[STRIDE..]);
+    assert!(ring[STRIDE + 512..2 * STRIDE].iter().all(|b| *b == 0));
+    assert!(ring[2 * STRIDE..9 * STRIDE].iter().all(|b| *b == 0xa5));
+    for slot in 8..11 {
+        reply(slot);
+    }
+    // DRAIN cannot post an incomplete device 4 slot. Bound the wait,
+    // observe an empty queue across several timer ticks and issue DROP.
+    assert_eq!(
+        command(&play, 0x4144).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    empty(isc, 1);
+    command(&play, 0x4143).unwrap();
+    assert_eq!(packet(isc, 1), expected.next().unwrap());
+    assert!(expected.next().is_none());
+    empty(isc, 1);
+    println!("Gerda PCM: device 4 matched 12 stock packets across ring wrap, short drain and drop");
+}
+
+fn word(input: &mut &[u8]) -> u32 {
+    let (value, rest) = input.split_at(4);
+    *input = rest;
+    u32::from_le_bytes(value.try_into().unwrap())
+}
+
+// Read ALSA's last notification without HWSYNC. Forcing a pointer update here
+// would mask a driver that advances its own cursor but forgets to notify ALSA.
+fn wait_for_position(file: &File, expected: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut sync = [0u32; 33]; // ARM snd_pcm_sync_ptr32
+        sync[0] = 6; // return appl_ptr and avail_min
+        assert_eq!(
+            unsafe { ioctl(file.as_raw_fd(), 0xc0844123, sync.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(
+            sync[1], 3,
+            "stream stopped at {} before {expected}",
+            sync[3]
+        );
+        if sync[3] == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hw_ptr {} expected {expected}",
+            sync[3]
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn mono_replies(isc: &File, reference: &mut &[u8]) {
+    let mut play = pcm(1, 4).unwrap();
+    params(&play, 48000, 2, 1).unwrap();
+    manual_start(&play, 512);
+    ack(isc, 1, 0xffffbbbb, 0);
+    command(&play, 0x4140).unwrap();
+    packet(isc, 1);
+    play.write_all(&[0x7b; 2048]).unwrap();
+    for addr in [0xa5b00000, 0xa5b00400] {
+        let pkt = packet(isc, 1);
+        assert_eq!(&pkt[..4], &u32::to_le_bytes(addr));
+        assert_eq!(&pkt[4..8], &1024u32.to_le_bytes());
+    }
+    for _ in 0..4 {
+        ack(isc, 1, word(reference), word(reference));
+    }
+    command(&play, 0x4142).unwrap();
+    let pos = word(reference);
+    wait_for_position(&play, pos);
+    command(&play, 0x4143).unwrap();
+    assert_eq!(packet(isc, 1)[..4], 0xffffccccu32.to_le_bytes());
+    empty(isc, 1);
+    println!("Gerda PCM: device 4 mono position matched {pos} words across four replies");
+}
+
+// Use one open descriptor through a repeat prepare, XRUN and restart.
+// A controller responds to the old stream's STOP or END, never to a second
+// PREPARE. Data queued ahead of that reply belongs to the old stream.
+fn recovery(isc: &File, mut record: &[u8]) {
+    let (id, device) = (word(&mut record), word(&mut record));
+    let mut file = pcm(id, device).unwrap();
+    let rate = word(&mut record);
+    let format = word(&mut record);
+    let channels = word(&mut record);
+    params(&file, rate, format, channels).unwrap();
+    let (setup, stop) = record.split_at(28);
+    let capture = id >= 3;
+    let base: u32 = if capture { 0xa5d00000 } else { 0xa5a00000 };
+    if !capture {
+        manual_start(&file, 512);
+    }
+    ack(isc, id, 0xffffbbbb, 0);
+    command(&file, 0x4140).unwrap();
+    assert_eq!(packet(isc, id), setup);
+    if !capture {
+        file.write_all(&[0xa5; 2048]).unwrap();
+    }
+    command(&file, 0x4140).unwrap();
+    empty(isc, id);
+    if capture {
+        command(&file, 0x4142).unwrap();
+        assert_eq!(packet(isc, id)[..4], 0xffffaaaau32.to_le_bytes());
+        ack(isc, id, base, 1024);
+        wait_for_position(&file, 512);
+        file.read_exact(&mut [0; 64]).unwrap();
+        command(&file, 0x4148).unwrap(); // SNDRV_PCM_IOCTL_XRUN
+    } else {
+        // One frame is shorter than a timer tick. Let ALSA detect the underrun.
+        file.write_all(&[0x39; 4]).unwrap();
+        command(&file, 0x4142).unwrap();
+    }
+    assert_eq!(next_packet(isc, id), stop);
+    if id == 0 && device == 2 {
+        // An unrelated command cannot release the old playback window.
+        ack(isc, id, 0xffffbbbb, 0);
+        assert_eq!(
+            command(&file, 0x4140).unwrap_err().raw_os_error(),
+            Some(110)
+        );
+        empty(isc, id);
+    }
+    ack(isc, id, base + 1024, 1024);
+    let stop_command = u32::from_le_bytes(stop[..4].try_into().unwrap());
+    ack(isc, id, stop_command, 0);
+    command(&file, 0x4140).unwrap();
+    empty(isc, id);
+    if capture {
+        let pattern: Vec<u8> = (0..1024).map(|n| (n % 251) as u8).collect();
+        File::options()
+            .write(true)
+            .open("/dev/gerda-peer3")
+            .unwrap()
+            .write_all(&pattern)
+            .unwrap();
+        command(&file, 0x4142).unwrap();
+        assert_eq!(packet(isc, id)[..4], 0xffffaaaau32.to_le_bytes());
+        ack(isc, id, base, 1024);
+        wait_for_position(&file, 512);
+        let mut copy = [0; 1024];
+        file.read_exact(&mut copy).unwrap();
+        assert_eq!(copy[..], pattern);
+        assert_eq!(packet(isc, id)[..4], base.to_le_bytes());
+        command(&file, 0x4143).unwrap();
+        assert_eq!(packet(isc, id), stop);
+    } else {
+        file.write_all(&[1, 2, 3, 4]).unwrap();
+        if let Err(e) = command(&file, 0x4144) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(next_packet(isc, id)[..4], base.to_le_bytes());
+        assert_eq!(next_packet(isc, id)[..4], 0xffffeeeeu32.to_le_bytes());
+        let mut copy = [0; 2048];
+        File::open("/dev/gerda-peer0")
+            .unwrap()
+            .read_exact(&mut copy)
+            .unwrap();
+        assert_eq!(&copy[..4], &[1, 2, 3, 4]);
+        assert_eq!(&copy[4..], &[0; 2044]);
+    }
+    empty(isc, id);
+}
+
+fn capture(isc: &File, reference: &mut &[u8]) -> u32 {
+    let period = word(reference);
+    let channels = word(reference);
+    let steps = word(reference);
     let mut cap = pcm(3, 0).unwrap();
-    params_period(&cap, 48000, 6, 1, 513).unwrap();
+    params_period(&cap, 48000, 6, channels, period).unwrap();
     ack(isc, 3, 0xffffbbbb, 0);
     command(&cap, 0x4140).unwrap();
     packet(isc, 3);
-    command(&cap, 0x4142).unwrap();
-    packet(isc, 3);
+    // Prepare the fixture before START. A delayed first short reply can make
+    // ALSA infer that the hardware has already wrapped the capture buffer.
+    let data: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
     OpenOptions::new()
         .write(true)
         .open("/dev/gerda-peer3")
         .unwrap()
         .write_all(&data)
         .unwrap();
-    // One short ACK followed by a multi-period batch. Reads release whole
-    // controller slots only, including the read crossing the ALSA ring end.
-    ack(isc, 3, 0xa5d00000, 512);
-    ack(isc, 3, 0xa5d00200, 5824);
-    let mut expected = reference.chunks_exact(28);
+    command(&cap, 0x4142).unwrap();
+    let start = packet(isc, 3);
+    let stride = u32::from_le_bytes(start[24..].try_into().unwrap()) as usize;
+    assert_eq!(stride, ((period * channels * 4 + 63) & !63) as usize);
+    let window = 512 * 1024 / stride * stride;
     let mut offset = 0;
-    for (n, count) in [(512, 0), (1600, 1), (4224, 2), (2112, 1)] {
-        if offset == 6336 {
-            ack(isc, 3, 0xa5d00000 + offset as u32, 2112);
+    let mut frames = 0;
+    let mut packets = 0;
+    for _ in 0..steps {
+        let addr = word(reference);
+        let len = word(reference);
+        let pos = word(reference);
+        let n = word(reference) as usize;
+        let count = word(reference);
+        if len != 0 {
+            ack(isc, 3, addr, len);
+            frames += len / (4 * channels);
         }
+        assert_eq!(frames % (4 * period), pos);
+        wait_for_position(&cap, frames);
         let mut copy = vec![0; n];
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match cap.read(&mut copy) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2))
-                }
-                read => {
-                    assert_eq!(read.unwrap(), n);
-                    break;
-                }
-            }
-        }
-        assert_eq!(copy, &data[offset..offset + n]);
-        offset += n;
+        cap.read_exact(&mut copy).unwrap();
+        let first = n.min(window - offset);
+        assert_eq!(&copy[..first], &data[offset..offset + first]);
+        assert_eq!(&copy[first..], &data[..n - first]);
+        offset = (offset + n) % window;
         for _ in 0..count {
-            assert_eq!(packet(isc, 3), expected.next().unwrap());
+            let (expected, rest) = reference.split_at(28);
+            *reference = rest;
+            assert_eq!(packet(isc, 3), expected);
         }
+        packets += count;
         empty(isc, 3);
     }
-    assert!(expected.next().is_none());
     command(&cap, 0x4143).unwrap();
-    packet(isc, 3);
-
-    println!("Gerda PCM: fragmented capture matched 4 stock packets");
+    assert_eq!(packet(isc, 3)[..4], 0xffffeeeeu32.to_le_bytes());
+    packets
 }
 
 fn number(id: u32) -> usize {
@@ -272,9 +491,9 @@ fn main() {
         .open("/dev/isc")
         .unwrap();
     let reference = fs::read("/pcm.ref").unwrap();
-    assert_eq!(reference.len(), 920 * 48 + 14 * 28);
-    let (reference, fragmented) = reference.split_at(920 * 48);
-    let (fragmented, played) = fragmented.split_at(4 * 28);
+    let (reference, traffic) = reference.split_at(920 * 48);
+    let (played, rest) = traffic.split_at(10 * 28);
+    let (wrapped, mut remaining) = rest.split_at(12 * 28);
     let mut endpoints = 0;
     for rec in reference.chunks_exact(48) {
         let word = |offset: usize| u32::from_le_bytes(rec[offset..offset + 4].try_into().unwrap());
@@ -313,6 +532,8 @@ fn main() {
     let data: Vec<u8> = (0..2048).map(|n| (n % 251) as u8).collect();
     let mut copy = vec![0u8; 2048];
     playback(&isc, played);
+    playback_wrap(&isc, wrapped);
+    mono_replies(&isc, &mut remaining);
 
     let mut cap = pcm(3, 0).unwrap();
     params(&cap, 48000, 6, 1).unwrap();
@@ -351,6 +572,13 @@ fn main() {
     command(&cap, 0x4143).unwrap();
     assert_eq!(packet(&isc, 3)[..4], 0xffffeeeeu32.to_le_bytes());
     drop(cap);
-    fragments(&isc, fragmented);
+    assert_eq!(capture(&isc, &mut remaining), 4);
+    assert_eq!(capture(&isc, &mut remaining), 9);
+    println!("Gerda PCM: 13 stock capture packets matched, short replies and controller ring wrap");
+    assert_eq!(remaining.len(), 3 * (48 + 28));
+    for record in remaining.chunks_exact(48 + 28) {
+        recovery(&isc, record);
+    }
+    println!("Gerda PCM: repeat prepare and XRUN recovery matched on both phone outputs and mono capture");
     println!("AVH-PCM-PASS");
 }

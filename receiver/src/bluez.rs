@@ -197,7 +197,7 @@ pub(super) fn serve(config: Config, gateway: Gateway) -> Result<()> {
     let lease: Lease = Arc::new(Mutex::new(None));
     for p in LIST {
         if p.mode == Mode::Apple && config.carplay.is_none()
-            || p.mode == Mode::Android && config.android_virtual_port.is_none()
+            || p.mode == Mode::Android && !config.android_enabled()
         {
             continue;
         }

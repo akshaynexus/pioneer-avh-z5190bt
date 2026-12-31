@@ -2,9 +2,19 @@
 
 For player renders with your own PNG, see [Now Playing artwork](PLAYER-ARTWORK.md).
 
+The display controller runs separately from Linux. These commands exercise the UI, its receiver interfaces and the controller emulator. Use the [kernel tests](KERNEL-BENCHMARKS.md) for 3.14.19 and 6.18.71. Switching the Linux guest does not change the controller renderer.
+
+For Linux testing, use `./build.sh vm-linux-3` first, then `./build.sh linux-6` and `./build.sh vm-linux-6` on an x86-64 Linux host. Those windows show the Linux workbench. They exercise the ARM service under the vendor startup scripts, including the guest video path. The table below is for Material 07 on the display controller.
+
 From the repository root, use the [macOS prerequisites](../README.md#run-the-firmware-emulator-on-macos).
 The emulator uses Unicorn 2 and SDL2 on a little-endian host. The first run
 also needs the pinned Pioneer files and Rust dependencies.
+
+On x86-64 Linux, install SDL2 development files and pkg-config. If
+pkg-config cannot find Unicorn 2, the VM installs the headers and library
+from the same pinned package under `tools/include/unicorn` and `tools/lib`.
+An offline build can supply that package through `AVH_CACHE`. No adjacent
+checkout or machine-wide Unicorn installation is required.
 
 | Command | What it runs |
 | --- | --- |

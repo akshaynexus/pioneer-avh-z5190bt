@@ -1,0 +1,31 @@
+[package]
+name = "avh-projection"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+iap2-mfi = { path = "../iap2-mfi" }
+livi-core-proto.workspace = true
+livi-aa-stack.workspace = true
+livi-aa-proto.workspace = true
+livi-cp = { path = "../livi-cp", default-features = false }
+livi-netstack.workspace = true
+livi-crypto.workspace = true
+livi-output-proto.workspace = true
+livi-session-io.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util", "sync", "process"] }
+rustls.workspace = true
+prost.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+libc.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"], optional = true }
+pem-rfc7468 = { version = "1", features = ["alloc"], optional = true }
+
+[features]
+loopback = ["dep:rcgen", "dep:pem-rfc7468", "tokio/fs"]

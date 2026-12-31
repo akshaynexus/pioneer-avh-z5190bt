@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Shared only by the stock tracer and Linux test client.
 const RD: u16 = 1;
+const NO_RD_ACK: u16 = 0x0800;
+const IGNORE_NAK: u16 = 0x1000;
+const REV_DIR_ADDR: u16 = 0x2000;
 const NOSTART: u16 = 0x4000;
 struct Message {
     addr: u16,
@@ -31,5 +34,20 @@ fn cases() -> Vec<Vec<Message>> {
     v.push(vec![msg(0x31, 0, 2), msg(0x31, NOSTART, 13)]);
     v.push(vec![msg(0x55, 0, 2)]);
     v.push(vec![msg(0x55, RD, 1)]);
+    // Stock counts empty messages but issues no START or address for them.
+    v.push(vec![msg(0x55, 0, 0)]);
+    v.push(vec![msg(0x31, RD, 0), msg(0x31, 0, 2), msg(0x31, RD, 0)]);
+    v.push(vec![msg(0x31, RD, 3), msg(0x31, RD, 2), msg(0x31, 0, 1)]);
+    v.push(vec![msg(0x31, 0, 1), msg(0x31, RD, 1)]);
+    v.push(vec![msg(0x31, 0, 1), msg(0x55, RD, 1)]);
+    for len in [1, 9] {
+        v.push(vec![msg(0x31, RD | NO_RD_ACK, len)]);
+        v.push(vec![msg(0x31, REV_DIR_ADDR, len)]);
+        v.push(vec![msg(0x31, RD | REV_DIR_ADDR, len)]);
+    }
+    v.push(vec![msg(0x31, IGNORE_NAK, 9)]);
+    v.push(vec![msg(0x55, IGNORE_NAK, 1)]);
+    v.push(vec![msg(0x55, RD | IGNORE_NAK, 1)]);
+    v.push(vec![msg(0x31, 0, 2), msg(0x31, RD | NO_RD_ACK, 4)]);
     v
 }

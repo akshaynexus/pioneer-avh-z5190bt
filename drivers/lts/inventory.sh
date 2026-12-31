@@ -14,8 +14,7 @@ printf 'stock_type\tstock_path\tclassification\tbuild_evidence\n'
 classify() {
     local source=$1 path=$2 module=${2##*/} kind evidence flag='' port=''
     case $path in
-        kernel/arch/arm/mach-gerda/smsc911x.ko)
-            kind=missing; evidence='Gerda Ethernet platform setup' ;;
+        kernel/arch/arm/mach-gerda/smsc911x.ko) port=gerda-smsc911x ;;
         */8250_mn.ko) port=gerda-uart ;;
         */gpio-gerdac.ko) port=gerda-gpio ;;
         */nor-mn.ko) port=gerda-nor ;;
@@ -33,8 +32,16 @@ classify() {
         */crypto_blkcipher.ko) flag=CRYPTO_SKCIPHER ;;
         */crc32c.ko) module=crc32c-cryptoapi.ko; kind=renamed ;;
         */arc4.ko) module=libarc4.ko; kind=library-only ;;
-        */chainiv.ko|*/eseqiv.ko|*/crypto_wq.ko|*/krng.ko|*/pcompress.ko|*/inet_lro.ko|*/raid_class.ko|*/virt-dma.ko)
-            kind=unmatched; evidence='No direct module match' ;;
+        # Removed kernel-internal APIs. Verify the modern facilities in
+        # this build without claiming matching symbols or on-wire formats.
+        */chainiv.ko)   kind=retired-api; module=echainiv.ko ;;
+        */eseqiv.ko)    kind=retired-api; module=seqiv.ko ;;
+        */crypto_wq.ko) kind=retired-api; module=cryptd.ko ;;
+        */krng.ko)      kind=retired-api; module=drbg.ko ;;
+        */pcompress.ko) kind=retired-api; module=crypto_acompress.ko ;;
+        */inet_lro.ko)
+            kind=retired-api; evidence=net/core/gro.o
+            [[ -s $kernel/$evidence ]] ;;
     esac
     if [[ $port == *.ko ]]; then
         module=$port
@@ -62,5 +69,12 @@ classify() {
     fi
     printf '%s\t%s\t%s\t%s\n' "$source" "$path" "$kind" "$evidence"
 }
+[[ -s $root/lib/raid_class.ko ]]
+awk '$2 == "raid_class_attach" && $3 == "drivers/scsi/raid_class" { found=1 } END { exit !found }' "$out/Module.symvers" ||
+    { echo 'Missing SCSI RAID export' >&2; exit 1; }
+for symbol in vchan_init gro_receive_skb crypto_alloc_acomp crypto_alloc_rng; do
+    awk -v s="$symbol" '$2 == s && $3 == "vmlinux" { found=1 } END { exit !found }' "$out/Module.symvers" ||
+        { echo "Missing kernel export $symbol" >&2; exit 1; }
+done
 for item in "${modules[@]}"; do classify module "$item"; done
 for item in "${builtins[@]}"; do classify builtin "$item"; done

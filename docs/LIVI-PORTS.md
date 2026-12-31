@@ -100,10 +100,49 @@ write a four-byte big-endian length followed by one complete raw stereo
 access unit to the process's stdin. This is a local pipe format. Do not
 send RTP, ADTS headers or MP4 containers to it. Lengths must be 1–65536.
 The decoder accepts 352-sample ALAC (16/24-bit) or AAC-LC (1024 samples)
-at 44100 or 48000 Hz. It passes float samples to the existing live mixer,
-reloads the same settings file and writes interleaved S16LE at the input
-rate. Select `stereo`, `2.1`, `4.1` or `sub` for local output. Extra channels
-come from the existing cabin mixer. There is no object metadata in this path.
+at 44100 or 48000 Hz. It passes float samples to the live mixer, reloads
+the same settings file and keeps the input rate. The existing `stereo`,
+`2.1`, `4.1` and `sub` modes write interleaved S16LE. The cabin mixer
+produces any extra channels. There is no object metadata in this path.
+
+### 24-bit stereo output
+
+Select `stereo24` for a sink expecting ALSA S24_LE. Each frame contains
+two little-endian four-byte slots, left then right. Each slot contains
+a sign-extended 24-bit sample. Packed three-byte samples and 32-bit
+full-scale PCM need conversion before use with this format.
+
+```sh
+avh-audio airplay settings.json alac24 48000 stereo24 < frames.bin > music.s24le
+avh-audio stream settings.json 48000 stereo24 < input.s16le > mix.s24le
+```
+
+LIVI's [player](https://github.com/f-io/LIVI/blob/7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d/native/crates/livi-audio/src/player.rs#L193-L211)
+converts the decoded stream to 48 kHz S16LE. Our [output stage](../audio/src/live.rs)
+keeps float precision through mixing, including the existing 0.19 input
+gain. It rounds each channel once and saturates to −8388608 through
+8388607. This preserves quiet ALAC24 samples that would round to zero
+at 16 bits. The `stream` command still reads S16LE, so its wider output
+can retain low-level mix changes only. Neither route opens a sound device.
+
+### What each Linux test covers
+
+| Command or build | Audio path exercised |
+| --- | --- |
+| `./build.sh linux-3-test` | Runs the isolated comparison workload on 3.14.19. |
+| `./build.sh linux-6`, then `./build.sh linux-6-test` | Builds and replays the [driver lab](../drivers/lts/README.md). The guest checks the ALSA packet reference and six known ALAC24 samples. The [playback test](../drivers/lts/pcm/README.md#decoded-stereo-playback) then sends decoded audio through stock ALSA and the music DSP to the virtual Gerda peer. Look for `AVH-PCM-PASS`, `AVH-AUDIO24-PASS` and `AVH-AUDIO-BRIDGE-PASS`. |
+| [`drivers/lts/pcm/check-userspace.sh`](../drivers/lts/pcm/check-userspace.sh) | With both VM kernels built, runs the same ARM decoder, stock ALSA file plugin and production DSP on 3.14.19 and 6.18.71. Both must produce byte-identical S24_LE with processing bypassed and with left/right delays of five and ten samples. |
+| `AVH_RUNS=1 ./build.sh linux-compare` | Boots the same [comparison image](../tools/compare-kernels.sh) on both kernels. It times [the music DSP](../tools/kernel-workload.c) on 48 kHz stereo S24_LE blocks. Separate processes decode ALAC24 and AAC-LC through the Rust mixer to files. The test compares output checksums, checks 24-bit range and checks that low bits survive. |
+| Optional 3.14.19 [receiver overlay](../src/stage.rs) | Preloads [the ALSA interceptor](../linux-dap/avh_dap_alsa.c) into the stock music clients and receives controller settings over ISC. See [native audio](NATIVE-AUDIO.md). |
+
+The comparison benchmark feeds the C processor a generated signal
+separately from decoded audio. The two playback tests connect the
+decoder to the production ALSA preload library in a test client. Only
+the Linux 6 driver lab also verifies DAP2 transport, configuration
+readback, PCM packets and the virtual Gerda buffer. Both VMs leave
+physical playback and live phone sessions unverified.
+
+### Codec regression tests
 
 ```sh
 cargo test --locked -p avh-audio --features airplay
@@ -124,7 +163,7 @@ rustup target add armv7-unknown-linux-musleabihf
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
 cargo build --release --locked -p avh-audio --features airplay --target armv7-unknown-linux-musleabihf
 tools/test-airplay-vm.sh target/armv7-unknown-linux-musleabihf/release/avh-audio out/vm
-# To compare both kernels, append a second path pointing to the LTS build's out/lts.
+# To compare the S16LE routes on both kernels, append out/lts.
 ```
 
 ## Other candidates
@@ -143,3 +182,42 @@ Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
 See the [local notice](../third_party/livi/NOTICE) and the
 [upstream terms](https://github.com/f-io/LIVI/blob/7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d/NOTICE).
 The optional ALAC and AAC decoders use Symphonia 0.5.5 (MPL-2.0).
+
+## Stereo high-pass preview
+
+In **Crossover & delay**, drag the graph horizontally to preview a cutoff.
+Release to apply the nearest supported frequency from 25 to 125 Hz. Tap
+**Cutoff** for an exact value or **Off**. The graph follows the same
+receiver locks as the list. When the high-pass is locked, the panel shows
+the reason and keeps the selected setting. The two delay sliders use
+separate alignment checks.
+
+The [Material graph](../panel/src/ui/music.rs) adapts the logarithmic plot
+idea from LIVI's [equalizer](https://github.com/f-io/LIVI/blob/7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d/native/crates/livi-base/src/eq.rs#L348-L368).
+It calculates the stereo high-pass magnitude for 48 kHz PCM from 20 to
+320 Hz. At the cutoff, Linkwitz-Riley gives about −6 dB and Butterworth
+about −3 dB. Auto selects 24 dB per octave for this stage. With the cutoff
+off, an active Bass Enhancer supplies its 40 Hz Butterworth cut. Selecting
+a cutoff replaces that cut. Other effects and physical speaker response
+are outside the preview.
+
+Run `cargo test --offline --locked -p avh-panel --lib menu::music` to
+check drag, cancellation and locks, and compare the plot against the
+[Rust mixer's](../controls/src/dsp/cabin.rs) impulse response at every
+cutoff, curve and slope.
+
+## Navigation volume
+
+LIVI's [vehicle volume model](https://github.com/f-io/LIVI/blob/7c2c06bcca270d3b349974bfc7f2aeb3687dfe2d/native/crates/livi-cp/src/vehicle_state/volume.rs#L7-L28)
+treats navigation, media, phone and voice assistant volume separately.
+Material applies that distinction to Pioneer's verified guidance channel.
+**Phone & guidance audio** shows 0–31 and a mute control for the active
+CarPlay, Android Auto or AppRadio mix. Both kernel variants share the same
+controller path. See [guidance volume](NATIVE-GUIDANCE.md) for the
+stock handlers, readback checks and the limits on AppRadio mixing.
+
+The [Android Auto music control](NATIVE-GUIDANCE.md#android-auto-music-level)
+uses the receiver’s source level relative to FM. It leaves ordinary USB
+audio, phone volume and navigation prompts separate. A change while a tap
+is held cancels the adjustment, even if Android Auto reconnects before
+release.

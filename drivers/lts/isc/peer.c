@@ -2,20 +2,25 @@
 // Gerda-C ISC control page and doorbells. Never infer a Linux IRQ number
 // from an old kernel's virtual IRQs. The stock FDT lacks the IRQ mapping.
 #include <linux/ioport.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
-#include <linux/of_reserved_mem.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include "peer.h"
+#include "gerda-memory.h"
 
 #define CONTROL_BASE 0x00104000
 #define BELL_BASE    0x60400000
+#define VM_CONTROL   0x6a400000
+#define VM_BELL      0x48004000
 #define BELL_SEND    0x11c
 #define BELL_ACK     0x19c
 
 static const u32 bell[] = { BIT(11), BIT(12), BIT(29), BIT(30), BIT(31) };
+static_assert(ARRAY_SIZE(bell) == ISC_BELLS);
 static_assert(sizeof(struct isc_control) == 16);
 static_assert(offsetof(struct isc_control, lock) == 8);
 static_assert(offsetof(struct ring, data) == 12);
@@ -26,11 +31,18 @@ static irqreturn_t notify(int irq, void *data)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(bell); i++) {
-		if (l->irq[i] == irq) {
+		struct isc_notice *n = &l->notice[i];
+
+		if (n->irq != irq)
+			continue;
+		if (l->notify)
 			writel(bell[i], l->notify + BELL_ACK);
-			wake_up_interruptible(&receivers);
-			return IRQ_HANDLED;
-		}
+		if (l->loopback)
+			l->vm_ack = l->notify ? readl(l->notify + BELL_ACK) : bell[i];
+		/* .text+0x4c acknowledges before waking one of five queues. */
+		atomic_inc(&n->count);
+		wake_up_interruptible(&n->wait);
+		return IRQ_HANDLED;
 	}
 	return IRQ_NONE;
 }
@@ -67,18 +79,68 @@ static int bind_rings(struct isc_link *l)
 	return 0;
 }
 
+/* Only the test board owns both ends. A physical peer must have populated
+ * its own FIFOs before the Linux driver can bind. */
+static int map_link(struct isc_link *l, struct device_node *np)
+{
+	struct resource res;
+	u32 base = l->loopback ? VM_CONTROL : CONTROL_BASE;
+	u32 bells = l->loopback ? VM_BELL : BELL_BASE;
+	int rc;
+
+	if (of_property_count_u32_elems(np, "reg") != 2 ||
+	    of_address_to_resource(np, 0, &res) || res.start != bells ||
+	    resource_size(&res) != SZ_4K ||
+	    region_intersects(bells, SZ_4K, IORESOURCE_SYSTEM_RAM,
+			      IORES_DESC_NONE) != REGION_DISJOINT)
+		return -EINVAL;
+	rc = gerda_reserved_window(np, base, SZ_16K, &res);
+	if (rc)
+		return rc;
+	if (!request_mem_region(base, SZ_16K, "gerda-isc-control"))
+		return -EBUSY;
+	l->control_base = base;
+	l->control = memremap(base, SZ_16K, MEMREMAP_WC);
+	if (!l->control)
+		return -ENOMEM;
+	l->notify = of_io_request_and_map(np, 0, "gerda-isc-bells");
+	if (IS_ERR(l->notify)) {
+		rc = PTR_ERR(l->notify);
+		l->notify = NULL;
+		return rc;
+	}
+	l->bell_base = bells;
+	return 0;
+}
+
 static int virtual_peer(struct isc_link *l)
 {
 	struct isc_control *c;
-	int i;
+	int base, i, rc;
 
 	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 		return -ENODEV;
-	c = kzalloc(SZ_16K, GFP_KERNEL);
-	if (!c)
-		return -ENOMEM;
-	l->control = c;
 	l->loopback = true;
+	if (of_machine_is_compatible("panasonic,gerdac-hwe")) {
+		struct device_node *np;
+
+		np = of_find_compatible_node(NULL, NULL, "avh,gerda-isc-vexpress");
+		if (!np)
+			return -ENODEV;
+		rc = map_link(l, np);
+		of_node_put(np);
+		if (rc)
+			return rc;
+		c = l->control;
+		memset(c, 0, SZ_16K);
+		writel(0, l->notify + BELL_SEND);
+		writel(0, l->notify + BELL_ACK);
+	} else {
+		c = kzalloc(SZ_16K, GFP_KERNEL);
+		if (!c)
+			return -ENOMEM;
+		l->control = c;
+	}
 	c->signature = 0x1062;
 	c->count = 2;
 	for (i = 0; i < 2; i++) {
@@ -89,47 +151,50 @@ static int virtual_peer(struct isc_link *l)
 		ring->cpu = i;
 		ring->capacity = SZ_4K;
 	}
-	return bind_rings(l);
+	rc = bind_rings(l);
+	if (rc)
+		return rc;
+	/* The built-in dummy chip owns these descriptors. Setting THIS_MODULE
+	 * as owner would make each request_irq pin its own client indefinitely.
+	 * No line belongs to the guest GIC.
+	 */
+	base = __irq_alloc_descs(-1, 1, ISC_BELLS, NUMA_NO_NODE, NULL, NULL);
+	if (base < 0)
+		return base;
+	for (i = 0; i < ISC_BELLS; i++) {
+		int irq = base + i;
+
+		l->notice[i].irq = irq;
+		irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
+		irq_clear_status_flags(irq, IRQ_NOREQUEST);
+		rc = request_irq(irq, notify, IRQF_NO_THREAD, "isc-notify-vm", l);
+		if (rc)
+			return rc;
+		l->registered++;
+	}
+	return 0;
 }
 
 /* Require an explicit integration node AND a reserved, non-aliased control
  * window. No numeric IRQ fallback and no host /dev/mem access. */
 static int gerda_peer(struct isc_link *l, struct device_node *np)
 {
-	struct reserved_mem *mem;
-	struct device_node *shared;
-	struct resource res;
 	int i, rc;
 
-	if (!of_device_is_available(np) ||
-	    of_address_to_resource(np, 0, &res) || res.start != BELL_BASE ||
-	    resource_size(&res) != SZ_4K || of_irq_count(np) != ARRAY_SIZE(bell))
+	if (!of_device_is_available(np) || of_irq_count(np) != ARRAY_SIZE(bell))
 		return -ENODEV;
-	shared = of_parse_phandle(np, "memory-region", 0);
-	if (!shared)
-		return -ENODEV;
-	mem = of_property_read_bool(shared, "no-map") ? of_reserved_mem_lookup(shared) : NULL;
-	of_node_put(shared);
-	if (!mem || mem->base != CONTROL_BASE || mem->size != SZ_16K)
-		return -EINVAL;
-	l->control = memremap(mem->base, mem->size, MEMREMAP_WC);
-	if (!l->control)
-		return -ENOMEM;
+	rc = map_link(l, np);
+	if (rc)
+		return rc;
 	rc = bind_rings(l);
 	if (rc)
 		return rc;
-	l->notify = of_io_request_and_map(np, 0, "gerda-isc");
-	if (IS_ERR(l->notify)) {
-		rc = PTR_ERR(l->notify);
-		l->notify = NULL;
-		return rc;
-	}
 	for (i = 0; i < ARRAY_SIZE(bell); i++) {
 		int irq = of_irq_get(np, i);
 
 		if (irq <= 0)
 			return irq ?: -EINVAL;
-		l->irq[i] = irq;
+		l->notice[i].irq = irq;
 		rc = request_irq(irq, notify, 0, "isc-notify", l);
 		if (rc)
 			return rc;
@@ -141,12 +206,17 @@ static int gerda_peer(struct isc_link *l, struct device_node *np)
 int isc_link_open(struct isc_link *l, bool vm)
 {
 	struct device_node *np;
-	int rc;
+	int i, rc;
 
+	for (i = 0; i < ISC_BELLS; i++) {
+		init_waitqueue_head(&l->notice[i].wait);
+		atomic_set(&l->notice[i].count, 0);
+	}
 	if (vm) {
 		rc = virtual_peer(l);
 	} else {
-		if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
+		if (!of_machine_is_compatible("panasonic,gerdac-hwe") ||
+		    of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 			return -ENODEV;
 		np = of_find_compatible_node(NULL, NULL, "panasonic,gerda-isc");
 		if (!np)
@@ -162,28 +232,42 @@ int isc_link_open(struct isc_link *l, bool vm)
 void isc_link_close(struct isc_link *l)
 {
 	while (l->registered)
-		free_irq(l->irq[--l->registered], l);
+		free_irq(l->notice[--l->registered].irq, l);
+	if (l->loopback && l->notice[0].irq > 0)
+		irq_free_descs(l->notice[0].irq, ISC_BELLS);
 	if (l->notify) {
 		iounmap(l->notify);
-		release_mem_region(BELL_BASE, SZ_4K);
+		release_mem_region(l->bell_base, SZ_4K);
 	}
-	if (l->loopback)
+	if (l->control_base) {
+		if (l->control)
+			memunmap(l->control);
+		release_mem_region(l->control_base, SZ_16K);
+	} else {
 		kfree(l->control);
-	else if (l->control)
-		memunmap(l->control);
+	}
 }
 
-/* Byte 8 bit 0 guards writes to CPU 0. Preserve the peer's other lock bits.
- * A busy peer must not stall Linux forever with local interrupts disabled. */
+/* isc_send selects BIT(destination) in byte 8. The synchronous VM peer
+ * also writes the return FIFO, reserving both bits in one operation.
+ */
+static u8 tx_mask(const struct isc_link *l)
+{
+	return l->loopback ? BIT(0) | BIT(1) : BIT(0);
+}
+
 int isc_tx_lock(struct isc_link *l)
 {
 	u8 *lock = l->control->lock;
+	u8 mask = tx_mask(l);
 	unsigned int retry;
 
+	/* Bound contention while local interrupts are disabled. */
+	mb();
 	for (retry = 0; retry < 1024; retry++) {
 		u8 old = READ_ONCE(*lock);
 
-		if (!(old & 1) && cmpxchg(lock, old, old | 1) == old) {
+		if (!(old & mask) && cmpxchg(lock, old, old | mask) == old) {
 			mb();
 			return 0;
 		}
@@ -195,12 +279,28 @@ int isc_tx_lock(struct isc_link *l)
 void isc_tx_finish(struct isc_link *l, unsigned int notification)
 {
 	u8 *lock = l->control->lock;
+	u8 mask = tx_mask(l);
 	u8 old;
 
-	wmb();
-	if (notification && l->notify)
-		writel(bell[notification - 1], l->notify + BELL_SEND);
+	if (notification) {
+		unsigned int i = notification - 1;
+
+		/* Publish the whole record before ringing the doorbell. */
+		wmb();
+		if (l->notify)
+			writel(bell[i], l->notify + BELL_SEND);
+		if (l->loopback) {
+			l->vm_send = l->notify ? readl(l->notify + BELL_SEND) : bell[i];
+			if (generic_handle_irq_safe(l->notice[i].irq))
+				pr_warn_ratelimited("isc: failed to deliver VM notification %u\n",
+						    notification);
+		}
+	}
+	/* Match the system-wide barriers around the ARM byte unlock. */
+	mb();
 	do {
 		old = READ_ONCE(*lock);
-	} while (cmpxchg(lock, old, old & ~1) != old);
+	} while (cmpxchg(lock, old, old & ~mask) != old);
+	/* Complete the byte unlock before local interrupts are restored. */
+	mb();
 }

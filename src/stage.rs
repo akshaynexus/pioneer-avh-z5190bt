@@ -290,7 +290,12 @@ fn stock_video(tmp: &str) -> Result<()> {
             "armv7-unknown-linux-musleabihf",
             file,
             &obj,
-            &["--emit=obj", "--crate-type=lib", relocation],
+            &[
+                "--emit=obj",
+                "--crate-type=lib",
+                relocation,
+                "-Copt-level=3",
+            ],
         )?;
         let mut linker = Command::new("ld.lld");
         linker.args([

@@ -16,11 +16,12 @@ use std::env;
 use wave::Wave;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "avh-audio tune INPUT.wav SETTINGS.json A|B stereo|2.1|4.1|sub OUTPUT.wav
-avh-audio stream SETTINGS.json RATE stereo|2.1|4.1|sub < stereo-s16le.pcm > output.pcm
-avh-audio airplay SETTINGS.json alac16|alac24|aac-lc RATE stereo|2.1|4.1|sub < framed-audio > output.pcm
+avh-audio stream SETTINGS.json RATE stereo|stereo24|2.1|4.1|sub < stereo-s16le.pcm > output.pcm
+avh-audio airplay SETTINGS.json alac16|alac24|aac-lc RATE stereo|stereo24|2.1|4.1|sub < framed-audio > output.pcm
 avh-audio joc INPUT.ec3 2.0|5.1|5.1.2|5.1.4|7.1.4 OUTPUT.wav
 avh-audio cabin INPUT.ec3 SETTINGS.json A|B OUTPUT.wav
 avh-audio monitor INPUT.ec3 SETTINGS.json > stereo-s16le-48k.pcm
+stereo24 writes signed 24-bit stereo in four-byte little-endian slots. Other pipe outputs use S16LE.
 Use --features airplay for framed audio and --features joc for the last three. Output must be a new file.";
 use avh_state::spatial::HEADROOM;
 pub(crate) fn dolby_config(s: &avh_state::Settings) -> DolbyConfig {
@@ -148,7 +149,7 @@ fn main() -> Result<()> {
             spatial::decode_with_dolby(input, layout, Some(profile), dolby, output)
         }
         #[cfg(feature = "joc")]
-        ["monitor", input, settings] => spatial::monitor(input, settings, std::io::stdout().lock()),
+        ["monitor", input, settings] => spatial::monitor(input, settings, live::pcm_output()?),
         [] | ["-h"] | ["--help"] => {
             println!("{USAGE}");
             Ok(())

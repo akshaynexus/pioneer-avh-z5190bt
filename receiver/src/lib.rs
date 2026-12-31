@@ -10,12 +10,14 @@ pub(crate) fn require(ok: bool, reason: &str) -> io::Result<()> {
     }
     Ok(())
 }
+mod adapter;
 pub mod android;
 pub mod aoa;
 pub mod bluetooth;
 pub mod bonjour;
 pub mod carplay;
 pub mod onboard;
+pub mod panel;
 pub mod radio;
 pub mod wifi;
 mod wired_mfi;

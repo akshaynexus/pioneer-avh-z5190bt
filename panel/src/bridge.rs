@@ -52,9 +52,40 @@ pub const AVH_ACT_ATT_TOGGLE: u32 = 4;
 pub const AVH_ACT_SPK_LEVEL: u32 = 5;
 pub const AVH_ACT_LISTEN_POS: u32 = 6;
 pub const AVH_ACT_SLA: u32 = 7;
-pub const AVH_ACT_TA_MODE: u32 = 8;
+// 8 retired. Time alignment uses the confirmed mode and distance requests.
 pub const AVH_ACT_TA_SET: u32 = 80;
 pub const AVH_ACT_TA_STEP: u32 = 81;
+pub const AVH_ACT_AV_INPUT: u32 = 82;
+pub const AVH_ACT_BEEP: u32 = 83;
+pub const AVH_ACT_BT_RING: u32 = 84;
+pub const AVH_ACT_AV_SIGNAL: u32 = 85;
+pub const AVH_ACT_AUX_SIGNAL: u32 = 86;
+pub const AVH_ACT_APP_RADIO: u32 = 87;
+pub const AVH_ACT_AUTO_MIX: u32 = 88;
+pub const AVH_ACT_DEMO: u32 = 89;
+pub const AVH_ACT_SET_CLOCK: u32 = 90;
+pub const AVH_ACT_DRIVER_SIDE: u32 = 91;
+pub const AVH_ACT_AA_LAUNCH: u32 = 92;
+pub const AVH_ACT_MUTE_LEVEL: u32 = 93;
+pub const AVH_ACT_KEYBOARD_LANG: u32 = 94;
+pub const AVH_ACT_MIX_DURATION: u32 = 95;
+pub const AVH_ACT_MIX_DISPLAY: u32 = 96;
+pub const AVH_ACT_MIX_CUT: u32 = 97;
+pub const AVH_ACT_MIX_STYLE: u32 = 98;
+pub const AVH_ACT_MIX_FLASH: u32 = 99;
+pub const AVH_ACT_KEY_MODE: u32 = 100;
+pub const AVH_ACT_RADIO_FM_STEP: u32 = 101;
+pub const AVH_ACT_RADIO_AM_STEP: u32 = 102;
+pub const AVH_ACT_RADIO_LOCAL_FM: u32 = 103;
+pub const AVH_ACT_RADIO_LOCAL_AM: u32 = 104;
+pub const AVH_ACT_RADIO_REGIONAL: u32 = 105;
+pub const AVH_ACT_RADIO_ALTERNATE: u32 = 106;
+pub const AVH_ACT_RADIO_AUTO_PI: u32 = 107;
+pub const AVH_ACT_RADIO_ALARM: u32 = 108;
+pub const AVH_ACT_RADIO_TRAFFIC: u32 = 109;
+pub const AVH_ACT_RADIO_NEWS: u32 = 110;
+pub const AVH_ACT_KEY_TONE: u32 = 114;
+pub const AVH_ACT_KEY_LEVEL: u32 = 115;
 pub const AVH_ACT_CROSSOVER_HP: u32 = 9;
 pub const AVH_ACT_REAR_OUT: u32 = 10;
 pub const AVH_ACT_AUTOEQ: u32 = 11;
@@ -96,13 +127,70 @@ pub const AVH_ACT_DIMMER_PERSIST: u32 = 36;
 pub const AVH_ACT_FOLDER_STEP: u32 = 37;
 pub const AVH_ACT_DISC_OPEN: u32 = 38;
 pub const AVH_ACT_MEDIA_LIST: u32 = 39;
+pub const AVH_ACT_LIST_SCROLL: u32 = 139;
+pub const AVH_ACT_LIST_PLAY: u32 = 140;
+pub const AVH_ACT_LIST_BACK: u32 = 141;
+pub const AVH_ACT_LIST_UP: u32 = 142;
+pub const AVH_ACT_DVD_ASPECT: u32 = 143;
+pub const AVH_ACT_DVD_ANGLE: u32 = 144;
+pub const AVH_ACT_DVD_AUTO: u32 = 145;
+pub const AVH_ACT_PHOTO_INTERVAL: u32 = 146;
+pub const AVH_ACT_DVD_SUBTITLE: u32 = 147;
+pub const AVH_ACT_DVD_AUDIO: u32 = 148;
+pub const AVH_ACT_DVD_MENU: u32 = 149;
+pub const AVH_ACT_MIX_EFFECT: u32 = 150;
+pub const AVH_ACT_RADIO_PTY: u32 = 151;
+pub const AVH_ACT_WHEEL_ASSIGN: u32 = 157;
+pub const AVH_ACT_SCREEN_FIT: u32 = 158;
+pub const AVH_ACT_KEY_MEMO: u32 = 154;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileRow {
+    pub number: u32,
+    pub folder: u16,
+    pub kind: u8,
+    pub current: u8,
+    pub name: [u8; 40],
+}
+
+impl Default for FileRow {
+    fn default() -> Self {
+        Self {
+            number: 0,
+            folder: 0,
+            kind: 0,
+            current: 0,
+            name: [0; 40],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MediaPage {
+    pub session: u32,
+    pub ticket: u32,
+    pub first: u32,
+    pub total: u32,
+    pub front: u8,
+    pub status: u8,
+    pub prev: u8,
+    pub next: u8,
+    pub folder: u16,
+    pub parent: u16,
+    pub rows: [FileRow; 4],
+}
+const _: () = assert!(size_of::<MediaPage>() == 216);
 pub const AVH_ACT_PHONE_VOLUME: u32 = 48;
+pub const AVH_ACT_GUIDANCE_STEP: u32 = 130;
+pub const AVH_ACT_GUIDANCE_MUTE: u32 = 131;
 pub const AVH_ACT_DAP_SYNC: u32 = 40;
 
 pub const LOG_CAP: usize = 32;
 pub const ACTION_CAP: usize = 64;
 
-/// Exact 404-byte live hardware telemetry snapshot matching `struct avh_telemetry`
+/// Exact 500-byte live hardware telemetry snapshot matching `struct avh_telemetry`
 /// in `panel/port/avh811/bridge.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,9 +268,54 @@ pub struct NativeTelemetry {
     pub cam_polarity: u8,
     pub cam_signal: u8,
     pub phone_volume: u32,
+    // v4. Zero means unavailable. Binary settings use 1=Off and 2=On.
+    pub av_input: u8,
+    pub beep: u8,
+    pub bt_ring: u8,
+    pub av_signal: u8,
+    pub aux_signal: u8,
+    pub app_radio: u8,
+    pub auto_mix: u8,
+    pub demo: u8,
+    pub driver_side: u8,
+    pub aa_launch: u8,
+    pub mute_level: u8,
+    pub keyboard_lang: u8,
+    /// Raw 1-based tuner values in action order 101..=110. Zero is unavailable.
+    pub radio_settings: [u8; 10],
+    pub radio_family: u8,
+    pub radio_subband: u8,
+    pub mix_duration: u8,
+    pub mix_display: u8,
+    pub mix_cut: u8,
+    pub mix_style: u8,
+    pub mix_flash: u8,
+    pub key_mode: u8,
+    pub key_tone: u8,
+    pub key_level: u8,
+    /// Level, mute, route (3/4 projection, 5/6 AppRadio) and revision. Zero is unavailable.
+    pub guidance: u32,
+    /// Subtitle, audio and menu language codes in packed BCD.
+    pub dvd_lang: [u16; 3],
+    pub dvd_aspect: u8,
+    pub dvd_angle: u8,
+    pub dvd_auto: u8,
+    pub photo_interval: u8,
+    /// Window 49 masks, style in bits 1–2, dirty/busy in bits 14–15.
+    pub mix_effects: u16,
+    /// 0 unavailable, 1 ready, 145 selecting a program type, 9 searching.
+    pub radio_pty_mode: u8,
+    /// Group 1..4 (0 unknown), with bit 7 set while awaiting feedback.
+    pub radio_pty_group: u8,
+    /// A saved Cut-in bit cannot be cleared by the OEM recall command.
+    pub mix_needs_cut: u8,
+    /// 0 unavailable, 1 external adapter, 2 or 3 a direct-wired family.
+    pub wheel_mode: u8,
+    pub wheel_keys: [u8; 40],
+    pub screen_fit: u32,
 }
 
-const _: () = assert!(size_of::<NativeTelemetry>() == 404);
+const _: () = assert!(size_of::<NativeTelemetry>() == 500);
 
 impl Default for NativeTelemetry {
     fn default() -> Self {
@@ -259,6 +392,42 @@ impl Default for NativeTelemetry {
             cam_polarity: 0,
             cam_signal: 0,
             phone_volume: 0,
+            av_input: 0,
+            beep: 0,
+            bt_ring: 0,
+            av_signal: 0,
+            aux_signal: 0,
+            app_radio: 0,
+            auto_mix: 0,
+            demo: 0,
+            driver_side: 0,
+            aa_launch: 0,
+            mute_level: 0,
+            keyboard_lang: 0,
+            radio_settings: [0; 10],
+            radio_family: 0,
+            radio_subband: 0,
+            mix_duration: 0,
+            mix_display: 0,
+            mix_cut: 0,
+            mix_style: 0,
+            mix_flash: 0,
+            key_mode: 0,
+            key_tone: 0,
+            key_level: 0,
+            guidance: 0,
+            dvd_lang: [0; 3],
+            dvd_aspect: 0,
+            dvd_angle: 0,
+            dvd_auto: 0,
+            photo_interval: 0,
+            mix_effects: 0,
+            radio_pty_mode: 0,
+            radio_pty_group: 0,
+            mix_needs_cut: 0,
+            wheel_mode: 0,
+            wheel_keys: [0; 40],
+            screen_fit: 0,
         }
     }
 }
@@ -283,7 +452,7 @@ impl NativeTelemetry {
             && self.bt_generation != 0
             && ticket >> 8 != 0
             && (1..=128).contains(&level))
-            .then(|| (ticket, level - 1))
+        .then(|| (ticket, level - 1))
     }
 
     /// Task 31 issues a token only for the current, unambiguous HFP target.
@@ -451,33 +620,23 @@ pub fn format_log_entry(ms: u32, tag: u8, a: u8, b: u8, val: u32) -> String {
         _ => "EVT",
     };
     match tag {
-        AVH_LOG_VOLUME_OSD => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} vol={a} mute={b} osd={val}"
-        ),
-        AVH_LOG_VOLUME_CMD => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} op={a} rc={b} val={val}"
-        ),
-        AVH_LOG_LIGHT => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} step={a} duty={b} lim={val}"
-        ),
-        AVH_LOG_SOURCE_SELECT | AVH_LOG_SOURCE_REJECT => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} src={a} st={b} raw={val}"
-        ),
-        AVH_LOG_TRANSPORT => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} cmd={a} src={b} arg={val}"
-        ),
-        AVH_LOG_SOUND_CMD => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} kind={a} sub={b} val={val}"
-        ),
-        AVH_LOG_SYS_ACTION => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} op={a} a0={b} rc={val}"
-        ),
-        AVH_LOG_BT_EVENT => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} slot={a} conn={b} st={val}"
-        ),
-        AVH_LOG_ISC_LOG_EXPORT => format!(
-            "[{min:02}:{s:02}.{tenths}] {name} st={a} code={b} n={val}"
-        ),
+        AVH_LOG_VOLUME_OSD => {
+            format!("[{min:02}:{s:02}.{tenths}] {name} vol={a} mute={b} osd={val}")
+        }
+        AVH_LOG_VOLUME_CMD => format!("[{min:02}:{s:02}.{tenths}] {name} op={a} rc={b} val={val}"),
+        AVH_LOG_LIGHT => format!("[{min:02}:{s:02}.{tenths}] {name} step={a} duty={b} lim={val}"),
+        AVH_LOG_SOURCE_SELECT | AVH_LOG_SOURCE_REJECT => {
+            format!("[{min:02}:{s:02}.{tenths}] {name} src={a} st={b} raw={val}")
+        }
+        AVH_LOG_TRANSPORT => format!("[{min:02}:{s:02}.{tenths}] {name} cmd={a} src={b} arg={val}"),
+        AVH_LOG_SOUND_CMD => {
+            format!("[{min:02}:{s:02}.{tenths}] {name} kind={a} sub={b} val={val}")
+        }
+        AVH_LOG_SYS_ACTION => format!("[{min:02}:{s:02}.{tenths}] {name} op={a} a0={b} rc={val}"),
+        AVH_LOG_BT_EVENT => format!("[{min:02}:{s:02}.{tenths}] {name} slot={a} conn={b} st={val}"),
+        AVH_LOG_ISC_LOG_EXPORT => {
+            format!("[{min:02}:{s:02}.{tenths}] {name} st={a} code={b} n={val}")
+        }
         _ => format!("[{min:02}:{s:02}.{tenths}] {name} a={a} b={b} v={val}"),
     }
 }

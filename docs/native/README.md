@@ -17,7 +17,7 @@ These **73 Material screens** come from ARM emulation. Each image shows the full
 
 Pioneer’s Home image comes from the [AVH-Z5190BT product page](https://pioneer-india.in/consumer/display-audio-solutions/car-stereos/avh-z5190bt/). Both System figures come from [page 2 of Pioneer’s update guide](https://pioneer-india.in/media/download-center/firmware/av-receiver-17-18-avh-firmware/AV-Receiver-17-18-firmware-Instructions.pdf#page=2). See the [original image credits](../screenshots/README.md).
 
-**Switching sources.** Material keeps its player for Bluetooth, radio, USB, disc and AUX. Browsing media and opening an eligible phone projection session use Pioneer. See the [handoff list](../MATERIAL-PARITY.md).
+**Switching sources.** Material keeps its player for Bluetooth, radio, USB, disc and AUX. [Files and track lists](../NATIVE-FILES.md) stay in Material for supported USB, data disc and CD tracks. Eligible projection sessions use the receiver's video interface. See the [handoff list](../MATERIAL-PARITY.md).
 
 **Factory settings.** Tap **Pioneer** to open the factory screen. From Pioneer Home, tap **Material** or press the physical Home button to return once any priority screen has closed.
 
@@ -69,4 +69,4 @@ Choose a page below to open its capture. The [settings guide](../SETTINGS.md) ex
 ## How the screens were captured
 
 * **Seven controller captures.** Home, Equalizer, Subwoofer, Display, Settings, Spatial audio and Dolby Atmos come from the assembled Material 07 controller running in [Unicorn ARM CPU tests](../../tools/native-check.rs).
-* **66 views in `details/`.** A [separate compact test caller](../../panel/tests/compact_harness.c) ran the compiled Rust ARM interface under QEMU for all 65 settings pages and Home with the clock enabled. The [gallery driver](../../panel/examples/compact_stress.rs) supplied a valid sample clock and neutral Pioneer audio values, with no phone connected.
+* **66 views in `details/`.** A [separate compact test caller](../../panel/tests/compact_harness.c) ran the compiled Rust ARM interface under QEMU for all 65 settings pages and Home with the clock enabled. The [gallery driver](../../panel/examples/compact_stress.rs) supplied a sample clock and simulated receiver reports. The examples include eight learned steering buttons, a 63 Hz high-pass filter, an active AppRadio mix on the guidance page, and source-specific tuner, disc, MIXTRAX and photo controls. These are emulator fixtures.
