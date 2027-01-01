@@ -65,6 +65,7 @@ int pan_start(struct usb_gadget *g, struct usb_gadget_driver *driver);
 int pan_stop(struct usb_gadget *g);
 int pan_lab_init(void);
 void pan_lab_exit(void);
+int pan_lab_cancel_out(struct pan_dev *d, unsigned long id);
 irqreturn_t pan_irq(int irq, void *data);
 
 #endif

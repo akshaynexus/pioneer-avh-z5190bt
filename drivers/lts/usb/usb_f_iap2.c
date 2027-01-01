@@ -24,7 +24,7 @@ struct iap_port {
 	wait_queue_head_t wait;
 	spinlock_t lock;
 	u8 intf;
-	bool legacy_poll;
+	bool legacy_profile;
 	bool opened, connected, offline, readable, writable, failed;
 };
 
@@ -99,7 +99,7 @@ static __poll_t iap_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &p->wait, wait);
 	mask = iap_events(p);
-	if (!p->legacy_poll || (mask & (EPOLLHUP | EPOLLERR)))
+	if (!p->legacy_profile || (mask & (EPOLLHUP | EPOLLERR)))
 		return mask;
 	/* 8.11 iap2_poll +0x54..0x70 labels events by USB direction:
 	 * a queued host OUT packet sets 0x104 and room for gadget IN
@@ -119,8 +119,14 @@ static void completed(struct usb_ep *ep, struct usb_request *req)
 		/* 8.11 iap2_in_complete +0x2b0 always returns the IN slot.
 		 * A host cancellation must not strand the legacy packet stream.
 		 */
-		if (ep == p->in && (!req->status || p->legacy_poll))
+		if (ep == p->in && (!req->status || p->legacy_profile))
 			p->writable = true;
+		/* 8.11 iap2_out_complete +0x874 queues a cancelled OUT too.
+		 * Deliver its valid prefix once, then rearm it on read.
+		 */
+		else if (ep == p->out && p->legacy_profile &&
+			 req->status == -ECONNRESET && req->actual <= req->length)
+			p->readable = true;
 		else if (req->status)
 			p->failed = true;
 		else
@@ -337,7 +343,11 @@ static int iap_bind(struct usb_configuration *c, struct usb_function *f)
 	struct iap_port *p;
 	int rc;
 
-	s = usb_gstrings_attach(c->cdev, strings, 1);
+	/* Legacy iap2_bind +0x904 reserves both the name and an empty ID.
+	 * Subsequent NCM/audio strings depend on this numbering.
+	 */
+	s = usb_gstrings_attach(c->cdev, strings,
+				iap2_opts(f->fi)->legacy_profile ? ARRAY_SIZE(names) : 1);
 	if (IS_ERR(s))
 		return PTR_ERR(s);
 	iface.iInterface = s->id;
@@ -350,7 +360,7 @@ static int iap_bind(struct usb_configuration *c, struct usb_function *f)
 	if (!p)
 		return -ENOMEM;
 	p->intf = iface.bInterfaceNumber;
-	p->legacy_poll = iap2_opts(f->fi)->legacy_poll;
+	p->legacy_profile = iap2_opts(f->fi)->legacy_profile;
 	device_initialize(&p->node);
 	p->node.release = release_port;
 	spin_lock_init(&p->lock);

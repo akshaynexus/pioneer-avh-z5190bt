@@ -65,6 +65,8 @@ match 28 07058002000000
 match 40 07050002000000
 match 52 07058002000200
 match 64 07050002000200
+# Legacy iap2_bind attaches the name at 0xb8 and an empty second slot.
+match $((0xc0)) 0000000000000000
 # iap2_poll checks the OUT queue at +44 for POLLOUT|POLLWRNORM (0x104)
 # and the IN-free byte at +40 for POLLIN|POLLRDNORM (0x41).
 llvm-objcopy --dump-section .text="$work/iap" "$stock/usb_f_iap2.ko" "$work/copy.ko"
@@ -74,6 +76,7 @@ match $((0x2b4)) 01c0a0e3
 match $((0x2c4)) 28c0c0e5
 match $((0x5c4)) 0130a0e3
 match $((0x5cc)) 2830c4e5
+match $((0x904)) 0220a0e3
 section=$work/ncm
 llvm-objcopy --dump-section .data="$section" "$stock/usb_f_ncm.ko" "$work/copy.ko"
 match 0 1c000300000800000400000004000000000c00000400000004000000

@@ -524,6 +524,7 @@ struct host_packet {
 #define PAN_HOST_SUSPEND _IO('P', 3)
 #define PAN_HOST_RESUME _IO('P', 4)
 #define PAN_HOST_CANCEL_IN _IO('P', 5)
+#define PAN_HOST_CANCEL_OUT _IO('P', 6)
 static_assert(sizeof(struct host_packet) == 524);
 static atomic_t host_busy = ATOMIC_INIT(0);
 static int requests_left;
@@ -560,6 +561,8 @@ static int control(struct fixture *f, struct host_packet *pkt)
 	REG(f, P_COUNT) = sizeof(pkt->setup);
 	memcpy(f->rx, &pkt->setup, sizeof(pkt->setup));
 	rc = interrupt(f, BIT(0));
+	if (REG(f, P_EP0) & BIT(5))
+		return -EPIPE;
 	if (rc < 0)
 		return rc;
 
@@ -580,6 +583,9 @@ static int control(struct fixture *f, struct host_packet *pkt)
 		REG(f, P_EP0) = ep->in ? 0 : 1;
 		REG(f, P_COUNT) = min(64U, len - min(len, f->rxpos));
 		rc = interrupt(f, BIT(0));
+		/* A function may also stall in its OUT completion handler. */
+		if (REG(f, P_EP0) & BIT(5))
+			return -EPIPE;
 		if (rc < 0)
 			return rc;
 	}
@@ -637,6 +643,12 @@ static long host_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	bool in;
 	int rc;
 
+	if (cmd == PAN_HOST_CANCEL_OUT) {
+		mutex_lock(&f->host_lock);
+		rc = f->attached ? pan_lab_cancel_out(&f->dev, arg) : -ENODEV;
+		mutex_unlock(&f->host_lock);
+		return rc;
+	}
 	if (cmd == PAN_HOST_CANCEL_IN) {
 		mutex_lock(&f->host_lock);
 		f->cancel_in = true;

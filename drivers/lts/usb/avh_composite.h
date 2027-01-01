@@ -87,7 +87,7 @@ static int avh_bind(struct usb_composite_dev *cdev)
 			goto fail;
 		}
 	}
-	iap2_opts(instances[0])->legacy_poll = true;
+	iap2_opts(instances[0])->legacy_profile = true;
 	rc = configure_companion(instances[1]);
 	if (rc)
 		goto fail;

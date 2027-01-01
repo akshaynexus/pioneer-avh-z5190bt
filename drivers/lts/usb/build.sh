@@ -35,7 +35,9 @@ fi
 mkdir -p "$root/lib" "$root/bin"
 install -m644 "$work"/{usb_f_iap2,g_carplay,g_iap2,panasonic_udc}.ko "$root/lib/"
 if [[ $# == 3 ]]; then
+    export AVH_IAP2_PACKETS="$work/iap.rs"
     export AVH_NCM_REQUESTS="$work/ncm.rs"
+    export AVH_NCM_ERRORS="$work/ncm-errors.rs"
     export AVH_UAC2_CLOCKS="$work/clocks.rs"
     lab_flags+=(--cfg panasonic)
 fi

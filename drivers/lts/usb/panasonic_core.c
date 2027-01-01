@@ -296,6 +296,32 @@ static int dequeue(struct usb_ep *ep, struct usb_request *req)
 	return rc;
 }
 
+#ifdef AVH_PAN_LAB
+/* Withdraw one bulk OUT on the RAM controller without dropping the link. */
+int pan_lab_cancel_out(struct pan_dev *d, unsigned long id)
+{
+	struct pan_ep *p;
+	unsigned long flags;
+	int rc = -ENODEV;
+
+	if (!id || id >= ARRAY_SIZE(d->eps))
+		return -EINVAL;
+	p = &d->eps[id];
+	spin_lock_irqsave(&d->lock, flags);
+	if (p->active && !p->in && p->ep.address == id && p->ep.desc &&
+	    usb_endpoint_xfer_bulk(p->ep.desc) && !d->suspended) {
+		rc = -EAGAIN;
+		if (!list_empty(&p->queue)) {
+			finish(p, list_first_entry(&p->queue, struct pan_req, node),
+			       -ECONNRESET);
+			rc = 0;
+		}
+	}
+	spin_unlock_irqrestore(&d->lock, flags);
+	return rc;
+}
+#endif
+
 static int disable(struct usb_ep *ep)
 {
 	struct pan_ep *p = to_pan(ep);
@@ -511,6 +537,11 @@ static int setup_locked(struct pan_dev *d)
 		return -EPROTO;
 	for (i = 0; i < sizeof(ctrl); i += 2)
 		put_unaligned_le16(rd(d, P_FIFO), (u8 *)&ctrl + i);
+	/* A protocol STALL from the previous control transfer expires at
+	 * SETUP. Keep endpoint feature halts and explicit wedges intact.
+	 */
+	if (!d->eps[0].wedged)
+		d->eps[0].halted = false;
 	d->eps[0].in = ctrl.bRequestType & USB_DIR_IN;
 	idx = le16_to_cpu(ctrl.wIndex);
 	length = le16_to_cpu(ctrl.wLength);

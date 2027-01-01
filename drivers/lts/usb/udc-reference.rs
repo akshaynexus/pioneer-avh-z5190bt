@@ -7,6 +7,8 @@ use std::cell::RefCell;
 mod board;
 #[path = "irq-reference.rs"]
 mod irq;
+#[path = "iap2-reference.rs"]
+mod iap2;
 #[path = "ncm-reference.rs"]
 mod ncm;
 #[path = "uac2-reference.rs"]
@@ -389,6 +391,7 @@ fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
     uac2::clock_requests(&dir);
     ncm::requests(&dir);
+    iap2::packets(&dir);
     for (addr, name) in [(BASE, "text"), (0x110000, "rodata"), (0x120000, "data")] {
         c.load(addr, &std::fs::read(dir.join(name)).unwrap());
     }

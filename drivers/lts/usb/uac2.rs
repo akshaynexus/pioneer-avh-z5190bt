@@ -56,6 +56,35 @@ impl Host {
             .unwrap_or_else(|e| panic!("Panasonic control {setup:x?}: {e}"))
     }
 
+    fn strings(&self, device: &[u8], config: &[u8]) {
+        assert_eq!(&device[14..17], &[1, 2, 3]);
+        let iap = descriptors(config)
+            .find(|d| d[1] == 4 && d[2] == 0)
+            .unwrap();
+        assert_eq!(iap[8], 4);
+        for (index, text) in [
+            "Panasonic Corporation",
+            "DVD Reciever",
+            "10",
+            "iAP Interface",
+            "",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut expected = vec![0, 3];
+            expected.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            expected[0] = expected.len() as u8;
+            let bytes = self.control(
+                0x0680,
+                0x0301 + index as u16,
+                0x0409,
+                &vec![0; expected.len()],
+            );
+            assert_eq!(bytes, expected);
+        }
+    }
+
     fn enumerate(&self) -> (u8, u8, u8) {
         let device = self.control(0x0680, 0x0100, 0, &[0; 18]);
         assert_eq!(
@@ -68,6 +97,7 @@ impl Host {
         let n = u16::from_le_bytes([header[2], header[3]]) as usize;
         let config = self.control(0x0680, 0x0200, 0, &vec![0; n]);
         assert_eq!(&config[..9], header);
+        self.strings(&device, &config);
         let high = self.speed == 3;
         let (input, output) = verify_descriptors(&config, "uac2", if high { 512 } else { 64 });
         let mut clocks = Vec::new();
@@ -292,6 +322,35 @@ fn bus_recovery(host: &Host, eps: (u8, u8, u8), port: &mut File) -> io::Result<(
     Ok(())
 }
 
+// Replay stock iap2_out_complete -> poll -> read -> requeue against the RAM UDC.
+fn iap_packets(host: &Host, port: &mut File, output: u8) -> io::Result<()> {
+    const CASES: &[(usize, usize, bool, i16, usize, i16)] = include!(env!("AVH_IAP2_PACKETS"));
+    assert_eq!(CASES.len(), 10);
+    let packet = if host.speed == 2 { 64 } else { 512 };
+    for &(actual, capacity, cancelled, pending, count, idle) in CASES {
+        // A 64-byte packet is short at high speed. It completes before cancellation.
+        if cancelled && actual % packet != 0 {
+            continue;
+        }
+        let data: Vec<_> = (0..actual).map(|i| (i * 37 + capacity) as u8).collect();
+        for chunk in data.chunks(packet) {
+            host.xfer(output, [0; 4], chunk)?;
+        }
+        if cancelled {
+            checked(unsafe { ioctl(host.file.as_raw_fd(), 0x5006, c_ulong::from(output)) });
+        } else if actual < 512 && actual % packet == 0 {
+            host.xfer(output, [0; 4], &[])?;
+        }
+        assert_eq!(poll_mask(port, 0x145, 0), pending);
+        let mut bytes = vec![0; capacity];
+        assert_eq!(port.read(&mut bytes)?, count);
+        assert_eq!(&bytes[..count], &data[..count]);
+        assert_eq!(poll_mask(port, 0x145, 0), idle);
+        assert_eq!(port.read(&mut bytes).unwrap_err().raw_os_error(), Some(11));
+    }
+    Ok(())
+}
+
 fn cancel_iap(host: &Host, port: &mut File, input: u8, output: u8) -> io::Result<()> {
     port.write_all(&[0x33; 17])?;
     checked(unsafe { ioctl(host.file.as_raw_fd(), 0x5005, 0) });
@@ -379,11 +438,192 @@ fn check_release() {
 // Moving the NCM netdev back to the virtual bus must release its old
 // parent, including the sysfs class directory. Exercise both lifetimes
 // and require the next open to acquire the same exclusive RAM controller.
+fn ncm_stalls(host: &Host) {
+    const ERRORS: &[(u16, u16, u16, u32)] = include!(env!("AVH_NCM_ERRORS"));
+    assert_eq!(ERRORS.len(), 5);
+    for &(request, index, len, size) in ERRORS {
+        let mut data = vec![0; len as usize];
+        if size != 0 {
+            data.copy_from_slice(&size.to_le_bytes());
+        }
+        let err = host
+            .transfer(0, [request, 0, index, len], &data)
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(32),
+            "NCM stall {request:x} {index} {len} {size}"
+        );
+        // The next SETUP must clear the protocol STALL without a bus reset.
+        assert_eq!(host.control(0x85a1, 0, 1, &[0; 4]), 2048u32.to_le_bytes());
+    }
+}
+
+// The guest may send IPv6 link-local traffic as soon as the netdev comes up.
+// NCM can aggregate that traffic into the same NTB as the test frame.
+fn ncm_contains(ntb: &[u8], frame: &[u8]) -> bool {
+    let word = |offset: usize| u16::from_le_bytes([ntb[offset], ntb[offset + 1]]) as usize;
+    assert_eq!(&ntb[..6], b"NCMH\x0c\x00");
+    let block = word(8);
+    assert!(ntb.len() == block || (ntb.len() == block + 1 && ntb[block] == 0));
+    let ndp = word(10);
+    assert_eq!(ndp % 4, 0);
+    assert_eq!(&ntb[ndp..ndp + 4], b"NCM0");
+    let end = ndp + word(ndp + 4);
+    assert!(end % 4 == 0 && end >= ndp + 16 && end <= block);
+    assert_eq!(word(ndp + 6), 0);
+    assert_eq!(&ntb[end - 4..end], &[0; 4]);
+    let mut found = false;
+    for entry in (ndp + 8..end - 4).step_by(4) {
+        let start = word(entry);
+        let size = word(entry + 2);
+        assert!(start % 4 == 0 && start >= 12 && size >= 14 && start + size <= block);
+        let data = &ntb[start..start + size];
+        if data[12..14] == [0x86, 0xdd] {
+            continue;
+        }
+        assert_eq!(data, frame);
+        assert!(!found);
+        found = true;
+    }
+    found
+}
+
+// The USB end is the Panasonic RAM bus, the Ethernet end is g_carplay's
+// netdev. Exercise real Linux NCM framing and queue traffic in both directions.
+fn ncm_data(host: &Host, config: &[u8]) -> io::Result<()> {
+    let packet = if host.speed == 2 { 64 } else { 512 };
+    let mut data_alt = false;
+    let mut eps = [0; 2];
+    for d in descriptors(config) {
+        match d[1] {
+            4 => data_alt = d[2..4] == [2, 1],
+            5 if data_alt => {
+                assert_eq!(d[3], 2);
+                assert_eq!(u16::from_le_bytes([d[4], d[5]]) as usize, packet);
+                eps[(d[2] >> 7) as usize] = d[2];
+            }
+            _ => (),
+        }
+    }
+    let [output, input] = eps;
+    assert!(input != 0 && output != 0);
+    host.control(0x0b01, 1, 2, &[]);
+    let mut gadget = packet_endpoint("usb0", "/sys/devices/virtual/misc/avh-pan-host")?;
+    wait_for("Panasonic CDC-NCM link up", || {
+        let dev = Path::new("/sys/class/net/usb0");
+        (fs::read_to_string(dev.join("carrier")).ok()?.trim() == "1"
+            && fs::read_to_string(dev.join("operstate")).ok()?.trim() == "up")
+            .then_some(())
+    });
+    let transfer = |ep, data: &[u8]| {
+        wait_for("Panasonic NCM bulk request", || {
+            match host.transfer(ep, [0; 4], data) {
+                Err(e) if e.raw_os_error() == Some(11) => None,
+                result => Some(result),
+            }
+        })
+    };
+    // NTB16 with a 12-byte NTH, a 16-byte NDP and one Ethernet datagram.
+    // The first is exactly 512 bytes, the second spans multiple packets.
+    for (sequence, len) in [(0u16, 484u16), (1, 701)] {
+        let mut frame: Vec<_> = (0..len).map(|i| (i ^ sequence) as u8).collect();
+        frame[..14].copy_from_slice(&[2, 0x90, 0, 0, 0, 1, 2, 0x90, 0, 0, 0, 2, 0x88, 0xb5]);
+        let mut ntb = b"NCMH".to_vec();
+        ntb.extend(
+            [12, sequence, 28 + len, 12]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        ntb.extend(b"NCM0");
+        ntb.extend(
+            [16, 0, 28, len, 0, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        ntb.extend(&frame);
+        for bytes in ntb.chunks(packet) {
+            assert_eq!(transfer(output, bytes)?.len(), bytes.len());
+        }
+        if ntb.len() % packet == 0 {
+            assert!(transfer(output, &[])?.is_empty());
+        }
+        ready(&gadget, 1, "Panasonic NCM host to gadget");
+        let mut received = [0; 1514];
+        let count = gadget.read(&mut received)?;
+        assert_eq!(&received[..count], frame);
+
+        frame.swap(5, 11);
+        assert_eq!(gadget.write(&frame)?, frame.len());
+        let scratch = [0; 512];
+        let mut found = false;
+        for _ in 0..8 {
+            ntb.clear();
+            loop {
+                let bytes = transfer(input, &scratch[..packet])?;
+                ntb.extend(&bytes);
+                assert!(ntb.len() <= 2048);
+                if bytes.len() < packet || ntb.len() == 2048 {
+                    break;
+                }
+            }
+            if ncm_contains(&ntb, &frame) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "Panasonic NCM gadget to host");
+    }
+    // A maximum-sized OUT must complete without a trailing zero-length
+    // packet, even when SET_INTERFACE reselects an already active data alt.
+    for sequence in [2u16, 3] {
+        if sequence == 3 {
+            host.control(0x0b01, 1, 2, &[]);
+        }
+        let mut ntb = b"NCMH".to_vec();
+        ntb.extend(
+            [12, sequence, 3072, 12]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        ntb.extend(b"NCM0");
+        ntb.extend(
+            [20u16, 0, 32, 1514, 1548, 1514, 0, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        ntb.resize(3072, 0);
+        let offsets = [32, 1548];
+        for i in offsets {
+            ntb[i..i + 14].copy_from_slice(&[2, 0x90, 0, 0, 0, 1, 2, 0x90, 0, 0, 0, 2, 0x88, 0xb5]);
+            ntb[i + 14..i + 1514].fill((i as u8) ^ sequence as u8);
+        }
+        for bytes in ntb.chunks(packet) {
+            assert_eq!(transfer(output, bytes)?.len(), packet);
+        }
+        for i in offsets {
+            ready(
+                &gadget,
+                1,
+                if sequence == 2 {
+                    "maximum OUT"
+                } else {
+                    "maximum OUT after SET_INTERFACE"
+                },
+            );
+            let mut received = [0; 1514];
+            assert_eq!(gadget.read(&mut received)?, 1514);
+            assert_eq!(received, ntb[i..i + 1514]);
+        }
+    }
+    Ok(())
+}
+
 fn ncm_reconnect() -> io::Result<()> {
-    for unbind_first in [true, false] {
+    for (speed, unbind_first) in [(2, true), (2, false), (3, true), (3, false)] {
         let host = Host {
             file: File::open("/dev/avh-pan-host")?,
-            speed: 3,
+            speed,
         };
         module(&[
             "insmod",
@@ -397,11 +637,21 @@ fn ncm_reconnect() -> io::Result<()> {
         let header = host.control(0x0680, 0x0200, 0, &[0; 9]);
         let len = u16::from_le_bytes([header[2], header[3]]) as usize;
         let config = host.control(0x0680, 0x0200, 0, &vec![0; len]);
-        verify_descriptors(&config, "ncm", 512);
+        host.strings(&device, &config);
+        let (_, output) = verify_descriptors(&config, "ncm", if speed == 2 { 64 } else { 512 });
         host.control(0x0900, 1, 0, &[]);
+        let mut port = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(0x800)
+            .open("/dev/iap2")?;
+        iap_packets(&host, &mut port, output)?;
+        drop(port);
         let ntb = host.control(0x80a1, 0, 1, &[0; 28]);
         assert_eq!(&ntb[4..8], &2048u32.to_le_bytes());
         assert_eq!(&ntb[16..20], &3072u32.to_le_bytes());
+        ncm_stalls(&host);
+        ncm_data(&host, &config)?;
         if unbind_first {
             module(&["rmmod", "g_carplay"])?;
         }
@@ -414,6 +664,7 @@ fn ncm_reconnect() -> io::Result<()> {
         assert_eq!(fs::read_dir("/sys/class/udc")?.count(), 0);
     }
     println!("AVH-UDC-NCM-RELEASE-PASS");
+    println!("AVH-UDC-NCM-DATA-PASS");
     Ok(())
 }
 
@@ -444,6 +695,7 @@ pub(super) fn exercise() -> io::Result<()> {
             .custom_flags(0x800)
             .open("/dev/iap2")?;
         cancel_iap(&host, &mut port, eps.0, eps.1)?;
+        iap_packets(&host, &mut port, eps.1)?;
         stream(&host, 44100, eps, &mut port)?;
         bus_recovery(&host, eps, &mut port)?;
         stream(&host, 48000, eps, &mut port)?;
@@ -472,6 +724,7 @@ pub(super) fn exercise() -> io::Result<()> {
     module(&["rmmod", "panasonic_udc"])?;
     assert!(!Path::new("/sys/module/panasonic_udc").exists());
     println!("AVH-UDC-IRQ-PASS");
+    println!("AVH-UDC-IAP2-PASS");
     module(&["insmod", "/lib/dummy_hcd.ko"])?;
     assert_eq!(fs::read_dir("/sys/class/udc")?.count(), 1);
     println!("AVH-UAC2-PASS");

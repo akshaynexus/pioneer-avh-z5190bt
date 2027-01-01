@@ -4,12 +4,12 @@
 
 #include <linux/usb/composite.h>
 
-/* A profile chooses its file ABI before usb_get_function(). Configfs
- * instances keep conventional Linux readiness semantics.
+/* A profile selects the descriptors and file ABI before usb_get_function().
+ * Configfs instances keep conventional Linux readiness semantics.
  */
 struct avh_iap2_opts {
 	struct usb_function_instance instance;
-	bool legacy_poll;
+	bool legacy_profile;
 };
 
 static inline struct avh_iap2_opts *iap2_opts(struct usb_function_instance *fi)

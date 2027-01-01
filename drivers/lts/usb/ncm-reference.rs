@@ -36,6 +36,7 @@ pub fn requests(dir: &Path) {
     let queued = Cell::new(false);
     let stalled = Cell::new(false);
     let mut cases = String::from("&[\n");
+    let mut errors = String::from("&[\n");
     c.with_code_hook(
         RET,
         RET + 12,
@@ -68,6 +69,7 @@ pub fn requests(dir: &Path) {
                 assert_eq!(queued.replace(false), valid);
                 assert_eq!(rc, if valid { 0 } else { -95 });
                 if !valid {
+                    writeln!(errors, "({req}, {index}, {len}, {size}),").unwrap();
                     return;
                 }
                 let n = c.get(REQ + 4);
@@ -80,6 +82,7 @@ pub fn requests(dir: &Path) {
                     assert_eq!(stalled.replace(false), size != 2048);
                     assert_eq!(c.get(f + 0x74), 2048);
                     if size != 2048 {
+                        writeln!(errors, "({req}, {index}, {len}, {size}),").unwrap();
                         return;
                     }
                 }
@@ -104,4 +107,6 @@ pub fn requests(dir: &Path) {
     );
     cases.push_str("]\n");
     fs::write(dir.join("ncm.rs"), cases).unwrap();
+    errors.push_str("]\n");
+    fs::write(dir.join("ncm-errors.rs"), errors).unwrap();
 }

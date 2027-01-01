@@ -193,7 +193,7 @@ fn ready(dev: &File, events: i16, label: &str) {
 }
 
 // Send an experimental EtherType over the virtual USB cable, without IP routes.
-fn ncm_frames() -> io::Result<()> {
+fn packet_endpoint(name: &str, controller: &str) -> io::Result<File> {
     use std::os::fd::FromRawFd;
     extern "C" {
         fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
@@ -208,28 +208,29 @@ fn ncm_frames() -> io::Result<()> {
     }
     const AF_PACKET: u16 = 17;
     const ETH_TEST: u16 = 0x88b5;
-    let endpoint = |name: &str, controller: &str| -> io::Result<File> {
-        let dev = fs::canonicalize(format!("/sys/class/net/{name}"))?;
-        assert!(dev.starts_with(controller));
-        let address = Link {
-            family: AF_PACKET,
-            protocol: ETH_TEST.to_be(),
-            ifindex: fs::read_to_string(dev.join("ifindex"))?
-                .trim()
-                .parse()
-                .unwrap(),
-            padding: [0; 12],
-        };
-        let fd = checked(unsafe { socket(AF_PACKET.into(), 3, 0) }); // SOCK_RAW
-        let link = unsafe { File::from_raw_fd(fd) };
-        let mut ifreq = [0u8; 32];
-        ifreq[..name.len()].copy_from_slice(name.as_bytes());
-        checked(unsafe { ioctl(fd, 0x8913, ifreq.as_mut_ptr()) }); // SIOCGIFFLAGS
-        ifreq[16] |= 1; // IFF_UP
-        checked(unsafe { ioctl(fd, 0x8914, ifreq.as_ptr()) }); // SIOCSIFFLAGS
-        checked(unsafe { bind(fd, &address, size_of::<Link>() as u32) });
-        Ok(link)
+    let dev = fs::canonicalize(format!("/sys/class/net/{name}"))?;
+    assert!(dev.starts_with(controller));
+    let address = Link {
+        family: AF_PACKET,
+        protocol: ETH_TEST.to_be(),
+        ifindex: fs::read_to_string(dev.join("ifindex"))?
+            .trim()
+            .parse()
+            .unwrap(),
+        padding: [0; 12],
     };
+    let fd = checked(unsafe { socket(AF_PACKET.into(), 3, 0) }); // SOCK_RAW
+    let link = unsafe { File::from_raw_fd(fd) };
+    let mut ifreq = [0u8; 32];
+    ifreq[..name.len()].copy_from_slice(name.as_bytes());
+    checked(unsafe { ioctl(fd, 0x8913, ifreq.as_mut_ptr()) }); // SIOCGIFFLAGS
+    ifreq[16] |= 1; // IFF_UP
+    checked(unsafe { ioctl(fd, 0x8914, ifreq.as_ptr()) }); // SIOCSIFFLAGS
+    checked(unsafe { bind(fd, &address, size_of::<Link>() as u32) });
+    Ok(link)
+}
+
+fn ncm_frames() -> io::Result<()> {
     wait_for("CDC-NCM netdevs", || {
         (Path::new("/sys/class/net/usb0").exists() && Path::new("/sys/class/net/usb1").exists())
             .then_some(())
@@ -238,8 +239,8 @@ fn ncm_frames() -> io::Result<()> {
     // setting EVENT_DEV_OPEN. If the gadget has already queued CONNECT,
     // the link worker can run too early and ignore the only "up" event.
     // Only bring up the gadget once the host ioctl has returned.
-    let host = endpoint("usb1", "/sys/devices/platform/dummy_hcd.0")?;
-    let gadget = endpoint("usb0", "/sys/devices/platform/dummy_udc.0")?;
+    let host = packet_endpoint("usb1", "/sys/devices/platform/dummy_hcd.0")?;
+    let gadget = packet_endpoint("usb0", "/sys/devices/platform/dummy_udc.0")?;
     // SIOCSIFFLAGS starts NCM notifications. usbnet schedules its RX queue
     // only after the host processes CONNECT, and linkwatch activates the
     // transmit queue asynchronously. Wait for both ends before the first

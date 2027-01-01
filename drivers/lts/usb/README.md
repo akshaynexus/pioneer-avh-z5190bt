@@ -15,7 +15,7 @@ The third argument enables binary comparisons against the extracted
 physical controller without the RAM backend. The script uses an external Kbuild directory and checks
 strict ARM alignment on every kernel object and module. The separate static
 Rust ARMv7 lab executable uses the target's standard Linux musl runtime.
-All module loading happens in the VExpress guest.
+All module loading happens inside the ARM guests.
 
 The guest invokes `/bin/avh-usb-lab` after loading the functions and
 `dummy_hcd`. The test requires one virtual UDC, checks the sysfs provenance of
@@ -105,7 +105,11 @@ start at `+0x1c` and `+0x28`. High-speed templates at `+0x34` and `+0x40`
 specify 512 bytes. Controller-assigned endpoint numbers may vary. The port
 retains the `USB iap2 gadget` character-device registration name. The original
 `.text` offsets for exclusive open, write and read are `0x308`, `0x444` and
-`0x5dc`. The new function uses one request per direction.
+`0x5dc`. The new function uses one request per direction. For the legacy
+profiles, `iap2_bind` at `+0x904` attaches two string IDs. The first holds
+`iAP Interface` and the second is empty. Reserving both keeps the following
+function's string indices aligned. The RAM host reads back device strings
+1 through 3 and iAP strings 4 and 5 at both speeds.
 
 The 8.11 `iap2_poll` routine at `.text+0x54..0x70` reports readiness by
 USB direction. The two legacy profiles retain those event masks. A
@@ -120,9 +124,18 @@ wait on the underlying transfer state in both profiles.
 `check-stock.sh` verifies the original poll instructions. The guest checks
 the masks and actual transfer directions while connected. Legacy IN completion
 restores writability even on cancellation (8.11 `.text+0x2b0`), as does a
-queue failure at `+0x5c4`. The RAM guest cancels a pending request and tests
-the next write at both speeds. On unbind the
-new driver reports hangup and stale reads and writes return `ENODEV`.
+queue failure at `+0x5c4`. The RAM guest cancels a pending IN request and
+tests the next write at both speeds.
+
+[The OUT reference](iap2-reference.rs) runs the stock completion handler
+at `+0x874`, poll and nonblocking read in Unicorn. Ten cases check wakeup,
+the copy length, one resubmission of the 512-byte request and an empty
+nonblocking read. A connected legacy port delivers a canceled request's
+valid prefix once, even if it is empty. The host replays those cases on
+both composites. The two cancellations after a 64-byte prefix apply only
+at full speed because that packet completes the transfer at high speed.
+`AVH-UDC-IAP2-PASS` requires matching bytes, poll masks and return values.
+On unbind the driver reports hangup and stale reads and writes return `ENODEV`.
 Physical queue timing and compatibility with the complete vendor application
 remain unverified.
 
@@ -252,8 +265,22 @@ in Unicorn. After exchanging Ethernet frames on `dummy_hcd`, the guest
 claims the control interface and replays nine valid cases including short
 parameter reads and setting and reading back the only accepted input size.
 
-The Panasonic RAM bus also enumerates `g_carplay` and reads its transfer
-limits. On unbind the NCM network device moves to the virtual bus.
+At full and high speed the Panasonic RAM host replays all five rejected
+requests, including the 2047- and 2049-byte input sizes rejected during
+OUT completion. It requires a protocol STALL followed by a successful
+GET_NTB_INPUT_SIZE without a bus reset. A new SETUP clears the previous
+control stall and leaves data endpoint halts and explicit wedges intact.
+
+The host also sends and receives 484- and 701-byte Ethernet frames over
+NTB16, including a 512-byte host transfer with a terminating zero-length
+packet. A 3072-byte OUT block containing two 1514-byte frames must arrive
+without a terminator before and after reselecting the active data interface.
+On reselection the legacy wrapper restores the stock limits between
+disconnect and reconnect, before Linux queues buffers on the running link.
+`AVH-UDC-NCM-DATA-PASS` covers recovery and byte-for-byte frame checks
+at both speeds and in both teardown orders.
+
+On unbind the NCM network device moves to the virtual bus.
 The pinned kernel retained the original `net/` class directory after
 this move, keeping the gadget busy indefinitely. The [driver core
 fix](udc-release.patch) drops that reference after a successful move.

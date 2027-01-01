@@ -8,6 +8,15 @@ echo "76974b6c577945347e6170a4deb98be6fb16cd8ec6068490cf20f89ba045081b  $stock" 
 echo "24756cd23fd26e4f8b8fcb50c2cf6eedf2d8b89274940b5cddd0afc80209fca7  $audio" | sha256sum -c --quiet -
 ncm=${stock%/*}/usb_f_ncm.ko
 echo "a2bb3121e087defb492676f33346ec785840e4b2471fcd9b91c2921bca9e11f3  $ncm" | sha256sum -c --quiet -
+iap=${stock%/*}/usb_f_iap2.ko
+echo "049708cdb5059257ee8585e1ed3fc9b6fe7dcf1603faf8bc72daf8cd010b3808  $iap" | sha256sum -c --quiet -
+ld.lld -m armelf -Ttext=0x100000 -Tdata=0x120000 --entry=0x100000 \
+    --defsym=kmalloc_caches=0x210000 --defsym=kmem_cache_alloc=0x1f0004 \
+    --defsym=__copy_to_user=0x1f0008 --defsym=__wake_up=0x1f000c \
+    --defsym=_raw_spin_lock_irqsave=0x1f0000 --defsym=_raw_spin_unlock_irqrestore=0x1f0000 \
+    --defsym=mutex_lock=0x1f0000 --defsym=mutex_unlock=0x1f0000 --defsym=kfree=0x1f0000 \
+    --unresolved-symbols=ignore-all -o "$work/iap.elf" "$iap"
+llvm-objcopy --dump-section .text="$work/iap.text" "$work/iap.elf" "$work/iap.copy"
 ld.lld -m armelf -Ttext=0x100000 -Tdata=0x120000 --entry=0x100000 \
     --section-start=__verbose=0x130000 --defsym=memcpy=0x1f0000 \
     --unresolved-symbols=ignore-all -o "$work/ncm.elf" "$ncm"

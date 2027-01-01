@@ -89,9 +89,20 @@ static void ntb_limits(struct usb_function *f)
 
 static int legacy_alt(struct usb_function *f, unsigned int intf, unsigned int alt)
 {
-	int rc = ncm_alt(f, intf, alt);
+	int rc;
 
-	/* The NCM function resets its limits when changing alternates. */
+	/* Reselecting the active data alt resets f_ncm's limits and can
+	 * immediately submit RX requests for a running netdev. Disconnect
+	 * first so the next gether_connect() queues 3072-byte buffers.
+	 * Otherwise a full legacy NTB waits forever for a short packet.
+	 */
+	if (intf == 2 && alt == 1 && f->get_alt(f, intf) == 1) {
+		rc = ncm_alt(f, intf, 0);
+		if (rc)
+			return rc;
+		ntb_limits(f);
+	}
+	rc = ncm_alt(f, intf, alt);
 	if (!rc)
 		ntb_limits(f);
 	return rc;

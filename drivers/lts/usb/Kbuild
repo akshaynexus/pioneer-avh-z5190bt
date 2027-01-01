@@ -7,4 +7,5 @@ panasonic_udc-y := panasonic_core.o panasonic_hw.o
 ifneq ($(wildcard $(src)/udc_vectors.h),)
 panasonic_udc-y += panasonic_lab.o
 CFLAGS_panasonic_hw.o += -DAVH_PAN_LAB
+CFLAGS_panasonic_core.o += -DAVH_PAN_LAB
 endif
