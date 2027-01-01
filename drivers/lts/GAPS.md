@@ -65,3 +65,30 @@ interface stays off. The board check compares the handler's writes with the
 stock loop; restart uses the output write already compared for all 195 lines.
 Unverifiable without the board: what each pin drives, whether releasing the
 latch removes power and the backup-off signal's electrical timing.
+
+## smsc911x board setup (`board/gerda-smsc911x.c`, `board/smsc911x-gerda.h`)
+
+Stock: the platform device registered at `+0x595564`, the built-in driver's
+`gerdac_smsc911x_ops` (`reg_read`, `reg_write`, `rx_readfifo`,
+`tx_writefifo`). Its probe installs these unconditionally. It has no suspend
+or resume callbacks and the platform file adds no reset or clock setup.
+
+| Gap | State |
+| --- | --- |
+| Indirect 16-bit bridge at `+0x130..+0x148`: direction, address, data, start and busy poll | added as an ops table, selected by the board node |
+| FIFO transfers through the same bridge under the driver lock | added |
+| Physical resource and interrupt (ID 124) | added, DT node disabled |
+| NOR driver claiming the page that holds the bridge | fixed: it maps the page without claiming it |
+
+`integrate.sh` adds the ops to the private 6.18 `smsc911x.c`; the memory-mapped
+path used by the VM is unchanged. `smsc-reference.rs` compares both ops tables
+on 120 register and FIFO transfers with delayed and stuck busy bits.
+
+One deliberate difference: if the bridge clears on the tenth poll, stock skips
+the data register and returns zero for that half-word. The port reads it. The
+test asserts both behaviours.
+
+Unverifiable without the board: what the bridge and chip answer, bus timing,
+and the interrupt's electrical polarity beyond the platform data's active-high
+setting. No bridge model exists in QEMU, so the probe path has only run with
+the memory-mapped LAN9118.

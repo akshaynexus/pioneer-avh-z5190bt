@@ -77,6 +77,9 @@ No proprietary image or disassembly is committed here.
   registration call and compares the name, ID, resource names and ranges,
   IRQ, flags, PHY and MAC defaults with the linked 6.18 descriptor. The
   VExpress translation rejects the physical range and malformed VM resources.
+* `AVH-GERDA-SMSC911X-BRIDGE-PASS` runs the stock bridge operations and the
+  ones linked into the private `smsc911x.o` on one register model. See
+  [smsc-reference.rs](smsc-reference.rs).
 * `AVH-GERDA-NOR-GEOMETRY-PASS` compares the size, sector size, minimum
   write unit and page size produced by the stock ARM probe and the new
   read-only geometry helper. It checks for ROM and no-erase flags on 6.18.
@@ -150,7 +153,7 @@ virtual IRQ numbers separately.
 | MN-SIOEXT RX | `0 103 4` | 135 | Level high |
 
 [gerda-linux6.dtsi](gerda-linux6.dtsi) amends the verified 8.11 tree.
-The 2,985-byte derived FDT retains the boot arguments, the sole `cpu@1`,
+The 3,121-byte derived FDT retains the boot arguments, the sole `cpu@1`,
 both stock clock rates, the GIC and all device resources. Its boot CPU
 field is 1, matching that node. It drops the empty memory placeholder and
 duplicate legacy phandle properties, normalizes the RAM node name, sets
@@ -209,15 +212,16 @@ new drivers resolve addresses and interrupts through Linux resources.
 | Outer cache | Early map `0x595398`, init `0x595088`, sync `0x12980`, queue `0x129d0/0x12a68`, ranges `0x12bdc`, invalidate `0x12e4c`, clean `0x12e38`, flush `0x12e24` | Compare the early mapping descriptor, four controller start cases, all four queue slots, retried transactions, delayed completion, sync, flush-all and 57 range operations. No physical cache coherency test. |
 
 The SMSC resource `0x9c041804..0x9c041950` lies inside the second NOR
-resource. The tree has no SMSC node or translation for legacy IRQ 124.
-The board driver only registers a child on the explicit VExpress test node.
-It uses the VExpress address `0x4e000000`, platform-mapped IRQ and supply
+resource and is an indirect bridge, not the chip's register file. The tree
+has a disabled node for it with interrupt ID 124 (see [GAPS.md](../GAPS.md));
+that node selects the stock bridge operations added to the private copy of
+`smsc911x.c`. On the explicit VExpress test node the board driver instead
+uses the VExpress address `0x4e000000`, platform-mapped IRQ and supply
 references. The upstream 6.18 driver reads firmware properties before
 platform data, so the port supplies matching width and IRQ properties.
 The fixture rejects DT overrides of bus width, shift, PHY or MAC settings
 before registering the child. This keeps the VExpress defaults from taking
 priority over the Gerda settings.
-The driver leaves the physical address range and IRQ untouched.
 The NOR driver checks all four windows, chip type, chip-select count,
 partition order and geometry before mapping only window zero.
 The stock probe looks up `mx66l51235f` at `0x466dec`. Its descriptor at

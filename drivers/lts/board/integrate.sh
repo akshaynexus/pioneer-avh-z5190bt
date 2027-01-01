@@ -20,3 +20,9 @@ entry='obj-$(CONFIG_ARM) += avh-gerda/'
 grep -Fxq "$entry" "$tree/drivers/Makefile" || printf '\n%s\n' "$entry" >> "$tree/drivers/Makefile"
 entry='source "drivers/avh-gerda/Kconfig"'
 grep -Fxq "$entry" "$tree/drivers/Kconfig" || printf '\n%s\n' "$entry" >> "$tree/drivers/Kconfig"
+# Panasonic's Ethernet bridge operations, added to the upstream SMSC driver.
+smsc=$tree/drivers/net/ethernet/smsc
+cmp -s "$here/smsc911x-gerda.h" "$smsc/smsc911x-gerda.h" ||
+    install -m 644 "$here/smsc911x-gerda.h" "$smsc/smsc911x-gerda.h"
+grep -Fxq '#include "smsc911x-gerda.h"' "$smsc/smsc911x.c" ||
+    patch -s -d "$tree" -p1 --no-backup-if-mismatch < "$here/smsc911x-gerda.patch"

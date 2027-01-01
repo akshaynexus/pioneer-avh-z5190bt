@@ -38,6 +38,17 @@
 		status = "disabled";
 	};
 
+	/* Bridge to the Ethernet chip, from the 3.14 board file. It shares
+	 * the NOR controller's page. Enable only after the bridge has been
+	 * checked on the board. Interrupt ID 124; see ../GAPS.md.
+	 */
+	ethernet@9c041804 {
+		compatible = "panasonic,gerdac-smsc911x";
+		reg = <0x9c041804 0x14d>;
+		interrupts = <0 92 4>;
+		status = "disabled";
+	};
+
 	/* The controller packet ranges alone do not prove CPU ownership.
 	 * The board integrator must supply an exclusive no-map reservation.
 	 */

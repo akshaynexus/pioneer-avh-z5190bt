@@ -55,7 +55,7 @@ echo AVH-GERDA-DTB-PASS
 } > "$out/gerda-linux6.dts"
 # Match the derived header's boot CPU to the only CPU node (reg = <1>).
 "$dtc" -b 1 -I dts -O dtb -o "$out/gerda-linux6.dtb" "$out/gerda-linux6.dts"
-echo "0f3d3082c18911db278416c5b7897fac6ca7756dd51546917569f933b374ceaa  $out/gerda-linux6.dtb" | sha256sum -c --quiet -
+echo "d6666ee86a58d72a3e00f22e6996c6e1f06f385e603033bd069c3f8f06b1ad56  $out/gerda-linux6.dtb" | sha256sum -c --quiet -
 # Keep the stock board record visible without claiming that its legacy
 # Linux IRQ number can be used as a DT interrupt or guessing a clock.
 "$dtc" -I dtb -O dts "$out/gerda-linux6.dtb" | awk '
@@ -78,6 +78,9 @@ rustc -O --edition 2021 -L "native=$repo/tools/lib" "$here/registers.rs" -o "$wo
 # Program and erase are compared on a register model. No flash is written.
 rustc -O --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/nor-reference.rs" -o "$work/nor-reference"
 "$work/nor-reference" "$avh" "$kernel/drivers/avh-gerda/gerda-nor.o" | tee "$out/nor.log"
+# The Ethernet bridge operations live inside the private SMSC driver.
+rustc -O --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/smsc-reference.rs" -o "$work/smsc-reference"
+"$work/smsc-reference" "$avh" "$kernel/drivers/net/ethernet/smsc/smsc911x.o" | tee "$out/smsc.log"
 # Use VExpress's LAN9118 address and interrupt with the Gerda board setup.
 # No host network, and no changes to either input DTB.
 rustc --edition 2021 -Dwarnings "$here/ethernet.rs" -o "$work/ethernet"

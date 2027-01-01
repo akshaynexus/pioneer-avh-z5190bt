@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The 8.11 ARM Image registers smsc911x.0 outside the DT. Keep this
- * descriptor intact for comparison against the platform init at +0x595564.
- * The old Linux IRQ has no DT translation and the register window overlaps
- * the NOR controller. Never register these addresses on a physical board.
+ * The 8.11 ARM Image registers smsc911x.0 outside the DT and reaches the chip
+ * through the bridge operations in smsc911x-gerda.h. Keep this descriptor
+ * intact for comparison against the platform init at +0x595564. A physical
+ * board needs the "panasonic,gerdac-smsc911x" node, which the pinned tree
+ * leaves disabled; the register window lies inside the NOR controller's page.
  */
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -31,6 +32,14 @@ static const struct property_entry gerda_smsc_properties[] = {
 	PROPERTY_ENTRY_U32("reg-io-width", 2),
 	PROPERTY_ENTRY_BOOL("smsc,irq-active-high"),
 	PROPERTY_ENTRY_BOOL("smsc,irq-push-pull"),
+	{},
+};
+
+static const struct property_entry gerda_smsc_bridge_properties[] = {
+	PROPERTY_ENTRY_U32("reg-io-width", 2),
+	PROPERTY_ENTRY_BOOL("smsc,irq-active-high"),
+	PROPERTY_ENTRY_BOOL("smsc,irq-push-pull"),
+	PROPERTY_ENTRY_BOOL("panasonic,gerda-bridge"),
 	{},
 };
 
@@ -62,7 +71,7 @@ static noinline int gerda_smsc_translate(struct resource *res,
 static int gerda_smsc_probe(struct platform_device *pdev)
 {
 	/* The reused OF node takes priority over the software properties.
-	 * Keep the VM's supplies, but reject settings which could replace
+	 * Keep the node's supplies, but reject settings which could replace
 	 * the 8.11 bus, PHY or MAC configuration in smsc911x_probe_config().
 	 */
 	static const char * const overrides[] = {
@@ -74,20 +83,33 @@ static int gerda_smsc_probe(struct platform_device *pdev)
 	struct platform_device_info info = gerda_smsc_device;
 	struct resource res[ARRAY_SIZE(gerda_smsc_resources)];
 	struct platform_device *child;
+	struct resource *mem;
 	unsigned int i;
 	int irq, ret;
+	bool vm;
 
-	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9") ||
-	    !of_machine_is_compatible("panasonic,gerdac-hwe") ||
-	    !of_device_is_compatible(pdev->dev.of_node, "pioneer,gerda-smsc911x-vm"))
+	vm = of_device_is_compatible(pdev->dev.of_node, "pioneer,gerda-smsc911x-vm");
+	if (!of_machine_is_compatible("panasonic,gerdac-hwe") ||
+	    of_machine_is_compatible("arm,vexpress,v2p-ca9") != vm)
 		return -ENODEV;
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
-	ret = gerda_smsc_translate(res, platform_get_resource(pdev, IORESOURCE_MEM, 0), irq);
-	if (ret)
-		return ret;
+	mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (vm) {
+		ret = gerda_smsc_translate(res, mem, irq);
+		if (ret)
+			return ret;
+	} else {
+		if (!mem || mem->start != gerda_smsc_resources[0].start ||
+		    resource_size(mem) != resource_size(&gerda_smsc_resources[0]))
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "unexpected Gerda SMSC window\n");
+		res[0] = gerda_smsc_resources[0];
+		res[1] = DEFINE_RES_IRQ(irq);
+		info.properties = gerda_smsc_bridge_properties;
+	}
 	for (i = 0; i < ARRAY_SIZE(overrides); i++)
 		if (of_property_present(pdev->dev.of_node, overrides[i]))
 			return dev_err_probe(&pdev->dev, -EINVAL,
@@ -113,6 +135,7 @@ static void gerda_smsc_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id gerda_smsc_match[] = {
+	{ .compatible = "panasonic,gerdac-smsc911x" },
 	{ .compatible = "pioneer,gerda-smsc911x-vm" },
 	{}
 };

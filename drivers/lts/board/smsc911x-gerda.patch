@@ -1,0 +1,27 @@
+--- a/drivers/net/ethernet/smsc/smsc911x.c
++++ b/drivers/net/ethernet/smsc/smsc911x.c
+@@ -2376,6 +2376,8 @@
+ 	.tx_writefifo = smsc911x_tx_writefifo_shift,
+ };
+ 
++#include "smsc911x-gerda.h"
++
+ static int smsc911x_probe_config(struct smsc911x_platform_config *config,
+ 				 struct device *dev)
+ {
+@@ -2505,6 +2507,15 @@
+ 	/* apply the right access if shifting is needed */
+ 	if (pdata->config.shift)
+ 		pdata->ops = &shifted_smsc911x_ops;
++	/* Panasonic's indirect bus bridge, named by the board description. */
++	if (device_property_read_bool(&pdev->dev, "panasonic,gerda-bridge")) {
++		if (!(pdata->config.flags & SMSC911X_USE_16BIT) ||
++		    pdata->config.shift || res_size != GERDA_BRIDGE_SIZE) {
++			retval = -EINVAL;
++			goto out_disable_resources;
++		}
++		pdata->ops = &gerda_smsc911x_ops;
++	}
+ 
+ 	pm_runtime_enable(&pdev->dev);
+ 	pm_runtime_get_sync(&pdev->dev);

@@ -470,7 +470,7 @@ static int mn_nor_probe(struct platform_device *pdev)
 {
 	static const char * const parsers[] = { "ofpart", NULL };
 	struct device *dev = &pdev->dev;
-	struct resource *res;
+	struct resource *res, *regs;
 	struct mn_nor *nor;
 	struct mtd_info *mtd;
 	int ret;
@@ -501,9 +501,13 @@ static int mn_nor_probe(struct platform_device *pdev)
 	if (writable) {
 		if (of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 			return dev_err_probe(dev, -EINVAL, "no NOR controller in the VM\n");
-		nor->hw.regs = devm_platform_ioremap_resource(pdev, 1);
-		if (IS_ERR(nor->hw.regs))
-			return PTR_ERR(nor->hw.regs);
+		/* The Ethernet bridge registers sit inside this page, so map
+		 * it without claiming it.
+		 */
+		regs = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+		nor->hw.regs = devm_ioremap(dev, regs->start, resource_size(regs));
+		if (!nor->hw.regs)
+			return -ENOMEM;
 		nor->hw.prog = devm_platform_ioremap_resource(pdev, 2);
 		if (IS_ERR(nor->hw.prog))
 			return PTR_ERR(nor->hw.prog);
