@@ -28,12 +28,17 @@ done
     qemu-arm --version | head -1
     sha256sum "$dir/driver.o" "$runner" "$dir/app-0" "$dir/app-1"
 } >> "$dir/inputs.txt"
-step=0
+trial_ui() {
+    local index=$1 n i
+    n=$((index/2 + 1))
+    i=$(((index + n - 1) % 2))
+    "$runner" "$dir/app-$i" --render-bench | tee "$dir/$n-$i.log"
+}
+. tools/bench-jobs.sh
+bench_pool "$dir" "$((rounds * 2))" 1 Renderer trial_ui
 for ((n=1;n<=rounds;n++)); do
     for i in $(((n+1)%2)) $((n%2)); do
-        step=$((step+1))
-        echo "AVH-STEP $step/$((rounds*2)) Round $n object-$i"
         echo "Round $n object-$i"
-        "$runner" "$dir/app-$i" --render-bench | tee "$dir/$n-$i.log"
+        cat "$dir/$n-$i.log"
     done
 done

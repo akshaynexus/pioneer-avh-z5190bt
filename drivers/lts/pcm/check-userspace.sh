@@ -82,7 +82,13 @@ run() {
     grep -E '^[0-9a-f]{64}  /tmp/(flat|delay)\.raw$' "$log" >"$log.hashes"
     [[ $(wc -l <"$log.hashes") == 2 ]]
 }
-run "$vm" 3.14.19
-run "$lab" 6.18.71-avh-lab
+# The initramfs is immutable and each guest owns its log and output files.
+. "$repo/drivers/lts/jobs.sh"
+avh_logs=$work
+trap 'avh_stop; exit 130' INT TERM HUP
+avh_start music-3 run "$vm" 3.14.19
+avh_start music-6 run "$lab" 6.18.71-avh-lab
+avh_join
+trap - INT TERM HUP
 diff -u "$work/3.14.19.log.hashes" "$work/6.18.71-avh-lab.log.hashes"
 echo 'Both kernels emitted identical S24_LE through stock ALSA and the music DSP.'
