@@ -13,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/serial_core.h>
 #include <linux/tty_flip.h>
+#include "gerda-serial-vm.h"
 
 #define SIO_CONTROL	0x00
 #define SIO_DIV		0x04
@@ -48,6 +49,7 @@
 
 struct sio_vm {
 	DECLARE_KFIFO(rx, u8, SIO_FIFO);
+	struct gerda_serial_irq tx_irq, rx_irq;
 	bool cts_blocked;
 };
 
@@ -256,12 +258,18 @@ static unsigned int sio_get_mctrl(struct uart_port *port)
 
 static void sio_start_tx(struct uart_port *port)
 {
-	if (to_sio(port)->running)
-		sio_update(port->membase + SIO_TX_CTL, 0, FIFO_IRQ);
+	struct gerda_sio *sio = to_sio(port);
+
+	if (!sio->running)
+		return;
+	sio_update(port->membase + SIO_TX_CTL, 0, FIFO_IRQ);
+	if (sio->vm)
+		gerda_serial_raise(&sio->vm->tx_irq);
 }
 
 /* The SRAM fixture has a local loopback peer only when userspace
- * requests TIOCM_LOOP. Its FIFO is serviced by the normal 1 ms timer.
+ * requests TIOCM_LOOP. Deliver the RX interrupt at the programmed
+ * threshold and leave short packets to the stock 1 ms timer.
  */
 static void sio_send(struct gerda_sio *sio, u8 ch)
 {
@@ -272,6 +280,9 @@ static void sio_send(struct gerda_sio *sio, u8 ch)
 		if (!kfifo_put(&sio->vm->rx, readl(base + SIO_TX)))
 			sio_update(base + SIO_STATUS, 0, SIO_OVERRUN);
 		writel(kfifo_len(&sio->vm->rx), base + SIO_RX_COUNT);
+		if (kfifo_len(&sio->vm->rx) == readl(base + SIO_RX_LEVEL) &&
+		    (readl(base + SIO_RX_CTL) & FIFO_IRQ))
+			gerda_serial_raise(&sio->vm->rx_irq);
 	}
 }
 
@@ -418,15 +429,14 @@ static int sio_startup(struct uart_port *port)
 		kfifo_reset(&sio->vm->rx);
 		writel(0, port->membase + SIO_RX_COUNT);
 		writel(SIO_FIFO, port->membase + SIO_TX_FREE);
-	} else {
-		ret = request_irq(port->irq, sio_irq, 0, "sioext-rx", sio);
-		if (ret)
-			return ret;
-		ret = request_irq(sio->tx_irq, sio_irq, 0, "sioext-tx", sio);
-		if (ret) {
-			free_irq(port->irq, sio);
-			return ret;
-		}
+	}
+	ret = request_irq(port->irq, sio_irq, 0, "sioext-rx", sio);
+	if (ret)
+		return ret;
+	ret = request_irq(sio->tx_irq, sio_irq, 0, "sioext-tx", sio);
+	if (ret) {
+		free_irq(port->irq, sio);
+		return ret;
 	}
 	uart_port_lock_irqsave(port, &flags);
 	sio_enable(port->membase);
@@ -446,10 +456,12 @@ static void sio_shutdown(struct uart_port *port)
 	sio_disable(port->membase);
 	uart_port_unlock_irqrestore(port, flags);
 	hrtimer_cancel(&sio->timer);
-	if (!sio->vm) {
-		free_irq(port->irq, sio);
-		free_irq(sio->tx_irq, sio);
+	if (sio->vm) {
+		cancel_work_sync(&sio->vm->rx_irq.work);
+		cancel_work_sync(&sio->vm->tx_irq.work);
 	}
+	free_irq(port->irq, sio);
+	free_irq(sio->tx_irq, sio);
 }
 
 static const char *sio_type(struct uart_port *port)
@@ -460,6 +472,20 @@ static const char *sio_type(struct uart_port *port)
 static void sio_config_port(struct uart_port *port, int flags)
 {
 	port->type = PORT_GENERIC;
+}
+
+/* Image +0x215ab8 compares the fixed resource fields on TIOCSSERIAL.
+ * Linux 6 uses PORT_GENERIC in place of the private 3.14 type 107.
+ */
+static int sio_verify_port(struct uart_port *port, struct serial_struct *info)
+{
+	if (info->irq != port->irq || info->port != port->iobase ||
+	    info->io_type != port->iotype || (unsigned long)info->iomem_base != port->mapbase ||
+	    info->iomem_reg_shift != port->regshift || info->hub6 != port->hub6 ||
+	    info->xmit_fifo_size != port->fifosize || info->type != port->type ||
+	    info->type != PORT_GENERIC)
+		return -EINVAL;
+	return 0;
 }
 
 static const struct uart_ops sio_ops = {
@@ -475,6 +501,7 @@ static const struct uart_ops sio_ops = {
 	.set_termios = sio_termios,
 	.type = sio_type,
 	.config_port = sio_config_port,
+	.verify_port = sio_verify_port,
 };
 
 static struct uart_driver sio_driver = {
@@ -528,14 +555,24 @@ static int sio_probe(struct platform_device *pdev)
 		sio->cts = devm_ioremap(dev, 0x48003048, sizeof(u32));
 		if (!sio->vm || !sio->cts)
 			return -ENOMEM;
-		INIT_KFIFO(sio->vm->rx);
-		sio->revision = 1;
-	} else {
-		irq = platform_get_irq_byname(pdev, "tx");
+		irq = gerda_serial_vm_irq(dev, &sio->vm->tx_irq);
 		if (irq < 0)
 			return irq;
 		sio->tx_irq = irq;
-		irq = platform_get_irq_byname(pdev, "rx");
+		irq = gerda_serial_vm_irq(dev, &sio->vm->rx_irq);
+		if (irq < 0)
+			return irq;
+		port->irq = irq;
+		INIT_KFIFO(sio->vm->rx);
+		sio->revision = 1;
+	} else {
+		irq = gerda_serial_check_irq(platform_get_irq_byname(pdev, "tx"), 134,
+					     IRQ_TYPE_LEVEL_HIGH);
+		if (irq < 0)
+			return irq;
+		sio->tx_irq = irq;
+		irq = gerda_serial_check_irq(platform_get_irq_byname(pdev, "rx"), 135,
+					     IRQ_TYPE_LEVEL_HIGH);
 		if (irq < 0)
 			return irq;
 		port->irq = irq;

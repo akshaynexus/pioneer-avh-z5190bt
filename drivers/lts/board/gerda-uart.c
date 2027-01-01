@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Gerda-C ttyS0. The second port (mn-sioext / ttySM0) is different. */
 #include <linux/clk.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
 #include <linux/kfifo.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/serial_8250.h>
 #include <linux/serial_reg.h>
+#include "gerda-serial-vm.h"
 
 #define MN_CONTROL	0x10
 #define MN_DIVISOR	0x24
@@ -71,18 +75,55 @@ static void mn_write_divisor(struct uart_8250_port *up, u32 divisor)
 	writel(divisor, up->port.membase + MN_DIVISOR);
 }
 
-/* VExpress test fixture. The 8250 core polls IIR when irq == 0. Model
- * only FIFO and status changes in SRAM, with explicit TIOCM_LOOP.
+/* The two serial drivers share this VExpress-only IRQ fixture. Descriptors
+ * live across tty opens, while the serial cores own the request/free pairs.
+ */
+static void gerda_serial_dispatch(struct work_struct *work)
+{
+	struct gerda_serial_irq *line = container_of(work, struct gerda_serial_irq, work);
+
+	if (irq_has_action(line->number))
+		generic_handle_irq_safe(line->number);
+}
+
+static void gerda_serial_free_irq(void *arg)
+{
+	struct gerda_serial_irq *line = arg;
+
+	cancel_work_sync(&line->work);
+	irq_free_desc(line->number);
+}
+
+int gerda_serial_vm_irq(struct device *dev, struct gerda_serial_irq *line)
+{
+	int ret;
+
+	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9"))
+		return -ENODEV;
+	line->number = __irq_alloc_descs(-1, 1, 1, NUMA_NO_NODE, NULL, NULL);
+	if (line->number < 0)
+		return line->number;
+	INIT_WORK(&line->work, gerda_serial_dispatch);
+	irq_set_chip_and_handler(line->number, &dummy_irq_chip, handle_simple_irq);
+	irq_clear_status_flags(line->number, IRQ_NOREQUEST);
+	ret = devm_add_action_or_reset(dev, gerda_serial_free_irq, line);
+	return ret ?: line->number;
+}
+
+/* VExpress test fixture. Model FIFO and status changes in SRAM and
+ * deliver the rising edge to the 8250 core, with explicit TIOCM_LOOP.
  * All register accesses by serial-core still pass through mn_in/mn_out.
  */
 struct mn_vm {
 	DECLARE_KFIFO(rx, u8, MN_FIFO_SIZE);
+	struct gerda_serial_irq irq;
 };
 
 static void mn_vm_status(struct uart_port *port)
 {
 	struct mn_vm *vm = port->private_data;
 	unsigned int ier = mn_in(port, UART_IER);
+	bool idle = mn_in(port, UART_IIR) & UART_IIR_NO_INT;
 	u8 iir = UART_IIR_NO_INT;
 	u8 lsr = UART_LSR_THRE | UART_LSR_TEMT;
 
@@ -94,6 +135,8 @@ static void mn_vm_status(struct uart_port *port)
 		iir = UART_IIR_THRI;
 	writeb(lsr, port->membase + 4 * UART_LSR);
 	writeb(iir, port->membase + 4 * UART_IIR);
+	if (idle && iir != UART_IIR_NO_INT)
+		gerda_serial_raise(&vm->irq);
 }
 
 static unsigned int mn_vm_in(struct uart_port *port, unsigned int reg)
@@ -138,7 +181,8 @@ static int mn_uart_probe(struct platform_device *pdev)
 	    resource_size(res) != 0x100 ||
 	    of_property_read_u32(dev->of_node, "fifo-size", &fifo) || fifo != MN_FIFO_SIZE)
 		return -EINVAL;
-	irq = vm ? 0 : platform_get_irq(pdev, 0);
+	irq = vm ? 0 : gerda_serial_check_irq(platform_get_irq(pdev, 0), 133,
+					      IRQ_TYPE_EDGE_RISING);
 	if (irq < 0)
 		return irq;
 	clk = devm_clk_get_enabled(dev, NULL);
@@ -166,7 +210,11 @@ static int mn_uart_probe(struct platform_device *pdev)
 
 		if (!loop)
 			return -ENOMEM;
+		irq = gerda_serial_vm_irq(dev, &loop->irq);
+		if (irq < 0)
+			return irq;
 		INIT_KFIFO(loop->rx);
+		up.port.irq = irq;
 		up.port.private_data = loop;
 		up.port.serial_in = mn_vm_in;
 		up.port.serial_out = mn_vm_out;

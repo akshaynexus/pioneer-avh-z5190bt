@@ -151,6 +151,57 @@ static void gpio(void)
 	SAY("AVH-GERDA-GPIO-CDEV-PASS");
 }
 
+extern int sscanf(const char *, const char *, ...);
+extern char *strstr(const char *, const char *);
+
+/* The board fixture boots either one or two online CPUs. Check the
+ * descriptor exported by TIOCGSERIAL and the second named SIOEXT line.
+ */
+static unsigned int serial_irqs(int irq, const char *name)
+{
+	char buf[8192], *line = buf;
+	int fd = open("/proc/interrupts", O_RDONLY), n, used = 0;
+
+	CHECK(fd >= 0);
+	while ((n = read(fd, buf + used, sizeof(buf) - used - 1)) > 0)
+		used += n;
+	CHECK(n == 0 && !close(fd));
+	buf[used] = 0;
+	for (int i = 0; i < used; i++) {
+		unsigned int cpu0, cpu1 = 0;
+		int number;
+
+		if (buf[i] != '\n')
+			continue;
+		buf[i] = 0;
+		if (sscanf(line, " %d: %u %u", &number, &cpu0, &cpu1) >= 2 &&
+		    (!irq || irq == number) && (!name || strstr(line, name)))
+			return cpu0 + cpu1;
+		line = buf + i + 1;
+	}
+	CHECK(0);
+}
+
+static void sio_fixed_port(int fd, const struct serial_struct *fixed)
+{
+#define FIELD(member) __builtin_offsetof(struct serial_struct, member)
+	const unsigned int fields[] = {
+		FIELD(irq), FIELD(port), FIELD(io_type), FIELD(iomem_base),
+		FIELD(iomem_reg_shift), FIELD(hub6), FIELD(xmit_fifo_size), FIELD(type),
+	};
+#undef FIELD
+	struct serial_struct copy = *fixed;
+
+	CHECK(!ioctl(fd, TIOCSSERIAL, &copy));
+	for (unsigned int i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
+		copy = *fixed;
+		((unsigned char *)&copy)[fields[i]] ^= 1;
+		CHECK(ioctl(fd, TIOCSSERIAL, &copy) == -1 && *__errno_location() == EINVAL);
+	}
+	CHECK(!ioctl(fd, TIOCGSERIAL, &copy));
+	CHECK(copy.xmit_fifo_size == 64 && copy.irq == fixed->irq);
+}
+
 static void read_echo(int fd, const unsigned char *expected, unsigned int size)
 {
 	unsigned char rx[257];
@@ -215,11 +266,18 @@ static void uart(const char *name, int fifo, int base)
 	struct serial_struct port;
 	struct serial_icounter_struct before, after;
 	struct termios line = { .c_cc = { [VTIME] = 15 } };
+	unsigned int interrupts, tx_interrupts = 0;
 	int enabled = TIOCM_LOOP | TIOCM_RTS, loop = TIOCM_LOOP;
 	int fd = open(name, O_RDWR | O_NOCTTY);
 
 	CHECK(fd >= 0 && !ioctl(fd, TIOCGSERIAL, &port));
 	CHECK(port.line == 0 && port.xmit_fifo_size == fifo && port.baud_base == base);
+	CHECK(port.irq > 0);
+	interrupts = serial_irqs(port.irq, fifo == 64 ? "sioext-rx" : 0);
+	if (fifo == 64) {
+		tx_interrupts = serial_irqs(0, "sioext-tx");
+		sio_fixed_port(fd, &port);
+	}
 	CHECK(!ioctl(fd, TIOCMBIS, &enabled));
 	CHECK(!ioctl(fd, TIOCGICOUNT, &before));
 	for (unsigned int i = 0; i < sizeof(baud) / sizeof(*baud); i++) {
@@ -235,8 +293,11 @@ static void uart(const char *name, int fifo, int base)
 	CHECK(!ioctl(fd, TIOCGICOUNT, &after));
 	CHECK(after.tx - before.tx == 771 && after.rx - before.rx == 771);
 	CHECK(after.overrun == before.overrun && after.buf_overrun == before.buf_overrun);
-	if (fifo == 64)
+	CHECK(serial_irqs(port.irq, 0) > interrupts);
+	if (fifo == 64) {
+		CHECK(serial_irqs(0, "sioext-tx") > tx_interrupts);
 		sio_flow(fd, &line);
+	}
 	CHECK(!ioctl(fd, TIOCMBIC, &loop));
 	CHECK(!close(fd));
 }
@@ -294,8 +355,8 @@ void _start(void)
 	mdio();
 	nor();
 	gpio();
-	/* Run both timers at once. Reopen each port three times to check
-	 * shutdown, timer cancellation and FIFO reset across sessions.
+	/* Run both ports at once. Reopen each three times to check IRQ
+	 * teardown, timer cancellation and FIFO reset across sessions.
 	 */
 	child = fork();
 	CHECK(child >= 0);
@@ -309,5 +370,6 @@ void _start(void)
 		uart("/dev/ttyS0", 8, 6250000);
 	SAY("AVH-GERDA-UART-TTY-PASS");
 	CHECK(waitpid(child, &status, 0) == child && !status);
+	SAY("AVH-GERDA-SERIAL-IRQ-PASS");
 	_exit(0);
 }

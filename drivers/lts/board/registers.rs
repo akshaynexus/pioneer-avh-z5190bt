@@ -214,7 +214,18 @@ fn main() {
     println!("AVH-GERDA-TIMER-PASS");
     let (input, output) = (sym("mn_in"), sym("mn_out"));
     let (div_read, div_write) = (sym("mn_read_divisor"), sym("mn_write_divisor"));
-    for value in [0, 0x01, 0x36, 0x7f, 0x80, 0xa5, 0xff] {
+    for value in [
+        0,
+        0x01,
+        0x36,
+        0x7f,
+        0x80,
+        0xa5,
+        0xff,
+        0x1234,
+        0xff00_0055,
+        u32::MAX,
+    ] {
         for cpu in [&old, &new] {
             cpu.write(IO, &[!value as u8; 64]);
         }
@@ -361,6 +372,35 @@ fn main() {
             run(&new, sym("sio_configure"), STOP, &[IO, 0x123, flags], false).1
         );
     }
+    // Stock uart_ops.verify_port. Apply the same eight TIOCSSERIAL
+    // mutations as the guest, without assuming a Linux 6 uart_port layout.
+    let (port, info) = (OUT + 0x400, OUT + 0x500);
+    let verify = BASE + 0x215ab8;
+    assert_eq!(old.get(BASE + 0x4659cc + 21 * 4), verify);
+    let fields = [
+        // uart_port offset, serial_struct offset, value, port field size.
+        (0x24, 0x0c, 135u32, 4), // IRQ
+        (0x04, 0x08, 0, 4),      // I/O port
+        (0x36, 0x22, 3, 1),      // UPIO_MEM
+        (0x94, 0x2c, 0x9c01c300, 4),
+        (0x35, 0x30, 0, 1), // register shift
+        (0x9c, 0x24, 0, 1), // HUB6
+        (0x30, 0x14, 64, 4),
+        (0x84, 0x00, 107, 4), // stock SIOEXT type
+    ];
+    old.write(port, &[0; 512]);
+    for (offset, request, value, size) in fields {
+        old.write(port + offset, &value.to_le_bytes()[..size]);
+        old.write(info + request, &value.to_le_bytes()[..size]);
+    }
+    let check = || run(&old, verify, STOP, &[port, info], false).0 as i32;
+    assert_eq!(check(), 0);
+    for (_, request, value, _) in fields {
+        old.write(info + request, &[value as u8 ^ 1]);
+        assert_eq!(check(), -22, "serial_struct +{request:#x}");
+        old.write(info + request, &[value as u8]);
+    }
+    assert_eq!(check(), 0);
     println!("AVH-GERDA-SIOEXT-PASS");
     nor_geometry(&old, &new, &sym);
     ethernet(&old, &new, &sym);

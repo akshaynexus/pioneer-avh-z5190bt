@@ -358,6 +358,7 @@ if ((rc)) || ! grep -Fxq AVH-GERDA-ROM-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-GPIO-CDEV-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-UART-TTY-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SIOEXT-TTY-PASS "$out/rom.log" ||
+    ! grep -Fxq AVH-GERDA-SERIAL-IRQ-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SMSC911X-PASS "$out/rom.log" ||
     grep -Eq "$errors" "$out/rom.log"; then
     tail -n 40 "$out/rom.log"
