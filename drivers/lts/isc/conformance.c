@@ -21,6 +21,7 @@ extern void *mmap(void *, u32, int, int, int, u32);
 extern int munmap(void *, u32);
 extern int mprotect(void *, u32, int);
 extern int fork(void), waitpid(int, int *, int), usleep(u32);
+extern int pipe(int *);
 extern unsigned int alarm(unsigned int);
 extern int open(const char *, int, ...), close(int), read(int, void *, unsigned int);
 extern int sscanf(const char *, const char *, ...);
@@ -54,7 +55,7 @@ struct irq_step { u32 route, sent, ack; };
 
 struct vm_state {
 	u32 tx_head, tx_tail, rx_head, rx_tail;
-	u32 locks, sent, ack, irq[5], retries;
+	u32 locks, sent, ack, irq[5], retries, slot_generation;
 };
 
 static struct vm_state snapshot(void)
@@ -67,10 +68,10 @@ static struct vm_state snapshot(void)
 	int n = read(fd, buf, sizeof(buf) - 1);
 	CHECK(n > 0 && close(fd) == 0);
 	buf[n] = 0;
-	CHECK(sscanf(buf, "%u %u %u %u %u %x %x %u %u %u %u %u %u",
+	CHECK(sscanf(buf, "%u %u %u %u %u %x %x %u %u %u %u %u %u %u",
 		     &s.tx_head, &s.tx_tail, &s.rx_head, &s.rx_tail,
 		     &s.locks, &s.sent, &s.ack, &s.irq[0], &s.irq[1], &s.irq[2],
-		     &s.irq[3], &s.irq[4], &s.retries) == 13);
+		     &s.irq[3], &s.irq[4], &s.retries, &s.slot_generation) == 14);
 	CHECK(!s.locks && s.tx_head == s.tx_tail && s.tx_tail == s.rx_tail);
 	return s;
 }
@@ -183,9 +184,8 @@ static void check_attachments(void)
 	SAY("Gerda ISC: 12 stock attachment lengths matched");
 }
 
-/* funcmng reads up to 128 bytes on channel 1. It checks the halfword at
- * +6 and copies a 40 byte body starting with an ISC descriptor at +8.
- * Recreate that exchange with two processes and a VM-owned allocation.
+/* funcmng.rs supplies the descriptor, three length/offset pairs and reply
+ * from the 8.11 call sites. Repeat the exchange through stock libisc.so.
  */
 static void check_handoff(void)
 {
@@ -193,26 +193,36 @@ static void check_handoff(void)
 		u8 header[6];
 		unsigned short length;
 		struct memory mem;
-		u8 body[24];
-	} tx = { .length = sizeof(tx) };
+		u8 fields[10];
+		struct { u8 length, offset; } part[3];
+		u8 trailer[8];
+	} tx;
+	struct memory allocated = {0};
 	union {
 		struct packet packet;
 		u8 bytes[128];
 	} rx;
 	int status;
 
-	_Static_assert(sizeof(tx) == 48 && __builtin_offsetof(struct packet, mem) == 8,
+	_Static_assert(sizeof(tx) == sizeof(handoff_packet) &&
+		       __builtin_offsetof(struct packet, mem) == 8 &&
+		       __builtin_offsetof(struct packet, part) == 34,
 		       "funcmng descriptor layout");
-	CHECK(ISC_alloc_mem(&tx.mem, 8192) == 0);
-	u8 *p = ISC_attach_mem(&tx.mem);
-	CHECK(p && p == tx.mem.address && (u32)p < 0xc0000000U);
-	p[0] = 0x71;
+	__builtin_memcpy(&tx, handoff_packet, sizeof(tx));
+	CHECK(ISC_alloc_mem(&allocated, HANDOFF_ALLOCATION) == 0);
+	CHECK(allocated.block == tx.mem.block);
+	u8 *p = ISC_attach_mem(&allocated);
+	CHECK(p && p == allocated.address && (u32)p < 0xc0000000U);
+	struct memory short_desc = { .block = allocated.block, .bytes = 4096 };
+	CHECK(ISC_free_mem(&short_desc) == -3);
+	CHECK((int)ISC_attach_mem(&short_desc) == -1);
+	CHECK(ISC_free_mem(&short_desc) == -3);
+	for (u32 j = 0; j < 192; j++)
+		p[j] = j ^ 0x71;
 	p[4095] = 0x34;
 	p[4103] = 0x56;
-	CHECK(ISC_detach_mem(&tx.mem) == 0);
-	/* Transfer only the block ID and payload length across processes. */
-	tx.mem = (struct memory){ .block = tx.mem.block, .bytes = 4104 };
-	tx.body[23] = 0xab;
+	CHECK(ISC_detach_mem(&allocated) == 0);
+	CHECK(ISC_free_mem(&short_desc) == -1);
 	CHECK(ISC_write(0, 1, &tx, tx.length) == tx.length);
 	int child = fork();
 	CHECK(child >= 0);
@@ -220,22 +230,175 @@ static void check_handoff(void)
 		struct memory *m = &rx.packet.mem;
 		int n = ISC_read(1, rx.bytes, sizeof(rx.bytes));
 
-		CHECK(n == sizeof(tx) && rx.packet.length == n && rx.packet.body[23] == 0xab);
+		CHECK(n == sizeof(tx) && rx.packet.length == n);
+		for (u32 i = 0; i < sizeof(tx); i++)
+			CHECK(rx.bytes[i] == handoff_packet[i]);
 		CHECK(m->block == tx.mem.block && m->bytes == 4104 && !m->offset && !m->address);
 		p = ISC_attach_mem(m);
 		CHECK(p && p == m->address && (u32)p < 0xc0000000U);
 		CHECK(p[0] == 0x71 && p[4095] == 0x34 && p[4103] == 0x56);
+		for (u32 i = 0; i < 3; i++) {
+			u32 start = rx.packet.part[i].offset, len = rx.packet.part[i].length;
+
+			CHECK(start + len <= 192);
+			for (u32 j = start; j < start + len; j++)
+				CHECK(p[j] == (j ^ 0x71));
+		}
 		CHECK(ISC_detach_mem(m) == 0 && ISC_free_mem(m) == 0);
-		rx.packet.length = 8;
-		rx.packet.header[0] = 0xb7;
-		CHECK(ISC_write(0, 0, rx.bytes, rx.packet.length) == 8);
+		CHECK(ISC_write(0, 0, handoff_reply, sizeof(handoff_reply)) == sizeof(handoff_reply));
 		_exit(0);
 	}
 	CHECK(waitpid(child, &status, 0) == child && !status);
-	CHECK(ISC_read(0, rx.bytes, sizeof(rx.bytes)) == 8);
-	CHECK(rx.packet.length == 8 && rx.packet.header[0] == 0xb7);
+	CHECK(ISC_read(0, rx.bytes, sizeof(rx.bytes)) == sizeof(handoff_reply));
+	for (u32 i = 0; i < sizeof(handoff_reply); i++)
+		CHECK(rx.bytes[i] == handoff_reply[i]);
 	CHECK(ISC_free_mem(&tx.mem) == -1);
 	SAY("AVH-ISC-HANDOFF-PASS");
+}
+
+/* Sort after timing. All samples use guest CLOCK_MONOTONIC. */
+static void report_latency(const char *name, u32 *samples, u32 n)
+{
+	u32 total = 0;
+
+	for (u32 i = 0; i < n; i++) {
+		u32 value = samples[i], j = i;
+
+		total += value;
+		while (j && samples[j - 1] > value) {
+			samples[j] = samples[j - 1];
+			j--;
+		}
+		samples[j] = value;
+	}
+	dprintf(1, "AVH-ISC-%s-TIMING samples=%u p50_us=%u p95_us=%u total_us=%u\n",
+		name, n, samples[(n - 1) / 2], samples[(95 * n - 1) / 100], total);
+}
+
+static u8 *map_payload(struct memory *m)
+{
+	u8 *p = ISC_attach_mem(m);
+
+	CHECK(p && p == m->address && (u32)p < 0xc0000000U);
+	return p;
+}
+
+/* Two live processes take turns mapping the same payload. Unlike funcmng's
+ * nonblocking drain, this latency test uses a distinct IRQ in each direction.
+ */
+static void check_roundtrips(void)
+{
+	enum { COUNT = 64, REQUEST = 0x10000001, REPLY = 0x20000000 };
+	struct memory m = {0};
+	u32 samples[COUNT], token;
+	int status;
+
+	CHECK(!ISC_alloc_mem(&m, HANDOFF_ALLOCATION));
+	m.bytes = 4104;
+	int child = fork();
+	CHECK(child >= 0);
+	alarm(12);
+	if (!child) {
+		for (u32 i = 0; i < COUNT; i++) {
+			CHECK(ISC_read(REQUEST, &token, sizeof(token)) == sizeof(token) && token == i);
+			u8 *p = map_payload(&m);
+
+			CHECK(p[0] == i && p[4095] == 255 - i && p[4103] == i);
+			p[4103]++;
+			CHECK(!ISC_detach_mem(&m));
+			CHECK(ISC_write(0, REPLY, &i, sizeof(i)) == sizeof(i));
+		}
+		/* The descriptor must outlive both the original process and
+		 * its last VMA. A receiver may already have the queued ID.
+		 */
+		struct memory late = {0};
+		CHECK(!ISC_alloc_mem(&late, 4096));
+		map_payload(&late)[4095] = 0xda;
+		late.address = 0;
+		late.offset = 0;
+		CHECK(ISC_write(0, 6, &late, sizeof(late)) == sizeof(late));
+		_exit(0);
+	}
+	for (u32 i = 0; i < COUNT; i++) {
+		u32 start = now_us();
+		u8 *p = map_payload(&m);
+
+		CHECK(p[4103] == i);
+		p[0] = i;
+		p[4095] = 255 - i;
+		CHECK(!ISC_detach_mem(&m));
+		CHECK(ISC_write(0, REQUEST, &i, sizeof(i)) == sizeof(i));
+		CHECK(ISC_read(REPLY, &token, sizeof(token)) == sizeof(token) && token == i);
+		samples[i] = now_us() - start;
+	}
+	CHECK(waitpid(child, &status, 0) == child && !status);
+	alarm(0);
+	CHECK(map_payload(&m)[4103] == COUNT);
+	CHECK(!ISC_detach_mem(&m) && !ISC_free_mem(&m));
+	CHECK(ISC_read(6, &m, sizeof(m)) == sizeof(m));
+	CHECK(m.bytes == 4096 && !m.address && !m.offset);
+	CHECK(map_payload(&m)[4095] == 0xda);
+	CHECK(!ISC_detach_mem(&m) && !ISC_free_mem(&m));
+	report_latency("IPC", samples, COUNT);
+	SAY("AVH-ISC-IPC-PASS");
+}
+
+/* Keep all 128 pending slots occupied by channel 1 while channel 2
+ * waits in the FIFO. No new doorbell is sent after the reader blocks.
+ */
+static void check_slots(void)
+{
+	enum { COUNT = 16 };
+	int go[2], done[2], status;
+	u32 samples[COUNT];
+	u8 byte = 0x36;
+
+	CHECK(!pipe(go) && !pipe(done));
+	for (int i = 0; i < 128; i++)
+		CHECK(ISC_write(0, 1, &byte, 1) == 1);
+	int child = fork();
+	CHECK(child >= 0);
+	alarm(12);
+	if (!child) {
+		CHECK(!close(go[1]) && !close(done[0]));
+		for (u32 i = 0; i < COUNT; i++) {
+			u32 seq, end;
+
+			CHECK(read(go[0], &byte, 1) == 1);
+			CHECK(ISC_read(0x10000002, &seq, sizeof(seq)) == sizeof(seq));
+			end = now_us();
+			CHECK(seq == i && write(done[1], &end, sizeof(end)) == sizeof(end));
+		}
+		_exit(0);
+	}
+	CHECK(!close(go[0]) && !close(done[1]));
+	for (u32 i = 0; i < COUNT; i++) {
+		struct vm_state before = snapshot();
+		u32 start, end;
+
+		if (i)
+			CHECK(ISC_write(0, 1, &byte, 1) == 1);
+		CHECK(ISC_write(0, 2, &i, sizeof(i)) == sizeof(i));
+		CHECK(write(go[1], &byte, 1) == 1);
+		wait_for_retry(before.retries);
+		start = now_us();
+		CHECK(ISC_read(1, &byte, 1) == 1 && byte == 0x36);
+		CHECK(read(done[0], &end, sizeof(end)) == sizeof(end));
+		samples[i] = end - start;
+		struct vm_state after = snapshot();
+		CHECK(after.slot_generation == before.slot_generation + 1);
+		CHECK(after.rx_head == after.rx_tail);
+		for (u32 j = 0; j < 5; j++)
+			CHECK(after.irq[j] == before.irq[j]);
+	}
+	CHECK(waitpid(child, &status, 0) == child && !status);
+	alarm(0);
+	CHECK(!close(go[1]) && !close(done[0]));
+	for (int i = 1; i < 128; i++)
+		CHECK(ISC_read(1, &byte, 1) == 1 && byte == 0x36);
+	CHECK(ISC_read(1, &byte, 1) == -5 && ISC_read(2, &byte, 1) == -5);
+	report_latency("SLOT", samples, COUNT);
+	SAY("AVH-ISC-SLOT-PASS");
 }
 
 /* Stress the VM descriptor limit separately from the ARM reference runs. */
@@ -452,24 +615,7 @@ void _start(void)
 	CHECK(ISC_read(0x3000000c, out, 128) == 12 && out[0] == in[0]);
 	alarm(0);
 	CHECK(waitpid(child, &status, 0) == child && !status);
-	// Saturate all pending slots with one channel. The blocked reader
-	// must make progress after a slot is released, without another write.
-	for (int i = 0; i < 128; i++)
-		CHECK(ISC_write(0, 1, in, 1) == 1);
-	CHECK(ISC_write(0, 2, in, 2) == 2);
-	retries = snapshot().retries;
-	child = fork();
-	CHECK(child >= 0);
-	if (!child) {
-		alarm(3);
-		out[0] = 0;
-		_exit(ISC_read(0x10000002, out, 2) != 2 || out[0] != in[0]);
-	}
-	wait_for_retry(retries);
-	CHECK(ISC_read(1, out, 1) == 1);
-	CHECK(waitpid(child, &status, 0) == child && !status);
-	for (int i = 1; i < 128; i++)
-		CHECK(ISC_read(1, out, 1) == 1);
+	check_slots();
 	SAY("AVH-ISC-MESSAGES-PASS");
 
 	CHECK(ISC_alloc_mem(&m, 0) == -1);
@@ -500,6 +646,7 @@ void _start(void)
 	check_memory();
 	check_attachments();
 	check_handoff();
+	check_roundtrips();
 	started = now_us();
 	check_limits();
 	u32 memory_us = now_us() - started;

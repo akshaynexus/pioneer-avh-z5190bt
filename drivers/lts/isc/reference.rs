@@ -2,6 +2,7 @@
 // shared RAM, an emulated notification page and kernel helper stubs.
 #![allow(dead_code)]
 include!("../../../tools/arm_cpu.rs");
+mod funcmng;
 const DRIVER: u32 = 0x20000c;
 const CONTROL: u32 = 0x210000;
 const FIFO: u32 = CONTROL + 16;
@@ -434,6 +435,7 @@ fn main() {
     memory_vectors(&c);
     attachment_vectors(&c);
     interrupt_vectors(&c, requests);
+    funcmng::replay(&c, &std::env::args().nth(3).expect("8.11 funcmng"));
     if let Some(path) = std::env::args().nth(2) {
         table_trace(&c, path);
     }

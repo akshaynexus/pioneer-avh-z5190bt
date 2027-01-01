@@ -35,6 +35,14 @@ static struct pending pool[MAX_QUEUED];
 static LIST_HEAD(available);
 static struct list_head inbox[CHANNELS];
 static DEFINE_SPINLOCK(queue_lock);
+static DECLARE_WAIT_QUEUE_HEAD(slot_wait);
+static atomic_t slot_generation = ATOMIC_INIT(0);
+
+struct slot_stall {
+	int generation;
+	bool blocked;
+};
+
 static bool vm;
 module_param(vm, bool, 0400);
 MODULE_PARM_DESC(vm, "Enable an isolated VExpress loopback peer");
@@ -136,7 +144,8 @@ static int enqueue(struct message *msg)
 	return msg->length;
 }
 
-static int receive_one(unsigned int wanted, void *buf, unsigned int limit)
+static int receive_one(unsigned int wanted, void *buf, unsigned int limit,
+		       struct slot_stall *stall)
 {
 	struct pending *p;
 	struct ring *r = peer.rx;
@@ -174,10 +183,24 @@ static int receive_one(unsigned int wanted, void *buf, unsigned int limit)
 			goto deliver;
 		list_move_tail(&p->link, &inbox[channel]);
 	}
-	if (list_empty(&inbox[wanted]))
+	if (list_empty(&inbox[wanted])) {
+		/* A nonempty FIFO here means all 128 slots are occupied.
+		 * No further doorbell is needed to consume those bytes.
+		 * Snapshot while holding queue_lock to cover a release just
+		 * before this reader reaches the wait queue.
+		 */
+		if (stall && head != tail) {
+			stall->generation = atomic_read(&slot_generation);
+			stall->blocked = true;
+		}
 		return -5;
+	}
 	p = list_first_entry(&inbox[wanted], struct pending, link);
 	list_move_tail(&p->link, &available);
+	if (unlikely(head != tail)) {
+		atomic_inc(&slot_generation);
+		wake_up_interruptible(&slot_wait);
+	}
 deliver:
 	result = min_t(unsigned int, limit, p->msg.length);
 	if (result)
@@ -239,23 +262,29 @@ int isc_receive(unsigned int route, void *buf, unsigned int length)
 	if (!valid(route, length) || (length && !buf))
 		return -1;
 	if (!(route >> 28))
-		return receive_one(route, buf, length);
+		return receive_one(route, buf, length, NULL);
 
 	/* .text+0xd0c selects a queue by the high nibble. Snapshot the IRQ
 	 * count before draining so an interrupt between drain and sleep is
 	 * visible. As in isc_notify_wait (+0x608), retry after one jiffy for
-	 * a missed doorbell, an unnotified message or a newly free pool slot.
+	 * a missed doorbell or an unnotified message. Local slot releases
+	 * can resume a reader immediately without altering the IRQ counts.
 	 */
 	notice = &peer.notice[(route >> 28) - 1];
 	for (;;) {
+		struct slot_stall stall = {};
 		int count = atomic_read(&notice->count);
-		int result = receive_one(route & 31, buf, length);
+		int result = receive_one(route & 31, buf, length, &stall);
 		long waited;
 
 		if (result != -5)
 			return result;
-		waited = wait_event_interruptible_timeout(notice->wait,
-							  atomic_read(&notice->count) != count, 1);
+		if (stall.blocked)
+			waited = wait_event_interruptible_timeout(slot_wait,
+					atomic_read(&slot_generation) != stall.generation, 1);
+		else
+			waited = wait_event_interruptible_timeout(notice->wait,
+					atomic_read(&notice->count) != count, 1);
 		if (waited < 0)
 			return -5;
 		if (!waited && peer.loopback)
@@ -319,12 +348,13 @@ static ssize_t vm_state_show(struct device *dev, struct device_attribute *attr, 
 	struct isc_notice *n = peer.notice;
 
 	guard(spinlock_irqsave)(&queue_lock);
-	return sysfs_emit(buf, "%u %u %u %u %u %x %x %u %u %u %u %u %u\n",
+	return sysfs_emit(buf, "%u %u %u %u %u %x %x %u %u %u %u %u %u %u\n",
 			  peer.tx->head, peer.tx->tail, peer.rx->head, peer.rx->tail,
 			  peer.control->lock[0], peer.vm_send, peer.vm_ack,
 			  atomic_read(&n[0].count), atomic_read(&n[1].count),
 			  atomic_read(&n[2].count), atomic_read(&n[3].count),
-			  atomic_read(&n[4].count), atomic_read(&peer.vm_retries));
+			  atomic_read(&n[4].count), atomic_read(&peer.vm_retries),
+			  atomic_read(&slot_generation));
 }
 static DEVICE_ATTR_RO(vm_state);
 static struct attribute *isc_vm_attrs[] = {

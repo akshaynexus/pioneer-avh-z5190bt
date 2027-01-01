@@ -60,12 +60,32 @@ uses destination 0, channel 0 and the same length field. The allocation at
 `0x13dac` rounds up to a whole page. The stock `mediaplay` allocation at
 `0xfecc` also rounds a payload plus eight bytes up to a whole page.
 
-`AVH-ISC-HANDOFF-PASS` exercises all six exported `libisc.so` functions
-across two guest processes. A 48-byte test message carries the block ID
-and 4,104-byte payload length without a virtual address. The receiver
-checks the data across the page boundary, detaches, frees the Linux-owned
-allocation and replies on channel 0. This models the observed envelope
-with synthetic contents. It does not run the application or controller OS.
+[The funcmng check](funcmng.rs) runs those isolated 8.11 Thumb sequences
+in Unicorn, stopping at each library call. It checks the branch taken on
+short input, the three length/offset pairs at packet bytes 34 through 39,
+the page rounding, the unrounded read length, cleanup after a failed
+attach and the original send arguments. A separate CPU runs
+the original ISC module for the corresponding operations. The buffers
+contain synthetic data. The application startup, wider message dispatch
+and controller OS are outside this check. Success prints
+`AVH-ISC-FUNCMNG-PASS` during the build.
+
+`AVH-ISC-HANDOFF-PASS` repeats the resulting exchange using all six
+exported `libisc.so` functions across two guest processes. A 48-byte
+message carries the block ID and 4,104-byte payload length without a
+virtual address. The receiver checks all three slices and the data across
+the page boundary, detaches, frees the Linux-owned allocation and replies
+on channel 0. For a held block with a stale positive length, stock FREE
+checks for holds first and returns `-3`. ATTACH checks the length first
+and returns `-1`. The ARM module and guest test both cases.
+
+`AVH-ISC-IPC-PASS` covers 64 round trips between two live processes.
+Each process maps the same block, checks and modifies data, detaches
+and sends a notification. This uses two distinct interrupt classes.
+A final descriptor sent just before its creator exits must still be
+readable and releasable by the receiver. `AVH-ISC-IPC-TIMING` reports
+the guest median, 95th percentile and total microseconds, including
+both mapping lifetimes, the messages and the data checks.
 
 `AVH-ISC-TIMING` reports guest monotonic microseconds for the 2,064 stock
 message pairs including payload checks, and separately for 388 allocator
@@ -87,8 +107,19 @@ IRQ numbering. After a handler runs, a sequence counter lets a reader
 detect an interrupt between checking its channel and going to sleep.
 The original `isc_notify_wait` at `0x5c0` uses a shared pending flag and an
 uninterruptible one-jiffy timeout. Linux 6 uses interruptible waits and
-retries after the same one-jiffy interval. This also covers a message sent
-without a notification and progress after a pending slot becomes free.
+retries after the same one-jiffy interval. This covers a message sent
+without a notification. When all 128 slots are occupied and data remains
+in the FIFO, readers can also sleep on a local slot generation. Releasing
+a slot advances the generation under the queue lock and wakes these
+readers without waiting for the timeout or altering IRQ counters.
+
+`AVH-ISC-SLOT-PASS` fills the pending slots with channel 1 while channel 2
+waits in the FIFO. A separate process must retry the blocked read before
+the test makes space. `AVH-ISC-SLOT-TIMING` measures 16 intervals from
+the releasing library call until the other process receives its message.
+The guest checks that each release advances the local generation exactly
+once and leaves all five interrupt counters untouched. No intervening
+write or interrupt supplies the missing progress.
 
 `AVH-ISC-IRQ-PASS` checks sends and acknowledgements against the ARM
 reference for every class. For each class the guest also waits until a
@@ -96,7 +127,8 @@ child has retried an empty read, sends an unnotified message and checks
 the child received it with no IRQ count change. The VM-only readout at
 `/sys/class/isc/isc/vm_state` reports the TX and RX head and tail pairs,
 lock byte, last send and acknowledgement masks in hex, five interrupt
-counts and total timed retries. It exposes no message data or addresses.
+counts, total timed retries and the slot generation. It exposes no
+message data or addresses.
 
 ## Shared memory
 
@@ -138,6 +170,12 @@ the full set of links and bitmaps. The stock comparison checks both the
 private snapshot and the published metadata after all 241 transitions.
 Additional host tests flip each of the six bits for each page in 4,096
 run layouts and check the exact PRE and POST write sets across a word boundary.
+The VM's private allocator metadata has no external writer. Its index of
+run heads is built on initialization and maintained on splits and merges
+under the memory mutex. The host compares it with an independent full
+scan after every stock transition and 8,192 more fragmentation steps.
+All user IDs, spans and holds are still checked. Physical tables are
+copied and fully validated on every operation under the peer lock.
 
 | Stock ISC module offset | Interpretation |
 | --- | --- |

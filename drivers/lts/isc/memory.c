@@ -88,7 +88,12 @@ static int update_table(struct block *b, unsigned int cmd)
 		    header[0] != PAGE_SHIFT || header[1] != table.pages)
 			goto unlock;
 	}
-	rc = isc_table_check(&table);
+	/* A physical peer can change any link between calls. Validate every
+	 * snapshot. Only the private VM table has no external writer, so it
+	 * can retain the run heads built at init and maintained on split and
+	 * merge. Both paths validate each requested ID, span and hold.
+	 */
+	rc = shared || cmd == TABLE_CHECK ? isc_table_check(&table) : 0;
 	if (rc)
 		goto unlock;
 	if (cmd == TABLE_CHECK) {
@@ -261,13 +266,18 @@ static int memory_op(struct file *file, unsigned int cmd,
 		b->bytes = PAGE_ALIGN(m->bytes);
 		b->imported = true;
 	}
-	if (!b || PAGE_ALIGN(m->bytes) != b->bytes)
+	if (!b)
+		return -EINVAL;
+	/* 8.11 isc_free_mem +0x118c checks holds before memblock_free
+	 * compares lengths. ATTACH and DETACH check lengths first.
+	 */
+	if (cmd == ISC_FREE && (b->transaction || b->attached || atomic_read(&b->maps)))
+		return -EBUSY;
+	if (PAGE_ALIGN(m->bytes) != b->bytes)
 		return -EINVAL;
 
 	switch (cmd) {
 	case ISC_FREE:
-		if (b->transaction || b->attached || atomic_read(&b->maps))
-			return -EBUSY;
 		if (b->imported)
 			return -EINVAL;
 		rc = update_table(b, cmd);

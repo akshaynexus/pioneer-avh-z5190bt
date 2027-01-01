@@ -184,8 +184,10 @@ static inline unsigned int isc_table_alloc(struct isc_table *t, unsigned int cou
 		return 0;
 	size = isc_span(t, p);
 	isc_unlink(t, p);
-	if (size > count)
+	if (size > count) {
 		isc_mark_run(t, p + count, size - count, false);
+		t->heads[p + count] = 1;
+	}
 	isc_mark_run(t, p, count, true);
 	return p;
 }
@@ -204,6 +206,7 @@ static inline int isc_table_op(struct isc_table *t, unsigned int cmd,
 		right = p + count;
 		if (p > t->first && !isc_bit(t->used, p - 1)) {
 			left = isc_bit(t->single, p - 1) ? 1 : t->link[p - 1].prev;
+			t->heads[p] = 0;
 			p -= left;
 			count += left;
 			isc_unlink(t, p);
@@ -211,6 +214,7 @@ static inline int isc_table_op(struct isc_table *t, unsigned int cmd,
 		if (right < t->pages && !isc_bit(t->used, right)) {
 			count += isc_span(t, right);
 			isc_unlink(t, right);
+			t->heads[right] = 0;
 		}
 		isc_mark_run(t, p, count, false);
 		return 0;

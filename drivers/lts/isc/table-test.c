@@ -13,6 +13,64 @@ typedef uint32_t u32;
 enum { ISC_ALLOC = 1, ISC_FREE, ISC_ATTACH, ISC_DETACH, ISC_ATTACH_POST, ISC_DETACH_POST };
 #include "table.h"
 
+/* The VM keeps run heads across operations. Verify them independently
+ * against a full physical-style scan without repairing the live index.
+ */
+static void check_heads(const struct isc_table *table)
+{
+	u8 rebuilt[4097];
+	struct isc_table copy = *table;
+
+	assert(table->pages <= sizeof(rebuilt));
+	copy.heads = rebuilt;
+	assert(!isc_table_check(&copy));
+	assert(!memcmp(rebuilt, table->heads, table->pages));
+}
+
+static void check_fragmentation(void)
+{
+	enum { PAGES = 4097, SLOTS = 128, FIRST = 5 };
+	u32 state = 0x1f436a25, page[SLOTS] = {0}, count[SLOTS] = {0};
+	void *buf = calloc(1, isc_table_bytes(PAGES));
+	u8 heads[PAGES];
+	struct isc_table t;
+
+	assert(buf);
+	isc_table_bind(&t, buf, heads, PAGES, FIRST);
+	isc_mark_run(&t, FIRST, PAGES - FIRST, false);
+	assert(!isc_table_check(&t));
+	for (unsigned int i = 0; i < 8192; i++) {
+		state = state * 1664525U + 1013904223U;
+		unsigned int slot = state >> 25;
+
+		if (page[slot]) {
+			assert(!isc_table_op(&t, ISC_FREE, page[slot], count[slot]));
+			page[slot] = 0;
+		} else {
+			unsigned int n = 1 + (state >> 8) % 128;
+			unsigned int p = isc_table_alloc(&t, n);
+
+			if (p) {
+				page[slot] = p;
+				count[slot] = n;
+				assert(!isc_table_op(&t, ISC_ATTACH, p, n));
+				assert(!isc_table_op(&t, ISC_ATTACH_POST, p, n));
+				assert(isc_table_op(&t, ISC_FREE, p, n) == -EBUSY);
+				assert(!isc_table_op(&t, ISC_DETACH, p, n));
+				assert(!isc_table_op(&t, ISC_DETACH_POST, p, n));
+			}
+		}
+		check_heads(&t);
+	}
+	for (unsigned int i = 0; i < SLOTS; i++)
+		if (page[i])
+			assert(!isc_table_op(&t, ISC_FREE, page[i], count[i]));
+	check_heads(&t);
+	assert(isc_table_alloc(&t, PAGES - FIRST) == FIRST);
+	check_heads(&t);
+	free(buf);
+}
+
 /* Check all first/last bit positions, including runs with a full middle
  * word. Poison padding on both sides and flip each live bit in isolation.
  */
@@ -127,6 +185,7 @@ int main(int argc, char **argv)
 	assert(f);
 	isc_table_bind(&table, buf, heads, 256, 1);
 	isc_mark_run(&table, 1, 255, false);
+	assert(!isc_table_check(&table));
 	memcpy(published, buf, sizeof(buf));
 	isc_table_bind(&peer, published, NULL, 256, 1);
 	while (fread(op, sizeof(op), 1, f)) {
@@ -134,7 +193,6 @@ int main(int argc, char **argv)
 		int rc = 0;
 
 		assert(fread(expected, isc_table_bytes(256), 1, f) == 1);
-		assert(!isc_table_check(&table));
 		if (cmd == ISC_ALLOC) {
 			assert(isc_table_alloc(&table, pages) == p);
 			if (!p)
@@ -151,6 +209,7 @@ int main(int argc, char **argv)
 		assert(rc == (int)op[3]);
 		assert(!memcmp(buf, expected, isc_table_bytes(256)));
 		assert(!memcmp(published, expected, isc_table_bytes(256)));
+		check_heads(&table);
 		steps++;
 	}
 	assert(feof(f) && !ferror(f) && steps == 241);
@@ -170,6 +229,7 @@ int main(int argc, char **argv)
 	isc_bit_set(table.pending[0], 255, true);
 	assert(isc_table_check(&table) == -EINVAL);
 	check_prefix();
+	check_fragmentation();
 	check_publish();
 	for (unsigned int first = 1; first <= 32; first++)
 		for (unsigned int n = 1; n <= 64; n++) {
