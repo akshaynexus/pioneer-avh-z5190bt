@@ -3382,6 +3382,10 @@ fn main() {
             Box::new(|img, st, _, m| native_services::telemetry(img, st, m.avh_call)),
         ),
         (
+            "linux-diagnostics",
+            Box::new(|img, st, _, m| native_services::diag::verify(img, st, m.avh_call)),
+        ),
+        (
             "native-actions",
             Box::new(|img, st, _, m| native_services::native_actions(img, st, m.avh_call)),
         ),

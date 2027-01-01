@@ -123,7 +123,7 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
                                     "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n") * 2
 
 
-with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+with tempfile.TemporaryDirectory() as tmp:
     test_watcher(Path(tmp))
 print("Stock BusyBox watcher: bypass, delayed WLAN, module order, private directory, "
       "receiver arguments, helpers, retry and single live process across replug passed")

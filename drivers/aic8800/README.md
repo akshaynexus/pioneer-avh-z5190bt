@@ -4,6 +4,8 @@ This directory builds the two ARMv7 modules and a rootfs overlay for stock
 CVJ2791-G 8.11. It does not install anything, activate a boot hook, modify
 the AVH, or flash a receiver.
 
+For the complete controller and Linux build, see the [unit checklist](../../docs/UNIT-TEST.md). The native packager rebuilds the receiver and its helpers, checks the generated driver manifest and verifies executable permissions and file contents. `AVH_WITHOUT_WIFI=1` explicitly disables the wireless portion.
+
 ## Build and verify
 
 Run `./drivers/aic8800/build.sh` from the repository root on x86-64 Linux.

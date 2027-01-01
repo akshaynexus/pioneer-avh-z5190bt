@@ -2,6 +2,8 @@
 
 The Material 07 controller build keeps the stock Linux 820 image and wired projection. The separate [AIC8800D80 Linux overlay](../drivers/aic8800/README.md) configures Android Auto and experimental wireless CarPlay. A configured profile does not prove a phone can authenticate or project.
 
+For the optional stock-kernel build, follow the [bench checklist](UNIT-TEST.md). The new Linux 823+ overlay answers the controller’s status requests over ISC service 16. The controller accepts a matching reply once, expires stale reports and leaves the display at unknown if no reply arrives. This link and the USB diagnostic export have been tested in software. The physical connection is still unverified.
+
 ## Linux 6 integrated projection
 
 See [building and configuring the open-source receivers](../drivers/lts/projection/README.md).
@@ -43,7 +45,7 @@ The 6.18 wireless guest uses periodic timer ticks with `nohz=off highres=off`. L
 * **CarPlay authentication** uses the packaged receiver with a temporary public identity fixture. It checks the six advertised fields over virtual RFCOMM and verifies rejection when identity or hardware is missing. A locked file in the isolated guest tests wired contention. An unlocked, non-I²C file tests rejection by the stock library. No simulated certificate is accepted.
 * **CarPlay networking** runs separately. It waits for a usable IPv6 address, checks the listener and accepted socket belong to the Pioneer helper, then verifies that the selected virtual controller receives the connection request. This test exchanges setup messages only.
 
-After the VM succeeds, `target/release/pioneer native-linux-check` verifies the Linux filesystem without writing an update. Check its profile summary. A build without the AIC overlay has neither wireless profile. With an extracted, unmodified 8.11 root directory, `make -C linux-dap wireless-arm-test ARM_SYSROOT=/absolute/path/to/root` also compares the public metadata layout with Pioneer's own `iapSetiAP2IdentifyParameter` under QEMU.
+After the VM succeeds, `target/release/pioneer native-linux-check` verifies the Linux filesystem without writing an update. Check its profile summary. The packager requires a verified AIC build unless you explicitly set `AVH_WITHOUT_WIFI=1` to disable both wireless profiles. With an extracted, unmodified 8.11 root directory, `make -C linux-dap wireless-arm-test ARM_SYSROOT=/absolute/path/to/root` also compares the public metadata layout with Pioneer's own `iapSetiAP2IdentifyParameter` under QEMU.
 
 Neither test authenticates a real phone, streams media or checks touch input through projection. The virtual radios do not exercise the USB adapter’s RF hardware. The [separate driver test](../drivers/aic8800/vexpress.sh) loads both modules in a guest using simulated USB identifiers.
 

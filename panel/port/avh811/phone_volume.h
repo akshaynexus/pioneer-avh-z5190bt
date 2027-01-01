@@ -12,11 +12,17 @@ static struct {
 #ifndef AVH_ISC_OTHER
 #define AVH_ISC_OTHER(msg) ((void)(msg))
 #endif
+/* The controller shares this service slot with linux_link.h. */
+#ifndef AVH_LINK_RECEIVE
+#define AVH_LINK_RECEIVE(p) 0
+#endif
+
 static void phone_volume_receive(const uint8_t *msg) {
     AVH_ISC_OTHER(msg); /* prefs.h shares this slot; magics differ. */
     if (!msg || vol_get(msg) != (0xd40000u | VOL_SERVICE) ||
         msg[4] != VOL_LENGTH || msg[5]) return;
     const uint8_t *p = msg+6;
+    if (AVH_LINK_RECEIVE(p)) return;
     if (!vol_valid(p) || p[12] != VOL_REPLY) return;
     uint32_t seq = vol_get(p+4), ticket = vol_get(p+8);
     if ((seq & 255) != 255 || (ticket && !vol_ticket(ticket))) return;

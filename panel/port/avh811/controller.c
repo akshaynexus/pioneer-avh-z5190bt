@@ -261,6 +261,9 @@ static int ready(void) { return reserved() && !load(&state.disabled); }
 static int enter(void) { return !__atomic_exchange_n(&state.busy, 1, __ATOMIC_ACQUIRE); }
 static void leave(void) { store(&state.busy, 0); }
 
+enum { LINK_TAG_LIGHT_ERROR = 17 }; /* overlay log only, see linux_link.h */
+static void linux_link_note(uint8_t tag, uint8_t a, uint8_t b, uint32_t value);
+
 /* Task 31 only. Retain events across suspend until Rust has a live grant. */
 static void log_event(uint32_t ms, uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
     unsigned slot = (state.log_head + state.log_count) % LOG_CAP;
@@ -269,6 +272,7 @@ static void log_event(uint32_t ms, uint8_t tag, uint8_t a, uint8_t b, uint32_t v
         ++state.log_count;
     else
         state.log_head = (state.log_head + 1) % LOG_CAP;
+    linux_link_note(tag, a, b, value);
 }
 
 /* The controller has already zeroed its BSS and copied its data. Claim both
@@ -1003,6 +1007,8 @@ static void apply_light_once(uint32_t now) {
     int32_t rc = avh_light_sync(&state.light, state.brightness);
     if (rc == AVH_LIGHT_OK)
         log_event(now, AVH_LOG_LIGHT, state.light.applied_step, state.light.applied_duty, state.light.reported_limit);
+    else if (rc != AVH_LIGHT_UNCHANGED)
+        linux_link_note(LINK_TAG_LIGHT_ERROR, (uint8_t)rc, (uint8_t)state.light_retries, state.brightness);
     if (rc == AVH_LIGHT_OK || rc == AVH_LIGHT_UNCHANGED) {
         state.light_dirty = 0;
         state.light_retries = 0;
@@ -1422,12 +1428,15 @@ static uint32_t camera_signal(void) {
     return format >= 1 && format <= 6 && stock_cam_signal_saved() == format ? format : 0;
 }
 
+static int linux_link_receive(const uint8_t *p);
+#define AVH_LINK_RECEIVE(p) linux_link_receive(p)
 #include "phone_volume.h"
 #include "inputs.h"
 #include "mix.h"
 #include "video.h"
 #include "radio_settings.h"
 #include "steering.h"
+#include "linux_link.h"
 
 static int camera_can_open(uint32_t input, uint32_t mode) {
     /* 0x20408250 is the outstanding one-shot request, not video lock. */
@@ -1444,6 +1453,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
      * on its usual cadence unless the receiver actually changed routes. */
     uint32_t front = stock_front_source(), ext = stock_ext_mode();
     phone_volume_poll(now, front, ext);
+    linux_link_poll(now);
     if (state.telemetry_valid && front == state.telemetry_front && ext == state.telemetry_ext &&
         now - state.telemetry_ms < (ta_wait.field && now - ta_wait.since < TA_TIMEOUT_MS ?
                                      TA_REFRESH_MS : state.guide_wait || state.mix_pending ? GUIDE_REFRESH_MS :
@@ -1540,9 +1550,11 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
      * proves neither the adapter overlay nor a running wireless service. */
     if (word(0xa01b991cu) == 820u)
         t.wifi_state = AVH_WIFI_USB_ONLY;
+    else
+        linux_link_telemetry(&t);
 #endif
-    /* The production display has no validated reverse ISC feed yet.
-     * A zeroed report means unknown, even if a wired session is active. */
+    /* Above 820 the report comes from the overlay's reply, never from the
+     * version word. No reply means unknown, even with a wired session. */
     uint32_t brk = word(0xa06481c8);
     if (brk >= RESERVED_END && brk <= LIMIT)
         t.stock_heap_free = LIMIT + 1u - brk;
@@ -1562,6 +1574,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     if (state.last_bt != bt)
         log_event(now, AVH_LOG_BT_EVENT, t.bt_active_slot, t.bt_connected, t.bt_play_state);
     state.last_bt = bt;
+    linux_link_snapshot(&t);
     /* The requested source can become active between drains. The telemetry
      * repaint must not delay its first playback report behind a pending flip. */
     if (state.session && state.telemetry_valid &&
@@ -2102,6 +2115,7 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         uint32_t now = stock_tick();
         if (state.export_sent && now - state.export_ms < EXPORT_COOLDOWN_MS)
             return 0xffu;
+        linux_link_flush(now);
         uint32_t rc = stock_isc_send(0, 0xd1, 0, 0, 0);
         if (rc == 0) {
             state.export_sent = 1;

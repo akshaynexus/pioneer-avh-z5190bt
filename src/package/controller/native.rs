@@ -883,24 +883,40 @@ pub fn export_version() -> Result<()> {
 
 /// Export unmodified stock 8.11 controller code with a strictly newer Part 0
 /// version (e.g. 8.13) for bench return-to-stock over USB when a unit already
-/// reports 8.12+.
+/// reports 8.12+. A unit that took a Linux overlay also rejects Part 1 `820`,
+/// so the optional `P1_VER` labels the byte-identical stock Linux higher.
 pub fn export_stock_version() -> Result<()> {
-    let ver_str = env::args()
-        .nth(2)
-        .ok_or("Usage: pioneer stock-export-version <MM.mm> <out.avh>")?;
-    let out_arg = env::args_os()
-        .nth(3)
-        .ok_or("Usage: pioneer stock-export-version <MM.mm> <out.avh>")?;
+    const USAGE: &str = "Usage: pioneer stock-export-version <MM.mm> <out.avh> [P1_VER]";
+    let ver_str = env::args().nth(2).ok_or(USAGE)?;
+    let out_arg = env::args_os().nth(3).ok_or(USAGE)?;
+    let p1_str = env::args().nth(4);
     check(
-        env::args_os().nth(4).is_none(),
+        env::args_os().nth(5).is_none(),
         "Unexpected extra arguments to stock-export-version",
     )?;
     let (major, minor) = crate::package::parse_version(&ver_str)?;
     let stock = crate::checked_image()?;
     let out_path = Path::new(&out_arg);
-    let digest = write_versioned(&stock, major, minor, out_path)?;
+    let (digest, linux) = match p1_str {
+        None => (write_versioned(&stock, major, minor, out_path)?, 820),
+        Some(value) => {
+            let p1_ver: u32 = value.parse()?;
+            let combined = crate::package::stock_dual_version(&stock, major, minor, p1_ver)?;
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            save(out_path, &combined)?;
+            let readback = file(out_path, combined.len() as u64, combined.len() as u64)?;
+            check(
+                readback == combined,
+                "Stock dual-version AVH readback mismatch",
+            )?;
+            crate::package::verify_versions(&readback, major, minor, p1_ver)?;
+            (sha(&readback), p1_ver)
+        }
+    };
     println!(
-        "Exported unmodified stock controller code with Part 0 version {major:02}.{minor:02} ({}) to {}. SHA-256 {digest}. All 37 block sums verified.",
+        "Exported unmodified stock code with Part 0 version {major:02}.{minor:02} ({}) and Linux version {linux} to {}. SHA-256 {digest}. All 37 block sums verified.",
         u32::from(major) * 100 + u32::from(minor),
         out_path.display()
     );
@@ -925,6 +941,11 @@ pub fn export_linux_dap() -> Result<()> {
     )?;
     let (major, minor) = crate::package::parse_version(&ver_str)?;
     let p1_ver: u32 = p1_str.parse()?;
+    // The controller starts querying the diagnostic bridge with this version.
+    check(
+        (823..=9999).contains(&p1_ver),
+        "P1_VER must be 823..9999, and higher than the Linux version already on the unit",
+    )?;
     let builds = Path::new("Builds");
     let link = builds.join("native-latest");
     check(
@@ -947,6 +968,13 @@ pub fn export_linux_dap() -> Result<()> {
         sha(&candidate) == expected_sha,
         "Builds/native-latest candidate SHA-256 disagrees with image.json",
     )?;
+    let source = String::from_utf8(crate::run(
+        std::process::Command::new("tools/source.sh").arg("--digest"),
+    )?)?;
+    check(
+        json_str(&manifest, &["source_sha256"])? == source.trim(),
+        "Builds/native-latest was built from different sources. Run ./build.sh receiver-native again",
+    )?;
     let dap_rootfs = crate::stage::build_linux_dap_rootfs()?;
     let combined =
         crate::package::compose_dual_version(&candidate, &dap_rootfs, major, minor, p1_ver)?;
@@ -956,6 +984,7 @@ pub fn export_linux_dap() -> Result<()> {
     }
     save(out_path, &combined)?;
     let readback = file(out_path, combined.len() as u64, combined.len() as u64)?;
+    check(readback == combined, "Linux overlay AVH readback mismatch")?;
     crate::package::verify_versions(&readback, major, minor, p1_ver)?;
     let digest = sha(&readback);
     let free = (0x354b400usize - 0x225f400usize) - dap_rootfs.len();

@@ -105,103 +105,7 @@ fn stock_transport(tmp: &str) -> Result<()> {
         "-o",
         "out/usb-check-armv7",
     ]))?;
-    let airplay = format!("{tmp}/airplay.o");
-    crate::compile(
-        "armv7-unknown-linux-musleabihf",
-        "receiver/platform/airplay.rs",
-        &airplay,
-        &[
-            "--emit=obj",
-            "--crate-type=lib",
-            "-Crelocation-model=static",
-        ],
-    )?;
-    let mut ld = Command::new("ld.lld");
-    ld.args([
-        "-m",
-        "armelf_linux_eabi",
-        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
-        "--allow-shlib-undefined",
-        "-s",
-        &airplay,
-        "-L",
-        tmp,
-        "-l:libc-2.19-2014.04.so",
-    ]);
-    for name in [
-        "libgstreamer-0.10.so.0.30.0",
-        "libisc.so",
-        "libAirPlaySupport.so",
-        "libAirPlay.so",
-        "libCoreUtils.so",
-        "libAudioStream.so",
-        "libScreenStream.so",
-    ] {
-        fs::write(
-            Path::new(tmp).join(name),
-            inspect::squash(&["-cat", ROOTFS, &format!("usr/lib/{name}")])?,
-        )?;
-        ld.arg(format!("-l:{name}"));
-    }
-    run(ld.args(["-o", "out/airplay-server-armv7"]))?;
-    let mfi = format!("{tmp}/wired-mfi.o");
-    crate::compile(
-        "armv7-unknown-linux-musleabihf",
-        "receiver/platform/wired-mfi.rs",
-        &mfi,
-        &[
-            "--emit=obj",
-            "--crate-type=lib",
-            "-Crelocation-model=static",
-        ],
-    )?;
-    run(Command::new("ld.lld").args([
-        "-m",
-        "armelf_linux_eabi",
-        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
-        "--allow-shlib-undefined",
-        "-z",
-        "now",
-        "-z",
-        "relro",
-        "-s",
-        &mfi,
-        "-L",
-        tmp,
-        "-l:libc-2.19-2014.04.so",
-        "-l:libCoreUtils.so",
-        "-o",
-        "out/avh-wired-mfi-armv7",
-    ]))?;
-    let dns = format!("{tmp}/dns.o");
-    crate::compile(
-        "armv7-unknown-linux-musleabihf",
-        "receiver/platform/airplay-info.rs",
-        &dns,
-        &[
-            "--emit=obj",
-            "--crate-type=lib",
-            "-Crelocation-model=static",
-        ],
-    )?;
-    fs::write(
-        Path::new(tmp).join("libdns_sd.so.1"),
-        inspect::squash(&["-cat", ROOTFS, "usr/lib/libdns_sd.so.1"])?,
-    )?;
-    run(Command::new("ld.lld").args([
-        "-m",
-        "armelf_linux_eabi",
-        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
-        "--allow-shlib-undefined",
-        "-s",
-        &dns,
-        "-L",
-        tmp,
-        "-l:libc-2.19-2014.04.so",
-        "-l:libdns_sd.so.1",
-        "-o",
-        "out/airplay-info-armv7",
-    ]))?;
+    projection_helpers(tmp, "out")?;
     let spp = format!("{tmp}/spp.o");
     crate::compile(
         "armv7-unknown-linux-musleabihf",
@@ -268,6 +172,112 @@ fn stock_transport(tmp: &str) -> Result<()> {
     ]))?;
     stock_video(tmp)
 }
+// CarPlay helpers that link against the stock hard-float libraries.
+fn projection_helpers(tmp: &str, out: &str) -> Result<()> {
+    fs::write(
+        Path::new(tmp).join("libc-2.19-2014.04.so"),
+        inspect::squash(&["-cat", ROOTFS, "lib/libc-2.19-2014.04.so"])?,
+    )?;
+    let airplay = format!("{tmp}/airplay.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/airplay.rs",
+        &airplay,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    let mut ld = Command::new("ld.lld");
+    ld.args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-s",
+        &airplay,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+    ]);
+    for name in [
+        "libgstreamer-0.10.so.0.30.0",
+        "libisc.so",
+        "libAirPlaySupport.so",
+        "libAirPlay.so",
+        "libCoreUtils.so",
+        "libAudioStream.so",
+        "libScreenStream.so",
+    ] {
+        fs::write(
+            Path::new(tmp).join(name),
+            inspect::squash(&["-cat", ROOTFS, &format!("usr/lib/{name}")])?,
+        )?;
+        ld.arg(format!("-l:{name}"));
+    }
+    run(ld.args(["-o", &format!("{out}/airplay-server-armv7")]))?;
+    let mfi = format!("{tmp}/wired-mfi.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/wired-mfi.rs",
+        &mfi,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-z",
+        "now",
+        "-z",
+        "relro",
+        "-s",
+        &mfi,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+        "-l:libCoreUtils.so",
+        "-o",
+        &format!("{out}/avh-wired-mfi-armv7"),
+    ]))?;
+    let dns = format!("{tmp}/dns.o");
+    crate::compile(
+        "armv7-unknown-linux-musleabihf",
+        "receiver/platform/airplay-info.rs",
+        &dns,
+        &[
+            "--emit=obj",
+            "--crate-type=lib",
+            "-Crelocation-model=static",
+        ],
+    )?;
+    fs::write(
+        Path::new(tmp).join("libdns_sd.so.1"),
+        inspect::squash(&["-cat", ROOTFS, "usr/lib/libdns_sd.so.1"])?,
+    )?;
+    run(Command::new("ld.lld").args([
+        "-m",
+        "armelf_linux_eabi",
+        "--dynamic-linker=/lib/ld-linux-armhf.so.3",
+        "--allow-shlib-undefined",
+        "-s",
+        &dns,
+        "-L",
+        tmp,
+        "-l:libc-2.19-2014.04.so",
+        "-l:libdns_sd.so.1",
+        "-o",
+        &format!("{out}/airplay-info-armv7"),
+    ]))?;
+    Ok(())
+}
+
 // The display owner and its isolated test program both use the vendor ABI.
 fn stock_video(tmp: &str) -> Result<()> {
     for name in ["libgobject-2.0.so.0.4200.0", "libgstapp-0.10.so.0.25.0"] {
@@ -560,29 +570,75 @@ fn build_dap_binaries(tmp: &str, workers: &str, spp_profiles: u8) -> Result<()> 
     Ok(())
 }
 
+/// The receiver and its helpers are rebuilt for every overlay. Copies left in
+/// out/ by an older checkout must never reach an image.
+fn build_projection_binaries(tmp: &str) -> Result<()> {
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo.env(
+        "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER",
+        "rust-lld",
+    );
+    if std::env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none()
+        && std::env::var_os("RUSTFLAGS").is_none()
+    {
+        // Keep the builder's directory names out of the receiver image.
+        let mut flags = format!(
+            "--remap-path-prefix={}=/avh",
+            std::env::current_dir()?.display()
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            flags = format!(
+                "--remap-path-prefix={}=/home\x1f{flags}",
+                Path::new(&home).display()
+            );
+        }
+        cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    }
+    run(cargo.args([
+        "build",
+        "--offline",
+        "--locked",
+        "--profile",
+        "arm-lab",
+        "--target-dir",
+        "target/mobile",
+        "--target",
+        "armv7-unknown-linux-musleabihf",
+        "-p",
+        "avh-receiver",
+    ]))?;
+    fs::copy(
+        "target/mobile/armv7-unknown-linux-musleabihf/arm-lab/avh-receiver",
+        format!("{tmp}/receiver-armv7"),
+    )?;
+    projection_helpers(tmp, tmp)
+}
+
 /// Repack stock `analysis/resources/rootfs.squashfs` (128 KiB XZ) with the
 /// native ARMv7 hard-float real-time stereo ALSA PCM library
 /// (`libavh_dap.so`), `funcmng` ISC bridge (`libavh_isc_bridge.so`), CLI tool
 /// (`avh-dap-ctl`), the Material preference store (`avh-prefsd` and its
-/// `S71avh-prefs` starter), five same-basename `execve` wrappers (keeping every stock
-/// binary byte-identical under `/usr/lib/avh/real/<name>`), and — when built
-/// via `./drivers/aic8800/build.sh` — the ABI-verified Linux 3.14.19 AIC8800D80
-/// USB Wi-Fi 6 kernel modules, U02 firmware, `aic-modeswitch` helper, and
-/// non-blocking `S75avh-wifi` boot watcher.
+/// `S71avh-prefs` starter), five same-basename `execve` wrappers, a numeric-only
+/// diagnostic export (keeping every stock program byte-identical under
+/// `/usr/lib/avh/real/<name>`), and the ABI-verified Linux 3.14.19 AIC8800D80
+/// USB Wi-Fi 6 kernel modules, U02 firmware, `aic-modeswitch` helper and
+/// non-blocking `S75avh-wifi` boot watcher. The Wi-Fi files come from
+/// `./drivers/aic8800/build.sh`; only `AVH_WITHOUT_WIFI=1` leaves them out.
 pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
     check(
         sha(&fs::read(ROOTFS)?)
             == "032ef86f8c3f43c80a173a5cd6c4e5ac5e9e3737f0ddc2504809774e1af5c351",
         "Expected the unmodified 8.11 Linux filesystem for ARM linking and staging",
     )?;
-    const WRAPPED: [&str; 5] = [
+    const WRAPPED: [&str; 6] = [
         "airplayclient",
         "aap_manager",
         "bluetooth",
         "mediaplay",
         "funcmng",
+        "dump_log_to_usb",
     ];
-    let artifacts: [(&str, &str); 11] = [
+    let artifacts: [(&str, &str); 12] = [
         // AVRCP volume works independently of wireless projection. With a zero
         // SPP profile mask, the adapter leaves stock RFCOMM registrations alone.
         (
@@ -612,6 +668,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         // Material preferences on /data. The funcmng bridge forwards to it.
         ("usr/sbin/avh-prefsd", "linux-dap/build/arm/avh-prefsd"),
         ("etc/init.d/S71avh-prefs", "linux-dap/avh-prefs-init.sh"),
+        ("usr/bin/dump_log_to_usb", "linux-dap/avh-export.sh"),
     ];
 
     let wifi_artifacts = [
@@ -680,10 +737,14 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             "linux-dap/build/arm/libavh_airplay_iface.so",
             "755",
         ),
-        ("usr/sbin/avh-receiver", "out/receiver-armv7", "755"),
-        ("usr/sbin/airplay-info", "out/airplay-info-armv7", "755"),
-        ("usr/sbin/airplay-server", "out/airplay-server-armv7", "755"),
-        ("usr/sbin/avh-wired-mfi", "out/avh-wired-mfi-armv7", "700"),
+        ("usr/sbin/avh-receiver", "fresh/receiver-armv7", "755"),
+        ("usr/sbin/airplay-info", "fresh/airplay-info-armv7", "755"),
+        (
+            "usr/sbin/airplay-server",
+            "fresh/airplay-server-armv7",
+            "755",
+        ),
+        ("usr/sbin/avh-wired-mfi", "fresh/avh-wired-mfi-armv7", "700"),
         (
             "etc/avh-wireless.json",
             "drivers/aic8800/avh-wireless.json",
@@ -705,7 +766,18 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             "755",
         ),
     ];
-    let include_wifi = Path::new("drivers/aic8800/out/rootfs").is_dir();
+    let include_wifi = std::env::var_os("AVH_WITHOUT_WIFI").is_none_or(|v| v != "1");
+    check(
+        !include_wifi || Path::new("drivers/aic8800/out/rootfs").is_dir(),
+        "Wi-Fi driver files are missing. Run ./drivers/aic8800/build.sh, or set AVH_WITHOUT_WIFI=1 for an audio-only overlay",
+    )?;
+    if include_wifi {
+        run(Command::new("sha256sum")
+            .current_dir("drivers/aic8800/out")
+            .args(["--quiet", "--check", "SHA256SUMS"]))?;
+    } else {
+        println!("AVH_WITHOUT_WIFI=1: this image has NO wireless support.");
+    }
 
     let tmp = format!("out/staging-dap-{}", std::process::id());
     if Path::new(&tmp).exists() {
@@ -720,11 +792,12 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         let mut wrapped = WRAPPED.to_vec();
         let mut wifi_artifacts = wifi_artifacts.to_vec();
         if include_wifi {
+            build_projection_binaries(&tmp)?;
             fs::copy("drivers/aic8800/avh-wireless.json", &profile)?;
             run(Command::new("qemu-arm").args([
                 "-cpu",
                 "cortex-a9",
-                "out/receiver-armv7",
+                &format!("{tmp}/receiver-armv7"),
                 "validate",
                 &profile,
             ]))?;
@@ -799,12 +872,21 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .to_string();
         build_dap_binaries(&tmp, &workers, spp_profiles)?;
-        let artifacts = artifacts.map(|(dst, src)| (dst, format!("{tmp}/{src}")));
+        // Built files live in the private directory. Scripts come from source.
+        let artifacts = artifacts.map(|(dst, src)| {
+            if src.starts_with("linux-dap/build/") {
+                (dst, format!("{tmp}/{src}"))
+            } else {
+                (dst, src.to_owned())
+            }
+        });
         let wifi_artifacts: Vec<_> = wifi_artifacts
             .into_iter()
             .map(|(dst, src, mode)| {
                 let input = if src.starts_with("linux-dap/") {
                     format!("{tmp}/{src}")
+                } else if let Some(name) = src.strip_prefix("fresh/") {
+                    format!("{tmp}/{name}")
                 } else if dst == "etc/avh-wireless.json" {
                     profile.clone()
                 } else {
@@ -870,10 +952,11 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         }
         run(&mut builder)?;
 
-        // Verify exact readback of all relocated stock ELFs, all added binaries,
+        // Verify exact readback of all relocated stock programs, all added files,
         // and all included wireless drivers, helpers and configuration.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
-        let extra = 12
+        let extra = artifacts.len()
+            + 2
             + if include_wifi {
                 wifi_artifacts.len() + 2
             } else {
@@ -899,8 +982,11 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         for (dst, src) in artifacts {
             let got = inspect::squash(&["-cat", &candidate, dst])?;
             check(
-                got == fs::read(src)?,
-                &format!("Added ARMv7 binary {dst} failed readback"),
+                got == fs::read(src)?
+                    && built
+                        .get(dst)
+                        .is_some_and(|r| r.starts_with(&format!("{dst} R 1542223442 755 0 0 "))),
+                &format!("Added overlay file {dst} failed readback"),
             )?;
         }
         if include_wifi {

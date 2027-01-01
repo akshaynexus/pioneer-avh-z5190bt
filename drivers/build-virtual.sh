@@ -13,7 +13,7 @@ do
 done
 sha256sum --check ../VIRTUAL-SHA256SUMS
 . "$here/parallel.sh"
-work=$(mktemp -d /tmp/avh-radios-XXXXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/avh-radios-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 tar -xf linux-3.14.19.tar.xz -C "$work"
 tar -xf bluez-5.79.tar.xz -C "$work"

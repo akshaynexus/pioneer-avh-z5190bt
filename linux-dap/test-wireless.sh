@@ -39,6 +39,14 @@ compile -shared -DAVH_VOLUME_NAME="\"vol-$$\"" "$src/avh_isc_bridge.c" -o libavh
 compile "$src/test_phone_volume.c" -lmock_volume -o test_volume
 exercise ./libavh_volume_bt.so:./libavh_volume_isc.so ./test_volume
 
+compile -shared -DAVH_DIAG_MOCK "$src/test_diag.c" "$src/mock_isc.c" -o libmock_diag.so
+compile -shared -DAVH_DIAG_LOG='"./diag.log"' -DAVH_DIAG_STATUS='"./diag-status"' -DAVH_DIAG_PROFILE='"./diag-profile"' \
+    "$src/avh_isc_bridge.c" -o libavh_diag_isc.so
+compile "$src/test_diag.c" -lmock_diag -o test_diag
+exercise ./libavh_diag_isc.so ./test_diag
+
+sh "$src/test-export.sh" "$src" "$stock"
+
 compile -shared "$src/mock_bt_stack.c" -o libmock_bt_stack.so
 compile -shared -DAVH_BT_TEST -DAVH_SPP_PROFILES=3 -DAVH_SPP_SOCKET='"./spp"' -DAVH_SPP_BYPASS='"./bypass"' \
     "$src/avh_bt_spp.c" -o libavh_bt_spp.so

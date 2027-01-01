@@ -15,7 +15,7 @@ for dir in tools drivers drivers/aic8800 third_party third_party/livi third_part
 done
 trees=(docs drivers/lts src controls state radio-check panel prototype audio receiver wireless viewer progress fixtures linux-dap
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
-files=(drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh}
+files=(drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh}
     .gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
     tools/alignment-check.c tools/pairing-check.c tools/phone-volume-check.c tools/prefs-check.c tools/kernel-workload.c tools/stream-sink.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
 for path in "${trees[@]}"; do
@@ -71,7 +71,8 @@ select_files(){
                     *) continue ;;
                 esac ;;
             drivers/lts/guest-init|drivers/lts/avh.config|drivers/lts/board/*.dts|drivers/lts/board/*.dtsi|drivers/lts/*.patch|drivers/lts/*/Kbuild|\
-            drivers/lts/*/Kconfig|drivers/lts/*/Makefile|drivers/aic8800/firmware.list|\
+            drivers/lts/*/Kconfig|drivers/lts/*/Makefile|drivers/aic8800/firmware.list|drivers/aic8800/S75avh-wifi|\
+            drivers/aic8800/linux-3.14-usb.patch|drivers/aic8800/*.py|\
             .gitignore|linux-dap/Makefile|fixtures/avh-settings.json|fixtures/android-board.example.json|\
             fixtures/*-sysfs/*/.keep|fixtures/sample-sysfs/*/device|fixtures/sample-sysfs/*/vendor|\
             fixtures/openjoc/timestamps.ec3|state/pages.json|state/coverage.json|\

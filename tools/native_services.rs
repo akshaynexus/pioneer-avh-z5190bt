@@ -404,6 +404,9 @@ const WIN_OPEN: u32 = 0x2042_4fbc;
 const ISC_SEND: u32 = 0x2013_eddc;
 const LINUX_VERSION: u32 = 0xa01b_991c;
 
+#[path = "native_diag.rs"]
+pub(super) mod diag;
+
 #[path = "native_ports.rs"]
 pub(super) mod ports;
 #[path = "native_prefs.rs"]

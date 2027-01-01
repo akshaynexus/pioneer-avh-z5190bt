@@ -206,6 +206,18 @@ pub(crate) fn verify_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32)
 pub(crate) fn verify_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
     verify_versions(data, major, minor, PARTS[1].kind as u32)
 }
+/// Label both stock partitions for a return from an overlay. Reuse every
+/// byte of the original rootfs, including the full padding region.
+pub(crate) fn stock_dual_version(
+    stock: &[u8],
+    major: u8,
+    minor: u8,
+    part1_ver: u32,
+) -> Result<Vec<u8>> {
+    let root = stock.get(ROOT..TAIL).ok_or("Truncated stock rootfs")?;
+    compose_dual_version(stock, root, major, minor, part1_ver)
+}
+
 /// Compose a dual-part versioned container (Part 0 `MM.mm` + Part 1 `part1_ver`
 /// with a replacement SquashFS rootfs), keeping kernel, DTB, trailing `0x80800`
 /// payload, and `0x1f02a40 = 0` untouched, and recalculating all 37 block sums.
@@ -488,5 +500,18 @@ mod tests {
         );
         verify_version(&bumped, 8, 12).unwrap();
         assert!(verify(&bumped).is_err());
+
+        let restored = stock_dual_version(&original, 8, 14, 824).unwrap();
+        verify_versions(&restored, 8, 14, 824).unwrap();
+        assert_eq!(
+            &restored[MAP..PART1_INNER_VER],
+            &original[MAP..PART1_INNER_VER]
+        );
+        assert_eq!(
+            &restored[PART1_INNER_VER + 4..],
+            &original[PART1_INNER_VER + 4..]
+        );
+        assert!(stock_dual_version(&original, 8, 14, 820).is_err());
+        assert!(stock_dual_version(&original, 8, 14, 10000).is_err());
     }
 }

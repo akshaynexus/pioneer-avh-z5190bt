@@ -26,6 +26,7 @@
  *       [22..23] CRC16-CCITT LE (init 0xFFFF, poly 0x1021) over bytes [8..21]
  *     DAP2 replaces [11..20] with '2', 21 flag bits in 3 little-endian bytes,
  *     stereo width, left/right delay in tenths of a ms, zero, 'X', '2'.
+ *   - AVD1 diagnostics and Wi-Fi status frames (avh_diag.h) are consumed here.
  *   - If ALL checks and bounds pass: writes /run/avh-dap.bin (or $AVH_DAP_CFG_PATH)
  *     via avh_dap_cfg_write() and loops to call real ISC_read() again so funcmng
  *     never sees the private 0xd4 frame.
@@ -36,6 +37,8 @@
  */
 #include "avh_dap_cfg.h"
 #include "avh_prefs_socket.h"
+#include "avh_volume_socket.h"
+#include "avh_diag_linux.h"
 
 typedef int (*fn_ISC_read_t)(int ch, void *buf, int len);
 
@@ -199,6 +202,16 @@ AVH_EXPORT int ISC_read(int ch, void *buf, int len) {
         if (real_rc <= len && prefs_frame((const uint8_t *)buf, real_rc)) {
             int saved = errno;
             prefs_forward((const uint8_t *)buf + 8, real_rc - 8);
+            errno = saved;
+            continue;
+        }
+
+        static const uint8_t diag_head[] = {0x5a,0xa5,0,0,0xd4,0,24,0,'A','V','D','1'};
+        if (real_rc == 24 && real_rc <= len && !memcmp(buf, diag_head, sizeof diag_head)) {
+            int saved = errno;
+            fn_ISC_write_t send = (fn_ISC_write_t)(uintptr_t)dlsym(
+                g_isc_handle ? g_isc_handle : RTLD_DEFAULT, "ISC_write");
+            diag_handle((const uint8_t *)buf + 8, send);
             errno = saved;
             continue;
         }

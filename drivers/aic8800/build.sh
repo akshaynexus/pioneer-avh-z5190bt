@@ -9,7 +9,10 @@ drivers="$repo/drivers"
 src="$drivers/sources"
 revision=0653fa1324d42681bc3cfdc5aaf649c01f229f53
 source "$drivers/parallel.sh"
-work=$(mktemp -d /tmp/avh-aic-build-XXXXXXXX)
+# Kbuild cannot build under a path with spaces, so never use the checkout.
+tmp=${TMPDIR:-/tmp}
+[[ $tmp != *[[:space:]]* ]] || { echo 'TMPDIR must not contain spaces.' >&2; exit 1; }
+work=$(mktemp -d "$tmp/avh-aic-build-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 stock=$work/stock
 output=$work/out

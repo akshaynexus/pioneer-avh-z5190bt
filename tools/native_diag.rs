@@ -1,0 +1,103 @@
+//! Exercise the packaged controller and its real service-16 callback. The
+//! Linux bridge itself is tested on ARM against stock glibc by test_diag.c.
+use super::*;
+
+fn seal(p: &mut [u8]) {
+    let mut crc = 0xffffu16;
+    for &byte in &p[..14] {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 };
+        }
+    }
+    p[14..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
+    const SLOT: u32 = 0xa00c_c040 + 4 * 16;
+    let b = Board::init(image, state);
+    let d = &b.d;
+    init_ready_light_fixture(&b, TIERED_CAPS, 0, 25, 46, 46);
+    d.write(STS_BASE0, &[1]);
+    d.write(STS_BASE0 + 0x28, &[18]);
+    d.write(STS_BASE0 + 0x1c492, &[1]);
+    d.put(LINUX_VERSION, 822);
+    d.put(SLOT, 0);
+    return_byte(d, ISC_SEND, 0);
+    let sent = RefCell::new(Vec::new());
+    let reply = |seq: u32, wifi: u8, corrupt: bool| {
+        let mut msg = [0u8; 22];
+        msg[..6].copy_from_slice(&[16, 0, 0xd4, 0, 16, 0]);
+        let p = &mut msg[6..];
+        p[..9].copy_from_slice(&[b'A', b'V', b'D', b'1', b'N', wifi, 3, 2, 0]);
+        p[9..13].copy_from_slice(&seq.to_le_bytes());
+        seal(p);
+        p[15] ^= u8::from(corrupt);
+        d.write(OUT + 0x500, &msg);
+        d.run(d.get(SLOT) - B, 0, &[OUT + 0x500]);
+    };
+    let sample = |ms| {
+        let t = b.sample_payload(avh_call, 108, super::super::TELEMETRY_BYTES, ms);
+        [t[126], t[127], t[145], t[146]]
+    };
+    d.with_code_hook(
+        ISC_SEND,
+        ISC_SEND,
+        |_| {
+            if d.reg(R0 + 2) != 16 {
+                return;
+            }
+            let payload = d.bytes(d.reg(R0 + 3), 16);
+            if payload.starts_with(b"AVD1") {
+                sent.borrow_mut()
+                    .push((d.reg(R0), d.reg(R0 + 1), d.get(d.reg(SP)), payload));
+            }
+        },
+        || {
+            b.start();
+            b.present(0, true);
+            b.tick(3100);
+            assert!(sent.borrow().is_empty(), "traffic on an older overlay");
+            d.put(SLOT, 0x11223344);
+            d.put(LINUX_VERSION, 823);
+            b.tick(3200);
+            assert_eq!(d.get(SLOT), 0x11223344);
+            assert!(sent.borrow().is_empty(), "claimed an occupied service");
+            d.put(SLOT, 0);
+            b.tick(5300);
+            assert!((super::super::XIP_START..super::super::XIP_END).contains(&d.get(SLOT)));
+            let seq = {
+                let frames = sent.borrow();
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].3[4], b'Q');
+                super::super::read_u32(&frames[0].3, 5)
+            };
+            assert_ne!(seq, 0);
+            reply(seq + 1, 4, false);
+            reply(seq, 4, true);
+            assert_eq!(sample(6400), [0; 4]);
+            reply(seq, 3, false);
+            reply(seq, 4, false); // cannot replace the first accepted reply
+            b.tick(6600);
+            assert_eq!(sample(7600), [3, 3, 2, 0]);
+            assert_eq!(sample(14000), [0; 4], "lost bridge left live Wi-Fi");
+            reply(seq, 3, false);
+            assert_eq!(sample(15100), [0; 4], "replayed Wi-Fi status");
+        },
+    );
+    let mut got_state = false;
+    for (service, op, callback, p) in sent.take() {
+        assert_eq!((service, op, callback), (0, 0xd4, 0));
+        let mut expected = p.clone();
+        seal(&mut expected);
+        assert_eq!(p, expected);
+        if p[4] == b'S' {
+            assert_eq!((p[5], p[8], p[9], p[10], p[11]), (1, 18, 1, 1, 46));
+            got_state = true;
+        }
+    }
+    assert!(got_state);
+    b.check_stack();
+    "AVD1 Linux version gate, occupied slot, CRC, reply sequence, telemetry and expiry passed."
+        .into()
+}

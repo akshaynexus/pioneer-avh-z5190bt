@@ -5,7 +5,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 vm=$(cd "$here/../../out/vm" && pwd)
 stock=$1 overlay=$2
-work=$(mktemp -d /tmp/avh-aic-vm-XXXXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/avh-aic-vm-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{bin,dev,proc,sys,tmp,fixture/usb/1-1,fixture/nodes/001}
 cd "$work/root"
