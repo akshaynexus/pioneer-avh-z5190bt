@@ -65,6 +65,22 @@ same concurrency. For a latency study on an isolated host, set
 `AVH_BENCH_WORKERS=1` and choose a CPU mask. The measurements below used
 their stated CPU masks and scheduling and predate the worker pool.
 
+### Per-CPU free pages on Linux 6
+
+In 24 alternating pairs of Linux 6.18.71 builds, setting the initial
+[per-CPU page list limit](../drivers/lts/percpu-pages.patch) raised median
+startup `MemFree` from 234,916 to 242,448 KiB. Every pair showed more
+free pages in the shared allocator. Both guests used two virtual CPUs
+and 256 MiB, with up to 16 guests on 32 host threads. The pages on
+CPU-local lists were already reusable. The 7.36 MiB difference reflects
+where the allocator keeps free pages. Application memory was not measured.
+
+Both builds produced matching PCM fingerprints. Each had two blocks
+over 5 ms out of 24,000. The slowest DSP block took 119.5 ms with the
+smaller lists and 7.5 ms with the default. Host scheduling affects
+wall-clock measurements in QEMU. The parallel test cannot establish
+real-time playback reliability on the receiver.
+
 The comparison prints a unique `out/kernel-compare.*/` path. Keep `inputs.txt`, `times.csv`, `reference.txt` and the boot logs together. To reproduce the test host CPU affinity, prefix the last invocation with `taskset -c 4,5 env` on a host with those CPUs available. Run the native package and timing tests separately.
 
 ```sh
@@ -244,6 +260,6 @@ The default benchmark omits the consumer and keeps the guest below unchanged.
 ## What is still unverified
 
 * VExpress boot logs contain unmodeled-device warnings, including legacy USB and AMBA probes on 3.14 and clock-provider device links on 6.18. The paired workloads use RAM, CPU, sockets and emulated storage. They do not depend on those peripherals. In the full Linux 6.18 panel guest the factory udev script also tries to access the removed `/proc/sys/kernel/hotplug` setting. The virtual input and screen checks still complete.
-* The 6.18 inventory covers 163 stock entries. Thirteen are partial ports, including the SMSC board setup. Six retired interfaces have no direct 6.18 equivalent. The controller model, library, renamed and upstream entries still need hardware validation. Compare `out/lts/driver-coverage.tsv` against the actual Gerda board before making any hardware claim.
+* The 6.18 inventory covers 163 stock entries. Fourteen are partial ports, including the SMSC board setup. Six retired interfaces have no direct 6.18 equivalent. The controller model, library, renamed and upstream entries still need hardware validation. Compare `out/lts/driver-coverage.tsv` against the actual Gerda board before making any hardware claim.
 * The [LIVI work](LIVI-PORTS.md) includes buffered stereo, separate high-pass and delay controls, phone volume and navigation prompts. Both kernels can produce identical 24-bit PCM files through the receiver ALSA library. The 6.18 lab adds the virtual Gerda device path. No real speakers, video decoder hardware, wireless phone sessions or native Atmos stream were tested.
 * The native package retains the pinned factory Linux payload. Hardware startup, safe recovery and physical timing remain separate from VM checks. Nothing in the comparison installs a file or sends data to the receiver.
