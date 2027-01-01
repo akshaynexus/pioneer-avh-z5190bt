@@ -13,16 +13,16 @@ from pathlib import Path
 GUESTS = ("boot.log", "gerda-boot.log")
 REGISTERS, ROM = "board/registers.log", "board/rom.log"
 PORTS = [
-    ("ISC", "iscdrv", "Stock messaging, slot wakeups and rollback",
+    ("ISC", "iscdrv", "Stock libcom workers, message queues, slot wakeups and rollback",
      "Live peer, shared memory ownership and interrupts",
-     {GUESTS: "ISC-MESSAGES ISC-SLOT ISC-IPC ISC-HANDOFF ISC-ROLLBACK ISC-MAP-GUARD ISC-RELOAD",
+     {GUESTS: "ISC-MESSAGES ISC-COM ISC-SLOT ISC-IPC ISC-HANDOFF ISC-ROLLBACK ISC-MAP-GUARD ISC-RELOAD",
       "gerda-boot.log": "ISC-RESERVED"}),
-    ("PCM audio", "gerda_pcm", "ALSA playback, capture, buffering and xrun recovery",
+    ("PCM audio", "gerda_pcm", "Stock ALSA playback, delayed microphone startup, capture and xrun recovery",
      "DMA, clocks, real capture and output",
      {GUESTS: "PCM AUDIO24 AUDIO-BRIDGE PHONE-XRUN PHONE-ALSA", "gerda-boot.log": "PCM-RESERVED"}),
-    ("Video", "vpu", "Stock OpenMAX, GStreamer, AVC submission and software pixels",
+    ("Video", "vpu", "Stock OpenMAX, GStreamer, 120 AVC submissions per load and software pixels",
      "Physical decode, interrupts, buffers and display timing",
-     {GUESTS: "VPU-AVC VPU-OMX VPU-GST VPU-SOFTWARE VPU-IRQ VPU-RECOVERY VPU-RELOAD",
+     {GUESTS: "VPU-AVC VPU-OMX VPU-GST VPU-SOFTWARE VPU-STREAM VPU-STREAM VPU-IRQ VPU-RECOVERY VPU-RELOAD",
       "gerda-boot.log": "VPU-RESERVED"}),
     ("USB gadget", "panasonic_udc g_carplay g_iap2 usb_f_iap2",
      "Panasonic model, iAP2, two-way NCM data, USB audio and reset",

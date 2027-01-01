@@ -32,6 +32,7 @@ check_isc_regions() {
 busybox insmod ./iscdrv.ko vm=1
 if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then check_isc_regions; fi
 /bin/isc-test
+LD_LIBRARY_PATH=/vpu-omx:/lib /bin/isc-com-test
 busybox rmmod iscdrv
 if busybox grep -q gerda-isc- /proc/iomem; then exit 1; fi
 [ ! -e /sys/class/isc/isc/vm_state ]
@@ -86,11 +87,9 @@ if busybox grep -q gerda-vpu- /proc/iomem; then exit 1; fi
 if busybox grep -q avh-vpu-vm /proc/interrupts; then exit 1; fi
 busybox insmod ./vpu.ko vm=1
 [ -e /sys/class/misc/vpu/vm_irq ]
-if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
-    check_video_regions
-    /bin/vpu-test
-    echo AVH-VPU-RESERVED-PASS
-fi
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then check_video_regions; fi
+/bin/vpu-test
+if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then echo AVH-VPU-RESERVED-PASS; fi
 echo AVH-VPU-RELOAD-PASS
 if busybox insmod ./i2c-mn.ko 2>/tmp/refusal; then exit 1; fi
 busybox grep -q "No such device" /tmp/refusal

@@ -35,6 +35,7 @@ class PortReport(unittest.TestCase):
         self.assertTrue(all(not r["hardware_verified"] for r in data["areas"]))
         self.assertIn("163 factory", report["render"](data))
         for name, marker in [("boot.log", "AVH-PCM-PASS"), ("gerda-boot.log", "AVH-ISC-IPC-PASS"),
+                             ("boot.log", "AVH-ISC-COM-PASS"), ("gerda-boot.log", "AVH-VPU-STREAM-PASS"),
                              ("board/rom.log", "AVH-GERDA-SMSC911X-UDP-PASS")]:
             file = self.root / name
             good = file.read_text()
