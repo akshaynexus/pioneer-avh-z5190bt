@@ -1,6 +1,7 @@
 //! A private frame lease for a local Linux compositor. The writer keeps its
 //! original shared mapping. Seals forbid truncation, growth and new writers.
 //! The owner requests only slots whose previous frame is no longer in use.
+use super::{Area, Regions};
 use avh_state::{surface::Event, uyvy};
 use std::{
     io::{self, Read, Write},
@@ -13,13 +14,58 @@ const SLOTS: usize = 3;
 const STRIDE: usize = uyvy::SIZE.next_multiple_of(65536);
 const LENGTH: usize = STRIDE * SLOTS;
 
+// Each retained GStreamer buffer can skip a different number of frames.
+// Remember the union of changes since each slot was last handed out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Slot {
+    Invalid,
+    Current,
+    Dirty(Regions),
+}
+
+impl Slot {
+    fn changed(self, changes: Option<Regions>) -> Self {
+        let Some(new) = changes else {
+            return Self::Invalid;
+        };
+        let old = match self {
+            Self::Invalid => return Self::Invalid,
+            Self::Current => return Self::Dirty(new),
+            Self::Dirty(old) if old == new => return self,
+            Self::Dirty(old) => old,
+        };
+        // Only combine slider regions from the same page. Their horizontal
+        // bounds are multiples of four, including at the gain limits.
+        fn union(Area(x, y, w, h): Area, Area(a, b, c, d): Area) -> Area {
+            let left = x.min(a);
+            let top = y.min(b);
+            Area(
+                left,
+                top,
+                (x + w).max(a + c) - left,
+                (y + h).max(b + d) - top,
+            )
+        }
+        use Regions::{Curve, Slider};
+        match (old, new) {
+            (Curve([g, r]), Curve([h, s])) => Self::Dirty(Curve([union(g, h), union(r, s)])),
+            (Slider([u, g, r]), Curve([h, s])) | (Curve([h, s]), Slider([u, g, r])) => {
+                Self::Dirty(Slider([u, union(g, h), union(r, s)]))
+            }
+            (Slider([u, g, r]), Slider([v, h, s])) => {
+                Self::Dirty(Slider([union(u, v), union(g, h), union(r, s)]))
+            }
+            _ => Self::Invalid,
+        }
+    }
+}
+
 pub(super) struct Channel {
     socket: UnixStream,
     mapping: *mut u8,
     pending: [u8; 6],
     filled: usize,
-    valid: [bool; SLOTS],
-    regions: Option<super::Regions>,
+    slots: [Slot; SLOTS],
     pub(super) resumed: bool,
 }
 
@@ -60,8 +106,7 @@ impl Channel {
             mapping: mapping.cast(),
             pending: [0; 6],
             filled: 0,
-            valid: [false; SLOTS],
-            regions: None,
+            slots: [Slot::Invalid; SLOTS],
             resumed: false,
         };
         let seals =
@@ -164,17 +209,16 @@ impl Channel {
         // chosen stride. The next frame does not alias a retained slot.
         let dest =
             unsafe { std::slice::from_raw_parts_mut(self.mapping.add(slot * STRIDE), uyvy::SIZE) };
-        // A retained buffer must stay untouched. With the same drag bounds
-        // all previous frames agree outside the dirty rectangles. Rebuild
-        // each slot once whenever the page or the affected controls change.
-        if regions.is_none() || self.regions.is_some() && self.regions != regions {
-            self.valid.fill(false);
+        for state in &mut self.slots {
+            *state = state.changed(regions);
         }
-        self.regions = regions;
-        let update = if self.valid[slot] { regions } else { None };
-        self.valid[slot] = false;
+        let update = match self.slots[slot] {
+            Slot::Dirty(areas) => Some(areas),
+            _ => None,
+        };
+        self.slots[slot] = Slot::Invalid;
         super::convert(rgba, dest, update)?;
-        self.valid[slot] = true;
+        self.slots[slot] = Slot::Current;
         Ok(())
     }
     pub(super) fn reply(&mut self, changed: bool) -> io::Result<()> {
@@ -254,6 +298,58 @@ pub(super) mod tests {
                 .unwrap();
             uyvy::convert(&rgba, &mut expected).unwrap();
             assert!(actual == expected, "slot {slot} iteration {i}");
+        }
+    }
+    #[test]
+    fn leased_buffers_catch_up_after_multiple_variable_slider_updates() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let mut channel = Channel::offer(writer).unwrap();
+        let frame = offered_frame(&reader);
+        let mut rgba = vec![0x76; uyvy::SIZE * 2];
+        let mut images = vec![vec![0; uyvy::SIZE]; SLOTS];
+        let mut actual = vec![0; uyvy::SIZE];
+        let mut reference = vec![0; uyvy::SIZE];
+        // One slot is held across two Undo changes and a full frame.
+        for (i, slot) in [0, 1, 2, 1, 1, 0, 1, 0, 2, 2, 1, 0, 2, 0, 1]
+            .into_iter()
+            .enumerate()
+        {
+            let n = i as i32;
+            let graph = Area(100, 105 + 4 * n, 280, 44);
+            let controls = if i % 4 == 0 {
+                Area(228, 241, 580, 48)
+            } else {
+                Area(288, 249, 520, 32)
+            };
+            let damage = match i {
+                0 | 9 => {
+                    rgba.fill(n as u8);
+                    None
+                }
+                3 | 7 | 12 => Some(Regions::Slider([Area(724, 14, 88, 56), graph, controls])),
+                _ => Some(Regions::Curve([graph, controls])),
+            };
+            if let Some(d) = damage {
+                for &Area(x, y, w, h) in d.areas() {
+                    for row in y..y + h {
+                        let at = 4 * (row * 840 + x) as usize;
+                        rgba[at..at + 4 * w as usize].fill((11 * i) as u8);
+                    }
+                }
+            }
+            channel.pending[5] = slot as u8;
+            channel.convert(&rgba, damage).unwrap();
+            uyvy::convert(&rgba, &mut reference).unwrap();
+            images[slot].copy_from_slice(&reference);
+            for (j, expected) in images.iter().enumerate() {
+                frame
+                    .read_exact_at(&mut actual, (j * STRIDE) as u64)
+                    .unwrap();
+                assert!(
+                    &actual == expected,
+                    "slot {j} changed at frame {i}, selected {slot}"
+                );
+            }
         }
     }
     #[test]

@@ -235,12 +235,32 @@ mod tests {
             let act = Act::Slide(Knob::Equalize(a, b));
             let mut frame = model.preview(Some((act, 468)));
             convert(frame.p.pixels.data(), &mut yuv, None).unwrap();
-            for x in [297, 583, 640, 469, 326] {
+            for x in [297, 325, 353, 583, 611, 640, 469, 326, 468] {
+                let before = frame.p.pixels.data().to_vec();
                 let rects = frame.repaint_slider(&model, act, x).expect("dirty regions");
                 let expected = model.preview(Some((act, x)));
                 assert_eq!(frame.hits, expected.hits);
                 let pix = frame.p.pixels.data();
                 let want = expected.p.pixels.data();
+                for (i, (old, new)) in before
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(pix.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    if old != new {
+                        assert!(
+                            rects
+                                .areas()
+                                .iter()
+                                .any(|a| a.has((i % 840) as i32, (i / 840) as i32)),
+                            "unreported pixel at {},{} for bands {a}..{b}, x={x}",
+                            i % 840,
+                            i / 840
+                        );
+                    }
+                }
                 if let Some(i) = pix.iter().zip(want).position(|(u, v)| u != v) {
                     panic!(
                         "bands {a}..{b}, x={x} differs at {},{}",

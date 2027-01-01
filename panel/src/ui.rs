@@ -622,6 +622,8 @@ impl Panel {
         let t = daylight::palette(t, &self.settings);
         let mut f = Frame {
             p: Canvas::reuse(existing, t),
+            #[cfg(not(target_os = "none"))]
+            eq_pixels: None,
             native: self.factory_home,
             expanded_eq: self.page == Page::Eq && self.expanded_eq,
             hits: Vec::with_capacity(64),
@@ -775,10 +777,13 @@ impl Damage {
 enum GainPaint {
     Row,
     Controls,
+    Track,
     Hits,
 }
 
 pub struct Frame {
+    #[cfg(not(target_os = "none"))]
+    eq_pixels: Option<avh_controls::Curve>,
     native: bool,
     pub(crate) expanded_eq: bool,
     pub p: Canvas,
@@ -1379,6 +1384,11 @@ impl Frame {
             // the old buttons, track, thumb and centered numeric label.
             self.p.block(Area(228, y - 24, 480, 48), 0, t.rail);
             self.p.block(Area(708, y - 16, 100, 32), 0, t.rail);
+        } else if paint == GainPaint::Track {
+            // Neither the old nor the new thumb overlaps a +/- button,
+            // and both buttons are still enabled.
+            self.p.block(Area(288, y - 16, 360, 32), 0, t.rail);
+            self.p.block(Area(708, y - 16, 100, 32), 0, t.rail);
         }
         if paint != GainPaint::Hits {
             self.p
@@ -1400,7 +1410,7 @@ impl Frame {
             // A group moves together. One band at its limit blocks a step
             // in that direction, even if the midpoint is still in range.
             let enabled = (a..=b).all(|band| i32::from(mixer.gain(band)) * d < 12);
-            if paint != GainPaint::Hits {
+            if matches!(paint, GainPaint::Row | GainPaint::Controls) {
                 let fill = if enabled { t.shade } else { t.canvas };
                 self.p.block(Area(x - 29, y - 24, 58, 48), 20, fill);
                 self.p
@@ -1473,14 +1483,14 @@ impl Frame {
         self.eq_hint(&next);
         self.p.block(EQ_GAIN, 0, t.canvas);
         self.eq_curve(&next, Some((band, band)));
-        self.eq_band_controls(&next, false);
+        self.eq_band_controls(&next, GainPaint::Controls);
         self.add(EQ_MODE, Act::Detail(false));
         self.nav_hits(&next);
     }
     fn eq_row(i: usize) -> Area {
         Area(110, 234 + 62 * i as i32, 700, 62)
     }
-    fn eq_groups(&mut self, m: &Panel, changed: Option<usize>) {
+    fn eq_groups(&mut self, m: &Panel, changed: Option<(usize, GainPaint)>) {
         for (i, (name, a, b)) in GROUPS.into_iter().enumerate() {
             self.eq_gain(
                 Self::eq_row(i),
@@ -1490,7 +1500,7 @@ impl Frame {
                 m,
                 match changed {
                     None => GainPaint::Row,
-                    Some(row) if row == i => GainPaint::Controls,
+                    Some((row, paint)) if row == i => paint,
                     _ => GainPaint::Hits,
                 },
             );
@@ -1524,8 +1534,31 @@ impl Frame {
             Some(GROUPS.iter().position(|&(_, lo, hi)| (lo, hi) == (a, b))?)
         };
         let row = group.map_or(EQ_GAIN, Self::eq_row);
+        let previous = self.eq_pixels?;
         let mut next = m.clone();
         next.apply(act, x);
+        let current = next.settings.mixer.curve();
+        // The curve uses monotone interpolation between adjacent points.
+        // Both endpoints, the widest selected dot and its AA edge fit in
+        // this vertical range. Labels and selection are unchanged.
+        let mut top = 480;
+        let mut bottom = 0;
+        for curve in [&previous, &current] {
+            for &gain in &curve[a.saturating_sub(1)..=(b + 1).min(12)] {
+                let y = 141 - i32::from(gain) * 27 / 7;
+                top = top.min(y - 16);
+                bottom = bottom.max(y + 17);
+            }
+        }
+        let inner = previous[a..=b]
+            .iter()
+            .chain(&current[a..=b])
+            .all(|gain| gain.unsigned_abs() <= 10);
+        let (paint, controls) = if inner {
+            (GainPaint::Track, Area(288, row.cy() - 16, 520, 32))
+        } else {
+            (GainPaint::Controls, Area(228, row.cy() - 24, 580, 48))
+        };
         let undo = Area(724, 14, 88, 56);
         let left = eq_columns(100, 56, Some(a)).start;
         let right = eq_columns(100, 56, Some(b)).end;
@@ -1541,14 +1574,13 @@ impl Frame {
         }
         self.eq_curve(&next, Some((a, b)));
         if m.fine {
-            self.eq_band_controls(&next, false);
+            self.eq_band_controls(&next, paint);
         } else {
-            self.eq_groups(&next, group);
+            self.eq_groups(&next, group.map(|i| (i, paint)));
         }
         self.add(EQ_MODE, Act::Detail(!m.fine));
         self.nav_hits(&next);
-        let graph = Area(left, 76, right - left, if m.fine { 158 } else { 125 });
-        let controls = Area(228, row.cy() - 24, 580, 48);
+        let graph = Area(left, top, right - left, bottom - top);
         Some(if redraw_undo {
             Damage::Slider([undo, graph, controls])
         } else {
@@ -1565,7 +1597,7 @@ impl Frame {
         self.presets(m, true);
         self.eq_curve(m, None);
         if m.fine {
-            self.eq_band_controls(m, true);
+            self.eq_band_controls(m, GainPaint::Row);
         } else {
             self.eq_groups(m, None);
         }
@@ -1718,6 +1750,10 @@ impl Frame {
     }
     fn eq_curve(&mut self, m: &Panel, drag: Option<(usize, usize)>) {
         let c = &m.settings.mixer;
+        #[cfg(not(target_os = "none"))]
+        {
+            self.eq_pixels = Some(c.curve());
+        }
         let t = self.p.t;
         let (band_start, band_step) = if m.factory_home { (101, 54) } else { (100, 56) };
         let columns = match drag {
@@ -1791,7 +1827,8 @@ impl Frame {
             }
         }
     }
-    fn eq_band_controls(&mut self, m: &Panel, paint_labels: bool) {
+    fn eq_band_controls(&mut self, m: &Panel, paint: GainPaint) {
+        let paint_labels = paint == GainPaint::Row;
         let t = self.p.t;
         for (x, d, i) in [(276, -1, Icon::Previous), (652, 1, Icon::Next)] {
             let enabled = if d < 0 { m.band > 0 } else { m.band < 12 };
@@ -1814,10 +1851,10 @@ impl Frame {
                 true,
             );
         }
-        let paint = if paint_labels || m.factory_home {
+        let paint = if m.factory_home {
             GainPaint::Row
         } else {
-            GainPaint::Controls
+            paint
         };
         self.eq_gain(EQ_GAIN, m.band, m.band, "Gain", m, paint);
     }
