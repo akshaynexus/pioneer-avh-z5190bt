@@ -78,11 +78,24 @@ pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
             assert_eq!(sample(6400), [0; 4]);
             reply(seq, 3, false);
             reply(seq, 4, false); // cannot replace the first accepted reply
+            reply(0x8002_0303, 4, false); // a report is never a pending query
             b.tick(6600);
             assert_eq!(sample(7600), [3, 3, 2, 0]);
             assert_eq!(sample(14000), [0; 4], "lost bridge left live Wi-Fi");
             reply(seq, 3, false);
             assert_eq!(sample(15100), [0; 4], "replayed Wi-Fi status");
+            let last_seq = {
+                let frames = sent.borrow();
+                let last = frames.iter().rev().find(|f| f.3[4] == b'Q').unwrap();
+                super::super::read_u32(&last.3, 5)
+            };
+            let ours = d.get(SLOT);
+            d.put(SLOT, 0x11223344);
+            b.tick(16200); // expired query, service now owned by another task
+            assert_eq!(d.get(SLOT), 0x11223344);
+            d.put(SLOT, ours);
+            reply(last_seq, 3, false);
+            assert_eq!(sample(17300), [0; 4], "late reply after losing service");
         },
     );
     let mut got_state = false;

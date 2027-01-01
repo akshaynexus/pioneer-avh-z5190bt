@@ -1,5 +1,5 @@
 /* AVD1 uses the existing service-16 ISC callback and never sends stock Linux
- * a probe. Task 31 owns all state except the two atomic mailbox words. */
+ * a probe. Task 31 owns all state except the atomic mailbox. */
 #include "../../../linux-dap/avh_diag.h"
 
 enum {
@@ -9,7 +9,7 @@ enum {
 
 static struct {
     struct { uint32_t value; uint8_t tag, a, b; } events[LINK_EVENTS];
-    uint32_t pending, mailbox, report, answered, sent_ms, query_ms, serial;
+    uint32_t mailbox, report, answered, sent_ms, query_ms, serial;
     uint8_t head, count, seq, dirty, state[LINK_STATE_BYTES];
 } lnk;
 
@@ -34,14 +34,16 @@ static void linux_link_note(uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
         lnk.head = (uint8_t)((lnk.head + 1) % LINK_EVENTS);
 }
 
-/* ISC task. Accept a single reply to the outstanding query. Bit 31 marks a
- * report, including an explicit "unknown". Never grant a volume ticket. */
+/* ISC task. Atomically replace the pending query with a single reply. Bit
+ * 31 marks a report, including an explicit "unknown". Cancellation cannot
+ * race a separate publication step. Never grant a volume ticket. */
 static int linux_link_receive(const uint8_t *p) {
     if (!diag_valid(p) || p[4] != DIAG_NET) return 0;
     uint32_t seq = vol_get(p + 9);
-    if (seq && !p[13] && p[5] <= 15 && p[6] <= 3 && p[7] <= 2 && p[8] <= 10 &&
-        __atomic_compare_exchange_n(&lnk.pending, &seq, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        store(&lnk.mailbox, 0x80000000u | vol_get(p + 5));
+    if (seq && !(seq & 0x80000000u) && !p[13] &&
+        p[5] <= 15 && p[6] <= 3 && p[7] <= 2 && p[8] <= 10)
+        __atomic_compare_exchange_n(&lnk.mailbox, &seq, 0x80000000u | vol_get(p + 5),
+                                    0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -88,9 +90,14 @@ static void linux_link_record(uint32_t now) {
 }
 
 static void linux_link_poll(uint32_t now) {
-    if (word(0xa01b991cu) < DIAG_MIN_LINUX) return;
-    uint32_t reply = __atomic_exchange_n(&lnk.mailbox, 0, __ATOMIC_ACQUIRE);
-    if (reply && now - lnk.query_ms < LINK_QUERY_MS) {
+    if (word(0xa01b991cu) < DIAG_MIN_LINUX) {
+        store(&lnk.mailbox, 0);
+        lnk.report = 0;
+        return;
+    }
+    uint32_t reply = load(&lnk.mailbox);
+    if ((reply & 0x80000000u) && now - lnk.query_ms < LINK_QUERY_MS) {
+        store(&lnk.mailbox, 0);
         if (!lnk.report) lnk.dirty = 1;
         lnk.report = reply;
         lnk.answered = now;
@@ -99,13 +106,17 @@ static void linux_link_poll(uint32_t now) {
     if (now - lnk.sent_ms < LINK_GAP_MS) return;
     if (now - lnk.query_ms >= LINK_QUERY_MS) {
         uint8_t p[DIAG_LENGTH];
+        store(&lnk.mailbox, 0);
         lnk.query_ms = now;
-        if (!phone_volume_owner()) return;
+        if (!phone_volume_owner()) {
+            lnk.report = 0;
+            return;
+        }
         avh_zero_bytes(p, sizeof p);
-        if (!++lnk.serial) ++lnk.serial;
+        if (++lnk.serial == 0x80000000u) lnk.serial = 1;
         vol_put(p + 5, lnk.serial);
-        store(&lnk.pending, lnk.serial);
-        if (!linux_link_send(now, p, DIAG_QUERY)) store(&lnk.pending, 0);
+        store(&lnk.mailbox, lnk.serial);
+        if (!linux_link_send(now, p, DIAG_QUERY)) store(&lnk.mailbox, 0);
     } else if (lnk.report) {
         linux_link_record(now);
     }
