@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 sdl2 = {version="=0.38.0", default-features=false}
 avh-state = {path="../state"}
+sha2 = "0.10.9"

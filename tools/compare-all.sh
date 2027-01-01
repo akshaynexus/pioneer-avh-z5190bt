@@ -73,4 +73,5 @@ report
 for log in "$dest"/*.log; do
     printf '%s %s\n' "${log##*/}" "$(sed -n 's/^Results in //p' "$log")"
 done | tee "$dest/results.txt"
+python3 tools/benchmark-report.py "$dest"
 echo "All comparisons passed. See $dest"

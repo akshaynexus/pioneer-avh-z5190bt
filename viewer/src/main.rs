@@ -1,4 +1,5 @@
 //! Interactive viewer for the ARM programs taken directly from the package.
+mod benchmark;
 mod playback;
 mod runtime;
 use avh_state::{
@@ -289,28 +290,16 @@ fn check_boot(
     if panel.pixels[body..] != home[body..] {
         return Err("Interrupted tap changed the boot screen".into());
     }
-    let mut taps = Vec::new();
-    let mut tap = |p: &mut Panel, x: u16, y: u16| -> Result<()> {
-        let before = p.pixels.clone();
-        let start = Instant::now();
-        p.send(Event::Down(x, y))?;
-        let changed = p.send(Event::Up(x, y))?;
-        let micros = start.elapsed().as_micros();
-        if !changed || p.pixels == before {
-            return Err(format!("No change after tap at {x},{y}").into());
-        }
-        taps.push((x, y, micros));
-        display(canvas, texture, p)
-    };
-    tap(panel, 44, 423)?; // Settings
+    let mut trial = benchmark::Trial::new(canvas, texture);
+    trial.tap(panel, 44, 423)?; // Settings
     let settings = panel.pixels.clone();
     capture("settings", &settings)?;
-    tap(panel, 601, 118)?; // Spatial audio
+    trial.tap(panel, 601, 118)?; // Spatial audio
     capture("spatial", &panel.pixels)?;
-    tap(panel, 601, 118)?; // JOC speaker render
+    trial.tap(panel, 601, 118)?; // JOC speaker render
     let original = panel.pixels.clone();
     capture("atmos", &original)?;
-    tap(panel, 706, 316)?; // Height +1
+    trial.tap(panel, 706, 316)?; // Height +1
     let changed = Settings::load(profile)?;
     if changed.value("height_db") != 1
         || changed.value("key_r") != 107
@@ -322,16 +311,16 @@ fn check_boot(
     if panel.pixels == original {
         return Err("No height change".into());
     }
-    tap(panel, 300, 316)?; // Return to 0 dB
+    trial.tap(panel, 300, 316)?; // Return to 0 dB
     if panel.pixels != original {
         return Err("Height adjustment did not reverse".into());
     }
-    tap(panel, 130, 36)?;
-    tap(panel, 226, 222)?; // Stereo soundstage
-    tap(panel, 706, 163)?; // Width 105%
-    tap(panel, 226, 220)?; // Ambience
-    tap(panel, 601, 118)?; // Studio
-    tap(panel, 706, 277)?; // Rear delay
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 226, 222)?; // Stereo soundstage
+    trial.tap(panel, 706, 163)?; // Width 105%
+    trial.tap(panel, 226, 220)?; // Ambience
+    trial.tap(panel, 601, 118)?; // Studio
+    trial.tap(panel, 706, 277)?; // Rear delay
     capture("stereo", &panel.pixels)?;
     let stage = Settings::load(profile)?;
     if stage.value("stereo_width") != 105
@@ -340,18 +329,18 @@ fn check_boot(
     {
         return Err("Soundstage controls missed the saved profile".into());
     }
-    tap(panel, 226, 384)?; // Reset stage
-    tap(panel, 130, 36)?;
-    tap(panel, 226, 318)?; // Crossover & delay
-    tap(panel, 662, 113)?; // Cutoff
-    tap(panel, 226, 347)?; // 63 Hz
-    tap(panel, 662, 183)?; // Curve
-    tap(panel, 601, 118)?; // Butterworth
-    tap(panel, 662, 253)?; // Slope
-    tap(panel, 226, 216)?; // 24 dB/oct
-    tap(panel, 706, 327)?; // Left channel
-    tap(panel, 706, 394)?; // Right channel
-    tap(panel, 706, 394)?;
+    trial.tap(panel, 226, 384)?; // Reset stage
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 226, 318)?; // Crossover & delay
+    trial.tap(panel, 662, 113)?; // Cutoff
+    trial.tap(panel, 226, 347)?; // 63 Hz
+    trial.tap(panel, 662, 183)?; // Curve
+    trial.tap(panel, 601, 118)?; // Butterworth
+    trial.tap(panel, 662, 253)?; // Slope
+    trial.tap(panel, 226, 216)?; // 24 dB/oct
+    trial.tap(panel, 706, 327)?; // Left channel
+    trial.tap(panel, 706, 394)?; // Right channel
+    trial.tap(panel, 706, 394)?;
     let crossover = Settings::load(profile)?;
     let values = |s: &Settings| {
         ["pcm_hp", "pcm_shape", "pcm_slope", "pcm_left", "pcm_right"].map(|id| s.value(id))
@@ -360,59 +349,62 @@ fn check_boot(
         return Err(format!("Unexpected crossover profile {:?}", values(&crossover)).into());
     }
     capture("crossover", &panel.pixels)?;
-    tap(panel, 675, 40)?; // Reset
+    trial.tap(panel, 675, 40)?; // Reset
     if values(&Settings::load(profile)?) != [0; 5] {
         return Err("Crossover reset failed".into());
     }
-    tap(panel, 130, 36)?;
-    tap(panel, 601, 222)?; // Audio formats
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 601, 222)?; // Audio formats
     capture("formats", &panel.pixels)?;
-    tap(panel, 130, 36)?;
-    tap(panel, 130, 36)?;
-    tap(panel, 601, 191)?; // Display & touch
-    tap(panel, 601, 222)?; // Theme & clock
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 601, 191)?; // Display & touch
+    trial.tap(panel, 601, 222)?; // Theme & clock
     capture("theme", &panel.pixels)?;
-    tap(panel, 226, 112)?; // Appearance
-    tap(panel, 601, 118)?; // Light
-    tap(panel, 130, 36)?;
-    tap(panel, 130, 36)?;
+    trial.tap(panel, 226, 112)?; // Appearance
+    trial.tap(panel, 601, 118)?; // Light
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
     if panel.pixels == settings {
         return Err("Light theme was not applied".into());
     }
-    tap(panel, 601, 191)?;
-    tap(panel, 601, 222)?;
-    tap(panel, 226, 112)?;
-    tap(panel, 226, 118)?; // Dark
-    tap(panel, 130, 36)?;
-    tap(panel, 130, 36)?;
+    trial.tap(panel, 601, 191)?;
+    trial.tap(panel, 601, 222)?;
+    trial.tap(panel, 226, 112)?;
+    trial.tap(panel, 226, 118)?; // Dark
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
     if panel.pixels != settings {
         return Err("Dark theme did not return".into());
     }
-    tap(panel, 226, 416)?; // System
-    tap(panel, 226, 174)?; // System information
+    trial.tap(panel, 226, 416)?; // System
+    trial.tap(panel, 226, 174)?; // System information
     capture("information", &panel.pixels)?;
-    tap(panel, 130, 36)?;
-    tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
     if panel.pixels != settings {
         return Err("System settings did not close".into());
     }
-    tap(panel, 226, 120)?; // Sound
+    trial.tap(panel, 226, 120)?; // Sound
     capture("sound", &panel.pixels)?;
-    tap(panel, 226, 120)?; // Equalizer & presets
-    tap(panel, 785, 38)?; // Pin
+    trial.tap(panel, 226, 120)?; // Equalizer & presets
+    trial.tap(panel, 785, 38)?; // Pin
     let saved = panel.pixels.clone();
     capture("presets", &saved)?;
-    tap(panel, 130, 36)?;
-    tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
+    trial.tap(panel, 130, 36)?;
     if panel.pixels != settings {
         return Err("Could not return to Settings".into());
     }
-    tap(panel, 601, 416)?; // Favorites
-    tap(panel, 226, 120)?;
+    trial.tap(panel, 601, 416)?; // Favorites
+    trial.tap(panel, 226, 120)?;
     if panel.pixels != saved {
         return Err("Pinned screen did not reopen".into());
     }
-    tap(panel, 44, 144)?;
+    trial.tap(panel, 44, 144)?;
+    if env::var_os("AVH_PANEL_KERNEL").is_some() {
+        trial.sweep(panel, profile)?;
+    }
     let flat = Settings::load(profile)?.mixer.curve();
     let drag = |panel: &mut Panel| -> Result<()> {
         for event in [
@@ -434,47 +426,34 @@ fn check_boot(
     // A fresh process has no undo history. Use an actual Undo to capture
     // that state, then reapply the edit so the next boot must restore it.
     for (x, y) in [(44, 423), (601, 416), (226, 120), (226, 384)] {
-        tap(panel, x, y)?;
+        trial.tap(panel, x, y)?;
     }
     let no_undo = panel.pixels.clone();
     if Settings::load(profile)?.mixer.curve() != flat {
         return Err("Undo did not restore the original curve".into());
     }
-    tap(panel, 44, 144)?;
+    trial.tap(panel, 44, 144)?;
     drag(panel)?;
     if panel.pixels != edited || Settings::load(profile)?.mixer.curve() != curve {
         return Err("Reapplying the same adjustment changed its result".into());
     }
-    tap(panel, 44, 237)?;
-    tap(panel, 297, 42)?; // Enable the subwoofer before editing its level.
+    trial.tap(panel, 44, 237)?;
+    trial.tap(panel, 297, 42)?; // Enable the subwoofer before editing its level.
     let trim = Settings::load(profile)?.mixer.trim();
-    tap(panel, 676, 200)?;
+    trial.tap(panel, 676, 200)?;
     let sub = Settings::load(profile)?.mixer;
     if !sub.sub() || sub.trim() != trim + 1 {
         return Err("Subwoofer switch and level did not reach the audio profile".into());
     }
     capture("subwoofer", &panel.pixels)?;
-    tap(panel, 44, 330)?;
+    trial.tap(panel, 44, 330)?;
     capture("display", &panel.pixels)?;
-    tap(panel, 44, 50)?;
+    trial.tap(panel, 44, 50)?;
     if panel.pixels[body..] != home[body..] {
         return Err("Home did not return".into());
     }
     if env::var_os("AVH_PANEL_KERNEL").is_some() {
-        // Exclude the host SDL blit, validation and screenshot writes.
-        // Each sample includes the full touch and the new guest video frame.
-        for (i, (x, y, us)) in taps.iter().enumerate() {
-            println!("AVH-TOUCH {i} {x} {y} {us}");
-        }
-        taps.sort_unstable_by_key(|t| t.2);
-        let percentile = |q: usize| taps[(taps.len() * q).div_ceil(100) - 1].2;
-        println!(
-            "AVH-RESPONSE {} {} {} {}",
-            taps.len(),
-            percentile(50),
-            percentile(95),
-            percentile(100)
-        );
+        trial.report();
     }
     println!(
         "Live boot passed dark Home, theme switching, local JOC, soundstage, crossover, delay, focus loss, System Information, Sound, Favorites, EQ drag, subwoofer and display."

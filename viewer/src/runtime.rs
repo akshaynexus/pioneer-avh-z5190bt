@@ -75,6 +75,11 @@ enum Link {
         packet: Vec<u8>,
     },
 }
+pub struct Response {
+    pub changed: bool,
+    pub received: Instant,
+    pub bytes: usize,
+}
 pub struct Panel {
     process: Program,
     link: Link,
@@ -168,10 +173,20 @@ impl Panel {
         Ok(panel)
     }
     pub fn send(&mut self, event: Event) -> Result<bool> {
+        Ok(self.exchange(event)?.changed)
+    }
+    /// Timestamp the decoded frame before waiting for persistence at the
+    /// commit boundary. Both times matter to the interactive viewer.
+    pub fn exchange(&mut self, event: Event) -> Result<Response> {
         match &mut self.link {
             Link::Direct(input, output) => {
                 event.write(input)?;
-                Ok(surface::receive(output, &mut self.pixels)?)
+                let changed = surface::receive(output, &mut self.pixels)?;
+                Ok(Response {
+                    changed,
+                    received: Instant::now(),
+                    bytes: if changed { FRAME } else { 0 },
+                })
             }
             Link::Booted {
                 stream,
@@ -196,13 +211,18 @@ impl Panel {
                     }
                     _ => return Err("Unexpected guest frame size".into()),
                 };
+                let received = Instant::now();
                 if event.commits_profile(dirty) {
                     let settings = transfer::receive(stream)?;
                     if !profile.try_exists()? || Settings::load(&*profile)? != settings {
                         settings.save(&*profile)?;
                     }
                 }
-                Ok(dirty)
+                Ok(Response {
+                    changed: dirty,
+                    received,
+                    bytes: u32::from_le_bytes(n) as usize,
+                })
             }
         }
     }

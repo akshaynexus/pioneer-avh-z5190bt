@@ -33,6 +33,33 @@ drivers/lts/pcm/check-userspace.sh
 AVH_RUNS=24 ./build.sh linux-compare
 ```
 
+### Measuring the Material display
+
+`./build.sh vm-linux-compare` uses enough pairs to fill the host thread
+budget by default. Set `AVH_RUNS` to override it. The comparison and
+`all-compare` generate a standalone `performance.html` and `metrics.json`.
+The report uses Python 3.9 or newer and only its standard library.
+Each panel result directory includes `times.csv`, `touches.csv`,
+`moves.csv`, frame hashes and the guest logs.
+
+The viewer uses 62 real taps on the installed service. It records the
+press acknowledgement, the arrival of the decoded frame after release,
+and the full round trip including any profile save. Press acknowledgement
+does not imply visible feedback. It then measures three return trips across
+the EQ slider during the same session. Each of the 72 consecutive moves
+must reproduce the warmup pixels for its position. All 13 reference frames
+must differ and their combined SHA-256 must match across guests. Cancelling
+must restore the original image and profile.
+
+FPS divides those 72 frames by the continuous host interval, including
+decoder work, validation and SDL dummy presentation. Frame latency ends
+when the frame has been decoded. Counts over 16.67 and 33.33 ms include
+presentation. Per-run percentiles use nearest rank. The report takes
+the median of each per-run statistic, and pools deadline counts. Physical
+touch scanning, panel refresh and audio output timing need separate
+measurements. Compare like worker counts because concurrent emulation
+affects latency.
+
 ### Run both comparisons at once
 
 ```sh

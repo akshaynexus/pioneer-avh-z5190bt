@@ -272,6 +272,7 @@ version = "0.1.0"
 dependencies = [
  "avh-state",
  "sdl2",
+ "sha2",
 ]
 
 [[package]]
