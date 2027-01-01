@@ -2137,7 +2137,7 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
  * with no lease. One command per drain bounds work and preserves queue order. */
 __attribute__((noinline))
 static void dispatch_native_actions(uint32_t now, uint32_t root) {
-    struct native_action action = {0};
+    struct native_action action;
     _Static_assert(offsetof(struct native_action, number) == offsetof(struct native_action, a) + 8,
                    "PIN transfer needs two adjacent little-endian words");
     uint8_t *payload = (uint8_t *)&action + offsetof(struct native_action, a);
@@ -2145,6 +2145,11 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         leave();
         return;
     }
+    /* A bulk initializer pulls __aeabi_memclr8 into the freestanding ARM
+     * link. Clear the fields explicitly, including the full dial buffer. */
+    action.op = 0;
+    action.a = action.b = 0;
+    erase_dial(action.number);
     uint32_t selecting = state.want_select, source = state.select_source;
     uint32_t transport = state.want_transport && !selecting &&
                          state.transport_session == state.session &&
