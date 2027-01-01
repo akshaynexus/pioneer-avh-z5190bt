@@ -8,6 +8,56 @@ pub const PATCH: u32 = 1 << 31;
 const BLOCK: usize = 32;
 const GROUP: usize = 256;
 
+// Private to the local producer and the lab video worker. The original
+// GStreamer buffer still exposes exactly 840×480 UYVY pixels. The fixed-size
+// mask lives in the padding of its sealed slot and never goes on the wire.
+const ROW: usize = 840 * 2;
+const FRAME_BYTES: usize = ROW * 480;
+const MASK: usize = (FRAME_BYTES / GROUP).div_ceil(8);
+pub const DAMAGE_BYTES: usize = 8 + MASK;
+const MAGIC: &[u8; 4] = b"DMG1";
+
+/// Start a frame description. A full refresh compares all the groups.
+#[allow(dead_code)]
+pub fn begin_damage(data: &mut [u8; DAMAGE_BYTES], seq: u32, full: bool) {
+    data[..4].copy_from_slice(MAGIC);
+    data[4..8].copy_from_slice(&seq.to_le_bytes());
+    data[8..].fill(if full { 255 } else { 0 });
+}
+
+/// Mark every 256-byte group that overlaps the supplied pixel rectangle.
+/// The stride is not a multiple of the group size. Round each row outwards.
+#[allow(dead_code)]
+pub fn mark_damage(data: &mut [u8; DAMAGE_BYTES], x: i32, y: i32, w: i32, h: i32) {
+    if x < 0 || y < 0 || w <= 0 || h <= 0 || x > 840 - w || y > 480 - h {
+        data[8..].fill(255);
+        return;
+    }
+    for line in y..y + h {
+        let from = line as usize * ROW + x as usize * 2;
+        for index in from / GROUP..=(from + w as usize * 2 - 1) / GROUP {
+            data[8 + index / 8] |= 1 << (index % 8);
+        }
+    }
+}
+
+/// The hint is relative to the immediately preceding submitted buffer,
+/// independent of which slot the sink kept. A copied buffer, an older
+/// producer, a reconnect or a skipped sequence forces a full comparison.
+#[allow(dead_code)]
+pub fn damage_mask<'a>(
+    data: Option<&'a [u8; DAMAGE_BYTES]>,
+    last: &mut Option<u32>,
+) -> Option<&'a [u8]> {
+    let previous = last.take();
+    let data = data.filter(|d| &d[..4] == MAGIC)?;
+    let seq = u32::from_le_bytes(*data[4..8].first_chunk::<4>()?);
+    *last = Some(seq);
+    previous
+        .is_some_and(|n| n.wrapping_add(1) == seq)
+        .then_some(&data[8..])
+}
+
 /// The receiver and the forwarding process validate the header before
 /// slicing the packet buffer. A patch must contain at least one whole run.
 #[allow(dead_code)]
@@ -27,6 +77,16 @@ pub fn header(word: u32, frame: usize, has_base: bool) -> Option<(usize, bool)> 
 /// group with one comparison. Fall back to a keyframe for dense changes.
 #[allow(dead_code)]
 pub fn changes(current: &[u8], previous: &[u8], storage: &mut [u8]) -> Option<usize> {
+    changes_in(current, previous, storage, None)
+}
+
+#[allow(dead_code)]
+pub fn changes_in(
+    current: &[u8],
+    previous: &[u8],
+    storage: &mut [u8],
+    mask: Option<&[u8]>,
+) -> Option<usize> {
     if current.len() != previous.len()
         || !current.len().is_multiple_of(GROUP)
         || current.len() / BLOCK > u16::MAX as usize
@@ -37,6 +97,7 @@ pub fn changes(current: &[u8], previous: &[u8], storage: &mut [u8]) -> Option<us
     let mut used = 0;
     let mut run = 0;
     let mut end = 0;
+    let mask = mask.filter(|m| m.len() == MASK && current.len() == FRAME_BYTES);
     for (i, (new, old)) in current
         .as_chunks::<GROUP>()
         .0
@@ -44,7 +105,11 @@ pub fn changes(current: &[u8], previous: &[u8], storage: &mut [u8]) -> Option<us
         .zip(previous.as_chunks::<GROUP>().0)
         .enumerate()
     {
-        if new == old {
+        if mask
+            .and_then(|m| m.get(i / 8))
+            .is_some_and(|b| b & (1 << (i % 8)) == 0)
+            || new == old
+        {
             continue;
         }
         for (j, (after, before)) in new
@@ -185,6 +250,53 @@ pub fn decode(mut input: &[u8], mut dest: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_mask_tracks_sequential_frames_and_falls_back_after_a_gap() {
+        let mut data = [0; DAMAGE_BYTES];
+        let mut last = None;
+        assert!(damage_mask(Some(&data), &mut last).is_none());
+        begin_damage(&mut data, u32::MAX, true);
+        assert!(damage_mask(Some(&data), &mut last).is_none());
+        let mut frame = vec![0u8; FRAME_BYTES];
+        let previous = frame.clone();
+        let mut wire = frame.clone();
+        let mut reference = frame.clone();
+        begin_damage(&mut data, 0, false);
+        for (x, y, w, h) in [
+            (0, 0, 4, 3),
+            (126, 0, 8, 10),
+            (100, 141, 88, 25),
+            (148, 146, 32, 5),
+            (836, 479, 4, 1),
+        ] {
+            mark_damage(&mut data, x, y, w, h);
+            for row in y..y + h {
+                let start = row as usize * ROW + 2 * x as usize;
+                frame[start..start + w as usize * 2].fill(128);
+            }
+        }
+        let mask = damage_mask(Some(&data), &mut last).unwrap();
+        let size = changes_in(&frame, &previous, &mut wire, Some(mask)).unwrap();
+        assert_eq!(changes(&frame, &previous, &mut reference), Some(size));
+        assert_eq!(&wire[..size], &reference[..size]);
+        assert_eq!(
+            changes_in(&frame, &previous, &mut wire, Some(&[])),
+            Some(size)
+        );
+        assert!(damage_mask(Some(&data), &mut last).is_none());
+        begin_damage(&mut data, 2, false);
+        assert!(damage_mask(Some(&data), &mut last).is_none());
+        assert!(damage_mask(None, &mut last).is_none());
+        begin_damage(&mut data, 3, false);
+        assert!(damage_mask(Some(&data), &mut last).is_none());
+        begin_damage(&mut data, 4, false);
+        mark_damage(&mut data, 839, 479, 2, 1);
+        assert!(damage_mask(Some(&data), &mut last)
+            .unwrap()
+            .iter()
+            .all(|&v| v == 255));
+    }
 
     #[test]
     fn changes_cover_all_edges_and_never_require_a_base_after_resume() {

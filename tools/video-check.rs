@@ -328,6 +328,27 @@ impl Retained {
     }
 }
 
+// Only the exact pooled mini-object owns a mapped stride. A copied or
+// wrapped GStreamer buffer may have no storage after its last pixel.
+unsafe fn mapped_damage(
+    link: &Session,
+    buffer: *mut Buffer,
+) -> Option<&[u8; panel_packet::DAMAGE_BYTES]> {
+    const STRIDE: usize = FRAME.next_multiple_of(65536);
+    const _: () = assert!(FRAME + panel_packet::DAMAGE_BYTES <= STRIDE);
+    if link.mapping.is_null() {
+        return None;
+    }
+    let index = link.pool.iter().position(|&b| b == buffer.cast())?;
+    let start = link.mapping.add(index * STRIDE);
+    if (*buffer).data != start {
+        return None;
+    }
+    // SAFETY: session negotiation checked the seals and the length of all
+    // three strides. Both the pool and our appsink hold a reference.
+    Some(&*start.add(FRAME).cast())
+}
+
 unsafe fn live(src: Handle, sink: Handle) -> c_int {
     let stress = access(c"/tmp/avh-video-retain".as_ptr(), 0) == 0;
     let mut retained = Retained {
@@ -354,6 +375,7 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
     let (previous, wire) =
         core::slice::from_raw_parts_mut(buffer, 2 * FRAME + 4).split_at_mut(FRAME);
     let mut has_base = false;
+    let mut sequence = None;
     loop {
         let mut packet = [0u8; 5];
         let mut pos = 0;
@@ -367,6 +389,7 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
         let [kind, a, b, c, d] = packet;
         if matches!(kind, 5..=7) {
             has_base = false;
+            sequence = None;
         }
         let pushed = avh_video_session_send(
             &mut link,
@@ -396,8 +419,9 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
             {
                 let frame = core::slice::from_raw_parts((*b).data, FRAME);
                 let (header, scratch) = wire.split_at_mut(4);
+                let mask = panel_packet::damage_mask(mapped_damage(&link, b), &mut sequence);
                 let patch = has_base
-                    .then(|| panel_packet::changes(frame, previous, scratch))
+                    .then(|| panel_packet::changes_in(frame, previous, scratch, mask))
                     .flatten();
                 let (size, flags) = if let Some(size) = patch {
                     if !scratch

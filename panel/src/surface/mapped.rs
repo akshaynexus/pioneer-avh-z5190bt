@@ -2,7 +2,7 @@
 //! original shared mapping. Seals forbid truncation, growth and new writers.
 //! The owner requests only slots whose previous frame is no longer in use.
 use super::{Area, Regions};
-use avh_state::{surface::Event, uyvy};
+use avh_state::{panel_packet, surface::Event, uyvy};
 use std::{
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -13,6 +13,7 @@ const SLOTS: usize = 3;
 // Each consumer slot has an independent lifetime. Align even on 64 KiB pages.
 const STRIDE: usize = uyvy::SIZE.next_multiple_of(65536);
 const LENGTH: usize = STRIDE * SLOTS;
+const _: () = assert!(uyvy::SIZE + panel_packet::DAMAGE_BYTES <= STRIDE);
 
 // Each retained GStreamer buffer can skip a different number of frames.
 // Remember the union of changes since each slot was last handed out.
@@ -66,6 +67,7 @@ pub(super) struct Channel {
     pending: [u8; 6],
     filled: usize,
     slots: [Slot; SLOTS],
+    sequence: u32,
     pub(super) resumed: bool,
 }
 
@@ -107,6 +109,7 @@ impl Channel {
             pending: [0; 6],
             filled: 0,
             slots: [Slot::Invalid; SLOTS],
+            sequence: 0,
             resumed: false,
         };
         let seals =
@@ -205,10 +208,11 @@ impl Channel {
         if slot >= SLOTS {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        // SAFETY: only this mapping can write, for SIZE bytes inside the
-        // chosen stride. The next frame does not alias a retained slot.
-        let dest =
-            unsafe { std::slice::from_raw_parts_mut(self.mapping.add(slot * STRIDE), uyvy::SIZE) };
+        // SAFETY: the lease owns the entire stride, including the padding
+        // beyond the advertised UYVY buffer. Other slots stay untouched.
+        let stride =
+            unsafe { std::slice::from_raw_parts_mut(self.mapping.add(slot * STRIDE), STRIDE) };
+        let (dest, padding) = stride.split_at_mut(uyvy::SIZE);
         for state in &mut self.slots {
             *state = state.changed(regions);
         }
@@ -219,6 +223,18 @@ impl Channel {
         self.slots[slot] = Slot::Invalid;
         super::convert(rgba, dest, update)?;
         self.slots[slot] = Slot::Current;
+        self.sequence = self.sequence.wrapping_add(1);
+        let data = padding
+            .first_chunk_mut::<{ panel_packet::DAMAGE_BYTES }>()
+            .expect("fixed slot size");
+        // Only the current transition goes into the mask. The union above
+        // additionally covers older updates missed by this particular slot.
+        panel_packet::begin_damage(data, self.sequence, regions.is_none());
+        if let Some(areas) = regions {
+            for &Area(x, y, w, h) in areas.areas() {
+                panel_packet::mark_damage(data, x, y, w, h);
+            }
+        }
         Ok(())
     }
     pub(super) fn reply(&mut self, changed: bool) -> io::Result<()> {
@@ -309,6 +325,10 @@ pub(super) mod tests {
         let mut images = vec![vec![0; uyvy::SIZE]; SLOTS];
         let mut actual = vec![0; uyvy::SIZE];
         let mut reference = vec![0; uyvy::SIZE];
+        let mut previous = reference.clone();
+        let mut output = reference.clone();
+        let mut full_scan = reference.clone();
+        let mut sequence = None;
         // One slot is held across two Undo changes and a full frame.
         for (i, slot) in [0, 1, 2, 1, 1, 0, 1, 0, 2, 2, 1, 0, 2, 0, 1]
             .into_iter()
@@ -340,6 +360,21 @@ pub(super) mod tests {
             channel.pending[5] = slot as u8;
             channel.convert(&rgba, damage).unwrap();
             uyvy::convert(&rgba, &mut reference).unwrap();
+            let mut meta = [0; panel_packet::DAMAGE_BYTES];
+            frame
+                .read_exact_at(&mut meta, (slot * STRIDE + uyvy::SIZE) as u64)
+                .unwrap();
+            let mask = panel_packet::damage_mask(Some(&meta), &mut sequence);
+            assert_eq!(mask.is_some(), i != 0);
+            let size = panel_packet::changes_in(&reference, &previous, &mut output, mask);
+            assert_eq!(
+                size,
+                panel_packet::changes(&reference, &previous, &mut full_scan)
+            );
+            if let Some(n) = size {
+                assert_eq!(&output[..n], &full_scan[..n]);
+            }
+            previous.copy_from_slice(&reference);
             images[slot].copy_from_slice(&reference);
             for (j, expected) in images.iter().enumerate() {
                 frame
