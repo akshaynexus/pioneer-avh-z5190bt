@@ -35,17 +35,19 @@ trap 'avh_stop; exit 130' INT TERM HUP
 AVH_RUNS=$kernel_pairs ${kernel_cpus:+taskset -c "$kernel_cpus"} \
     tools/compare-kernels.sh out/vm out/lts >"$dest/kernel.log" 2>&1 &
 avh_pids+=("$!")
-for setup in stock native; do
+for setup in stock native gerda; do
+    args=()
+    if [[ $setup == gerda ]]; then args=(--gerda); fi
     AVH_LTS_INIT=$setup AVH_RUNS=$panel_pairs ${panel_cpus:+taskset -c "$panel_cpus"} \
-        tools/compare-panels.sh >"$dest/panel-$setup.log" 2>&1 &
+        tools/compare-panels.sh "${args[@]}" >"$dest/panel-$setup.log" 2>&1 &
     avh_pids+=("$!")
 done
-total=$((kernel_pairs * 2 + panel_pairs * 4))
+total=$((kernel_pairs * 2 + panel_pairs * 5))
 reported=0
 report() {
     local kernel panel
     kernel=$(grep -c '^AVH-STEP ' "$dest/kernel.log" || :)
-    panel=$(cat "$dest"/panel-{stock,native}.log | grep -c '^AVH-STEP ' || :)
+    panel=$(cat "$dest"/panel-{stock,native,gerda}.log | grep -c '^AVH-STEP ' || :)
     if ((kernel + panel > reported)); then
         reported=$((kernel + panel))
         echo "AVH-STEP $reported/$total Completed $kernel kernel and $panel panel runs"
@@ -53,7 +55,7 @@ report() {
 }
 # Live progress counts only verified trials. Each suite also checks its
 # cross-run invariants before returning success.
-logs=(kernel panel-stock panel-native)
+logs=(kernel panel-stock panel-native panel-gerda)
 for i in "${!avh_pids[@]}"; do
     pid=${avh_pids[i]}
     while kill -0 "$pid" 2>/dev/null; do

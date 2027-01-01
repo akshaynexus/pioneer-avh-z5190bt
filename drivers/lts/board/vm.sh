@@ -9,10 +9,22 @@ gerda_vm_devices() {
     # The emulator disk always spans the full root partition. The rest of
     # this disposable aperture is blank, including all bootloader sectors.
     [[ $(stat -c %s "$input") -ge $((offset+0x12ec000)) ]]
-    flash=$(mktemp "$dir/gerda-nor.XXXXXXXX")
-    truncate -s 64M "$flash"
-    dd if="$input" of="$flash" bs=512 skip=$((offset/512)) count=$((0x12ec000/512)) \
-       seek=$((0xb90000/512)) conv=notrunc status=none
+    # The three panel boots share a private, read-only root. Verify the
+    # cached extent against this trial's disk before every subsequent boot.
+    if [[ ${4:-} == panel && -f $dir/panel-nor ]]; then
+        flash=$dir/panel-nor
+        [[ -O $flash && ! -L $flash && $(stat -c %s "$flash") == 67108864 ]]
+        cmp -s -n $((0x12ec000)) "$input" "$flash" "$((offset))" $((0xb90000))
+    else
+        flash=$(mktemp "$dir/gerda-nor.XXXXXXXX")
+        truncate -s 64M "$flash"
+        dd if="$input" of="$flash" bs=1M iflag=skip_bytes,count_bytes oflag=seek_bytes \
+           skip=$((offset)) count=$((0x12ec000)) seek=$((0xb90000)) conv=notrunc status=none
+        if [[ ${4:-} == panel ]]; then
+            chmod 400 "$flash"
+            ln "$flash" "$dir/panel-nor"
+        fi
+    fi
     # Match the VExpress reset layout verified in board/check.sh. Boot
     # MPIDR 1 and leave CPU0 parked. The driver's stock bus is 16 bits.
     gerda_devices=(-device loader,cpu-num=0,addr=0x48000000

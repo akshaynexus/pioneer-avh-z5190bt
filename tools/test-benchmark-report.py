@@ -12,6 +12,14 @@ def trace():
     yield "AVH-FIRST-FRAME 1245000"
     yield "AVH-RESTORED-FRAME 673000"
     yield "AVH-SWEEP-SHA256 " + "a" * 64
+    for i in range(24):
+        yield f"AVH-EVDEV {i} 19000"
+        yield f"AVH-EVDEV-PRESS {i} 2000 15600"
+    yield "AVH-SCANOUT 24 19000 19000 19000"
+    for i in range(72):
+        yield f"AVH-EVDEV-MOVE {i} 8000"
+    yield "AVH-EVDEV-CPU 288000"
+    yield "AVH-EVDEV-FPS 72 600000 120000 8000 8000 8000 0 5600"
     for i in range(62):
         yield f"AVH-TOUCH {i} 171 100 35400 500 32001 36"
     yield "AVH-RESPONSE 62 35400 35400 35400"
@@ -35,15 +43,73 @@ class CheckTrace(unittest.TestCase):
     def test_valid(self):
         rows = bench["panel"](self.directory, 1)
         self.assertEqual(rows[0]["fps"], 50.0)
+        self.assertEqual(rows[0]["evdev_fps"], 120.0)
         self.assertEqual(rows[1]["over_60hz"], 72)
         self.assertEqual(rows[1]["tap_frame_p50_us"], 32001)
         self.assertEqual(len((self.directory / "moves.csv").read_text().splitlines()), 145)
         bench["report"](self.directory, [("stock", "Matched", "QEMU", rows)])
         self.assertIn("50.0 fps", (self.directory / "performance.html").read_text())
 
+    def test_sustained_gerda(self):
+        src = self.src.replace("AVH-EVDEV-FPS 72 600000", "AVH-EVDEV-FPS 720 6000000")
+        src += "".join(f"AVH-EVDEV-MOVE {i} 8000\n" for i in range(72, 720))
+        self.log.write_text(src)
+        rows = bench["panel"](self.directory, 1, True, 720)
+        self.assertEqual(rows[0]["evdev_cpu_us"], 400)
+        self.assertEqual(rows[0]["slowest_60_us"], 480000)
+        (self.directory / "inputs.txt").write_text("linux_6_live_storage=nor\n")
+        bench["report"](self.directory, [bench["material"](self.directory, rows)])
+        self.assertIn("720 of 720", (self.directory / "performance.html").read_text())
+        with self.assertRaises(ValueError):
+            bench["panel"](self.directory, 1, True, 72)
+
+    def test_absolute_frame_deadlines_and_trace_validation(self):
+        # A late issue must count even if the renderer itself is fast.
+        # A frame exactly on a rational deadline still fits.
+        raw = []
+        previous = 0
+        for i in range(240):
+            due = i * 1_000_000_000 // 60
+            start = max(previous, due + (12_000_000 if 4 <= i < 7 else 0))
+            end = start + 6_000_000
+            if i == 2:
+                end = 50_000_000
+            raw.append(f"AVH-PACED-MOVE {i} {start} {end}\n")
+            previous = end
+        totals = "AVH-PACED-60 240 1 3 960000\n"
+        self.log.write_text(self.src + "".join(raw) + totals)
+        rows = bench["panel"](self.directory, 1, gerda=True, paced=True)
+        self.assertEqual(rows[0]["paced_misses"], 3)
+        self.assertEqual(rows[0]["paced_worst_streak"], 3)
+        self.assertEqual(rows[0]["paced_ontime_fps"], 59.25)
+        perfect = dict(rows[0], paced_misses=0, paced_ontime_fps=60)
+        pooled = bench["summarize"](
+            [perfect, perfect, rows[0]],
+            [(name, "", "", 1, False) for name in ("paced_ontime_fps", "paced_misses")],
+            gerda=True,
+        )[6]
+        self.assertEqual(pooled["paced_ontime_fps"], 59.75)
+        self.assertEqual(pooled["paced_misses_count"], 3)
+        self.assertEqual(rows[0]["paced_cpu_us"], 4000)
+        self.assertEqual(len((self.directory / "paced.csv").read_text().splitlines()), 241)
+        bench["report"](self.directory, [("gerda", "Gerda", "Single CPU", rows)])
+        self.assertIn("237 of 240", (self.directory / "performance.html").read_text())
+        for bad in (
+            raw[:-1] + [totals],
+            raw + [totals.replace(" 3 ", " 0 ")],
+            raw + [totals.replace(" 1 ", " 0 ")],
+            raw + [totals, totals],
+            raw[:1] + ["AVH-PACED-MOVE 1 1 19000000\n"] + raw[2:] + [totals],
+            raw[:1] + ["AVH-PACED-MOVE 1 16666666 16666666\n"] + raw[2:] + [totals],
+            raw[:6] + ["AVH-PACED-MOVE 6 100000000 118000000\n"] + raw[7:] + [totals],
+        ):
+            self.log.write_text(self.src + "".join(bad))
+            with self.assertRaises(ValueError):
+                bench["panel"](self.directory, 1, gerda=True, paced=True)
+
     def test_reject_unmatched_or_corrupt_traces(self):
         for old, new in [
-            (" 171 100 ", " 173 100 "), ("a" * 64, "b" * 64),
+            (" 2000 15600", " 2000 17600"), (" 288000", " 0"), (" 120000 ", " 130000 "), (" 171 100 ", " 173 100 "), ("AVH-EVDEV 0 ", "AVH-EVDEV 1 "), ("a" * 64, "b" * 64),
             (" 35400 500 ", " 35400 35401 "), ("AVH-DRAG 1 ", "AVH-DRAG 2 "),
             ("AVH-TOUCH 2 ", "AVH-TOUCH 3 "), (" 17200", " 11000"),
             (" 15400 44 ", " 15400 0 "), (" 50000 ", " 60000 "),

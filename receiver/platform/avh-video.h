@@ -25,6 +25,10 @@ enum avh_video_event {
  * negotiated stride field, 840 in pixel units or 1680 in byte units.
  * The frame itself is always 840 x 480 packed UYVY. Returns 0 on success. */
 int avh_video_configure(struct _GstAppSrc *source, unsigned stride);
+/* The original entry points select 30 fps. A Material owner with a sink
+ * that accepts 60 fps may choose it before starting the pipeline. No LCD
+ * settings or phone stream parameters are changed. */
+int avh_video_configure_fps(struct _GstAppSrc *source, unsigned stride, unsigned fps);
 /* Call RESUME only after receiving display focus. x and y are native UI
  * coordinates. Timestamp is the pipeline running time in nanoseconds.
  * 1 frame sent, 0 no redraw, -1 invalid, -2 retry after queue drains,

@@ -192,6 +192,7 @@ extern "C" {
     fn gst_app_sink_pull_buffer(sink: Handle) -> *mut Buffer;
     fn gst_mini_object_unref(buffer: *mut Buffer);
     fn avh_video_configure(src: Handle, stride: u32) -> c_int;
+    fn avh_video_configure_fps(src: Handle, stride: u32, fps: u32) -> c_int;
     fn avh_video_send(src: Handle, kind: u32, x: u16, y: u16, pts: u64) -> c_int;
     fn avh_video_session_send(
         link: *mut Session,
@@ -215,7 +216,7 @@ unsafe fn compare(sink: Handle, pts: u64) -> bool {
     let mut ok = (*b).len as usize == FRAME
         && !(*b).data.is_null()
         && (*b).pts == pts
-        && (*b).duration == 33_333_333;
+        && (*b).duration == 16_666_666;
     let mut bytes = [0u8; 4096];
     let mut pos = 0;
     while pos < FRAME && ok {
@@ -338,18 +339,21 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
         return 31;
     }
     let mut time = 0u64;
+    let mut phase = 0;
     let mut link = Session {
         mapping: null_mut(),
         fd: -1,
         pool: [null_mut(); 3],
     };
-    // One buffer for the worker's lifetime. This process exits with the
-    // display connection. Do not allocate large frames on the ARM stack.
-    let buffer = calloc(1, FRAME);
-    if buffer.is_null() || !output(b"AVH5".as_ptr(), 4) {
+    // The sink may retain buffers. Keep a private previous image and a
+    // bounded output packet for this connection, off the ARM stack.
+    let buffer = calloc(1, 2 * FRAME + 4);
+    if buffer.is_null() || !output(panel_packet::HELLO.as_ptr(), 4) {
         return 20;
     }
-    let scratch = core::slice::from_raw_parts_mut(buffer, FRAME);
+    let (previous, wire) =
+        core::slice::from_raw_parts_mut(buffer, 2 * FRAME + 4).split_at_mut(FRAME);
+    let mut has_base = false;
     loop {
         let mut packet = [0u8; 5];
         let mut pos = 0;
@@ -361,6 +365,9 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
             pos += n as usize;
         }
         let [kind, a, b, c, d] = packet;
+        if matches!(kind, 5..=7) {
+            has_base = false;
+        }
         let pushed = avh_video_session_send(
             &mut link,
             src,
@@ -382,20 +389,44 @@ unsafe fn live(src: Handle, sink: Handle) -> c_int {
             if b.is_null() {
                 return 22;
             }
-            let ok = if (*b).len == FRAME as u32 && !(*b).data.is_null() && (*b).pts == time {
+            let ok = if (*b).len == FRAME as u32
+                && !(*b).data.is_null()
+                && (*b).pts == time
+                && (*b).duration == 16_666_666
+            {
                 let frame = core::slice::from_raw_parts((*b).data, FRAME);
-                let bytes = panel_packet::encode(frame, scratch)
-                    .and_then(|size| scratch.get(..size))
-                    .unwrap_or(frame);
-                output((bytes.len() as u32).to_le_bytes().as_ptr(), 4)
-                    && output(bytes.as_ptr(), bytes.len())
+                let (header, scratch) = wire.split_at_mut(4);
+                let patch = has_base
+                    .then(|| panel_packet::changes(frame, previous, scratch))
+                    .flatten();
+                let (size, flags) = if let Some(size) = patch {
+                    if !scratch
+                        .get(..size)
+                        .is_some_and(|s| panel_packet::apply(s, previous))
+                    {
+                        return 34;
+                    }
+                    (size, panel_packet::PATCH)
+                } else {
+                    previous.copy_from_slice(frame);
+                    has_base = true;
+                    (panel_packet::encode(frame, scratch).unwrap_or(FRAME), 0)
+                };
+                header.copy_from_slice(&((size as u32) | flags).to_le_bytes());
+                if size == FRAME {
+                    output(header.as_ptr(), 4) && output(frame.as_ptr(), FRAME)
+                } else {
+                    output(wire.as_ptr(), 4 + size)
+                }
             } else {
                 false
             };
             if !ok || !retained.accept(&mut link, src, b) {
                 return 23;
             }
-            time = time.wrapping_add(33_333_333);
+            // Carry the 2/3 ns remainder at 60 Hz without a 64-bit division.
+            time = time.wrapping_add(if phase == 0 { 16_666_666 } else { 16_666_667 });
+            phase = if phase == 2 { 0 } else { phase + 1 };
         } else if pushed != 0 || !output([0; 4].as_ptr(), 4) {
             return 24;
         }
@@ -455,8 +486,18 @@ pub extern "C" fn entry() -> c_int {
         {
             return 6;
         }
-        for stride in [840, 1680] {
-            if avh_video_configure(src, stride) != 0 {
+        if avh_video_configure_fps(src, 840, 0) != -1
+            || avh_video_configure_fps(src, 1680, 61) != -1
+        {
+            return 33;
+        }
+        for (stride, fps) in [(840, 30), (1680, 30), (840, 60), (1680, 60)] {
+            let rc = if fps == 30 {
+                avh_video_configure(src, stride)
+            } else {
+                avh_video_configure_fps(src, stride, fps)
+            };
+            if rc != 0 {
                 return 7;
             }
             let actual = gst_app_src_get_caps(src);
@@ -492,14 +533,15 @@ pub extern "C" fn entry() -> c_int {
             return 12;
         }
         if avh_video_send(src, 1, 840, 0, 0) != -1
-            || avh_video_send(src, 1, 44, 144, 33_333_333) != 0
+            || avh_video_send(src, 1, 44, 144, 16_666_666) != 1
+            || !compare(sink, 16_666_666)
         {
             return 13;
         }
-        if avh_video_send(src, 3, 44, 144, 66_666_666) != 1 {
+        if avh_video_send(src, 3, 44, 144, 33_333_333) != 1 {
             return 14;
         }
-        if !compare(sink, 66_666_666) {
+        if !compare(sink, 33_333_333) {
             return 15;
         }
         if avh_video_send(null_mut(), 7, 0, 0, 0) != 0 {

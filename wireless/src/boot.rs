@@ -97,15 +97,24 @@ fn video(frame: &mut [u8]) -> Result<()> {
     use avh_state::uyvy::{self, SIZE};
     eprintln!("AVH-DISPLAY validating rendered scenes");
     // Capture two scenes independently through the RGBA compositor interface.
-    let mut reference = vec![0; 2 * SIZE];
-    for (y, start) in [(144, SIZE), (423, 0)] {
-        surface(Event::Down(44, y), frame)?;
+    let mut reference = vec![0; 3 * SIZE];
+    for (y, start) in [(144, 2 * SIZE), (423, 0)] {
+        if !surface(Event::Down(44, y), frame)? {
+            return Err("Missing button press frame".into());
+        }
+        if y == 144 {
+            uyvy::convert(frame, &mut reference[SIZE..2 * SIZE])?;
+        }
         if !surface(Event::Up(44, y), frame)? {
             return Err("Missing new scene".into());
         }
         uyvy::convert(frame, &mut reference[start..start + SIZE])?;
     }
-    if reference[..SIZE] == reference[SIZE..] || surface(Event::Close, frame)? {
+    if reference[..SIZE] == reference[SIZE..2 * SIZE]
+        || reference[2 * SIZE..] == reference[SIZE..2 * SIZE]
+        || reference[..SIZE] == reference[2 * SIZE..]
+        || surface(Event::Close, frame)?
+    {
         return Err("Invalid video reference".into());
     }
     const REF: &str = "/tmp/avh-video-test.ref";
@@ -323,6 +332,7 @@ fn interactive() -> Result<()> {
         .split_ascii_whitespace()
         .any(|s| s == "avh_panel_profile=1");
     let mut perf = [0u64; 5];
+    let mut has_base = false;
     let mut snapshots = transfer::ProfileWriter::default();
     loop {
         let event = Event::read(&mut device)?.ok_or("Host display closed unexpectedly")?;
@@ -332,10 +342,16 @@ fn interactive() -> Result<()> {
         if let Some(t) = begin {
             perf[0] += t.elapsed().as_micros() as u64;
         }
-        let n = u32::from_le_bytes(header) as usize;
-        if n > avh_state::uyvy::SIZE {
-            return Err("Unexpected media frame size".into());
+        if matches!(event, Event::Resume | Event::Suspend | Event::Close) {
+            has_base = false;
         }
+        let (n, _) = avh_state::panel_packet::header(
+            u32::from_le_bytes(header),
+            avh_state::uyvy::SIZE,
+            has_base,
+        )
+        .ok_or("Unexpected media frame size or missing reference")?;
+        has_base |= n != 0;
         bytes[..4].copy_from_slice(&header);
         let begin = profile.then(std::time::Instant::now);
         media.read_exact(&mut bytes[4..4 + n])?;
@@ -474,6 +490,298 @@ fn spatial(frame: &mut [u8]) -> Result<()> {
     );
     Ok(())
 }
+/// Run the installed service through the Linux input core and the virtual
+/// framebuffer. A file modification wakes the observer. The status reply
+/// comes from the same event loop *after* the final scanout write. No fixed
+/// sleep or polling interval is included in the timed path.
+fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
+    use std::{
+        io::{self, Read},
+        os::fd::{AsRawFd, FromRawFd},
+        time::Instant,
+    };
+    fn drain(watch: &mut File) -> io::Result<()> {
+        let mut buf = [0u8; 1024];
+        loop {
+            match watch.read(&mut buf) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn paints(state: &str) -> Result<u32> {
+        Ok(state
+            .split_ascii_whitespace()
+            .find_map(|w| w.strip_prefix("paints="))
+            .ok_or("Missing paint count")?
+            .parse()?)
+    }
+    // SAFETY: private nonblocking event descriptor and a static C path.
+    // The caller already verified that fb0 is the virtual test display.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut watch = unsafe { File::from_raw_fd(fd) };
+    if unsafe { libc::inotify_add_watch(watch.as_raw_fd(), c"/dev/fb0".as_ptr(), libc::IN_MODIFY) }
+        < 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut previous = paints(&Request::Status.request()?)?;
+    let mut ack = |start: Instant, page: &str| -> Result<u128> {
+        loop {
+            // SAFETY: poll points to a single initialized descriptor.
+            let result = unsafe { libc::poll(&mut poll, 1, 3000) };
+            if result < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            if result == 0
+                || poll.revents != libc::POLLIN
+                || start.elapsed() > Duration::from_secs(3)
+            {
+                return Err(format!("No completed framebuffer write for {page}").into());
+            }
+            drain(&mut watch)?;
+            let status = Request::Status.request()?;
+
+            let count = paints(&status)?;
+            if count == previous {
+                continue;
+            }
+            if count != previous + 1
+                || !status.contains(page)
+                || !status.contains("display=framebuffer ")
+            {
+                return Err(format!("Unexpected response for {page} {status}").into());
+            }
+            previous = count;
+            let us = start.elapsed().as_micros();
+            // All writes belonging to this frame preceded the acknowledgment.
+            drain(&mut watch)?;
+            return Ok(us);
+        }
+    };
+    let eq = framebuffer()?;
+    let mut sub: Option<Vec<u8>> = None;
+    let fb = File::open("/dev/fb0")?;
+    let mut stages = [(0u128, 0u128); 24];
+    let mut timings = [0u128; 24];
+    for (i, time) in timings.iter_mut().enumerate() {
+        let (y, page) = if i % 2 == 0 {
+            (237, " page=Sub ")
+        } else {
+            (144, " page=Eq ")
+        };
+        let (source, old) = if i % 2 == 0 {
+            (" page=Eq ", &eq)
+        } else {
+            (" page=Sub ", sub.as_ref().ok_or("No subwoofer frame")?)
+        };
+        let start = Instant::now();
+        paneltest::emit(input, &[(3, 0, 44), (3, 1, y), (1, 330, 1), (0, 0, 0)])?;
+        let down = ack(start, source)?;
+        // Verify that feedback reached the navigation rail while the
+        // finger is still down. No action may commit before release.
+        let mut rail = [0u8; 88 * 2];
+        let at = y as usize * 1680;
+        fb.read_exact_at(&mut rail, at as u64)?;
+        if rail == old[at..at + rail.len()] {
+            return Err(format!("No visible press at tap {i}").into());
+        }
+        let release = Instant::now();
+        paneltest::emit(input, &[(1, 330, 0), (0, 0, 0)])?;
+        let up = ack(release, page)?;
+        *time = start.elapsed().as_micros();
+        stages[i] = (down, up);
+        // Outside the interval, require that *every* completed paint is
+        // pixel-identical to its first appearance and distinct from its peer.
+        let pixels = framebuffer()?;
+        let expected = if y == 237 {
+            if eq == pixels {
+                return Err("Subwoofer matched EQ".into());
+            }
+            &*sub.get_or_insert_with(|| pixels.clone())
+        } else {
+            &eq
+        };
+        if pixels != *expected {
+            return Err(format!("Unstable framebuffer at tap {i}").into());
+        }
+    }
+    for (i, t) in timings.iter().enumerate() {
+        println!("AVH-EVDEV {i} {t}");
+        let (down, up) = stages[i];
+        println!("AVH-EVDEV-PRESS {i} {down} {up}");
+    }
+    timings.sort_unstable();
+    println!(
+        "AVH-SCANOUT {} {} {} {}",
+        timings.len(),
+        timings[11],
+        timings[22],
+        timings[23]
+    );
+    // The same 13-position slider as the external viewer. Validate an
+    // entire RGB565 scanline at the thumb's centre after every paint. The
+    // status acknowledgment follows the last write, even on a busy guest.
+    let mut scanline = [0u8; 1680];
+    let mut levels = Vec::new();
+    let x = |step: usize| (296 + (344 * step + 6) / 12).clamp(298, 638) as i32;
+    let mut preview = |step, press: bool| -> Result<()> {
+        if press {
+            paneltest::emit(
+                input,
+                &[(3, 0, x(step)), (3, 1, 264), (1, 330, 1), (0, 0, 0)],
+            )?;
+        } else {
+            paneltest::emit(input, &[(3, 0, x(step)), (0, 0, 0)])?;
+        }
+        Ok(())
+    };
+    for step in 0..=12 {
+        let start = Instant::now();
+        preview(step, step == 0)?;
+        ack(start, " page=Eq ")?;
+        fb.read_exact_at(&mut scanline, 265 * 1680)?;
+        if levels.contains(&scanline) {
+            return Err("Repeated framebuffer thumb position".into());
+        }
+        levels.push(scanline);
+    }
+    let start = Instant::now();
+    preview(0, false)?;
+    ack(start, " page=Eq ")?;
+    // Clock the actual Material process separately from the observer.
+    // Sample only at the two boundaries, outside the wall-clock interval.
+    let mut clock = 0;
+    // SAFETY: pid was checked against the installed executable above.
+    let error = unsafe { libc::clock_getcpuclockid(pid.try_into()?, &mut clock) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error).into());
+    }
+    let cpu_us = || -> Result<u128> {
+        let mut stamp = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: the syscall writes a complete timespec on success.
+        if unsafe { libc::clock_gettime(clock, stamp.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let stamp = unsafe { stamp.assume_init() };
+        Ok(Duration::new(stamp.tv_sec.try_into()?, stamp.tv_nsec.try_into()?).as_micros())
+    };
+    let args = fs::read_to_string("/proc/cmdline")?;
+    let long = args
+        .split_ascii_whitespace()
+        .any(|x| x == "avh_panel_endurance=1");
+    let mut moves = vec![0u128; if long { 720 } else { 72 }];
+    let baseline = cpu_us()?;
+    let start = Instant::now();
+    for (i, t) in moves.iter_mut().enumerate() {
+        let step = 12 - ((i + 1) % 24).abs_diff(12);
+        let sample = Instant::now();
+        preview(step, false)?;
+        ack(sample, " page=Eq ")?;
+        fb.read_exact_at(&mut scanline, 265 * 1680)?;
+        *t = sample.elapsed().as_micros();
+        if scanline != levels[step] {
+            return Err(format!("Lost Linux touch move {i}").into());
+        }
+    }
+    let elapsed = start.elapsed().as_micros();
+    let service = cpu_us()?
+        .checked_sub(baseline)
+        .ok_or("Material clock went backwards")?;
+    // Run a separate fixed-rate sweep. Both lengths above end at step zero.
+    // Every position has a deadline relative to the same clock origin, so
+    // one slow frame cannot move later deadlines or silently drop inputs.
+    let paced = if args
+        .split_ascii_whitespace()
+        .any(|x| x == "avh_panel_pace=1")
+    {
+        let mut resolution = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: clock_getres writes the complete timespec on success.
+        if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC, resolution.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let res = unsafe { resolution.assume_init() };
+        let tick = Duration::new(res.tv_sec.try_into()?, res.tv_nsec.try_into()?).as_nanos();
+        let mut samples = vec![(0u64, 0u64); 240];
+        let mut missed = 0;
+        let begin = cpu_us()?;
+        let epoch = Instant::now();
+        for (i, pair) in samples.iter_mut().enumerate() {
+            let due = epoch + Duration::from_nanos(i as u64 * 1_000_000_000 / 60);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let step = 12 - ((i + 1) % 24).abs_diff(12);
+            let issued = Instant::now();
+            preview(step, false)?;
+            ack(issued, " page=Eq ")?;
+            fb.read_exact_at(&mut scanline, 265 * 1680)?;
+            let completed = epoch.elapsed().as_nanos();
+            if scanline != levels[step] {
+                return Err(format!("Incorrect paced framebuffer position {i}").into());
+            }
+            *pair = (
+                issued.duration_since(epoch).as_nanos().try_into()?,
+                completed.try_into()?,
+            );
+            missed += usize::from(completed * 60 > (i as u128 + 1) * 1_000_000_000);
+        }
+        let cpu = cpu_us()?
+            .checked_sub(begin)
+            .ok_or("Material clock went backwards")?;
+        Some((tick, samples, missed, cpu))
+    } else {
+        None
+    };
+    let start = Instant::now();
+    preview(7, false)?;
+    ack(start, " page=Eq ")?;
+    let start = Instant::now();
+    paneltest::emit(input, &[(1, 330, 0), (0, 0, 0)])?;
+    ack(start, " page=Eq ")?;
+    if framebuffer()? != eq || Settings::load(SETTINGS)?.mixer.curve()[0] != 2 {
+        return Err("Framebuffer sweep failed to restore EQ".into());
+    }
+    let proc = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let rss_kib = proc
+        .lines()
+        .find_map(|s| s.strip_prefix("VmRSS:"))
+        .and_then(|s| s.split_ascii_whitespace().next())
+        .ok_or("Material RSS unavailable")?
+        .parse::<u32>()?;
+    for (i, t) in moves.iter().enumerate() {
+        println!("AVH-EVDEV-MOVE {i} {t}");
+    }
+    println!("AVH-EVDEV-CPU {service}");
+    if let Some((tick, samples, missed, cpu)) = paced {
+        for (i, (issue, finish)) in samples.iter().enumerate() {
+            println!("AVH-PACED-MOVE {i} {issue} {finish}");
+        }
+        println!("AVH-PACED-60 {} {tick} {missed} {cpu}", samples.len());
+    }
+    moves.sort_unstable();
+    let over = moves.iter().filter(|&&us| us * 60 > 1_000_000).count();
+    println!(
+        "AVH-EVDEV-FPS {} {elapsed} {} {} {} {} {over} {rss_kib}",
+        moves.len(),
+        moves.len() as u128 * 1_000_000_000 / elapsed,
+        moves[moves.len() / 2 - 1],
+        moves[(moves.len() * 95).div_ceil(100) - 1],
+        moves[moves.len() - 1]
+    );
+    Ok(())
+}
+
 fn observe() -> Result<()> {
     linux_init()?;
     let pid = installed()?;
@@ -538,6 +846,12 @@ fn observe() -> Result<()> {
         return Err("No new framebuffer after touch".into());
     }
     println!("AVH-BOOT virtual touch opened EQ and set bass to +2 dB");
+    if fs::read_to_string("/proc/cmdline")?
+        .split_ascii_whitespace()
+        .any(|s| s == "avh_panel_lab=1")
+    {
+        evdev_frames(&mut d, pid)?;
+    }
     let old = run(INIT, &["suspend"])?;
     if !old.contains("display=suspended page=Eq ") || surface(Event::Resume, &mut frame)? {
         return Err("Priority suspension failed".into());

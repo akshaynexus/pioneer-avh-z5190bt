@@ -39,10 +39,10 @@ vm-wireless-test vm-wireless-6-test vm-wireless-gerda-6-test vm-wireless-compare
 
 # The interactive VExpress guests start the Linux panel from rcS. They share
 # the verified ARM filesystem. No firmware container is created or installed.
-PANEL_VMS := vm-linux-3 vm-linux-6 vm-linux-3-test vm-linux-6-test vm-gerda-6 vm-gerda-6-test vm-linux-compare
+PANEL_VMS := vm-linux-3 vm-linux-6 vm-linux-3-test vm-linux-6-test vm-gerda-6 vm-gerda-6-test vm-gerda-6-bench vm-linux-compare
 .PHONY: $(PANEL_VMS)
 vm-linux-3 vm-linux-3-test: PANEL_KERNELS = 3
-vm-linux-6 vm-linux-6-test vm-gerda-6 vm-gerda-6-test: PANEL_KERNELS = 6
+vm-linux-6 vm-linux-6-test vm-gerda-6 vm-gerda-6-test vm-gerda-6-bench: PANEL_KERNELS = 6
 vm-gerda-6 vm-gerda-6-test: export AVH_PANEL_GERDA := 1
 vm-linux-3 vm-linux-6 vm-linux-3-test vm-linux-6-test vm-linux-compare: export AVH_PANEL_GERDA := 0
 vm-linux-compare: PANEL_KERNELS = 3 6
@@ -52,7 +52,7 @@ $(PANEL_VMS): desktop stock tools kernel out/radios-armv7
 	@if [[ "$(PANEL_KERNELS)" == *6* && ! -s out/lts/SHA256SUMS ]]; then echo "Build the 6.18 lab first with ./build.sh linux-6" >&2; exit 1; fi
 	+target/release/pioneer vm-root
 	tools/make-bench.sh
-	$(if $(filter vm-linux-compare,$@),tools/compare-panels.sh,tools/run-boot.sh --linux-$(PANEL_KERNELS) $(if $(filter %-test,$@),--self-test))
+	$(if $(filter vm-linux-compare vm-gerda-6-bench,$@),tools/compare-panels.sh $(if $(filter vm-gerda-6-bench,$@),--gerda),tools/run-boot.sh --linux-$(PANEL_KERNELS) $(if $(filter %-test,$@),--self-test))
 
 vm-material vm-test: out/native/controller-vm
 vm-test vm-material vm-native vm-native-test vm-native-bench: stock host

@@ -29,7 +29,12 @@ else
     echo 'Run the copy in the project or a saved build.' >&2; exit 2
 fi
 umask 077
-work=$(mktemp -d /tmp/avh-boot.XXXXXXXX)
+# Parallel NOR trials may use several GiB. Respect a private temporary
+# volume while leaving room for the display socket in sockaddr_un.
+base=${TMPDIR:-/tmp}
+if [[ ! $base =~ ^/[a-zA-Z0-9_+./-]{1,72}$ ]]; then base=/tmp; fi
+export TMPDIR=${base%/}
+work=$(mktemp -d "$TMPDIR/avh-boot.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 if [[ -n ${AVH_PANEL_KERNEL:-} ]]; then
     [[ -z ${AVH_BENCH_IMAGE:-} ]] || { echo 'Unset AVH_BENCH_IMAGE for Linux panel tests.' >&2; exit 2; }

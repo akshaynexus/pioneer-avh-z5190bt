@@ -73,6 +73,7 @@ enum Link {
         stream: UnixStream,
         profile: PathBuf,
         packet: Vec<u8>,
+        has_base: bool,
     },
 }
 pub struct Response {
@@ -164,6 +165,7 @@ impl Panel {
                 stream,
                 profile: profile.into(),
                 packet: vec![0; avh_state::uyvy::SIZE],
+                has_base: false,
             },
             avh_state::uyvy::SIZE,
         )?;
@@ -192,11 +194,19 @@ impl Panel {
                 stream,
                 profile,
                 packet,
+                has_base,
             } => {
+                use avh_state::panel_packet;
+                if matches!(event, Event::Resume | Event::Suspend | Event::Close) {
+                    *has_base = false;
+                }
                 event.write(&mut *stream)?;
                 let mut n = [0; 4];
                 stream.read_exact(&mut n)?;
-                let dirty = match u32::from_le_bytes(n) as usize {
+                let (size, patch) =
+                    panel_packet::header(u32::from_le_bytes(n), self.pixels.len(), *has_base)
+                        .ok_or("Unexpected guest frame size or missing reference")?;
+                let dirty = match size {
                     0 => false,
                     avh_state::uyvy::SIZE => {
                         stream.read_exact(&mut self.pixels)?;
@@ -204,7 +214,12 @@ impl Panel {
                     }
                     n if n < avh_state::uyvy::SIZE => {
                         stream.read_exact(&mut packet[..n])?;
-                        if !avh_state::panel_packet::decode(&packet[..n], &mut self.pixels) {
+                        let decode = if patch {
+                            panel_packet::apply
+                        } else {
+                            panel_packet::decode
+                        };
+                        if !decode(&packet[..n], &mut self.pixels) {
                             return Err("Invalid UYVY guest frame".into());
                         }
                         true
@@ -212,6 +227,7 @@ impl Panel {
                     _ => return Err("Unexpected guest frame size".into()),
                 };
                 let received = Instant::now();
+                *has_base |= dirty;
                 if event.commits_profile(dirty) {
                     let settings = transfer::receive(stream)?;
                     if !profile.try_exists()? || Settings::load(&*profile)? != settings {
@@ -221,7 +237,7 @@ impl Panel {
                 Ok(Response {
                     changed: dirty,
                     received,
-                    bytes: u32::from_le_bytes(n) as usize,
+                    bytes: size,
                 })
             }
         }

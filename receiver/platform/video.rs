@@ -37,6 +37,9 @@ extern "C" {
     fn close(fd: c_int) -> c_int;
     fn g_type_check_instance_is_a(o: Handle, ty: u32) -> c_int;
     fn g_object_set(o: Handle, first: *const c_char, ...);
+    fn g_object_set_data(o: Handle, key: *const c_char, value: Handle);
+    fn g_object_get_data(o: Handle, key: *const c_char) -> Handle;
+    fn snprintf(buf: *mut c_char, len: usize, format: *const c_char, ...) -> c_int;
     fn gst_bin_get_type() -> u32;
     fn gst_element_get_type() -> u32;
     fn gst_object_get_parent(item: Handle) -> Handle;
@@ -68,18 +71,39 @@ unsafe fn valid(source: Handle) -> bool {
 /// The owner holds a valid GObject reference and serializes all video calls.
 #[no_mangle]
 pub unsafe extern "C" fn avh_video_configure(src: Handle, stride: u32) -> c_int {
-    if !valid(src) || !video_h264::stream(src).is_null() {
+    avh_video_configure_fps(src, stride, 30)
+}
+
+/// # Safety
+/// The caller owns a stopped, dedicated raw appsrc. Only select a rate
+/// supported by the assigned sink. Its owner supplies running timestamps.
+#[no_mangle]
+pub unsafe extern "C" fn avh_video_configure_fps(src: Handle, stride: u32, fps: u32) -> c_int {
+    if !valid(src)
+        || !video_h264::stream(src).is_null()
+        || !matches!(stride, 840 | 1680)
+        || !matches!(fps, 30 | 60)
+    {
         return -1;
     }
-    let text=match stride{
-        840=>c"video/x-raw-yuv,format=(fourcc)UYVY,width=(int)840,height=(int)480,stride=(int)840,pixel-aspect-ratio=(fraction)1/1,framerate=(fraction)30/1",
-        1680=>c"video/x-raw-yuv,format=(fourcc)UYVY,width=(int)840,height=(int)480,stride=(int)1680,pixel-aspect-ratio=(fraction)1/1,framerate=(fraction)30/1",
-        _=>return -1,
-    };
+    let mut text = [0; 192];
+    let n = snprintf(text.as_mut_ptr(), text.len(),
+        c"video/x-raw-yuv,format=(fourcc)UYVY,width=(int)840,height=(int)480,stride=(int)%u,pixel-aspect-ratio=(fraction)1/1,framerate=(fraction)%u/1".as_ptr(),
+        stride, fps);
+    if n <= 0 || n as usize >= text.len() {
+        return -4;
+    }
     let caps = gst_caps_from_string(text.as_ptr());
     if caps.is_null() {
         return -4;
     }
+    // GINT_TO_POINTER-style integer tag, never dereferenced. Keep it on
+    // the source so independent owners cannot change each other's cadence.
+    g_object_set_data(
+        src,
+        c"avh-material-fps".as_ptr(),
+        core::ptr::without_provenance_mut(fps as usize),
+    );
     gst_app_src_set_caps(src, caps);
     gst_caps_unref(caps);
     gst_app_src_set_max_bytes(src, SIZE as u64);
@@ -199,7 +223,10 @@ unsafe fn transfer(fd: c_int, src: Handle, packet: &[u8; 9], pts: u64) -> c_int 
 }
 unsafe fn push(src: Handle, buffer: *mut Buffer, pts: u64) -> c_int {
     (*buffer).pts = pts;
-    (*buffer).duration = 33_333_333;
+    (*buffer).duration = match g_object_get_data(src, c"avh-material-fps".as_ptr()).addr() {
+        60 => 16_666_666,
+        _ => 33_333_333,
+    };
     if gst_app_src_push_buffer(src, buffer) == 0 {
         1
     } else {

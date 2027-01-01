@@ -62,7 +62,7 @@ pub(super) fn tap(device: &mut File, x: i32, y: i32) -> io::Result<()> {
 pub(super) fn next_track(device: &mut File) -> io::Result<()> {
     emit(device, &[(1, 163, 1), (0, 0, 0), (1, 163, 0), (0, 0, 0)])
 }
-fn emit(device: &mut File, events: &[(u16, u16, i32)]) -> io::Result<()> {
+pub(super) fn emit(device: &mut File, events: &[(u16, u16, i32)]) -> io::Result<()> {
     let mut bytes = vec![];
     for &(ty, code, val) in events {
         bytes.extend([0; std::mem::size_of::<libc::input_event>() - 8]);

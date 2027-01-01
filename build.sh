@@ -3,10 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source tools/host-env.sh
-if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|linux-3|linux-3-test|linux-6|linux-6-test|linux-6-gerda-test|linux-compare|all-compare|linux-lts|linux-lts-test|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-wireless-6-test|vm-wireless-gerda-6-test|vm-wireless-compare|vm-linux-3|vm-linux-3-test|vm-linux-6|vm-linux-6-test|vm-gerda-6|vm-gerda-6-test|vm-linux-compare|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench]" >&2;exit 2;fi
+if [[ $# -gt 1 ]];then echo "Usage: $0 [receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|linux-3|linux-3-test|linux-6|linux-6-test|linux-6-gerda-test|linux-compare|all-compare|linux-lts|linux-lts-test|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-wireless-6-test|vm-wireless-gerda-6-test|vm-wireless-compare|vm-linux-3|vm-linux-3-test|vm-linux-6|vm-linux-6-test|vm-gerda-6|vm-gerda-6-test|vm-gerda-6-bench|vm-linux-compare|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench]" >&2;exit 2;fi
 goal=${1:-receiver}
 case "$goal" in
-    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|linux-3|linux-3-test|linux-6|linux-6-test|linux-6-gerda-test|linux-compare|all-compare|linux-lts|linux-lts-test|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-wireless-6-test|vm-wireless-gerda-6-test|vm-wireless-compare|vm-linux-3|vm-linux-3-test|vm-linux-6|vm-linux-6-test|vm-gerda-6|vm-gerda-6-test|vm-linux-compare|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench) ;;
+    receiver|receiver-native|receiver-image|release|firmware|compression|startup|ui|apps|kernel|linux-3|linux-3-test|linux-6|linux-6-test|linux-6-gerda-test|linux-compare|all-compare|linux-lts|linux-lts-test|test|lint|replay|assemble|vm|vm-test|vm-wireless-test|vm-wireless-6-test|vm-wireless-gerda-6-test|vm-wireless-compare|vm-linux-3|vm-linux-3-test|vm-linux-6|vm-linux-6-test|vm-gerda-6|vm-gerda-6-test|vm-gerda-6-bench|vm-linux-compare|vm-material|vm-stock|vm-stock-test|vm-native|vm-native-test|vm-bench|vm-render-bench|vm-native-bench) ;;
     *) echo "Unknown build goal: $goal" >&2;exit 2;;
 esac
 if [[ "$goal" == receiver-image && -z ${AVH_BOARD:-} ]];then

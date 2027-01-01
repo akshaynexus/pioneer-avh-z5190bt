@@ -9,7 +9,8 @@ if [[ -x tools/qemu/qemu-system-arm ]]; then
 fi
 if [[ ${1:-} == --interactive || ${1:-} == --panel-test ]]; then
     work=${2:?Missing private directory}
-    [[ "$work" =~ ^/tmp/avh-boot\.[[:alnum:]]{8}$ && -O $work && ! -L $work ]]
+    [[ $work == /* && ${work%/*} == "${TMPDIR:-/tmp}" &&
+       ${work##*/} =~ ^avh-boot\.[[:alnum:]]{8}$ && -O $work && ! -L $work ]]
     if [[ $1 == --interactive ]]; then
         [[ -S $work/display.sock ]]
     else
@@ -42,7 +43,7 @@ gerda_storage() {
     dtb=board/gerda-vm.dtb
     [[ -s $kernel/$dtb ]] || { echo "Rebuild the Linux 6 lab for Gerda" >&2; exit 1; }
     source drivers/lts/board/vm.sh
-    gerda_vm_devices "$work" "$disk" 0
+    gerda_vm_devices "$work" "$disk" 0 "${1:-}"
     storage=("${gerda_devices[@]}")
 }
 dtb=vexpress-v2p-ca9.dtb
@@ -89,7 +90,18 @@ case ${1:-} in
             # Match the VExpress core count, clock and RAM for both panels.
             initrd=out/vm/panel-init.cpio
             cores=2
-            args="$args maxcpus=2 highres=off avh_panel_lab=1"
+            # The timed framebuffer guest requests high-resolution wakeups
+            # for an absolute 60 Hz schedule. Log its actual clock resolution.
+            # Keep the viewer and legacy regression case on their fixed clock.
+            args="$args maxcpus=2 avh_panel_lab=1"
+            if [[ $1 == --panel-test && ${AVH_PANEL_PACE:-0} == 1 ]]; then
+                args="$args highres=on avh_panel_pace=1"
+            else
+                args="$args highres=off"
+            fi
+            if [[ $1 == --panel-test && ${AVH_PANEL_MOVES:-72} == 720 ]]; then
+                args="$args avh_panel_endurance=1"
+            fi
             if [[ ${AVH_PANEL_PROFILE:-0} == 1 ]]; then args="$args avh_panel_profile=1"; fi
             if [[ $AVH_PANEL_KERNEL == 6 && ${AVH_PANEL_RETAIN:-0} == 1 ]]; then args="$args avh_panel_retain=1"; fi
         fi
@@ -133,7 +145,7 @@ case ${1:-} in
             fi
             if [[ ${AVH_PANEL_GERDA:-0} == 1 ]]; then
                 boot_image=zImage
-                gerda_storage
+                gerda_storage panel
                 args="${args//mmcblk0/mtdblock1} avh_gerda_panel=1"
             fi
         fi

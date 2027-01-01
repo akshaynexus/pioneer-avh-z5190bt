@@ -35,30 +35,62 @@ AVH_RUNS=24 ./build.sh linux-compare
 
 ### Measuring the Material display
 
-`./build.sh vm-linux-compare` uses enough pairs to fill the host thread
-budget by default. Set `AVH_RUNS` to override it. The comparison and
-`all-compare` generate a standalone `performance.html` and `metrics.json`.
-The report uses Python 3.9 or newer and only its standard library.
-Each panel result directory includes `times.csv`, `touches.csv`,
-`moves.csv`, frame hashes and the guest logs.
+```sh
+./build.sh vm-linux-compare
+./build.sh vm-gerda-6-bench
+AVH_PANEL_MOVES=720 ./build.sh vm-linux-compare
+```
 
-The viewer uses 62 real taps on the installed service. It records the
-press acknowledgement, the arrival of the decoded frame after release,
-and the full round trip including any profile save. Press acknowledgement
-does not imply visible feedback. It then measures three return trips across
-the EQ slider during the same session. Each of the 72 consecutive moves
-must reproduce the warmup pixels for its position. All 13 reference frames
-must differ and their combined SHA-256 must match across guests. Cancelling
-must restore the original image and profile.
+The first command alternates Linux 3.14.19 and 6.18.71 on VExpress.
+Both guests have two Cortex-A9 CPUs and 256 MiB of RAM. The second
+command boots only CPU 1 with 156 MiB of guest RAM and the read-only
+Gerda NOR layout. It needs the verified Linux 6 driver lab. CPU 0 stays
+parked. All runs use the same installed ARM Material service. No command
+writes a device or prepares an update.
 
-FPS divides those 72 frames by the continuous host interval, including
-decoder work, validation and SDL dummy presentation. Frame latency ends
-when the frame has been decoded. Counts over 16.67 and 33.33 ms include
-presentation. Per-run percentiles use nearest rank. The report takes
-the median of each per-run statistic, and pools deadline counts. Physical
-touch scanning, panel refresh and audio output timing need separate
-measurements. Compare like worker counts because concurrent emulation
-affects latency.
+**Touch and framebuffer.** The Linux observer sends contacts through
+uinput. It checks the press highlight before release on 24 alternating
+EQ and Subwoofer taps. An inotify event wakes it on the first framebuffer
+write. A paint counter from the same service loop confirms the last write.
+The observer checks the complete page outside each timed tap. Both the
+pressed state and the released page must be visible at the expected time.
+
+**Continuous throughput.** The observer learns 13 distinct RGB565 scanlines
+at the slider handle and checks the correct line after every completed
+move. It sends the next move immediately. Each VExpress sweep contains
+72 moves and each Gerda sweep contains 720. `AVH_PANEL_MOVES` selects
+either length. FPS includes input injection, rendering, framebuffer writes,
+acknowledgement and scanline readback. The observer measures the Material
+process CPU clock separately and records its resident memory. The slowest
+60-move window sums the successive measured latencies.
+
+**60 Hz replay.** A second sweep issues 240 positions against four seconds
+of absolute deadlines. The timed framebuffer guest requests high-resolution
+timers and records the actual monotonic clock resolution. Each response
+must match its reference scanline. A late start consumes the current
+frame's budget. The observer keeps the original schedule after a miss,
+checks every position and never discards a slow sample. On-time FPS is
+the number of positions completed within their own slots divided by four.
+The report also gives the input scheduling delay, the latency after input
+and the longest run of missed deadlines. These are tests of the virtual
+framebuffer. They cannot measure physical LCD scanout or touch scanning.
+
+**Viewer.** The original ARM media stack and the host viewer exchange
+62 taps and 72 EQ moves. Each move must reproduce the warmup pixels at
+its position. All 13 reference images must differ. The combined SHA-256
+and the 14 captured screen hashes must match across guests. Cancellation
+restores the original image and profile. Viewer throughput includes pixel
+checks and SDL dummy presentation. Latency to a decoded frame ends before
+SDL presentation. Total tap time includes any settings save. Viewer boots
+retain the periodic clock configuration used in earlier comparisons.
+
+Each comparison produces `performance.html`, `metrics.json`, `times.csv`,
+`evdev.csv`, `paced.csv`, `touches.csv`, `moves.csv`, hashes and logs.
+The report uses Python 3.9 or newer with the standard library. Percentiles
+within each trial use nearest rank. The report takes the median across
+trials and pools deadline counts. Compare the same number of workers at
+similar host load. Absolute timings under parallel emulation depend on
+CPU, memory and I/O contention.
 
 ### Run both comparisons at once
 
@@ -66,13 +98,14 @@ affects latency.
 ./build.sh all-compare
 ```
 
-The default run compares 24 kernel pairs and three panel pairs for each of
-two setups. One uses the factory init and emulated SD on both kernels. The
-other uses the interactive configuration. The three queues share a limit
-of one two-vCPU guest per two available host threads. A 32-thread machine
-can run 16 guests at once. A queue can reuse slots as soon as another
-finishes. AK Code receives a combined count of completed trials. Logs and
-result paths are saved under `out/all-compare.*/`.
+The default run schedules 63 trials. There are 24 kernel pairs, three
+panel pairs per startup setup and three single-CPU Gerda panel runs.
+The matched setup uses factory init and emulated SD on both kernels.
+The live setup uses the interactive configuration. The four queues draw
+from one pool with a slot for every two available host threads. A
+32-thread machine can run 16 guests at once. Each finished trial frees a
+slot for the next available job. AK Code receives a combined count of
+completed trials. The combined report and logs are in `out/all-compare.*/`.
 
 Set `AVH_RUNS` or `AVH_PANEL_RUNS` to change the number of pairs.
 `JOBS` sets the host thread budget. `AVH_BENCH_WORKERS` caps the number

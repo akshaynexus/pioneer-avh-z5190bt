@@ -96,13 +96,13 @@ same decoder and DSP through ALSA's file plugin on 3.14 and 6.18.
 | Area | Exercise | Still needed on Gerda |
 | --- | --- | --- |
 | [Board](board/README.md) | Compare original DTB, timer, two serial ports, GPIO and L2 behavior. Boot BusyBox against read-only NOR in QEMU. | Machine initialization, interrupt routing, cache and GPIO activation, DMA coherence and physical boot. |
-| [ISC](isc/transport.c) | 2,064 reference vectors, 32-channel message transport, queue saturation, memory and notification tests. | Verify the reserved memory and delivery of all five [peer interrupts](isc/peer.c). |
-| [PCM](pcm/README.md) | 22 ALSA endpoints. Match 920 preparation, 22 playback and 13 capture packets against ARM reference code. Exercise underrun recovery and drain behavior. | Controller-side DMA, clocks, timing and real audio routing. |
+| [ISC](isc/transport.c) | 2,064 stock vectors, real `libisc.so` and `funcmng` calls, 32 channels, saturation, slot wakeups and mapping rollback. | Verify the reserved memory and delivery of all five [peer interrupts](isc/peer.c). |
+| [PCM](pcm/README.md) | 22 ALSA endpoints. Match 920 preparation, 22 playback and 13 capture packets against ARM reference code. Test short drains and xrun recovery through the original ALSA library. | Controller-side DMA, clocks, timing and real audio routing. |
 | [Buffered stereo](audio.sh) | Decode ALAC24 to S24_LE at 48 kHz, read back DAP2 settings and compare the virtual peer's audio and padding in two DSP modes. | Live client integration and physical output. |
-| [Video](vpu/README.md) | Run the stock VPU library against the VM buffer interface. | Physical codec, clock, interrupts and display integration. |
-| [I²C](i2c/README.md) | Bus 3, 89 private controls, 1,799 register accesses across clock setup and 36 transfers, 183 interrupts, timeout recovery, suspend, resume and rebind. | Confirm the clock, pins, interrupt routing and real devices before enabling the board node. |
+| [Video](vpu/README.md) | Exercise stock VPU, Bellagio OpenMAX and ScreenStream code. Check the original GStreamer parser at 30 and 60 fps, ring submission and ARM software output. | Physical codec, clock, interrupts and display integration. |
+| [I²C](i2c/README.md) | Bus 3, 89 private controls, 2,053 register accesses across clock setup and 44 transfers, 204 interrupts, timeout recovery, suspend, resume and rebind. | Confirm the clock, pins, interrupt routing and real devices before enabling the board node. |
 | [USB device](usb/README.md) | Panasonic controller model, PIO register sequencing, iAP2 bulk and CDC-NCM traffic both ways, teardown and audio configuration. | Physical controller, PHY and DMA. The separate Panasonic fixture checks UAC2 packets and timing in RAM. |
-| [Android Open Accessory](aoa/aoa-acs.c) | Accessory and HID nodes, control requests, bulk packets and disconnect while reading against a guest gadget. | Physical USB host and phone session. The port uses dynamic device numbers. |
+| [Android Open Accessory](aoa/aoa-acs.c) | Exercise bulk stalls, asynchronous reports, suspend, reset, disconnect and HID re-registration against a guest gadget. | Physical USB host and phone session. The port uses dynamic device numbers. |
 | [Phone projection](projection/README.md) | Linux 6 runs the LIVI-based Android Auto and CarPlay processes. Virtual Android Auto over USB and wireless, separate CarPlay discovery and loopback media. | Real pairing, trust, the wired authentication chip, complete iPhone session and physical microphone. |
 | [Radios](radio.sh) | Load Bluetooth, Broadcom and AIC8800D80 modules and bring up two simulated Wi-Fi radios. | Chip detection, board data, calibration, RF tests, phone pairing and projection. |
 

@@ -1,8 +1,8 @@
 //! Settings exchange for the private VExpress display port. The host selects
 //! the profile file. A guest can return only a complete validated snapshot.
+pub use super::panel_packet::HELLO;
 use super::{Result, Settings, LIMIT};
 use std::io::{Read, Write};
-pub const HELLO: &[u8; 4] = b"AVH5";
 pub fn send(pipe: impl Write, settings: &Settings) -> Result<()> {
     write_packet(pipe, &settings.encode()?)
 }
