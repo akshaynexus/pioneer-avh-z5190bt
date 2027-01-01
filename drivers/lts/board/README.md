@@ -96,9 +96,10 @@ No proprietary image or disassembly is committed here.
   reads across a page and two sector boundaries to independent package data.
   It mounts mtdblock1, runs BusyBox and compares it to an independently
   extracted copy. The remaining partitions are synthetic.
-* `AVH-GERDA-GPIO-CDEV-PASS` uses Linux GPIO v2 line requests on all 195
-  lines. It checks the initial output, setting and clearing, switching to
-  input, write rejection, duplicate ownership and an invalid line number.
+* `AVH-GERDA-GPIO-CDEV-PASS` checks Linux GPIO v2 ownership of all 195
+  lines. It exercises the 194 general lines in both directions. The board
+  owns line 150 throughout. [GPIO checks](GPIO.md) also cover grouped I/O,
+  concurrent access and the dedicated backup interrupt.
 * `AVH-GERDA-UART-TTY-PASS` and `AVH-GERDA-SIOEXT-TTY-PASS` use the stock
   glibc and the actual serial-core interfaces at `ttyS0` (4,64) and `ttySM0`
   (4,128). Both ports run concurrently. Each opens three times and transfers
@@ -256,7 +257,7 @@ output-latch sequence to honor that value, then runs the stock direction
 sequence. These two sequences are tested individually. The wrapper's extra
 preload has not been tested electrically. The board file's pin writes run
 at probe. The chip takes base 0 as in 8.11. A disabled
-`panasonic,gerdac-gpio` node also carries interrupt ID 122; the driver
+`panasonic,gerdac-gpio` node also carries interrupt ID 122. The driver
 releases GPIO 150 once after masking that interrupt and again on restart. See [the gap list](../GAPS.md).
 
 The temporary DT disables the VExpress PSRAM device and leaves the

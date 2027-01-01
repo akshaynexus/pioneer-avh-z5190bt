@@ -6,15 +6,22 @@
  * exactly that layout, or to the VExpress SRAM fixture. The physical
  * node ships disabled: the electrical effect of each pin is unknown.
  */
+#include <linux/bitmap.h>
+#include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
+#include <linux/gpio/machine.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/irq.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/spinlock.h>
 
 #define GERDA_GPIO_COUNT	195
+#define GERDA_LATCH_PIN		150
+#define GERDA_BANKS		DIV_ROUND_UP(GERDA_GPIO_COUNT, 32)
 #define GERDA_INPUT_ENABLE	0x00
 #define GERDA_INPUT_VALUE	0x40
 #define GERDA_OUTPUT_VALUE	0x60
@@ -90,6 +97,9 @@ static int gerda_gpio_restart(struct sys_off_data *data)
 {
 	struct gerda_gpio *gpio = data->cb_data;
 
+	/* ARM has already stopped the other CPUs. Do not wait for a lock
+	 * that a stopped CPU may have held.
+	 */
 	gerda_backup_off(gpio->base);
 	return NOTIFY_DONE;
 }
@@ -136,6 +146,64 @@ static noinline void gerda_gpio_mode(void __iomem *base, unsigned int pin, bool 
 	writel(readl(enable) | bit, enable);
 }
 
+/* On ARM32 a gpiolib bitmap word covers exactly one bank. Sample only
+ * registers needed by the request. Preserve all other bits, including the
+ * 29 unused positions in the last bank, even with a dirty bitmap tail.
+ */
+static noinline void gerda_gpio_banks(void __iomem *base, const unsigned long *mask,
+				      unsigned long *bits, bool set)
+{
+	unsigned int i;
+
+	static_assert(BITS_PER_LONG == 32);
+	for (i = 0; i < GERDA_BANKS; i++) {
+		void __iomem *bank = base + 4 * i;
+		void __iomem *data = bank + GERDA_OUTPUT_VALUE;
+		u32 requested = mask[i], value = 0, outputs;
+
+		if (i == GERDA_BANKS - 1)
+			requested &= BITMAP_LAST_WORD_MASK(GERDA_GPIO_COUNT);
+		if (!requested)
+			continue;
+		if (set) {
+			value = (readl(data) & ~requested) | (bits[i] & requested);
+			writel(value, data);
+			continue;
+		}
+		outputs = readl(bank + GERDA_OUTPUT_ENABLE) & requested;
+		if (outputs)
+			value = readl(data) & outputs;
+		if (requested != outputs)
+			value |= readl(bank + GERDA_INPUT_VALUE) & (requested & ~outputs);
+		bits[i] = (bits[i] & ~requested) | value;
+	}
+}
+
+static int gerda_gpio_get_multiple(struct gpio_chip *chip, unsigned long *mask,
+				   unsigned long *bits)
+{
+	struct gerda_gpio *gpio = gpiochip_get_data(chip);
+
+	guard(raw_spinlock_irqsave)(&gpio->lock);
+	gerda_gpio_banks(gpio->base, mask, bits, false);
+	return 0;
+}
+
+static int gerda_gpio_set_multiple(struct gpio_chip *chip, unsigned long *mask,
+				   unsigned long *bits)
+{
+	struct gerda_gpio *gpio = gpiochip_get_data(chip);
+
+	/* Blocking writes also covers the interval between gpiochip
+	 * registration and reservation of the board-owned line.
+	 */
+	if (test_bit(GERDA_LATCH_PIN, mask))
+		return -EPERM;
+	guard(raw_spinlock_irqsave)(&gpio->lock);
+	gerda_gpio_banks(gpio->base, mask, bits, true);
+	return 0;
+}
+
 static int gerda_gpio_get_direction(struct gpio_chip *chip, unsigned int pin)
 {
 	struct gerda_gpio *gpio = gpiochip_get_data(chip);
@@ -155,6 +223,8 @@ static int gerda_gpio_set(struct gpio_chip *chip, unsigned int pin, int value)
 	struct gerda_gpio *gpio = gpiochip_get_data(chip);
 	unsigned long flags;
 
+	if (pin == GERDA_LATCH_PIN)
+		return -EPERM;
 	raw_spin_lock_irqsave(&gpio->lock, flags);
 	gerda_gpio_write(gpio->base, pin, value);
 	raw_spin_unlock_irqrestore(&gpio->lock, flags);
@@ -166,6 +236,8 @@ static int gerda_gpio_input(struct gpio_chip *chip, unsigned int pin)
 	struct gerda_gpio *gpio = gpiochip_get_data(chip);
 	unsigned long flags;
 
+	if (pin == GERDA_LATCH_PIN)
+		return -EPERM;
 	raw_spin_lock_irqsave(&gpio->lock, flags);
 	gerda_gpio_mode(gpio->base, pin, false);
 	raw_spin_unlock_irqrestore(&gpio->lock, flags);
@@ -177,6 +249,8 @@ static int gerda_gpio_output(struct gpio_chip *chip, unsigned int pin, int value
 	struct gerda_gpio *gpio = gpiochip_get_data(chip);
 	unsigned long flags;
 
+	if (pin == GERDA_LATCH_PIN)
+		return -EPERM;
 	raw_spin_lock_irqsave(&gpio->lock, flags);
 	/* The 8.11 direction callback left the latch unchanged. Honor the
 	 * gpiolib initial value using the separate stock set sequence first.
@@ -187,10 +261,40 @@ static int gerda_gpio_output(struct gpio_chip *chip, unsigned int pin, int value
 	return 0;
 }
 
+static void gerda_free_latch(void *data)
+{
+	gpiochip_free_own_desc(data);
+}
+
+static int gerda_backup_source(struct platform_device *pdev, bool vm)
+{
+	struct device_node *node = pdev->dev.of_node;
+	struct irq_data *desc;
+	int irq;
+
+	/* Optional dedicated backup signal. The 8.11 board requests ID
+	 * 122, rising edge. The isolated VExpress fixture uses SPI 58.
+	 */
+	if (!of_property_present(node, "interrupts") &&
+	    !of_property_present(node, "interrupts-extended"))
+		return 0;
+	if (of_irq_count(node) != 1)
+		return -EINVAL;
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+	desc = irq_get_irq_data(irq);
+	if (!desc || irqd_to_hwirq(desc) != (vm ? 90 : 122) ||
+	    irqd_get_trigger_type(desc) != IRQ_TYPE_EDGE_RISING)
+		return -EINVAL;
+	return irq;
+}
+
 static int gerda_gpio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gerda_gpio *gpio;
+	struct gpio_desc *latch;
 	struct resource *res, *mux;
 	void __iomem *select;
 	int irq, ret;
@@ -210,6 +314,9 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	    resource_size(mux) != 4 ||
 	    platform_get_resource(pdev, IORESOURCE_MEM, 2))
 		return -EINVAL;
+	irq = gerda_backup_source(pdev, vm);
+	if (irq < 0)
+		return irq;
 
 	gpio = devm_kzalloc(dev, sizeof(*gpio), GFP_KERNEL);
 	if (!gpio)
@@ -232,6 +339,8 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 		.ngpio = GERDA_GPIO_COUNT,
 		.get = gerda_gpio_get,
 		.set = gerda_gpio_set,
+		.get_multiple = gerda_gpio_get_multiple,
+		.set_multiple = gerda_gpio_set_multiple,
 		.get_direction = gerda_gpio_get_direction,
 		.direction_input = gerda_gpio_input,
 		.direction_output = gerda_gpio_output,
@@ -239,20 +348,32 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	ret = devm_gpiochip_add_data(dev, &gpio->chip, gpio);
 	if (ret)
 		return ret;
+	/* The machine owns the backup latch for this controller's lifetime.
+	 * Keep its boot-time mux and direction.
+	 */
+	latch = gpiochip_request_own_desc(&gpio->chip, GERDA_LATCH_PIN, "gerdac-backup",
+					 GPIO_LOOKUP_FLAGS_DEFAULT, GPIOD_ASIS);
+	if (IS_ERR(latch))
+		return PTR_ERR(latch);
+	ret = devm_add_action_or_reset(dev, gerda_free_latch, latch);
+	if (ret)
+		return ret;
 	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_RESTART,
 					    SYS_OFF_PRIO_HIGH, gerda_gpio_restart,
 					    gpio);
+	if (ret || !irq)
+		return ret;
+	ret = devm_request_irq(dev, irq, gerda_backup_irq,
+			       IRQF_TRIGGER_RISING | IRQF_NO_THREAD | IRQF_NO_AUTOEN,
+			       "gerdac_backupoff", gpio);
 	if (ret)
 		return ret;
-	/* Optional in DT: 8.11 uses interrupt ID 122, rising edge. */
-	irq = platform_get_irq_optional(pdev, 0);
-	if (irq == -ENXIO)
-		return 0;
-	if (irq < 0)
-		return irq;
-	return devm_request_irq(dev, irq, gerda_backup_irq,
-				IRQF_TRIGGER_RISING | IRQF_NO_THREAD,
-				"gerdac_backupoff", gpio);
+	/* A GIC normally waits for a second edge to physically mask a
+	 * disabled IRQ. The backup source must be masked on its first edge.
+	 */
+	irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
+	enable_irq(irq);
+	return 0;
 }
 
 static const struct of_device_id gerda_gpio_match[] = {

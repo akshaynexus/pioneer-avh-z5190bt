@@ -694,6 +694,9 @@ fn boot_pins(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
     println!("AVH-GERDA-BOOT-PINS-PASS");
 }
 
+#[path = "gpio-reference.rs"]
+mod gpio_reference;
+
 fn gpio(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
     let resource = sym("gerda_gpio_resource");
     for offset in [0, 4, 12] {
@@ -702,6 +705,7 @@ fn gpio(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
             old.get(BASE + 0x5ccbd0 + offset)
         );
     }
+    gpio_reference::board(old);
     // The old gpio_chip has its base word at +0x5c and its lock at +0x60.
     // Compare every valid line and both data states against synthetic banks.
     old.write(OUT + 0x5c, &IO.to_le_bytes());
@@ -753,5 +757,6 @@ fn gpio(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
             assert_eq!(new.get(IO + 0x60 + bank) & bit, value * bit);
         }
     }
+    gpio_reference::banks(old, new, sym("gerda_gpio_banks"));
     println!("AVH-GERDA-GPIO-PASS");
 }

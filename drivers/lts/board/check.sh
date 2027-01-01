@@ -22,7 +22,7 @@ grep -qx CONFIG_SMSC911X=m "$kernel/.config"
 grep -qx '# CONFIG_ARM_APPENDED_DTB is not set' "$kernel/.config"
 for name in mn_nor_probe mn_nor_geometry gerda_cycles gerda_program mn_in mn_out sio_enable \
     sio_disable sio_divisor sio_configure sio_status_masks sio_cts_blocked gerda_gpio_direction \
-    gerda_boot_pins gerda_backup_off gerda_backup_irq gerda_gpio_sample gerda_gpio_mode gerda_gpio_write gerda_smsc_translate gerda_timer_init \
+    gerda_boot_pins gerda_backup_off gerda_backup_irq gerda_gpio_sample gerda_gpio_mode gerda_gpio_write gerda_gpio_banks gerda_smsc_translate gerda_timer_init \
     twd_local_timer_of_register gic_irq_domain_translate gerda_nor_setup gerda_nor_program \
     gerda_nor_erase_range; do
     grep -Eq " [tT] $name$" "$kernel/System.map" || { echo "Missing board code: $name"; exit 1; }
@@ -108,6 +108,8 @@ cat >>"$work/test.dts" <<'DTS'
 	gpio@48003000 {
 		compatible = "pioneer,gerda-gpio-vm";
 		reg = <0x48003000 0xa0>, <0x48003108 4>;
+		/* An unused VExpress SPI for the backup-off handler. */
+		interrupts = <0 58 1>;
 		gpio-controller;
 		#gpio-cells = <2>;
 	};
@@ -176,6 +178,13 @@ for dep in MDIO_BUS:mdio-bus PHYLIB:libphy; do
     fi
 done
 cp "$kernel/drivers/net/ethernet/smsc/smsc911x.ko" lib/
+# This test module belongs only to the temporary board initramfs.
+mkdir "$work/gpio-test"
+cp "$here/gpio-irq-test.c" "$work/gpio-test/"
+echo 'obj-m := gpio-irq-test.o' > "$work/gpio-test/Kbuild"
+make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 KCFLAGS=-mno-unaligned-access \
+    M="$work/gpio-test" W=1 modules
+cp "$work/gpio-test/gpio-irq-test.ko" lib/
 ln -s ld-2.19-2014.04.so lib/ld-linux-armhf.so.3
 ln -s libc-2.19-2014.04.so lib/libc.so.6
 ln -s busybox bin/sh
@@ -217,6 +226,23 @@ if busybox grep -q 'gerda_reject=' /proc/cmdline; then
     busybox poweroff -f
     exit 0
 fi
+# A fresh probe must own the latch again and enable a new one-shot IRQ.
+gpio_driver=/sys/bus/platform/drivers/gerdac-gpio
+for cycle in 1 2; do
+    before=$(busybox awk '/gerdac_backupoff$/ {print $2 + $3}' /proc/interrupts)
+    [ -n "$before" ]
+    busybox insmod /lib/gpio-irq-test.ko
+    after=$(busybox awk '/gerdac_backupoff$/ {print $2 + $3}' /proc/interrupts)
+    [ "$after" -eq "$((before + 1))" ]
+    busybox rmmod gpio_irq_test
+    if [ "$cycle" = 1 ]; then
+        echo 48003000.gpio > "$gpio_driver/unbind"
+        [ ! -e "$gpio_driver/48003000.gpio" ]
+        if busybox grep -q gerdac_backupoff /proc/interrupts; then exit 1; fi
+        echo 48003000.gpio > "$gpio_driver/bind"
+    fi
+done
+echo AVH-GERDA-GPIO-IRQ-PASS
 i=0
 set -- 0 0xb90000 0x2010000 0x3af0000 0x3bf0000 0x3bf8000 0x3c00000
 for name in kernel rootfs data log RWtest header image; do
@@ -348,6 +374,9 @@ reject_vm reject flash 'unexpected Gerda NOR layout'
 reject_vm override blank 'no mapped Gerda rootfs'
 grep -Fq 'unexpected SMSC override reg-io-width' "$out/override.log"
 echo AVH-GERDA-REJECT-PASS
+# Drive high inputs on 0, 31 and 194 in the VExpress SRAM fixture.
+vm+=(-device loader,addr=0x48003040,data=0x80000001,data-len=4
+     -device loader,addr=0x48003058,data=0x4,data-len=4)
 rc=0
 timeout 60 ./ethernet "${vm[@]}" -drive if=pflash,format=raw,file=flash,readonly=on \
     -serial file:console -dtb test.dtb -append "$boot" </dev/null || rc=$?
@@ -355,6 +384,9 @@ tr -d '\r\000' <console > "$out/rom.log"
 if ((rc)) || ! grep -Fxq AVH-GERDA-ROM-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-MDIO-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-GPIO-BOOT-PASS "$out/rom.log" ||
+    ! grep -Fxq AVH-GERDA-GPIO-IRQ-PASS "$out/rom.log" ||
+    ! grep -Fxq AVH-GERDA-GPIO-VECTOR-PASS "$out/rom.log" ||
+    ! grep -Fxq AVH-GERDA-GPIO-SMP-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-GPIO-CDEV-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-UART-TTY-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SIOEXT-TTY-PASS "$out/rom.log" ||

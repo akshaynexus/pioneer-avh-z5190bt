@@ -68,10 +68,13 @@ static void mdio(void)
 	SAY("AVH-GERDA-MDIO-PASS");
 }
 
+#include "gpio-test.h"
+
 static int gpio_open(struct gpiochip_info *info)
 {
 	int chip = -1;
 
+	gpio_vm_only();
 	for (int i = 0; i < 32; i++) {
 		char path[32];
 
@@ -108,6 +111,7 @@ static void gpio(void)
 	CHECK(latch.bits == 1 && !close(boot.fd));
 	SAY("AVH-GERDA-GPIO-BOOT-PASS");
 
+	gpio_ownership(chip);
 	for (unsigned int pin = 0; pin <= info.lines; pin++) {
 		struct gpio_v2_line_request req = {
 			.offsets = { pin }, .num_lines = 1, .consumer = "gerda-test",
@@ -121,8 +125,11 @@ static void gpio(void)
 		};
 		struct gpio_v2_line_values val = { .mask = 1 };
 		struct gpio_v2_line_config input = { .flags = GPIO_V2_LINE_FLAG_INPUT };
-		int rc = ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &req);
+		int rc;
 
+		if (pin == 150) /* The backup controller owns the power latch. */
+			continue;
+		rc = ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &req);
 		if (pin == info.lines) {
 			CHECK(rc < 0 && *__errno_location() == EINVAL);
 			break;
@@ -142,11 +149,14 @@ static void gpio(void)
 		val.bits = 1;
 		CHECK(!ioctl(req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &val));
 		CHECK(!ioctl(req.fd, GPIO_V2_LINE_SET_CONFIG_IOCTL, &input));
-		CHECK(!ioctl(req.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &val) && !val.bits);
+		CHECK(!ioctl(req.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &val));
+		CHECK(val.bits == (pin == 0 || pin == 31 || pin == 194));
 		CHECK(ioctl(req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &val) < 0);
 		CHECK(*__errno_location() == EPERM);
 		CHECK(!close(req.fd));
 	}
+	gpio_vectors(chip);
+	gpio_concurrent(chip);
 	CHECK(!close(chip));
 	SAY("AVH-GERDA-GPIO-CDEV-PASS");
 }
