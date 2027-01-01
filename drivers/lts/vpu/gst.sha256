@@ -1,0 +1,14 @@
+27378a341c19f8c8de95c44bd23ff763e2cf885996526e988cf400dabfc5d853  usr/lib/gstreamer-0.10/libgstapp.so
+fe439845ccbc8cb1b2ea7674477aecd56bb326f9746ea4d175ce790d26969222  usr/lib/gstreamer-0.10/libgstcoreelements.so
+4ff5f78c7b5f6188f2ac2c9000c9744ef7fca0cc9d186df1ec46b5929b48b68a  usr/lib/gstreamer-0.10/libgstcoreindexers.so
+7a8067652ee02d5f0ecf0f3daef1af1412d2c27de11fc428b0538985be74e7b2  usr/lib/gstreamer-0.10/libgstvideoparsersbad.so
+91dee101b7aa4a6e7b6d53eeb6c63b9d3142af222e18d55e9b667231670efa47  usr/lib/libgmodule-2.0.so.0.4200.0
+f219b86186106c875168751b8b1b59e2165e6244b504551149540b0c3815a79b  usr/lib/libgobject-2.0.so.0.4200.0
+b8bf4e7971a5f22d415c7d66e5ccdad1284766e90f5965e45bb5ef97e13f2d4f  usr/lib/libgthread-2.0.so.0.4200.0
+53d9ac8ba0f07ea23936e766a0d9a07ceccb90596419d26a9d22b72cc57fe992  usr/lib/libffi.so.6.0.2
+ae4c32ebc633f3a39d0d841c6d43df0e3773cee513eb2312f4547f2d245ffde9  usr/lib/libgstapp-0.10.so.0.25.0
+aacc29fb17b558a7dfc897a4a2f36c27c3d00918ba2227d944ad456f13b189f2  usr/lib/libgstpbutils-0.10.so.0.25.0
+7944bddab8711e72ea00e0f5e7ce4227a8fe9c28b9151893f78bbbbef19b9e4e  usr/lib/libgstvideo-0.10.so.0.25.0
+db5bf678e683329460ec4d35ecda87c7cc96f69711d6acf18821bce16aeb0ab8  usr/lib/libgstbase-0.10.so.0.30.0
+87caca41fe8dd70422d4a3ab8f88c4585997435fff70ecedad36a924670b58c4  usr/lib/libgstreamer-0.10.so.0.30.0
+f93308a0f6c8a90248d734515e2da97ab053cc850248819e3103ee805c3fa2ef  usr/lib/libgstcodecparsers-0.10.so.23.0.0

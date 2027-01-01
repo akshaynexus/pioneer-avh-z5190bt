@@ -210,10 +210,10 @@ static void check_restart(void)
 }
 
 /* Isolate the OMX component's workspace adapter from ordinary VDI calls. */
-static void check_omx(void)
+static void check_omx(char *path)
 {
 	extern int execve(const char *, char *const *, char *const *);
-	char *args[] = { "/vpu-omx/test", 0 };
+	char *args[] = { path, 0 };
 	char *env[] = { "LD_LIBRARY_PATH=/vpu-omx:/lib", 0 };
 	int child = fork(), status;
 
@@ -335,7 +335,8 @@ void _start(void)
 	CHECK(close(param) == 0);
 	check_decoder();
 	check_restart();
-	check_omx();
+	check_omx("/vpu-omx/test");
+	check_omx("/vpu-omx/gst-test");
 	SAY("AVH-VPU-PASS");
 	_exit(0);
 }

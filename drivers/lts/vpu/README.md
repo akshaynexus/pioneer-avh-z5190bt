@@ -94,8 +94,44 @@ While paused, each port is queued and flushed separately. The test requires
 each original header back once, intact AVC input, empty output, an idle
 command register and all 36 spare VDI units reusable after each cycle.
 `AVH-VPU-OMX-PASS` covers the component lifecycle and queue behavior on
-VExpress and Gerda before and after reloading the driver. Pixel decoding
-and hardware timing remain unverified.
+VExpress and Gerda before and after reloading the driver.
+
+## Stock GStreamer input and software pixels
+
+The [GStreamer probe](gst-test.c) runs a separate ARM process against the
+five 8.11 plug-ins for `appsrc ! h264parse ! omx_h264dec ! appsink`. They
+include `libgstcoreindexers.so`, required by the parser. The
+[build](build-test.sh) checks the private library and plug-in digests.
+The original ARM loader initialized every staged dependency in the Gerda
+guest with `LD_DEBUG=libs`.
+
+The pipeline reaches PLAYING at 840 × 480, 30 fps. A probe on the real
+decoder's sink pad copies the parser's output and forwards the original
+buffer. It checks the timestamp, duration, byte-stream format, access-unit
+alignment and parsed caps. The component and the direct OMX probe share
+the same [RAM workspace adapter](omx-vm.c).
+
+The component requests a firmware version and starts sequence
+initialization. The guest leaves the version unavailable. It checks that
+the decoder ring contains the complete 178-byte access unit and zero
+padding out to the 1024-byte write cursor. The VM dispatches an interrupt
+with sequence success clear. `AVH-VPU-GST-PASS` requires EOS, a clean
+return to NULL, zero open instances, all spare VDI units recovered and
+the component workspace unmapped. The stock library prints two
+`invalid buffer to free address = 0x0` diagnostics on this rejection
+path. Its empty lookup at `libvpu+0x16c66` logs and returns at `+0x16c7c`
+before the release ioctl at `+0x16c8e`.
+
+For `AVH-VPU-SOFTWARE-PASS`, the captured parser bytes go to the
+[ARM FFmpeg sink](../projection/video/README.md) in `--check` mode.
+The stock WebLink wrapper `libFrameDecoderOpenH264.so` imports
+`WelsCreateDecoder` and `WelsDestroyDecoder`. The extracted 8.11
+libraries did not supply these functions. The software sink decodes
+one [two-color frame](avc-panel.h) and computes Adler-32 over 604800
+visible Y, U and V bytes in order. The source planes give `519c4570`.
+Both markers passed on VExpress and Gerda before and after reloading
+the driver. Hardware pixel decoding, physical timing and panel output
+remain unverified.
 
 ## Video memory
 

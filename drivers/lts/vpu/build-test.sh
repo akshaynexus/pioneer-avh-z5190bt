@@ -46,9 +46,34 @@ install -m755 "$stock/usr/lib/libomxvpu.so.0.0.0" "$omx/libomxvpu.so"
 install -m755 "$stock/usr/lib/libglib-2.0.so.0.4200.0" "$omx/libglib-2.0.so.0"
 install -m755 "$stock/usr/lib/libcom.so" "$stock/lib/libgcc_s.so.1" "$omx/"
 sed -n '1s|^/usr/lib/|/vpu-omx/|p;2,3p' "$stock/.omxregister" > "$omx/registry"
-clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os -fPIC \
-    -fuse-ld=lld -Wall -Wextra -Werror -nostdlib -fno-stack-protector \
-    -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-z,noexecstack \
-    -Wl,--export-dynamic-symbol=open,--export-dynamic-symbol=mmap \
-    "$here/omx-test.c" "$omx/libglib-2.0.so.0" "$guest/lib/libomxil-bellagio.so.0" \
-    "$guest/lib/libvpu.so.0" "$guest/lib/libc.so.6" -o "$omx/test"
+# Verify the stock dependency set, and stage only the five plug-ins used
+# by appsrc, h264parse, omx_h264dec and appsink (including the parser index).
+(cd "$stock" && sha256sum --quiet -c "$here/gst.sha256")
+mkdir -p "$omx/plugins"
+install -m755 "$gst" "$omx/plugins/"
+while read -r _ file; do
+    name=${file##*/}
+    case "$file" in
+        usr/lib/gstreamer-0.10/*) install -m755 "$stock/$file" "$omx/plugins/" ;;
+        *) install -m755 "$stock/$file" "$omx/${name%.*.*}" ;;
+    esac
+done < "$here/gst.sha256"
+
+build_omx_probe() {
+    local src=$1 binary=$2
+    shift 2
+    clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os -fPIC \
+        -fuse-ld=lld -Wall -Wextra -Werror -nostdlib -fno-stack-protector \
+        -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-z,noexecstack \
+        -Wl,--export-dynamic-symbol=open,--export-dynamic-symbol=mmap \
+        "$here/$src" "$here/omx-vm.c" "$@" "$omx/libglib-2.0.so.0" \
+        "$guest/lib/libvpu.so.0" "$guest/lib/libc.so.6" -o "$omx/$binary"
+}
+build_omx_probe omx-test.c test "$guest/lib/libomxil-bellagio.so.0" &
+component=$!
+build_omx_probe gst-test.c gst-test "$omx"/lib{gstapp-0.10,gstreamer-0.10}.so.0 &
+parser=$!
+rc=0
+wait "$component" || rc=1
+wait "$parser" || rc=1
+exit "$rc"
