@@ -237,4 +237,7 @@ for ((i=1; i<=pairs; i++)); do
         rm -f "$log.pcm" "$log.csv" "$log.streams"
     done
 done
+if (( $# == 2 )) && grep -q ',3\.14\.19,' "$results/times.csv" && grep -q ',6\.18\.71-avh-lab,' "$results/times.csv"; then
+    python3 tools/benchmark-report.py "$results" --kernels "$results"
+fi
 echo "Completed $pairs run(s) per kernel. See $results/times.csv"

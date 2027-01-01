@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 . tools/bench-jobs.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-unset AVH_BENCH_FD AVH_BENCH_WORKERS
+unset AVH_BENCH_FD AVH_BENCH_WORKERS AVH_BENCH_MASKS AVH_BENCH_PIN AVH_PANEL_CPUS AVH_KERNEL_CPUS
 JOBS=1
 [[ $(bench_workers 2) == 1 ]]
 JOBS=32
@@ -55,9 +55,37 @@ grep -q 'expected failure' "$work/c/worker-0.log"
 [[ ! -e $work/unreachable ]]
 read -t 2 -r -N 2 -u "$AVH_BENCH_FD" slots
 [[ $slots == .. ]]
+if command -v taskset >/dev/null && (( $(nproc) >= 2 )); then
+    mkdir "$work"/{d,e,f}
+    AVH_BENCH_PIN=1
+    JOBS=2
+    bench_shared 2
+    [[ $AVH_BENCH_MASKS =~ ^[0-9]+\ [0-9]+$ ]]
+    affinity_trial() {
+        local cpus
+        cpus=$(awk '/Cpus_allowed_list/ {print $2}' "/proc/$BASHPID/status")
+        [[ $cpus =~ ^[0-9]+$ && " $AVH_BENCH_MASKS " == *" $cpus "* ]]
+        mkdir "$work/cpu-$cpus"
+        sleep 0.02
+        rmdir "$work/cpu-$cpus"
+    }
+    bench_pool "$work/d" 8 1 Panel affinity_trial >"$work/d/log" &
+    a=$!
+    bench_pool "$work/e" 8 1 Kernel affinity_trial >"$work/e/log" &
+    b=$!
+    wait "$a"
+    wait "$b"
+    read -t 2 -r -N 2 -u "$AVH_BENCH_FD" slots
+    [[ $slots == ab || $slots == ba ]]
+    unset AVH_BENCH_FD
+    bench_pool "$work/f" 8 1 Independent affinity_trial >"$work/f/log"
+    [[ $(wc -l <"$work/f/affinity.txt") == 8 ]]
+    [[ $(AVH_BENCH_PIN=0 bench_masks 2) == "" ]]
+    if AVH_BENCH_PIN=bad bench_masks 2 2>/dev/null; then exit 1; fi
+fi
 # The radio and projection boots must never take ownership of a sibling's
 # serial log. Substitute a local argument recorder for the emulator.
-unset AVH_BENCH_FD
+unset AVH_BENCH_FD AVH_BENCH_MASKS AVH_BENCH_PIN
 mkdir -p "$work"/{tools,drivers/lts}
 cp tools/{bench-jobs,compare-wireless}.sh "$work/tools/"
 cp drivers/lts/jobs.sh "$work/drivers/lts/"

@@ -29,7 +29,7 @@ mkfifo "$dest/slots"
 exec {AVH_BENCH_FD}<>"$dest/slots"
 rm "$dest/slots"
 export AVH_BENCH_FD
-for ((i=0; i<workers; i++)); do printf . >&"$AVH_BENCH_FD"; done
+bench_shared "$workers"
 
 trap 'avh_stop; exit 130' INT TERM HUP
 AVH_RUNS=$kernel_pairs ${kernel_cpus:+taskset -c "$kernel_cpus"} \

@@ -267,6 +267,38 @@ def read_rows(directory):
         return list(csv.DictReader(f))
 
 
+def kernel_section(directory):
+    """Check the matched kernel pair and the shared audio data before plotting."""
+    inputs = (directory / "inputs.txt").read_text()
+    machine = re.findall(r"^machine=vexpress-a9 cpu=cortex-a9 cores=([12]) memory=256MiB pairs=(\d+)$", inputs, re.M)
+    workers = re.findall(r"^workers=(\d+) host_threads_per_trial=([12])$", inputs, re.M)
+    require(len(machine) == len(workers) == 1 and workers[0][1] == machine[0][0],
+            "Missing or conflicting kernel trial configuration")
+    cores, pairs = map(int, machine[0])
+    rows = read_rows(directory)
+    require(1 <= pairs <= 99 and len(rows) == 2 * pairs and
+            {(int(r["run"]), r["kernel"]) for r in rows} ==
+            {(i, v) for i in range(1, pairs + 1) for v in KERNELS.values()}, "Missing or duplicated kernel pair")
+    reference = (directory / "reference.txt").read_text().splitlines()
+    require(sum(s.startswith("PCM ") for s in reference) == 5, "Missing PCM reference")
+    for i in range(1, pairs + 1):
+        versions = set()
+        for k in range(2):
+            log = (directory / f"{i}-{k}.log").read_text().splitlines()
+            require([s for s in log if s.startswith(("PCM ", "stream_audio "))] == reference and
+                    f"online_cpus {cores}" in log and "BENCH-PASS" in log, f"Bad kernel run {i}-{k}")
+            versions.update(s[7:] for s in log if s.startswith("kernel "))
+        require(versions == set(KERNELS.values()), f"Unmatched kernels in pair {i}")
+    for row in rows:
+        require(int(row["blocks"]) == 1000, "Incomplete DSP run")
+        for key in ("ipc", "dsp"):
+            quantiles = [float(row[f"{key}_{q}_us"]) for q in ("p50", "p95", "p99", "max")]
+            require(0 < quantiles[0] and all(a <= b for a, b in zip(quantiles, quantiles[1:])),
+                    f"Invalid {key} sample order")
+    return (f"kernel-{cores}", f"Kernel and audio · {cores} application CPU{'s' if cores > 1 else ''}",
+            f"VExpress · 256 MiB · {int(workers[0][0])} workers · matched PCM data", rows)
+
+
 STYLE = """
 *{box-sizing:border-box}body{margin:0;color:var(--foreground,#213041);font:14px/1.45 var(--font-sans,system-ui);font-variant-numeric:tabular-nums}
 main{max-width:960px;margin:auto}p,small{color:var(--muted-foreground,#677587)}p{margin:6px 0 12px}
@@ -330,7 +362,7 @@ def report(out, sections):
              '<meta name="viewport" content="width=device-width,initial-scale=1">',
              '<title>AVH Material · Linux comparison</title><style>', STYLE, '</style><main>']
     for name, title, context, rows in sections:
-        metrics = SYSTEM if name == "kernel" else UI
+        metrics = SYSTEM if name == "kernel" or name.startswith("kernel-") else UI
         if "paced_slots" in rows[0]:
             metrics = PACED[:3] + UI + PACED[3:]
         data = summarize(rows, metrics, name == "gerda")
@@ -341,9 +373,20 @@ def report(out, sections):
             continue
         pairs = data[3]["runs"]
         parts.append(f'<section><h2>{title}</h2><p>{pairs} paired runs · {context}</p>')
+        if metrics is SYSTEM:
+            parts.append(f'<p>Audio blocks over 5 ms per {data[3]["blocks"]:,} • '
+                         f'Linux 3.14 <b>{data[3]["late_blocks_count"]:,}</b> · '
+                         f'Linux 6.18 <b>{data[6]["late_blocks_count"]:,}</b></p>')
         parts.append(chart(data, metrics))
         parts.append("</section>")
-    parts.append('<small>ARM Cortex-A9 in QEMU. '
+    if all(name.startswith("kernel-") for name in info):
+        parts.append('<small>ARM Cortex-A9 emulation. Time measurements favor smaller values. '
+                     'Free memory was measured before launching Material. Compare within a CPU configuration. '
+                     'The host runs more simultaneous guests for the one-CPU workload. '
+                     'Late blocks count processing time above the budget, independently of playback buffering. '
+                     'Bars share a scale within each row. Changes are relative to Linux 3.14.</small></main></html>')
+    else:
+        parts.append('<small>ARM Cortex-A9 in QEMU. '
                  'Each panel run covers 24 Linux input taps, 62 viewer taps, a framebuffer sweep, 72 viewer moves and 14 matched screens. '
                  'The paced test checks 240 deadlines from one clock origin. On-time FPS counts positions delivered within their own slots per second of schedule. '
                  'The slowest 60 moves sum measured latencies. Framebuffer FPS includes uinput, completed writes, status and thumb readback. Viewer FPS includes pixel checks and SDL dummy presentation. Viewer latency ends '
@@ -352,7 +395,7 @@ def report(out, sections):
                  'Deadline rates pool all samples. No physical display timing.</small></main></html>')
     (out / "metrics.json").write_text(json.dumps(info, indent=2, allow_nan=False) + "\n")
     (out / "performance.html").write_text("".join(parts))
-    print(f"Material report in {out}/performance.html")
+    print(f"Benchmark report in {out}/performance.html")
 
 
 def material(directory, rows):
@@ -373,13 +416,19 @@ def material(directory, rows):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("directory", type=Path)
-    ap.add_argument("--pairs", type=int, help="validate raw panel logs instead of a combined run")
+    choice = ap.add_mutually_exclusive_group()
+    choice.add_argument("--pairs", type=int, help="validate raw panel logs instead of a combined run")
+    choice.add_argument("--kernels", type=Path, nargs="+", help="validated Linux 3/6 kernel comparison directories")
     ap.add_argument("--moves", type=int, choices=(72, 720), default=72)
     ap.add_argument("--gerda", action="store_true")
     ap.add_argument("--paced", action="store_true", help="require the separate 240-position 60 Hz trace")
     args = ap.parse_args()
     out = args.directory
-    if args.pairs is not None:
+    if args.kernels:
+        sections = [kernel_section(path) for path in args.kernels]
+        require(len({s[0] for s in sections}) == len(sections), "Duplicate CPU configuration")
+        out.mkdir(parents=True, exist_ok=True)
+    elif args.pairs is not None:
         require(1 <= args.pairs <= 99, "Expected 1 to 99 pairs")
         sections = [material(out, panel(out, args.pairs, args.gerda, args.moves, args.paced))]
     else:

@@ -114,6 +114,21 @@ of concurrent trials, including across the combined run. Optional
 has a private disk or initramfs, log, output and frame hashes. The parent
 checks audio, screen and touch results before reporting success.
 
+When Linux exposes CPU topology and `taskset` is available, each worker
+gets a disjoint set of host threads. The default 16-guest schedule on a
+16-core, 32-thread host keeps SMT siblings with one guest. The shared
+queue returns the same CPU allocation after each trial. The permitted
+sets are recorded in `inputs.txt` and each assignment in `affinity.txt`.
+Use `AVH_BENCH_PIN=0` to compare against free scheduling. In the combined
+run, explicit kernel or panel CPU masks take precedence over automatic
+placement.
+
+A paired kernel run also produces `metrics.json` and `performance.html`.
+To view separate single- and two-CPU runs together, pass their output
+directories to `python3 tools/benchmark-report.py out/cpu-study --kernels
+OUT_ONE OUT_TWO`. The report checks the CPU counts, kernel identities,
+PCM signatures and latency ordering for every pair.
+
 `vm-wireless-compare` uses the same worker limits. It stages one read-only
 filesystem for the Linux 3 and Linux 6 transport checks and the separate
 Linux 6 projection session. Each runs on an isolated virtual network.

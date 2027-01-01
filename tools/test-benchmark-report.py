@@ -50,6 +50,33 @@ class CheckTrace(unittest.TestCase):
         bench["report"](self.directory, [("stock", "Matched", "QEMU", rows)])
         self.assertIn("50.0 fps", (self.directory / "performance.html").read_text())
 
+    def test_kernel_identity_audio_and_cpu_counts(self):
+        d = self.directory
+        (d / "inputs.txt").write_text(
+            "machine=vexpress-a9 cpu=cortex-a9 cores=1 memory=256MiB pairs=1\n"
+            "workers=2 host_threads_per_trial=1\n")
+        pcm = "".join(f"PCM track-{i} aa55\n" for i in range(5))
+        (d / "reference.txt").write_text(pcm)
+        metrics = "boot_ms free_kib ipc_p50_us ipc_p95_us ipc_p99_us ipc_max_us dsp_p50_us dsp_p95_us dsp_p99_us dsp_max_us late_blocks blocks alac24_ms aac_lc_ms alac24_wide_ms aac_lc_wide_ms"
+        table = "run,kernel," + metrics.replace(" ", ",") + "\n"
+        for i, version in enumerate(bench["KERNELS"].values()):
+            log = d / f"1-{i}.log"
+            text = f"kernel {version}\nonline_cpus 1\n{pcm}BENCH-PASS\n"
+            log.write_text(text)
+            table += f"1,{version},2300,240000,1,2,3,4,6,7,8,9,1,1000,10,20,30,40\n"
+        (d / "times.csv").write_text(table)
+        section = bench["kernel_section"](d)
+        bench["report"](d, [section])
+        self.assertIn("1 application CPU", (d / "performance.html").read_text())
+        for token in ("aa55", "online_cpus 1", version, "BENCH-PASS"):
+            log.write_text(text.replace(token, "wrong"))
+            with self.assertRaises(ValueError):
+                bench["kernel_section"](d)
+        log.write_text(text)
+        (d / "times.csv").write_text(table.replace(",6,7,8,9,", ",6,7,8,5,"))
+        with self.assertRaises(ValueError):
+            bench["kernel_section"](d)
+
     def test_sustained_gerda(self):
         src = self.src.replace("AVH-EVDEV-FPS 72 600000", "AVH-EVDEV-FPS 720 6000000")
         src += "".join(f"AVH-EVDEV-MOVE {i} 8000\n" for i in range(72, 720))
