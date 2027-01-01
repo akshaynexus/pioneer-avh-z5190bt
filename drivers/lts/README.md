@@ -119,3 +119,10 @@ The rest map to 79 modules, 48 built-ins, 14 upstream features and one
 renamed component. Inspect [the mapping rules](inventory.sh) before changing
 this list. The Material controller has a separate renderer. Its physical
 refresh rate cannot be inferred from the [Linux measurements](../../docs/KERNEL-BENCHMARKS.md).
+
+Each clean build verifies the partial ports against both guest logs and the
+board tests before publishing `out/lts/ports.html` and `out/lts/ports.json`.
+The JSON lists the exact markers and log files for each entry. Missing tests,
+including a missing second Ethernet run, stop the build. To check an earlier
+lab directory without altering its checksum manifest, run
+`python3 drivers/lts/port-report.py out/lts --output out/port-checks`.

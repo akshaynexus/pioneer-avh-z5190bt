@@ -71,6 +71,7 @@ select_files(){
                     *) continue ;;
                 esac ;;
             drivers/lts/guest-init|drivers/lts/avh.config|drivers/lts/board/*.dts|drivers/lts/board/*.dtsi|drivers/lts/*.patch|drivers/lts/*/Kbuild|\
+            drivers/lts/port-report.py|drivers/lts/test-port-report.py|\
             drivers/lts/*/Kconfig|drivers/lts/*/Makefile|drivers/aic8800/firmware.list|drivers/aic8800/S75avh-wifi|\
             drivers/aic8800/linux-3.14-usb.patch|drivers/aic8800/avh-wireless.json|drivers/aic8800/*.py|tools/benchmark-report.py|tools/test-benchmark-report.py|\
             .gitignore|linux-dap/Makefile|fixtures/avh-settings.json|fixtures/android-board.example.json|\

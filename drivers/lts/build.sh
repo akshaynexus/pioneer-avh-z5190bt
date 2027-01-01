@@ -65,6 +65,7 @@ avh_start aic env LD_LIBRARY_PATH="$repo/tools/qemu/lib" \
 avh_join
 cp "$avh_logs/aic.log" "$out/aic.log"
 trap - INT TERM HUP
+python3 "$here/port-report.py" "$out"
 step 6 "Publishing the verified set"
 (
     cd "$out"

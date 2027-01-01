@@ -213,6 +213,7 @@ desktop: host
 test: stock kernel test-binaries codec-test
 	timeout 30 tools/test-bench-jobs.sh
 	python3 tools/test-benchmark-report.py
+	python3 drivers/lts/test-port-report.py
 	+cargo test --workspace --release --locked --all-features | tee out/tests.log
 codec-test:
 	+cargo test --release --locked --manifest-path third_party/livi/Cargo.toml --target-dir target/livi | tee out/codecs.log

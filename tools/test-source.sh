@@ -26,6 +26,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     tools/benchmark-report.py tools/test-benchmark-report.py tools/{bench-jobs.sh,test-bench-jobs.sh,compare-kernels.sh,compare-panels.sh,compare-controller.sh,compare-wireless.sh,compare-all.sh}
     tools/{probe.rs,vm-profile.h,vm-bench.h,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
     drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
+    drivers/lts/{port-report.py,test-port-report.py}
     drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}
     drivers/lts/board/{gerda-controls.c,gerda-controls.h} drivers/lts/usb/{panasonic_shared.h,shared-test.c}
     drivers/lts/{board/gerda-policy.h,board/gerda-policy.patch,board/smsc911x-gerda.patch,board/smsc911x-vm.patch,i2c/mn-control.patch,usb/udc-release.patch}
