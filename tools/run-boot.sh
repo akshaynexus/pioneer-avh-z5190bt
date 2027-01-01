@@ -125,7 +125,13 @@ if [[ ${1:-} == --self-test ]];then
     fi
 fi
 if [[ -n ${AVH_GUEST_CAPTURES:-} ]];then
-    mkdir -p "$captures"
+    if [[ -n ${AVH_BENCH_CAPTURE:-} ]]; then
+        # A concurrent comparison needs a private set of raw frame hashes.
+        captures=$AVH_BENCH_CAPTURE
+        mkdir -- "$captures"
+    else
+        mkdir -p "$captures"
+    fi
     : >"$work/frames.sha256"
     for name in home settings information sound presets equalizer subwoofer display spatial atmos stereo crossover formats theme;do
         [[ $(stat -c %s "$work/$name.uyvy") == 806400 ]]
@@ -135,6 +141,7 @@ if [[ -n ${AVH_GUEST_CAPTURES:-} ]];then
         if [[ $name == home ]]; then first=$((1 + 840*80*2)); fi
         signature=$(tail -c +"$first" "$work/$name.uyvy" | sha256sum)
         printf '%s  %s\n' "${signature%% *}" "$name" >>"$work/frames.sha256"
+        if [[ -n ${AVH_BENCH_CAPTURE:-} ]]; then continue; fi
         ffmpeg -nostdin -v error -f rawvideo -pixel_format uyvy422 -video_size 840x480 \
             -color_range tv -colorspace smpte170m -i "$work/$name.uyvy" -frames:v 1 \
             -pix_fmt rgb24 -threads 1 -c:v png "$work/$name.png"

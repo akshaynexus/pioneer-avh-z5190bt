@@ -211,6 +211,7 @@ test-binaries: host desktop
 desktop: host
 	+cargo build --release --locked -p avh-audio -p avh-viewer --features avh-audio/joc
 test: stock kernel test-binaries codec-test
+	timeout 30 tools/test-bench-jobs.sh
 	+cargo test --workspace --release --locked --all-features | tee out/tests.log
 codec-test:
 	+cargo test --release --locked --manifest-path third_party/livi/Cargo.toml --target-dir target/livi | tee out/codecs.log

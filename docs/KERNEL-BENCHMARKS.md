@@ -39,14 +39,25 @@ AVH_RUNS=24 ./build.sh linux-compare
 ./build.sh all-compare
 ```
 
-This builds everything, then runs the 24-pair kernel comparison and the
-three-pair panel comparison in parallel. On a CPU with several last-level
-caches each gets its own, so neither shares one with the other. With a single
-cache they take turns. The panel comparison runs twice: once with the factory
-init and emulated SD on both kernels, then in the live setup. Set `AVH_RUNS`
-or `AVH_PANEL_RUNS` to change the number of pairs, and `AVH_KERNEL_CPUS` or
-`AVH_PANEL_CPUS` to choose the CPUs. Logs and the result paths are saved in
-`out/all-compare.*/`. AK Code shows one combined count of started runs.
+The default run compares 24 kernel pairs and three panel pairs for each of
+two setups. One uses the factory init and emulated SD on both kernels. The
+other uses the interactive configuration. The three queues share a limit
+of one two-vCPU guest per two available host threads. A 32-thread machine
+can run 16 guests at once. A queue can reuse slots as soon as another
+finishes. AK Code receives a combined count of completed trials. Logs and
+result paths are saved under `out/all-compare.*/`.
+
+Set `AVH_RUNS` or `AVH_PANEL_RUNS` to change the number of pairs.
+`JOBS` sets the host thread budget. `AVH_BENCH_WORKERS` caps the number
+of concurrent trials, including across the combined run. Optional
+`AVH_KERNEL_CPUS` and `AVH_PANEL_CPUS` restrict CPU affinity. Each guest
+has a private disk or initramfs, log, output and frame hashes. The parent
+checks audio, screen and touch results before reporting success.
+
+Concurrent measurements include host contention. Compare engines at the
+same concurrency. For a latency study on an isolated host, set
+`AVH_BENCH_WORKERS=1` and choose a CPU mask. The measurements below used
+their stated CPU masks and scheduling and predate the worker pool.
 
 The comparison prints a unique `out/kernel-compare.*/` path. Keep `inputs.txt`, `times.csv`, `reference.txt` and the boot logs together. To reproduce the test host CPU affinity, prefix the last invocation with `taskset -c 4,5 env` on a host with those CPUs available. Run the native package and timing tests separately.
 
@@ -61,7 +72,7 @@ cargo run --offline --locked --release -p pioneer -- native-original
 
 For an A/B comparison, preserve the older `Builds/receiver-latest/application/material-home.o` in a separate directory before building this revision. Run `tools/compare-ui.sh /path/to/older/material-home.o Builds/receiver-latest/application/material-home.o`. Both objects must use the Material 07 controller API. The script only exercises the renderer and animation API, so the receiver telemetry can differ between revisions.
 
-For full controller timing, pass two to eight directories containing sealed packages to `tools/compare-controller.sh`. For example, run `AVH_RUNS=3 tools/compare-controller.sh /path/to/previous-native Builds/native-latest`. Each run rotates the starting package. The script checks the package digests, verifies the unchanged Linux payload, identifies the runner and uses the same 60 Hz touch sequence on each controller. Look in `out/controller-compare.*/` for the recorded inputs and logs. Every time includes display presentation and late input handling. No Linux kernel boots in this test.
+For full controller timing, pass two to eight directories containing sealed packages to `tools/compare-controller.sh`. For example, run `AVH_RUNS=3 tools/compare-controller.sh /path/to/previous-native Builds/native-latest`. The runner is compiled once. Independent replays can use one worker per available host thread, rotating the package launch order in each round. Events within a replay stay ordered. The script checks the package digests, verifies the unchanged Linux payload, identifies the runner and uses the same 60 Hz touch sequence on each controller. Look in `out/controller-compare.*/` for the recorded inputs and logs. Every time includes display presentation and late input handling. No Linux kernel boots in this test.
 
 ## Results, 1 January 2027
 

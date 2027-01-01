@@ -15,6 +15,7 @@ rounds=${AVH_RUNS:-$#}
 packages=()
 for dir in "$@"; do packages+=("$(realpath -e "$dir")"); done
 cd "$(dirname "$0")/.."
+source tools/host-env.sh
 mkdir -p out
 result=$(mktemp -d out/controller-compare.XXXXXXXX)
 echo "Controller logs in $result"
@@ -42,29 +43,35 @@ for i in "${!packages[@]}"; do
     states+=("$state")
     hashes+=("$expected")
 done
-# Rotate through each possible first package. Check the host runner stays
-# identical across rounds. Compilation is outside the timing window.
-runner=
+# Every replay is a single, ordered ARM execution. Parallelize complete
+# replays and keep the runner and package inputs read-only while they run.
+source tools/firmware-vm.sh
+source tools/bench-jobs.sh
+runner=$result/controller-runner
+build_firmware_vm "$runner"
+runner_hash=$(sha256sum < "$runner" | cut -d' ' -f1)
+printf '%s  controller-runner\n' "$runner_hash" >> "$result/inputs.txt"
+trial_controller() {
+    local index=$1 n=${#packages[@]} r i image log
+    r=$((index / n))
+    i=$(((r + index % n) % n))
+    image=${packages[i]}/$name
+    log="$result/$((r+1))-$i.log"
+    echo "${hashes[i]}  $image" | sha256sum --quiet --check -
+    timeout 180 "$runner" --candidate "$image" "${states[i]}" --bench 2>&1 | tee "$log"
+    grep -Fq "ARM UI with stock presenter" "$log"
+    grep -Fq "Three EQ edits and 15 page transitions" "$log"
+    grep -Fq "Every destination moved beyond its first visible frame" "$log"
+    grep -Fq "EQ unique frames " "$log"
+    grep -Fq "Guest time: EQ " "$log"
+}
+bench_pool "$result" "$((rounds * $#))" 1 Controller trial_controller
+echo "$runner_hash  $runner" | sha256sum --quiet --check -
 for ((r=0; r<rounds; r++)); do
     for ((j=0; j<$#; j++)); do
         i=$(((r+j)%$#))
-        image=${packages[i]}/$name
-        echo "${hashes[i]}  $image" | sha256sum --quiet --check -
-        log="$result/$((r+1))-$i.log"
-        echo "AVH-STEP $((r*$#+j+1))/$((rounds*$#)) Round $((r+1)) package-$i"
         echo "Round $((r+1)) package-$i"
-        timeout 180 tools/firmware-vm.sh --candidate "$image" "${states[i]}" --bench 2>&1 | tee "$log"
-        grep -Fq "ARM UI with stock presenter" "$log"
-        grep -Fq "Three EQ edits and 15 page transitions" "$log"
-        grep -Fq "Every destination moved beyond its first visible frame" "$log"
-        grep -Fq "EQ unique frames " "$log"
-        grep -Fq "Guest time: EQ " "$log"
-        current=$(sha256sum < out/stock/firmware-vm | cut -d' ' -f1)
-        if [[ -z ${runner:-} ]]; then
-            runner=$current
-            printf '%s  controller-runner\n' "$runner" >> "$result/inputs.txt"
-        fi
-        [[ $current == "$runner" ]]
+        grep -E 'EQ unique frames |Guest time: EQ ' "$result/$((r+1))-$i.log"
     done
 done
 echo "Completed $rounds run(s) per package. See $result."

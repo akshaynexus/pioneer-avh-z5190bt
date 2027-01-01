@@ -151,6 +151,7 @@ case ${1:-} in
         extra=(-initrd "$initrd" "${timing[@]}")
         log="out/vm/panel-$AVH_PANEL_KERNEL.log"
         if [[ ${AVH_PANEL_GERDA:-0} == 1 ]]; then log=out/vm/panel-gerda.log; fi
+        if [[ -n ${AVH_BENCH_CAPTURE:-} ]]; then log="$work/panel-check.log"; fi
         marker='AVH-BOOT PASS'
         ;;
     --container|--startup|--trial)

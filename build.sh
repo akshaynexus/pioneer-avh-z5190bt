@@ -98,4 +98,8 @@ if [[ "$goal" == receiver* || "$goal" == vm* || "$goal" == all-compare ]];then
     export AVH_HOME_SOURCE
 fi
 echo "AVH-Z5190BT 8.11 • $goal • $JOBS parallel jobs • experimental, no device writes"
-exec make --no-print-directory --output-sync=target --jobs="$JOBS" -f tools/build.mk "$goal"
+# Allow benchmark completion markers through immediately, including for
+# non-recursive recipes. Trial output is already isolated by the runner.
+sync=target
+case "$goal" in *-compare|*-bench|startup) sync=none ;; esac
+exec make --no-print-directory --output-sync="$sync" --jobs="$JOBS" -f tools/build.mk "$goal"

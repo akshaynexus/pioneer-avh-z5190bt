@@ -166,7 +166,7 @@ chmod +x "$root/init"
 } > "$results/inputs.txt"
 echo 'run,kernel,boot_ms,free_kib,ipc_p50_us,ipc_p95_us,ipc_p99_us,ipc_max_us,dsp_p50_us,dsp_p95_us,dsp_p99_us,dsp_max_us,late_blocks,blocks,alac24_ms,aac_lc_ms,alac24_wide_ms,aac_lc_wide_ms' > "$results/times.csv"
 run_vm() {
-    local kernel=$1 log=$2
+    local kernel=$1 log=$2 i=$3
     local start=$EPOCHREALTIME
     LD_LIBRARY_PATH="$PWD/tools/qemu/lib" timeout "$((90 + 12 * loops))" qemu-system-arm \
         -M vexpress-a9 -cpu cortex-a9 -smp 2 -m 256M \
@@ -182,10 +182,10 @@ run_vm() {
     grep -Fxq BENCH-PASS "$log"
     grep -Fxq "online_cpus $cores" "$log"
     if grep -Eq 'BENCH-FAIL|Kernel panic|Oops:|BUG:|WARNING: CPU:' "$log"; then return 1; fi
-    grep '^PCM ' "$log" > "$work/result"
-    [[ $(wc -l < "$work/result") == 5 ]]
+    grep '^PCM ' "$log" > "$log.pcm"
+    [[ $(wc -l < "$log.pcm") == 5 ]]
     if ((loops)); then
-        grep '^stream_audio ' "$log" >>"$work/result"
+        grep '^stream_audio ' "$log" >>"$log.pcm"
         awk -v run="$i" '
             $1=="kernel" {kernel=$2}
             $1=="stream_codec" {fmt=$2}
@@ -197,12 +197,7 @@ run_vm() {
                 n=0
             }
             END { if (!seen["alac24"] || !seen["aac-lc"]) exit 1 }
-        ' "$log" >>"$results/streams.csv"
-    fi
-    if [[ -e $results/reference.txt ]]; then
-        diff -u "$results/reference.txt" "$work/result"
-    else
-        cp "$work/result" "$results/reference.txt"
+        ' "$log" >"$log.streams"
     fi
     awk -v n="$i" '
         $1=="boot_time" {boot=sprintf("%.3f",1000*($3-$2))}
@@ -219,15 +214,27 @@ run_vm() {
             if (!kernel || boot<=0 || !mem || !ipc || !dsp || !late || !alac || !aac || !alac24 || !aac24) exit 1
             if (split(late, values, ",") != 2 || values[2] != 1000 || values[1] !~ /^[0-9]+$/) exit 1
             print n","kernel","boot","mem","ipc","dsp","late","alac","aac","alac24","aac24
-        }' "$log" >> "$results/times.csv"
+        }' "$log" > "$log.csv"
 }
+# Alternate launch order per pair. A trial owns its log and decoded data
+# checks. Only the parent touches the common PCM reference and CSV files.
+trial_kernel() {
+    local index=$1 n=${#kernels[@]} i k
+    i=$((1 + index/n))
+    k=$(((index%n + i - 1) % n))
+    run_vm "${kernels[k]}" "$results/$i-$k.log" "$i"
+}
+. tools/bench-jobs.sh
+bench_pool "$results" "$((pairs * $#))" "$cores" Kernel trial_kernel
+cp "$results/1-0.log.pcm" "$results/reference.txt"
 for ((i=1; i<=pairs; i++)); do
-    for ((j=0; j<${#kernels[@]}; j++)); do
-        k=$j
-        if ((i%2==0)); then k=$(($#-1-j)); fi
-        echo "AVH-STEP $(((i-1)*${#kernels[@]}+j+1))/$((pairs*${#kernels[@]})) Trial $i of $pairs"
-        echo "Trial $i of $pairs on ${kernels[k]}"
-        run_vm "${kernels[k]}" "$results/$i-$k.log"
+    for ((j=0; j<$#; j++)); do
+        k=$(((j + i - 1) % $#))
+        log=$results/$i-$k.log
+        diff -u "$results/reference.txt" "$log.pcm"
+        cat "$log.csv" >> "$results/times.csv"
+        if ((loops)); then cat "$log.streams" >> "$results/streams.csv"; fi
+        rm -f "$log.pcm" "$log.csv" "$log.streams"
     done
 done
 echo "Completed $pairs run(s) per kernel. See $results/times.csv"
