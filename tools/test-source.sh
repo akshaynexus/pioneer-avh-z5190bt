@@ -18,22 +18,25 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     panel/src/home/native_tone.rs panel/port/avh811/tone.h
     audio/src/main.rs receiver/platform/profiles.rs wireless/src/boot.rs viewer/src/main.rs
     linux-dap/{Makefile,avh_arm_crt.S,avh_arm_glibc219.ld,avh_dap_alsa.c,avh_audio_status.h}
+    linux-dap/{avh-export.sh,avh_diag.h,avh_diag_linux.h,test-export.sh,test_diag.c}
     linux-dap/{avh_prefsd.c,avh-prefs-init.sh,avh_prefs_protocol.h,avh_prefs_socket.h,test-prefs.sh,test_prefs.c}
     state/src/prefs.rs panel/src/home/native_prefs.rs panel/port/avh811/prefs.h tools/{native_prefs.rs,prefs-check.sh}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
-    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
+    tools/{probe.rs,vm-profile.h,vm-bench.h,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
     drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
     drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}
+    drivers/lts/{board/gerda-policy.h,board/gerda-policy.patch,board/smsc911x-gerda.patch,i2c/mn-control.patch,usb/udc-release.patch}
     drivers/lts/projection/{Cargo.toml,Cargo.lock,prepare.sh,prepare-cp.sh,src/main.rs,src/cp.rs,src/cp_wired.rs,vexpress.h,video/sink.c,video/reference.rs,audio/avh-phone-audio.c}
     panel/src/surface/mapped.rs state/src/projection_input.rs receiver/platform/video_map.rs receiver/src/{projection,adapter}.rs
-    drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh}
+    drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,avh-wireless.json,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
     third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
     third_party/libm/LICENSE.txt third_party/musl/COPYRIGHT
     third_party/livi/{src/lib.rs,sdp/AA.xml,NOTICE,LICENSE,Cargo.toml,Cargo.lock}
     third_party/livi/iap2-mfi/{src/lib.rs,Cargo.toml})
-private=(drivers/lts/{kernel.ko,lab.cpio.gz,board/debug.log} drivers/sources/LIVI/README.md
+private=(drivers/aic8800/{avh-wireless.local.json,avh-wireless.private.json,settings.json,out/verification.txt}
+    drivers/lts/{kernel.ko,lab.cpio.gz,board/debug.log} drivers/sources/LIVI/README.md
     drivers/lts/projection/{receiver.pem,receiver.key,phone-ca.pem,mfi.sock,pioneer-mfi.json,pairings.json,identity.json,main.rgb565}
     settings.json board.json avh-profile-1.json wallpaper.rgb headunit.html
     tools/include/unicorn/{unicorn.h,arm.h} tools/lib/libunicorn.so.2

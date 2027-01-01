@@ -43,40 +43,50 @@ while read -r object; do
     [[ -f $kernel/$module && ! -e $root/lib/${module##*/} ]]
     install -m644 "$kernel/$module" "$root/lib/"
 done < "$kernel/modules.order"
-# The controller transport goes first: the sound and video modules link to it.
-"$here/isc/build.sh" "$root" "$kernel" "$work/isc" "$stock"
-# These steps share guest libraries or build on each other, so keep their order.
+# Only PCM and VPU link to ISC. The VPU test installs the shared libraries
+# used by the audio clients, so keep these producers in dependency order.
 media() {
     local component
+    "$here/isc/build.sh" "$root" "$kernel" "$work/isc" "$stock"
     for component in pcm vpu; do
         mkdir "$work/$component"
         cp "$here/board/gerda-memory.h" "$here/$component/"{Makefile,*.c} "$work/$component/"
-        make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 M="$work/$component" \
+        make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 KCFLAGS=-mno-unaligned-access M="$work/$component" \
             KBUILD_EXTRA_SYMBOLS="$work/isc/Module.symvers" modules
         install -m644 "$work/$component/"*.ko "$root/lib/"
         "$here/$component/build-test.sh" "$root" "$stock"
     done
     "$here/pcm/build-music.sh" "$root" "$stock" "$work/music"
     "$here/projection/audio/build.sh" "$root" "$stock"
-    "$here/projection/build.sh" "$root" "$work" "$kernel"
 }
-# The rest touch only their own files and can run beside it.
+# The video fixture and the audio clients write distinct files in this
+# directory. Create it before either starts. Only projection uses Cargo.
+mkdir -p "$root/phone-audio"
 . "$here/jobs.sh"
 avh_logs=$work/stage-logs
 mkdir "$avh_logs"
 trap 'avh_stop; exit 130' INT TERM HUP
+avh_start projection "$here/projection/build.sh" "$root" "$work" "$kernel"
 avh_start media media
 avh_start radio "$here/radio.sh" "$kernel" "$work" "$root"
 avh_start usb "$here/usb/build.sh" "$root" "$kernel" "$stock"
 avh_start i2c "$here/i2c/build.sh" "$root" "$kernel" "$stock" "$avh"
 avh_start aoa "$here/aoa/build.sh" "$root" "$kernel" "$work/aoa" "$avh"
 avh_join
-for module in "$root"/lib/*.ko; do
-    llvm-strip --strip-debug "$module"
-    llvm-readelf -h "$module" | grep -E 'Machine: +ARM$' >/dev/null
-    strings "$module" | grep '^vermagic=6.18.71-avh-lab ' >/dev/null
-    printf '%s\n' "${module##*/}"
-done > "$out/modules.txt"
+# Each strip operates on a different .ko. Generate the manifest only after
+# every worker has succeeded, retaining the original C-locale glob order.
+modules=("$root"/lib/*.ko)
+printf '%s\0' "${modules[@]}" | xargs -0 -n1 -P "${JOBS:-$(nproc)}" bash -eu -o pipefail -c '
+    llvm-strip --strip-debug "$1"
+    llvm-readelf -h "$1" | grep -E "Machine: +ARM$" >/dev/null
+    strings "$1" | grep "^vermagic=6[.]18[.]71-avh-lab " >/dev/null
+    case ${1##*/} in
+        iscdrv.ko|gerda_pcm.ko|vpu.ko|i2c-mn.ko|panasonic_udc.ko|g_carplay.ko|g_iap2.ko|usb_f_iap2.ko|aoa-acs.ko|g_avh_lab.ko)
+            llvm-readelf -A "$1" | grep -A1 CPU_unaligned_access | grep -F "Not Permitted" >/dev/null ||
+                { echo "Missing strict ARM alignment in $1" >&2; exit 1; } ;;
+    esac
+' verify-module
+printf '%s\n' "${modules[@]##*/}" > "$out/modules.txt"
 "$here/inventory.sh" "$stock" "$root" "$out" "$kernel" > "$out/driver-coverage.tsv"
 (
     cd "$root"

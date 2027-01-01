@@ -18,7 +18,7 @@ and several GiB free. Repository paths may contain spaces.
 
 ```sh
 rustup target add armv7-unknown-linux-musleabihf
-JOBS=8 ./build.sh linux-6
+JOBS="$(nproc)" ./build.sh linux-6
 ./build.sh linux-6-test
 ./build.sh linux-6-gerda-test
 ./build.sh vm-wireless-6-test
@@ -40,6 +40,12 @@ to a local Git checkout containing the pinned revision. The decoder build
 also needs the locked Rust dependencies for `avh-audio --features airplay`
 in the local Cargo cache or the offline bundle. Set `AVH_STRICT_OFFLINE=1`
 after provisioning these inputs and the local tools.
+
+The default job count is the number of available processors. Projection,
+media, radio, USB, I²C and accessory builds run in parallel. The media
+build links PCM and video against the ISC symbols it just built. Each
+module is stripped and checked independently before the sorted inventory
+and guest archives are generated.
 
 A successful build switches `out/lts` to the new result. It contains
 `zImage`, the VExpress DTB, `lab.cpio.gz`, kernel configuration,
@@ -72,24 +78,25 @@ same decoder and DSP through ALSA's file plugin on 3.14 and 6.18.
 | Area | Exercise | Still needed on Gerda |
 | --- | --- | --- |
 | [Board](board/README.md) | Compare original DTB, timer, two serial ports, GPIO and L2 behavior. Boot BusyBox against read-only NOR in QEMU. | Machine initialization, interrupt routing, cache and GPIO activation, DMA coherence and physical boot. |
-| [ISC](isc/transport.c) | 2,064 reference vectors, 32-channel message transport, queue saturation, memory and notification tests. | Real reserved memory and five interrupt bindings for the [peer interface](isc/peer.c). Stock DT lacks the required mapping. |
+| [ISC](isc/transport.c) | 2,064 reference vectors, 32-channel message transport, queue saturation, memory and notification tests. | Verify the reserved memory and delivery of all five [peer interrupts](isc/peer.c). |
 | [PCM](pcm/README.md) | 22 ALSA endpoints. Match 920 preparation, 22 playback and 13 capture packets against ARM reference code. Exercise underrun recovery and drain behavior. | Controller-side DMA, clocks, timing and real audio routing. |
 | [Buffered stereo](audio.sh) | Decode ALAC24 to S24_LE at 48 kHz, read back DAP2 settings and compare the virtual peer's audio and padding in two DSP modes. | Live client integration and physical output. |
 | [Video](vpu/README.md) | Run the stock VPU library against the VM buffer interface. | Physical codec, clock, interrupts and display integration. |
-| [I²C](i2c/README.md) | Bus 3, 1,799 register accesses across clock setup and 36 transfers, 183 interrupts, timeout recovery, suspend, resume and rebind. | Confirm the clock, pins, interrupt routing and real devices before enabling the board node. |
-| [USB device](usb/README.md) | Panasonic controller model, iAP2 bulk and CDC-NCM traffic both ways, teardown and audio configuration. | Physical controller, PHY and DMA. The separate Panasonic fixture checks UAC2 packets and timing in RAM. |
+| [I²C](i2c/README.md) | Bus 3, 89 private controls, 1,799 register accesses across clock setup and 36 transfers, 183 interrupts, timeout recovery, suspend, resume and rebind. | Confirm the clock, pins, interrupt routing and real devices before enabling the board node. |
+| [USB device](usb/README.md) | Panasonic controller model, PIO register sequencing, iAP2 bulk and CDC-NCM traffic both ways, teardown and audio configuration. | Physical controller, PHY and DMA. The separate Panasonic fixture checks UAC2 packets and timing in RAM. |
 | [Android Open Accessory](aoa/aoa-acs.c) | Accessory and HID nodes, control requests, bulk packets and disconnect while reading against a guest gadget. | Physical USB host and phone session. The port uses dynamic device numbers. |
 | [Phone projection](projection/README.md) | Linux 6 runs the LIVI-based Android Auto and CarPlay processes. Virtual Android Auto over USB and wireless, separate CarPlay discovery and loopback media. | Real pairing, trust, the wired authentication chip, complete iPhone session and physical microphone. |
 | [Radios](radio.sh) | Load Bluetooth, Broadcom and AIC8800D80 modules and bring up two simulated Wi-Fi radios. | Chip detection, board data, calibration, RF tests, phone pairing and projection. |
 
-The 6.18.71 test kernel measured 3,493,680 bytes, leaving 28,368 bytes
+The 6.18.71 test kernel measured 3,496,008 bytes, leaving 26,040 bytes
 in the 3,522,048-byte stock kernel field. That size check excludes the
 initramfs and modules. It says nothing about bootloader compatibility.
 
 `out/lts/driver-coverage.tsv` classifies 35 stock modules and 128 built-ins.
 A matching name or upstream capability does not demonstrate equivalent
-behavior. Thirteen records are partial ports. The physical USB controller
-has a model, six older APIs are retired and one entry is a library.
+behavior. Fourteen records are partial ports, including the Panasonic
+controller with an opt-in PIO backend. Six older APIs are retired and one
+entry is a library. See [the port notes](GAPS.md) for the remaining work.
 The rest map to 79 modules, 48 built-ins, 14 upstream features and one
 renamed component. Inspect [the mapping rules](inventory.sh) before changing
 this list. The Material controller has a separate renderer. Its physical
