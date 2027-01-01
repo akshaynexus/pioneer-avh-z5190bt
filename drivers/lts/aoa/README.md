@@ -38,6 +38,16 @@ Material must resume with the same Home frame and accept input again.
   asleep. The optional `legacy_poll=1` reproduces masks 0x44 when writable
   and 0x45 with data ready. Reset preserves open files and reports
   `EPIPE` once before resuming transfers.
+- A completed bulk transfer that stalls leaves an endpoint halted. The
+  next read or write reports the saved error once, quiesces that pipe and
+  clears its halt. This is a recovery extension to the observed 8.11 error
+  path. A failed clear stays pending. The driver never replays a failed
+  write. Neither HID errors nor reset notifications trigger this clear.
+- Suspend drains ACS writes, cancels the pending read and drains HID
+  reports. An open stream keeps its unread bytes across ordinary resume.
+  A failed resume submission is reported to the open file and logged.
+  Autosuspend testing is limited to the VExpress dummy bus. The physical
+  host keeps the original system-sleep policy.
 - The ARM32 HID ioctls are `0x40045000` for register, `0x40085001` for
   descriptor and `0x40045002` for unregister. HID writes consume a two-byte
   ID followed by report bytes and return the report length. By default
@@ -45,7 +55,6 @@ Material must resume with the same Home frame and accept input again.
   option `legacy_hid_index=1` selects the original 8.11 packet numbers.
   For a 141-byte descriptor and 64-byte endpoint zero the respective
   sequences are `0, 64, 128` and `0, 1, 2`.
-
 - HID report writes submit asynchronous control requests with eight slots.
   When all are occupied, nonblocking writes return `EAGAIN`. A stalled
   report produces `EPIPE` on the next write. Other transfer errors produce
@@ -68,9 +77,11 @@ old implementation. They do not establish complete binary equivalence.
 The stock ARM kernel uses a nonblocking slot check at `0xc026c8f0`,
 error handling at `0xc026c9cc`, a two-byte unregister fetch at `0xc026cd58`
 and eight report slots at `0xc026cf30`. HID flush at `0xc026c838` and reset
-at `0xc026d1a4` manage the independent error state. The guest exercises
-both poll modes, reset with both devices open, a stalled asynchronous
-report and recovery. It does not establish physical host timing.
+at `0xc026d1a4` manage the independent error state. The host check also
+executes the original ARM callbacks in Unicorn. `callbacks.rs` substitutes
+kernel helpers and verifies the drain order, timeout cancellations,
+receive URB fields on resume, error mapping, independent reset state,
+HID slot exhaustion and report setup bytes.
 
 The existing `/bin/aoa-test` entry point runs after `g_avh_lab` loads.
 That gadget requires a VExpress A9 guest and `dummy_udc`. The test also
@@ -78,14 +89,19 @@ verifies the host-side sysfs paths belong to `dummy_hcd.0`. Only the
 virtual endpoint receives the following transactions.
 
 1. Test a device already in accessory mode. Verify shared reads, polling,
-   bulk transfers through 16 KiB, USB reset, queue saturation and unplug.
+   a 65,537-byte transfer split at the 64 KiB limit, USB reset, queue
+   saturation and unplug. Exercise two USB runtime suspend cycles, with
+   partial data and with a blocked reader (`AVH-AOA-PM-PASS`). Stall each
+   bulk endpoint on the dummy controller, consume one `EPIPE` and verify
+   the returned bytes on the same handle (`AVH-AOA-HALT-PASS`).
 2. Start a synthetic pre-accessory device. Confirm that premature START
    stalls. Send GET_PROTOCOL (51), six NUL-terminated identification
    strings (52) and START (53) via usbfs. The fixture checks the contents,
    disconnects and reconnects as an accessory. Exercise versions 1 and 2
    and all four accessory product IDs across the suite.
-3. Exchange HID requests 54–57 and verify the three descriptor chunks in
-   each indexing mode. Disconnect with a blocking read in progress. An
+3. Exchange HID requests 54–57 and verify 141-byte and 128-byte descriptors
+   in each indexing mode, a stale-ID stall, a 16-bit ID and eight ordered
+   reports spanning 1 to 255 bytes. Disconnect with a blocking read in progress. An
    in-flight USB error can reach the reader as `EIO` before Linux's hub
    disconnect callback. After removal, stale descriptors must give
    `ENODEV`, including after the next attach.

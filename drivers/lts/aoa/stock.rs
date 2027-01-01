@@ -1,4 +1,5 @@
 // Validate the device API against the original 8.11 built-in driver tables.
+mod callbacks;
 #[path = "../stock_image.rs"]
 mod stock_image;
 
@@ -75,6 +76,7 @@ fn main() {
             .step_by(4)
             .any(|i| word(i) == 0xe3a02000 | request));
     }
+    callbacks::verify(&image);
     println!(
         "AVH-AOA stock USB IDs, class, file operations, transfer sizes and HID requests match"
     );

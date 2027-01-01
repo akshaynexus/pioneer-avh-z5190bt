@@ -94,41 +94,79 @@ static int handshake(struct usb_configuration *c, const struct usb_ctrlrequest *
 	return usb_ep_queue(c->cdev->gadget->ep0, req, GFP_ATOMIC);
 }
 
+/* Check a short descriptor tail, an exact two-packet descriptor, a
+ * 16-bit report ID and a burst at the host's eight-report limit.
+ */
+static const struct {
+	u16 id;
+	u8 request, index, length;
+} expected[] = {
+	{17, 54, 141, 0}, {17, 56, 0, 64}, {17, 56, 64, 64},
+	{17, 56, 128, 13}, {17, 57, 0, 7}, {17, 55, 0, 0},
+	{0x8a11, 54, 128, 0}, {0x8a11, 56, 0, 64}, {0x8a11, 56, 64, 64},
+	{0x8a11, 57, 0, 1}, {0x8a11, 57, 0, 63}, {0x8a11, 57, 0, 64},
+	{0x8a11, 57, 0, 65}, {0x8a11, 57, 0, 127}, {0x8a11, 57, 0, 128},
+	{0x8a11, 57, 0, 129}, {0x8a11, 57, 0, 255}, {0x8a11, 55, 0, 0},
+};
+
 static void check_data(struct usb_ep *ep, struct usb_request *req)
 {
-	unsigned int i;
-	unsigned int offset = step >= 1 && step <= 3 ? (step - 1) * 64 : 0;
+	unsigned int i, offset;
 	u8 *buf = req->buf;
 
-	if (req->status || req->actual != req->length)
+	if (step >= ARRAY_SIZE(expected) || req->status || req->actual != req->length)
 		return;
+	offset = expected[step].request == 56 ? expected[step].index : 0;
 	for (i = 0; i < req->actual; i++)
 		if (buf[i] != (u8)(i + offset))
 			return;
-	if (++step == 6)
+	if (++step == ARRAY_SIZE(expected))
 		WRITE_ONCE(passed, true);
+}
+
+/* Private loopback test request. Use a real stalled dummy endpoint so
+ * recovery must clear the halt on the correct pipe before the next URB.
+ */
+static int halt_bulk(struct usb_composite_dev *dev, u16 direction)
+{
+	struct usb_ep *ep;
+
+	if (direction != USB_DIR_IN && direction != USB_DIR_OUT)
+		return -EINVAL;
+	gadget_for_each_ep(ep, dev->gadget) {
+		int rc;
+
+		if (!ep->enabled || !ep->desc || !usb_endpoint_xfer_bulk(ep->desc) ||
+		    (ep->desc->bEndpointAddress & USB_DIR_IN) != direction)
+			continue;
+		rc = usb_ep_set_halt(ep);
+		if (rc)
+			return rc;
+		dev->req->length = 0;
+		dev->req->zero = 0;
+		return usb_ep_queue(dev->gadget->ep0, dev->req, GFP_ATOMIC);
+	}
+	return -ENODEV;
 }
 
 static int setup(struct usb_configuration *c, const struct usb_ctrlrequest *ctrl)
 {
-	static const struct {
-		u8 request, index, length;
-	} expected[] = {
-		{54, 141, 0}, {56, 0, 64}, {56, 64, 64}, {56, 128, 13},
-		{57, 0, 7}, {55, 0, 0},
-	};
 	struct usb_request *req = c->cdev->req;
 	unsigned int index;
 
 	if (!READ_ONCE(accessory))
 		return handshake(c, ctrl);
+	if (!protocol && ctrl->bRequestType == 0x40 && ctrl->bRequest == 0x7e &&
+	    !ctrl->wValue && !ctrl->wLength)
+		return halt_bulk(c->cdev, le16_to_cpu(ctrl->wIndex));
 	if (protocol == 1 || step >= ARRAY_SIZE(expected))
 		return -EOPNOTSUPP;
 	index = expected[step].index;
 	if (legacy_hid_index && expected[step].request == 56)
 		index /= 64;
 	if (ctrl->bRequestType != 0x40 ||
-	    ctrl->bRequest != expected[step].request || le16_to_cpu(ctrl->wValue) != 17 ||
+	    ctrl->bRequest != expected[step].request ||
+	    le16_to_cpu(ctrl->wValue) != expected[step].id ||
 	    le16_to_cpu(ctrl->wIndex) != index ||
 	    le16_to_cpu(ctrl->wLength) != expected[step].length)
 		return -EOPNOTSUPP;

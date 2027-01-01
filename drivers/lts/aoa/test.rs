@@ -206,9 +206,13 @@ fn remove() -> io::Result<()> {
 }
 
 fn bulk(acs: &mut File, len: usize, chunk: usize) -> io::Result<()> {
-    let bytes: Vec<_> = (0..len).map(|i| (i * 19 + len) as u8).collect();
+    let bytes: Vec<_> = (0..len)
+        .map(|i| ((i * 19 + len) ^ (i >> 8) ^ (i >> 13)) as u8)
+        .collect();
     assert_eq!(events(acs, IN | OUT, 0), OUT);
-    assert_eq!(acs.write(&bytes)?, len);
+    let written = acs.write(&bytes)?;
+    assert_eq!(written, len.min(65536));
+    acs.write_all(&bytes[written..])?;
     let mut data = vec![0; chunk];
     let mut offset = 0;
     while offset < len {
@@ -224,6 +228,95 @@ fn bulk(acs: &mut File, len: usize, chunk: usize) -> io::Result<()> {
     Ok(())
 }
 
+fn halted_pipes(dev: &Path, acs: &mut File) -> io::Result<()> {
+    let usb = usbfs(dev)?;
+    // Request 0x7e exists only in the loopback gadget. The host must
+    // notice each stall and recover without a USB reset or a second open.
+    control(&usb, 0x7e, 0x80, &mut [])?;
+    assert_eq!(events(acs, IN, 2000), ERR);
+    assert_eq!(acs.read(&mut [0]).unwrap_err().raw_os_error(), Some(32));
+    bulk(acs, 4097, 519)?;
+    control(&usb, 0x7e, 0, &mut [])?;
+    assert_eq!(acs.write(b"stalled")?, 7);
+    assert_eq!(events(acs, IN, 2000), ERR);
+    assert_eq!(acs.write(b"error").unwrap_err().raw_os_error(), Some(32));
+    bulk(acs, 512, 128)?;
+    println!("AVH-AOA-HALT-PASS");
+    Ok(())
+}
+
+fn power_transitions(dev: &Path, acs: &mut File, hid: &mut File) -> io::Result<()> {
+    assert!(dev.starts_with(DUMMY));
+    let power = dev.join("power");
+    let delay = power.join("autosuspend_delay_ms");
+    let previous = fs::read_to_string(&delay)?;
+    let set_power = |control: &str, state: &str| -> io::Result<()> {
+        fs::write(power.join("control"), control)?;
+        until(|| {
+            fs::read_to_string(power.join("runtime_status"))
+                .unwrap()
+                .trim()
+                == state
+        });
+        Ok(())
+    };
+    fs::write(&delay, "0")?;
+    acs.write_all(b"partial transfer")?;
+    assert_eq!(events(acs, IN, 2000), IN);
+    let mut prefix = [0; 8];
+    acs.read_exact(&mut prefix)?;
+    assert_eq!(&prefix, b"partial ");
+    set_power("auto", "suspended")?;
+    assert_eq!(events(acs, IN | OUT, 0), 0);
+    assert_eq!(open().unwrap_err().raw_os_error(), Some(113));
+    assert_eq!(
+        OpenOptions::new()
+            .write(true)
+            .open("/dev/aoaHID0")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(113)
+    );
+    assert_eq!(acs.read(&mut [0]).unwrap_err().raw_os_error(), Some(113));
+    assert_eq!(acs.write(b"blocked").unwrap_err().raw_os_error(), Some(113));
+    assert_eq!(
+        hid.write(&[17, 0, 1]).unwrap_err().raw_os_error(),
+        Some(113)
+    );
+    let id = 17u16;
+    assert_eq!(unsafe { ioctl(hid.as_raw_fd(), 0x40045002, &id) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(113));
+    set_power("on", "active")?;
+    assert_eq!(events(acs, IN, 0), IN);
+    let mut suffix = [0; 8];
+    acs.read_exact(&mut suffix)?;
+    assert_eq!(&suffix, b"transfer");
+    bulk(acs, 1025, 133)?;
+
+    // Suspend again with an empty receive buffer and a blocking reader.
+    // Resume must rearm exactly one IN transfer on the existing open.
+    let mut blocking = File::open("/dev/aoaACS0")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let reader = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        blocking.read(&mut [0; 1])
+    });
+    rx.recv().unwrap();
+    sleep(Duration::from_millis(25));
+    assert!(!reader.is_finished());
+    set_power("auto", "suspended")?;
+    until(|| reader.is_finished());
+    assert_eq!(
+        reader.join().unwrap().unwrap_err().raw_os_error(),
+        Some(113)
+    );
+    set_power("on", "active")?;
+    fs::write(delay, previous)?;
+    bulk(acs, 5120, 5120)?;
+    println!("AVH-AOA-PM-PASS");
+    Ok(())
+}
+
 fn reset(dev: &Path, acs: &mut File) -> io::Result<()> {
     let usb = usbfs(dev)?;
     // USBDEVFS_RESET on the enumerated dummy device, with ACS still open.
@@ -235,21 +328,47 @@ fn reset(dev: &Path, acs: &mut File) -> io::Result<()> {
 }
 
 fn check_hid(hid: &mut File) -> io::Result<()> {
-    let payload: Vec<u8> = (0..141).collect();
-    let fields = [17u16, 141];
-    let hdr = [17u32 | (141 << 16), payload.as_ptr() as u32];
-    let id = 17u16;
-    assert_eq!(
-        unsafe { ioctl(hid.as_raw_fd(), 0x40045000, fields.as_ptr()) },
-        0
-    );
-    assert_eq!(
-        unsafe { ioctl(hid.as_raw_fd(), 0x40085001, hdr.as_ptr()) },
-        0
-    );
-    assert_eq!(hid.write(&[17, 0]).unwrap_err().raw_os_error(), Some(5));
-    assert_eq!(hid.write(&[17, 0, 0, 1, 2, 3, 4, 5, 6])?, 7);
-    assert_eq!(unsafe { ioctl(hid.as_raw_fd(), 0x40045002, &id) }, 0);
+    for (id, len, reports) in [
+        (17u16, 141u16, &[7usize][..]),
+        (0x8a11, 128, &[1, 63, 64, 65, 127, 128, 129, 255][..]),
+    ] {
+        let payload: Vec<u8> = (0..len as u8).collect();
+        let fields = [id, len];
+        let hdr = [
+            u32::from(id) | (u32::from(len) << 16),
+            payload.as_ptr() as u32,
+        ];
+        if id == 0x8a11 {
+            // A report to the previous, unregistered ID must stall. The
+            // synchronous registration below orders its completion before
+            // the next write, without consuming the pending write error.
+            assert_eq!(hid.write(&[17, 0, 0])?, 1);
+        }
+        assert_eq!(
+            unsafe { ioctl(hid.as_raw_fd(), 0x40045000, fields.as_ptr()) },
+            0
+        );
+        assert_eq!(
+            unsafe { ioctl(hid.as_raw_fd(), 0x40085001, hdr.as_ptr()) },
+            0
+        );
+        assert_eq!(
+            hid.write(&id.to_le_bytes()).unwrap_err().raw_os_error(),
+            Some(5)
+        );
+        if id == 0x8a11 {
+            assert_eq!(
+                hid.write(&[0x11, 0x8a, 0]).unwrap_err().raw_os_error(),
+                Some(32)
+            );
+        }
+        for &size in reports {
+            let mut report = id.to_le_bytes().to_vec();
+            report.extend(0..size as u8);
+            assert_eq!(hid.write(&report)?, size);
+        }
+        assert_eq!(unsafe { ioctl(hid.as_raw_fd(), 0x40045002, &id) }, 0);
+    }
     until(|| {
         fs::read_to_string("/sys/module/g_avh_lab/parameters/passed")
             .unwrap()
@@ -312,8 +431,14 @@ fn standard() -> io::Result<()> {
     for len in [1024, 2049, 4096, 5120] {
         bulk(&mut acs, len, 8192)?;
     }
-    let mut hid = OpenOptions::new().write(true).open("/dev/aoaHID0")?;
+    bulk(&mut acs, 65537, 5137)?;
+    let mut hid = OpenOptions::new()
+        .write(true)
+        .custom_flags(2048)
+        .open("/dev/aoaHID0")?;
+    power_transitions(&dev, &mut acs, &mut hid)?;
     check_hid(&mut hid)?;
+    halted_pipes(&dev, &mut acs)?;
     println!("AVH-AOA USB major, HID class, shared opens, poll and ten-packet RX PASS");
     reset(&dev, &mut acs)?;
     // Reset reports EPIPE independently on each stream. The fixture has

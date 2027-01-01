@@ -18,6 +18,7 @@
 #define RX_PACKETS 10
 #define TX_LIMIT 16
 #define HID_TX_LIMIT 8
+enum { HALT_IN, HALT_OUT };
 
 static bool physical;
 module_param(physical, bool, 0444);
@@ -45,6 +46,7 @@ struct avh_phone {
 	struct semaphore report_slots;
 	atomic_t hid_error;
 	atomic_t writes, error;
+	unsigned long halted;
 	unsigned int tx_pipe, received, used, opens;
 	bool pending, suspended, gone;
 };
@@ -81,11 +83,16 @@ static void complete_rx(struct urb *urb)
 	 * userspace waits in poll without issuing another read. usb_kill_urb()
 	 * prevents resubmission while a port is being quiesced.
 	 */
-	if (!status && !urb->actual_length) {
+	if (!status && !urb->actual_length &&
+	    !READ_ONCE(p->suspended) && !READ_ONCE(p->gone)) {
 		status = usb_submit_urb(urb, GFP_ATOMIC);
 		if (!status)
 			return;
+		if (status == -EPERM && (READ_ONCE(p->suspended) || READ_ONCE(p->gone)))
+			status = -ENOENT; /* usb_kill_urb rejected resubmission */
 	}
+	if (urb->status == -EPIPE)
+		set_bit(HALT_IN, &p->halted);
 	save_error(p, status);
 	p->received = status ? 0 : urb->actual_length;
 	/* Publish the transfer buffer and length together to rx_idle(). */
@@ -107,9 +114,41 @@ static int start_rx(struct avh_phone *p)
 	p->used = p->received = 0;
 	WRITE_ONCE(p->pending, true);
 	rc = usb_submit_urb(p->rx, GFP_KERNEL);
-	if (rc)
+	if (rc) {
 		WRITE_ONCE(p->pending, false);
-	return rc;
+		/* 0xc026c2e8 preserves ENOMEM. A failed submission is
+		 * distinct from a completed bulk transaction that stalled.
+		 */
+		return rc == -ENOMEM ? rc : -EIO;
+	}
+	return 0;
+}
+
+/* A bulk STALL remains in effect until CLEAR_FEATURE. A reset indication
+ * and a failed HID control request also report EPIPE, but neither is a
+ * bulk halt. Quiesce only the affected pipe before clearing its toggle.
+ * Never sleep on endpoint zero from completion or poll.
+ */
+static int recover_pipes(struct avh_phone *p)
+{
+	int rc;
+
+	lockdep_assert_held(&p->io);
+	if (test_bit(HALT_IN, &p->halted)) {
+		usb_kill_urb(p->rx);
+		rc = usb_clear_halt(p->usb, p->rx->pipe);
+		if (rc)
+			return rc;
+		clear_bit(HALT_IN, &p->halted);
+	}
+	if (test_bit(HALT_OUT, &p->halted)) {
+		usb_kill_anchored_urbs(&p->submitted);
+		rc = usb_clear_halt(p->usb, p->tx_pipe);
+		if (rc)
+			return rc;
+		clear_bit(HALT_OUT, &p->halted);
+	}
+	return 0;
 }
 
 static int acs_open(struct inode *inode, struct file *file)
@@ -132,7 +171,9 @@ static int acs_open(struct inode *inode, struct file *file)
 		rc = 0;
 		if (!p->opens) {
 			atomic_set(&p->error, 0);
-			rc = start_rx(p);
+			rc = recover_pipes(p);
+			if (!rc)
+				rc = start_rx(p);
 		}
 		if (!rc) {
 			p->opens++;
@@ -148,6 +189,11 @@ static int hid_open(struct inode *inode, struct file *file)
 {
 	struct avh_phone *p = container_of(inode->i_cdev, struct avh_phone, hid_chr);
 
+	guard(mutex)(&p->io);
+	if (p->gone)
+		return -ENODEV;
+	if (p->suspended)
+		return -EHOSTUNREACH;
 	get_device(&p->hid);
 	file->private_data = p;
 	return stream_open(inode, file);
@@ -209,12 +255,12 @@ static __poll_t acs_poll(struct file *file, poll_table *wait)
 			/* Another descriptor may have consumed the error
 			 * during flush. Do not leave a polling reader idle.
 			 */
-			else if (!atomic_read(&p->error))
+			else if (!atomic_read(&p->error) && !test_bit(HALT_IN, &p->halted))
 				save_error(p, start_rx(p));
 		}
 		if (atomic_read(&p->writes) < TX_LIMIT)
 			mask |= EPOLLOUT | (legacy_poll ? EPOLLRDNORM : EPOLLWRNORM);
-		if (atomic_read(&p->error))
+		if (atomic_read(&p->error) || READ_ONCE(p->halted))
 			mask |= EPOLLERR;
 	}
 	mutex_unlock(&p->io);
@@ -223,21 +269,23 @@ static __poll_t acs_poll(struct file *file, poll_table *wait)
 
 static int check_io(struct avh_phone *p)
 {
-	int rc;
+	int rc, saved;
 
 	lockdep_assert_held(&p->io);
 	if (p->gone)
 		return -ENODEV;
 	if (p->suspended)
 		return -EHOSTUNREACH;
-	rc = atomic_xchg(&p->error, 0);
+	saved = atomic_xchg(&p->error, 0);
+	rc = recover_pipes(p);
+	if (rc)
+		return saved ?: rc;
 	if (rx_idle(p) && p->used == p->received) {
-		int ret = start_rx(p);
-
-		if (ret)
-			return ret;
+		rc = start_rx(p);
+		if (saved)
+			save_error(p, rc);
 	}
-	return rc;
+	return saved ?: rc;
 }
 
 static ssize_t acs_read(struct file *file, char __user *data, size_t size, loff_t *pos)
@@ -281,6 +329,8 @@ static void complete_tx(struct urb *urb)
 {
 	struct avh_phone *p = urb->context;
 
+	if (urb->status == -EPIPE)
+		set_bit(HALT_OUT, &p->halted);
 	save_error(p, urb->status);
 	atomic_dec(&p->writes);
 	wake_up_interruptible(&p->wait);
@@ -386,6 +436,15 @@ static int hid_flush(struct file *file, fl_owner_t owner)
 	return 0;
 }
 
+static int hid_status(struct avh_phone *p)
+{
+	if (READ_ONCE(p->gone))
+		return -ENODEV;
+	if (READ_ONCE(p->suspended))
+		return -EHOSTUNREACH;
+	return atomic_read(&p->hid_error) ? atomic_xchg(&p->hid_error, 0) : 0;
+}
+
 static ssize_t hid_write(struct file *file, const char __user *data, size_t size, loff_t *pos)
 {
 	struct avh_phone *p = file->private_data;
@@ -407,6 +466,13 @@ static ssize_t hid_write(struct file *file, const char __user *data, size_t size
 		return -ERESTARTSYS;
 	}
 
+	/* 0xc026c900 checks the saved completion error after reserving
+	 * a slot, before allocating a URB or accessing the user's report.
+	 * Recheck under io before submission in case reset raced the copy.
+	 */
+	rc = hid_status(p);
+	if (rc)
+		goto release_slot;
 	if (copy_from_user(&id, data, sizeof(id))) {
 		rc = -EFAULT;
 		goto release_slot;
@@ -433,12 +499,7 @@ static ssize_t hid_write(struct file *file, const char __user *data, size_t size
 			     (u8 *)setup, buf, size, complete_hid, p);
 	urb->transfer_flags |= URB_FREE_BUFFER;
 	mutex_lock(&p->io);
-	if (p->gone)
-		rc = -ENODEV;
-	else if (p->suspended)
-		rc = -EHOSTUNREACH;
-	else
-		rc = atomic_xchg(&p->hid_error, 0);
+	rc = hid_status(p);
 	if (!rc) {
 		usb_anchor_urb(urb, &p->reports);
 		rc = usb_submit_urb(urb, GFP_KERNEL);
@@ -625,8 +686,8 @@ static int pause_io(struct usb_interface *intf)
 	mutex_lock(&p->io);
 	WRITE_ONCE(p->suspended, true);
 	drain(&p->submitted);
-	drain(&p->reports);
 	usb_kill_urb(p->rx);
+	drain(&p->reports);
 	mutex_unlock(&p->io);
 	wake_up_interruptible(&p->wait);
 	return 0;
@@ -644,18 +705,28 @@ static int restart_io(struct usb_interface *intf, bool reset)
 
 	mutex_lock(&p->io);
 	WRITE_ONCE(p->suspended, false);
-	if (reset)
+	if (reset) {
+		/* USB reset already cleared both bulk endpoint halts. */
+		p->halted = 0;
 		atomic_set(&p->hid_error, -EPIPE);
+	}
 	if (p->opens) {
 		if (reset)
 			atomic_set(&p->error, -EPIPE);
-		if (reset || p->received == p->used)
+		if (!test_bit(HALT_IN, &p->halted) && (reset || p->received == p->used))
 			rc = start_rx(p);
-		save_error(p, rc);
+		/* 0xc026c36c..0xc026c38c finishes resume even if RX
+		 * submission failed. Expose the failure to the open file
+		 * and let the next operation rearm the receive transfer.
+		 */
+		if (rc) {
+			atomic_cmpxchg(&p->error, 0, rc);
+			dev_warn_ratelimited(&intf->dev, "receive restart failed: %d\n", rc);
+		}
 	}
 	mutex_unlock(&p->io);
 	wake_up_interruptible(&p->wait);
-	return rc;
+	return 0;
 }
 
 static int resume(struct usb_interface *intf)
@@ -689,6 +760,12 @@ static int __init avh_init(void)
 		return rc;
 	rc = class_register(&hid_class);
 	if (!rc) {
+		/* The isolated dummy bus can exercise the real USB core PM
+		 * callbacks on demand. The receiver keeps its system-sleep
+		 * policy, so idle time cannot suspend an active projection.
+		 */
+		avh_driver.supports_autosuspend =
+			of_machine_is_compatible("arm,vexpress,v2p-ca9");
 		rc = usb_register(&avh_driver);
 		if (!rc)
 			return 0;
