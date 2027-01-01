@@ -23,7 +23,8 @@ grep -qx '# CONFIG_ARM_APPENDED_DTB is not set' "$kernel/.config"
 for name in mn_nor_probe mn_nor_geometry gerda_cycles gerda_program mn_in mn_out sio_enable \
     sio_disable sio_divisor sio_configure sio_status_masks sio_cts_blocked gerda_gpio_direction \
     gerda_boot_pins gerda_backup_off gerda_gpio_sample gerda_gpio_mode gerda_gpio_write gerda_smsc_translate gerda_timer_init \
-    twd_local_timer_of_register gic_irq_domain_translate; do
+    twd_local_timer_of_register gic_irq_domain_translate gerda_nor_setup gerda_nor_program \
+    gerda_nor_erase_range; do
     grep -Eq " [tT] $name$" "$kernel/System.map" || { echo "Missing board code: $name"; exit 1; }
 done
 if grep -qx CONFIG_AVH_GERDA_DMA_ALIGN=y "$kernel/.config"; then
@@ -74,6 +75,9 @@ entry=$(llvm-readelf -s "$kernel/arch/arm/boot/compressed/vmlinux" |
 [[ $entry =~ ^[[:xdigit:]]{8}$ ]]
 rustc -O --edition 2021 -L "native=$repo/tools/lib" "$here/registers.rs" -o "$work/registers"
 "$work/registers" "$kernel" "$avh" "$out/gerda-linux6.dtb" "$entry" | tee "$out/registers.log"
+# Program and erase are compared on a register model. No flash is written.
+rustc -O --edition 2021 -L "native=$repo/tools/lib" "$here/nor-reference.rs" -o "$work/nor-reference"
+"$work/nor-reference" "$avh" "$kernel/drivers/avh-gerda/gerda-nor.o" | tee "$out/nor.log"
 # Use VExpress's LAN9118 address and interrupt with the Gerda board setup.
 # No host network, and no changes to either input DTB.
 rustc --edition 2021 -Dwarnings "$here/ethernet.rs" -o "$work/ethernet"

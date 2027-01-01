@@ -1,20 +1,319 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* The stock NOR driver reads via aperture zero. No write or erase cycles. */
+/*
+ * Gerda-C MN SPI NOR. Reads go through memory aperture zero. Program and
+ * erase follow the 8.11 mn_nor_write/mn_nor_erase register order and are
+ * offered only with gerda_nor.writable=1, because this flash also holds
+ * the boot image and the mounted root filesystem.
+ */
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/magic.h>
+#include <linux/module.h>
 #include <linux/mtd/mtd.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/sizes.h>
+#include <linux/unaligned.h>
+
+/* Controller bank, selected by chip-select count: (num-cs >> 1) * 0x200. */
+#define NOR_ERASE_CHIP		0x014
+#define NOR_ERASE_SECTOR	0x01c
+#define NOR_ERASE_ADDR		0x024
+#define NOR_MODE		0x030
+#define NOR_CLOCK		0x034
+#define NOR_RC			0x038
+#define NOR_SECMD		0x048
+#define NOR_STATUS		0x050
+#define NOR_SECMD_4B		0x070
+#define NOR_OPCODE		0x09c
+#define NOR_ADDR_MODE		0x0f0
+#define NOR_AT			0x100
+#define NOR_ID_CTRL		0x104
+#define NOR_ID_ADDR		0x108
+#define NOR_ID_CMD		0x10c
+#define NOR_ID_DATA		0x120
+#define NOR_ID_CS		0x128
+#define NOR_PROG_MODE		0x130
+#define NOR_ID_ENABLE		0x148
+#define NOR_ID_START		0x14c
+#define NOR_ID_BUSY		BIT(4)
+/* Program window, resource two. */
+#define NOR_PROG_COUNT		0x000
+#define NOR_PROG_ADDR		0x008
+#define NOR_PROG_START		0x00c
+#define NOR_PROG_DATA		0x100
+
+#define NOR_JEDEC		0xc2201a	/* mx66l51235f */
+#define NOR_HEADER_MAGIC	0xa55a5aa5
+#define NOR_HEADER_DEBUG	0x7000
+#define NOR_HEADER_USB_HUB	0x6000
+
+/* The stock loops never time out. Bound each wait. */
+#define NOR_SPINS		1000000
+
+static bool writable;
+module_param(writable, bool, 0444);
+MODULE_PARM_DESC(writable, "Enable program and erase of the boot flash");
+
+struct gerda_nor_hw {
+	void __iomem *regs;	/* resource one */
+	void __iomem *prog;	/* resource two */
+	u32 cs;
+	u32 mult;
+	u32 phys;		/* aperture bus address used for programming */
+};
 
 struct mn_nor {
 	struct mtd_info mtd;
 	void __iomem *window;
+	struct mutex lock;
+	struct gerda_nor_hw hw;
+	bool debug_serial;
+	bool usb_hub;
 };
+
+static void __iomem *gerda_nor_bank(struct gerda_nor_hw *hw)
+{
+	return hw->regs + (hw->cs >> 1) * 0x200;
+}
+
+static noinline int gerda_nor_wait(void __iomem *reg, u32 mask, u32 want)
+{
+	unsigned int spins;
+
+	for (spins = 0; spins < NOR_SPINS; spins++) {
+		if ((readl(reg) & mask) == want)
+			return 0;
+		cond_resched();
+	}
+	return -ETIMEDOUT;
+}
+
+/*
+ * Image+0x248f58..0x249144: manual RDID. The stock probe clocks five bytes,
+ * mult bytes per data-register read, and compares bytes 0, mult and 2*mult.
+ */
+static noinline int gerda_nor_read_id(struct gerda_nor_hw *hw, u32 *jedec)
+{
+	void __iomem *bank = gerda_nor_bank(hw);
+	u32 mult = hw->mult, total = 5 * mult, n, i;
+	u8 id[10];
+	int ret;
+
+	if (!mult || total > sizeof(id))
+		return -EINVAL;
+	writel(1, bank + NOR_ID_ENABLE);
+	ret = gerda_nor_wait(bank + NOR_ID_ENABLE, NOR_ID_BUSY, NOR_ID_BUSY);
+	if (ret)
+		return ret;
+	writel(total ? 0x81 : 1, bank + NOR_ID_CTRL);
+	writel(0x9f, bank + NOR_ID_CMD);
+	writel(hw->cs & 1, bank + NOR_ID_CS);
+	writel(1, bank + NOR_ID_START);
+	ret = gerda_nor_wait(bank + NOR_ID_START, NOR_ID_BUSY, 0);
+	if (ret)
+		goto out;
+	writel(0, bank + NOR_ID_CMD);
+	writel(0, bank + NOR_ID_ADDR);
+	for (n = 0; n < total; n += mult) {
+		u32 word;
+
+		writel(n == total - mult ? 0x8 : 0x88, bank + NOR_ID_CTRL);
+		writel(1, bank + NOR_ID_START);
+		ret = gerda_nor_wait(bank + NOR_ID_START, NOR_ID_BUSY, 0);
+		if (ret)
+			goto out;
+		word = readl(bank + NOR_ID_DATA);
+		for (i = 0; i < mult; i++)
+			id[n + i] = word >> (8 * i);
+	}
+	*jedec = id[0] << 16 | id[mult] << 8 | id[2 * mult];
+out:
+	writel(0, bank + NOR_ID_ENABLE);
+	return ret;
+}
+
+/* Controller setup performed by the 8.11 probe before it registers the MTD. */
+static noinline __used int gerda_nor_setup(struct gerda_nor_hw *hw)
+{
+	void __iomem *bank = gerda_nor_bank(hw);
+	u32 jedec = 0;
+	int ret;
+
+	hw->mult = readl(bank + NOR_MODE);
+	/* Only one device per select fits the pinned 64 MiB aperture. */
+	if (hw->mult != 1)
+		return -ENODEV;
+	ret = gerda_nor_read_id(hw, &jedec);
+	if (ret)
+		return ret;
+	if (jedec != NOR_JEDEC)
+		return -ENODEV;
+	if (readl(bank + NOR_SECMD) != 0x20)
+		writel(0x20, bank + NOR_SECMD);
+	if (readl(bank + NOR_SECMD_4B) != 0x21)
+		writel(0x21, bank + NOR_SECMD_4B);
+	writel(1, bank + NOR_ADDR_MODE);
+	/* Logged by the stock driver as clk, rc and at. */
+	readl(bank + NOR_CLOCK);
+	readl(bank + NOR_RC);
+	readl(bank + NOR_AT);
+	return 0;
+}
+
+static void gerda_nor_command(struct gerda_nor_hw *hw, u32 opcode)
+{
+	void __iomem *bank = gerda_nor_bank(hw);
+
+	writel(opcode, bank + NOR_OPCODE);
+	writel(1, bank + NOR_ADDR_MODE);
+}
+
+static noinline int gerda_nor_start(struct gerda_nor_hw *hw)
+{
+	int ret;
+
+	writel(1, hw->prog + NOR_PROG_START);
+	cond_resched();
+	ret = gerda_nor_wait(hw->prog + NOR_PROG_START, ~0U, 0);
+	if (ret)
+		return ret;
+	return gerda_nor_wait(gerda_nor_bank(hw) + NOR_STATUS, 0xf, 0);
+}
+
+/*
+ * Image+0x2486e4: 8-byte units padded with 0xff, until the flash address is
+ * 32-byte aligned, the source is word aligned and at least 32 bytes remain.
+ */
+static noinline int gerda_nor_program_unaligned(struct gerda_nor_hw *hw, u32 addr,
+						size_t len, size_t *retlen,
+						const u8 *buf)
+{
+	int ret;
+
+	while (len) {
+		u32 offset = addr & 7, chunk = min_t(size_t, 8 - offset, len);
+		u8 data[8];
+
+		if (!(addr & 31) && !((uintptr_t)buf & 3) && len > 31)
+			break;
+		memset(data, 0xff, sizeof(data));
+		memcpy(data + offset, buf, chunk);
+		writel((hw->cs << 8) + 1, hw->prog + NOR_PROG_COUNT);
+		writel(addr & ~7U, hw->prog + NOR_PROG_ADDR);
+		writel(get_unaligned_le32(data), hw->prog + NOR_PROG_DATA);
+		writel(get_unaligned_le32(data + 4), hw->prog + NOR_PROG_DATA + 4);
+		writel(1, hw->prog + NOR_PROG_START);
+		*retlen += chunk;
+		cond_resched();
+		ret = gerda_nor_wait(hw->prog + NOR_PROG_START, ~0U, 0);
+		if (!ret)
+			ret = gerda_nor_wait(gerda_nor_bank(hw) + NOR_STATUS, 0xf, 0);
+		if (ret)
+			return ret;
+		addr += chunk;
+		buf += chunk;
+		len -= chunk;
+	}
+	return 0;
+}
+
+/* Image+0x2487fc. Bursts are naturally aligned powers of two up to 256. */
+static noinline __used int gerda_nor_program(struct gerda_nor_hw *hw, u32 to, size_t len,
+				      size_t *retlen, const u8 *buf)
+{
+	size_t done;
+	int ret;
+
+	/* Image+0x248840: write enable, then the program-only mode bit. */
+	writel(6, gerda_nor_bank(hw) + NOR_OPCODE);
+	writel(1, gerda_nor_bank(hw) + NOR_PROG_MODE);
+	writel(1, gerda_nor_bank(hw) + NOR_ADDR_MODE);
+	ret = gerda_nor_program_unaligned(hw, hw->phys + to, len, retlen, buf);
+	done = *retlen;
+	while (!ret && len - done >= 32) {
+		u32 addr = hw->phys + to + done, i;
+		u32 burst = 1U << min_t(u32, addr ? __ffs(addr) : 31,
+					__fls(len - done));
+
+		if (burst > 256)
+			burst = 256;
+		/* An unaligned source stays on the 8-byte path above. */
+		if (burst < 32)
+			break;
+		writel((hw->cs << 8) + burst / 8, hw->prog + NOR_PROG_COUNT);
+		writel(addr, hw->prog + NOR_PROG_ADDR);
+		for (i = 0; i < burst / 4; i++)
+			writel(get_unaligned_le32(buf + done + 4 * i),
+			       hw->prog + NOR_PROG_DATA + 4 * i);
+		*retlen += burst;
+		done += burst;
+		ret = gerda_nor_start(hw);
+	}
+	if (!ret && done != len)
+		ret = gerda_nor_program_unaligned(hw, hw->phys + to + done,
+						  len - done, retlen, buf + done);
+	gerda_nor_command(hw, 4);	/* write disable */
+	return ret;
+}
+
+/*
+ * Sleep first, then poll, halving the estimate down to 4 ms like stock.
+ * Stock waits forever. Give up after four estimates plus five seconds;
+ * the bound is a port choice and no datasheet limit.
+ */
+static noinline int gerda_nor_erase_wait(void __iomem *reg, u64 usecs)
+{
+	u64 waited = 0, limit = 4 * usecs + 5 * USEC_PER_SEC;
+
+	do {
+		if (waited > limit)
+			return -ETIMEDOUT;
+		if (usecs > 20000)
+			msleep(div_u64(usecs, 1000));
+		else
+			usleep_range(usecs - 2000, usecs);
+		waited += usecs;
+		usecs = max_t(u64, usecs >> 1, 4000);
+	} while (readl(reg));
+	return 0;
+}
+
+/* Image+0x249460. A whole-device request issues one chip erase. */
+static noinline __used int gerda_nor_erase_range(struct gerda_nor_hw *hw, u32 addr,
+					  u32 len, u32 size, u32 block)
+{
+	void __iomem *bank = gerda_nor_bank(hw);
+	u32 shift = hw->mult - 1, select = 4 * (hw->cs & 1);
+	int ret;
+
+	if (len == size) {
+		writel(6, bank + NOR_OPCODE);
+		writel(1, bank + NOR_ERASE_CHIP + select);
+		writel(1, bank + NOR_ADDR_MODE);
+		ret = gerda_nor_erase_wait(bank + NOR_ERASE_CHIP + select,
+					   3000ULL * ((size >> shift) >> 12));
+		gerda_nor_command(hw, 4);
+		return ret;
+	}
+	for (; len; addr += block, len -= block) {
+		writel(6, bank + NOR_OPCODE);
+		writel((addr & 0x1fffffff) >> shift, bank + NOR_ERASE_ADDR);
+		writel(1, bank + NOR_ERASE_SECTOR + select);
+		writel(1, bank + NOR_ADDR_MODE);
+		ret = gerda_nor_erase_wait(bank + NOR_ERASE_SECTOR + select,
+					   3000ULL * ((block >> shift) >> 12));
+		gerda_nor_command(hw, 4);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
 
 /* The boot command selects mtdblock1 by ordinal. A valid magic word in
  * the aperture alone says nothing about partition order or boundaries.
- * The upper three controller resources are checked but never mapped.
+ * The upper controller resources are checked, and mapped only for writes.
  */
 static bool mn_nor_layout(struct platform_device *pdev)
 {
@@ -78,14 +377,48 @@ static int mn_read(struct mtd_info *mtd, loff_t from, size_t len,
 	*retlen = 0;
 	if (from < 0 || from > mtd->size || len > mtd->size - from)
 		return -EINVAL;
+	/* The aperture is not readable while a program cycle is running. */
+	mutex_lock(&nor->lock);
 	memcpy_fromio(buf, nor->window + (size_t)from, len);
+	mutex_unlock(&nor->lock);
 	*retlen = len;
 	return 0;
 }
 
+static int mn_write(struct mtd_info *mtd, loff_t to, size_t len,
+		    size_t *retlen, const u_char *buf)
+{
+	struct mn_nor *nor = container_of(mtd, struct mn_nor, mtd);
+	int ret;
+
+	*retlen = 0;
+	if (to < 0 || to > mtd->size || len > mtd->size - to)
+		return -EINVAL;
+	mutex_lock(&nor->lock);
+	ret = gerda_nor_program(&nor->hw, to, len, retlen, buf);
+	mutex_unlock(&nor->lock);
+	return ret;
+}
+
+static int mn_erase(struct mtd_info *mtd, struct erase_info *instr)
+{
+	struct mn_nor *nor = container_of(mtd, struct mn_nor, mtd);
+	u32 rem;
+	int ret;
+
+	div_u64_rem(instr->len, mtd->erasesize, &rem);
+	if (rem || instr->addr > mtd->size || instr->len > mtd->size - instr->addr)
+		return -EINVAL;
+	mutex_lock(&nor->lock);
+	ret = gerda_nor_erase_range(&nor->hw, instr->addr, instr->len, mtd->size,
+				    mtd->erasesize);
+	mutex_unlock(&nor->lock);
+	return ret;
+}
+
 /* Image+0x240d18 uses the mx66l51235f table to publish this geometry
- * for the 64 MiB aperture. These are metadata only. Keep the ROM flags
- * and leave the write and erase operations absent.
+ * for the 64 MiB aperture. The read-only default keeps the ROM flags
+ * and leaves the write and erase operations absent.
  */
 static noinline void mn_nor_geometry(struct mtd_info *mtd, resource_size_t size)
 {
@@ -97,6 +430,42 @@ static noinline void mn_nor_geometry(struct mtd_info *mtd, resource_size_t size)
 	mtd->writebufsize = 256;
 }
 
+/*
+ * The 8.11 probe reads two words from the "header" partition. Without the
+ * magic it silences the debug UART and refuses external USB hubs. Those
+ * policies live in the stock 8250 and USB core, which this port does not
+ * change. Report the flags so userspace can apply them.
+ */
+static bool mn_nor_flag(struct mn_nor *nor, u32 offset)
+{
+	return readl(nor->window + 0x3bf8000 + offset) == NOR_HEADER_MAGIC;
+}
+
+static ssize_t debug_serial_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct mn_nor *nor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", nor->debug_serial);
+}
+static DEVICE_ATTR_RO(debug_serial);
+
+static ssize_t usb_hub_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct mn_nor *nor = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", nor->usb_hub);
+}
+static DEVICE_ATTR_RO(usb_hub);
+
+static struct attribute *mn_nor_attrs[] = {
+	&dev_attr_debug_serial.attr,
+	&dev_attr_usb_hub.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mn_nor);
+
 static int mn_nor_probe(struct platform_device *pdev)
 {
 	static const char * const parsers[] = { "ofpart", NULL };
@@ -104,6 +473,7 @@ static int mn_nor_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct mn_nor *nor;
 	struct mtd_info *mtd;
+	int ret;
 
 	if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
 		return -ENODEV;
@@ -113,6 +483,7 @@ static int mn_nor_probe(struct platform_device *pdev)
 	nor = devm_kzalloc(dev, sizeof(*nor), GFP_KERNEL);
 	if (!nor)
 		return -ENOMEM;
+	mutex_init(&nor->lock);
 	nor->window = devm_ioremap_resource(dev, res);
 	if (IS_ERR(nor->window))
 		return PTR_ERR(nor->window);
@@ -127,6 +498,28 @@ static int mn_nor_probe(struct platform_device *pdev)
 	mtd_set_of_node(mtd, dev->of_node);
 	mn_nor_geometry(mtd, resource_size(res));
 	mtd->_read = mn_read;
+	if (writable) {
+		if (of_machine_is_compatible("arm,vexpress,v2p-ca9"))
+			return dev_err_probe(dev, -EINVAL, "no NOR controller in the VM\n");
+		nor->hw.regs = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(nor->hw.regs))
+			return PTR_ERR(nor->hw.regs);
+		nor->hw.prog = devm_platform_ioremap_resource(pdev, 2);
+		if (IS_ERR(nor->hw.prog))
+			return PTR_ERR(nor->hw.prog);
+		nor->hw.cs = 2;
+		nor->hw.phys = res->start;
+		ret = gerda_nor_setup(&nor->hw);
+		if (ret)
+			return dev_err_probe(dev, ret, "NOR controller setup failed\n");
+		mtd->type = MTD_NORFLASH;
+		mtd->flags = MTD_CAP_NORFLASH;
+		mtd->_write = mn_write;
+		mtd->_erase = mn_erase;
+	}
+	nor->debug_serial = mn_nor_flag(nor, NOR_HEADER_DEBUG);
+	nor->usb_hub = mn_nor_flag(nor, NOR_HEADER_USB_HUB);
+	platform_set_drvdata(pdev, nor);
 	return mtd_device_parse_register(mtd, parsers, NULL, NULL, 0);
 }
 
@@ -141,6 +534,7 @@ static struct platform_driver mn_nor = {
 		.name = "gerda-rom",
 		.of_match_table = mn_nor_match,
 		.suppress_bind_attrs = true,
+		.dev_groups = mn_nor_groups,
 	},
 	.probe = mn_nor_probe,
 };
