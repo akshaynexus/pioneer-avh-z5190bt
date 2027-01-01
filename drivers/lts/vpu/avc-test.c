@@ -3,12 +3,15 @@
 #include "vpu-test.h"
 #include "avc-stream.h"
 #include "avc-sample.h"
+#include "avc-moving.h"
+#include "software-check.h"
 
 enum {
 	RUN = 0x00, DOWNLOAD = 0x04, PC = 0x18,
 	CODE = 0x100, WORK = 0x104, PARAM = 0x108, RD = 0x120, WR = 0x124,
 	BUSY = 0x160, COMMAND = 0x164, SEQ_INIT = 1, SEQ_END = 2,
-	PICTURE = 3, SET_FRAME = 4,
+	PICTURE = 3, SET_FRAME = 4, CLEAR_EOS = 6, FLUSH = 8,
+	STREAM_PARAM = 0x114, EOS_BIT = 4, PACKET = 1024, PICTURES = 120,
 	CODE_BYTES = 0x3e000, WORK_BYTES = 0x22e900, PARAM_BYTES = 0x2800,
 	PS_BYTES = 0x80000, SLICE_BYTES = 0x17e800, RING_BYTES = 16384,
 	BIT_WORDS = 0x17000,
@@ -42,10 +45,13 @@ extern int VPU_DecIssueSeqInit(void *), VPU_DecCompleteSeqInit(void *, u32 *);
 extern int VPU_DecRegisterFrameBuffer(void *, struct frame *, u32, u32, u32, u32);
 extern int VPU_DecGetFrameBuffer(void *, u32, struct frame *);
 extern int VPU_DecStartOneFrame(void *, u32 *), VPU_DecGetOutputInfo(void *, u32 *);
+extern int VPU_DecBitBufferFlush(void *);
+extern void *memcpy(void *, const void *, u32), *memset(void *, int, u32);
 extern int mprotect(void *, u32, int), memcmp(const void *, const void *, u32);
 extern u32 alarm(u32);
+static unsigned char captured[PICTURES][PACKET];
 
-/* These three synchronous calls wait inside libvpu. A separate process
+/* These synchronous calls wait inside libvpu. A separate process
  * acknowledges the commands in shared RAM. It never runs the codec.
  */
 static void acknowledge(u32 reg, u32 expected)
@@ -64,9 +70,14 @@ static int start_peer(void)
 
 	CHECK(child >= 0);
 	if (!child) {
-		alarm(5);
+		alarm(15);
 		acknowledge(RUN, 1);
 		acknowledge(COMMAND, SET_FRAME);
+		acknowledge(COMMAND, FLUSH);
+		for (u32 epoch = 0; epoch < 2; epoch++) {
+			acknowledge(COMMAND, CLEAR_EOS);
+			acknowledge(COMMAND, FLUSH);
+		}
 		acknowledge(COMMAND, SEQ_END);
 		_exit(0);
 	}
@@ -140,10 +151,24 @@ static void check_sequence(struct avc_stream *s, u32 ps)
 	CHECK(info[0] == 64 && info[1] == 64 && info[12] == 2);
 }
 
+static void no_picture(void *h)
+{
+	u32 output[0x2a8 / 4] = {0};
+
+	/* Explicit no-picture response. Never report a decoded frame. */
+	vdi_write_register(0, 0x1d8, 0);
+	vdi_write_register(0, 0x1dc, ~0U);
+	vdi_write_register(0, 0x1c4, ~0U);
+	complete(PICTURE);
+	CHECK(!VPU_DecGetOutputInfo(h, output));
+	CHECK(output[0] == ~0U && output[1] == ~0U && !output[8]);
+	CHECK(!GetPendingInst(0) && VPU_DecGetOutputInfo(h, output) == 11);
+}
+
 static void check_picture(void *h, u32 base, u32 slice)
 {
 	struct frame frames[2] = {0}, received;
-	u32 picture[32] = {0}, output[0x2a8 / 4] = {0};
+	u32 picture[32] = {0};
 
 	for (u32 i = 0; i < 2; i++) {
 		frames[i].y = base + 8192 * i;
@@ -158,13 +183,69 @@ static void check_picture(void *h, u32 base, u32 slice)
 	CHECK(!VPU_DecGetFrameBuffer(h, 1, &received));
 	CHECK(!memcmp(&received, &frames[1], sizeof(received)));
 	CHECK(!VPU_DecStartOneFrame(h, picture));
-	/* Explicit no-picture response. Never report a decoded frame. */
-	vdi_write_register(0, 0x1d8, 0);
-	vdi_write_register(0, 0x1dc, ~0U);
-	vdi_write_register(0, 0x1c4, ~0U);
-	complete(PICTURE);
-	CHECK(!VPU_DecGetOutputInfo(h, output));
-	CHECK(output[0] == ~0U && output[1] == ~0U && !output[8]);
+	no_picture(h);
+}
+
+static void check_stream(struct avc_stream *s)
+{
+	unsigned char packet[PACKET];
+	u32 picture[32] = {0}, rd, wr, room, cursor = 0, splits = 0, exact = 0;
+	void *h = s->decoder;
+
+	CHECK(!VPU_DecBitBufferFlush(h));
+	CHECK(vdi_read_register(0, RD) == s->base && vdi_read_register(0, WR) == s->base);
+	for (u32 i = 0; i < PICTURES; i++) {
+		const u32 n = i % 6, len = starts[n + 1] - starts[n];
+		u32 first = RING_BYTES - cursor;
+		int last = i % 60 == 59;
+
+		/* Complete each AU with an Annex B filler-data NAL. The 1024-byte
+		 * transfer forces repeated exact and split wraps in the live ring.
+		 */
+		CHECK(starts[n + 1] <= sizeof(moving) && len <= PACKET - 6);
+		memcpy(packet, moving + starts[n], len);
+		memcpy(packet + len, "\0\0\0\1\014", 5);
+		memset(packet + len + 5, 0xff, PACKET - len - 6);
+		packet[PACKET - 1] = 0x80;
+		CHECK(avc_queue(s, packet, PACKET) == AVC_QUEUED);
+		CHECK(!VPU_DecStartOneFrame(h, picture) && GetPendingInst(0) == h);
+		CHECK(vdi_read_register(0, RD) == s->base + cursor);
+		if (first < PACKET)
+			splits++;
+		else if (first == PACKET)
+			exact++;
+		if (first > PACKET)
+			first = PACKET;
+		memcpy(captured[i], s->user + cursor, first);
+		if (first < PACKET)
+			memcpy(captured[i] + first, s->user, PACKET - first);
+		CHECK(!memcmp(packet, captured[i], PACKET));
+		cursor = (cursor + PACKET) % RING_BYTES;
+		CHECK(vdi_read_register(0, WR) == s->base + cursor);
+		CHECK(!(vdi_read_register(0, STREAM_PARAM) & EOS_BIT));
+		if (last) {
+			CHECK(avc_end(s) == AVC_QUEUED && avc_end(s) == AVC_ENDED);
+			CHECK(vdi_read_register(0, STREAM_PARAM) & EOS_BIT);
+			CHECK(avc_queue(s, packet, PACKET) == AVC_ENDED);
+			CHECK(avc_restart(s, 0) == AVC_BUSY);
+			CHECK(vdi_read_register(0, WR) == s->base + cursor);
+		}
+		if (!i)
+			CHECK(VPU_WaitInterrupt(0, 1) == -1 && GetPendingInst(0) == h);
+		vdi_write_register(0, RD, s->base + cursor);
+		no_picture(h);
+		CHECK(!VPU_DecGetBitstreamBuffer(h, &rd, &wr, &room));
+		CHECK(rd == s->base + cursor && wr == rd && room == RING_BYTES - 2560);
+		if (last) {
+			cursor = i + 1 == PICTURES ? 0 : RING_BYTES - 64;
+			CHECK(avc_restart(s, RING_BYTES) == AVC_INVALID);
+			CHECK(avc_restart(s, cursor) == AVC_QUEUED);
+			CHECK(!(vdi_read_register(0, STREAM_PARAM) & EOS_BIT));
+			CHECK(!GetPendingInst(0) && vdi_read_register(0, WR) == s->base + cursor);
+		}
+	}
+	CHECK(exact == 3 && splits == 4 && !VPU_IsBusy(0));
+	CHECK(VPU_WaitInterrupt(0, 0) == -1);
 }
 
 void check_decoder(void)
@@ -213,6 +294,7 @@ void check_decoder(void)
 	CHECK(slice.user != (void *)-1 && !vdi_attach_dma_memory(0, &slice));
 	w->slice = slice.offset;
 	check_picture(stream.decoder, frames.offset, slice.offset);
+	check_stream(&stream);
 	CHECK(!VPU_DecClose(stream.decoder) && !VPU_GetOpenInstanceNum(0));
 	CHECK(waitpid(child, &status, 0) == child && !status);
 	/* DecClose releases the attached slice, MV and parameter-set slots.
@@ -227,4 +309,7 @@ void check_decoder(void)
 	CHECK(!VPU_DeInit(0) && !vdi_release(0));
 	*w = (struct workspace){0};
 	SAY("AVH-VPU-AVC-PASS");
+	check_pixels(&captured[0][0], sizeof(captured),
+		     "AVH-VIDEO width=64 height=64 frames=120 adler32=49653d87\n");
+	SAY("AVH-VPU-STREAM-PASS");
 }

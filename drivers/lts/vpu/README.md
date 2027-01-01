@@ -64,6 +64,42 @@ for the additional slice workspace. Its VM token is outside the video
 pool and grants no driver mapping or release rights. The probe verifies
 that close unmaps it and that the private allocation budget is reusable.
 
+### Sustained input, end of stream and restart
+
+`AVH-VPU-STREAM-PASS` exercises 120 picture submissions through the original
+ARM library. The [six-picture sequence](avc-moving.h) moves an eight-pixel
+vertical stripe across a 64 × 64 image. Luma is 176 inside the stripe and
+48 elsewhere. U and V are 96 and 208. The Baseline stream was encoded at
+60/1 with libx264, QP 12, one reference, no B pictures, AUDs and no SEI.
+Repeating it 20 times gives 20 IDR and 100 P pictures. Each access unit
+includes a filler-data NAL to complete a 1024-byte transfer. The test checks
+all 122880 bytes in the actual ring, including three exact wraps and four
+transfers split between the end and start of the ring.
+
+The probe flushes the previous bitstream and verifies a timed-out interrupt
+wait leaves the submitted picture pending. At each 60th submission it
+marks EOS using a zero-length update. The [input helper](avc-stream.h)
+blocks additional data until restart. It checks the pending instance
+before entering the library's reset path, which can acquire a mutex still
+held by the submitting thread. Once the no-picture completion releases
+that instance, restart clears EOS and resets both cursors. Publication
+resumes only after the library returns the requested positions.
+
+| 8.11 `libvpu` Thumb location | Probe observation |
+| --- | --- |
+| `0x7806..0x7872` | A zero update sets bit 2 of the current stream parameter at register 0x114. |
+| `0x7874..0x7938` | An update of −1 takes the lock, clears bit 2 and issues command 6. |
+| `0x9fb0..0xa0de` | Bitstream flush issues command 8 and restores both cursors to the ring base. |
+| `0xa0e8..0xa286` | SetRdPtr can modify the read pointer before the pending-instance check. Passing 1 for the update flag also sets the write pointer. |
+
+After VDI closes, the [software check](software-check.h) pipes the bytes
+captured from the ring to the ARM FFmpeg sink. Both virtual boards passed
+before and after module reload with Adler-32 `49653d87` over 737280 visible
+YUV bytes. Each VM picture response has both indices at −1 and success
+clear. The software comparison tests the input stream independently.
+Physical interrupts, delayed-picture output, hardware draining and playback
+throughput remain unverified.
+
 ## Stock OpenMAX AVC component
 
 The [OpenMAX probe](omx-test.c) runs in a separate guest process. The

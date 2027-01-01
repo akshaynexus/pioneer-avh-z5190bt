@@ -4,6 +4,7 @@
  */
 #include "omx-vm.h"
 #include "avc-panel.h"
+#include "software-check.h"
 
 typedef unsigned long long u64;
 enum {
@@ -166,48 +167,6 @@ static void run_pipeline(u32 fps)
 	gst_object_unref(pipeline);
 }
 
-/* The existing FFmpeg sink computes Adler-32 over visible Y, U, V in order.
- * Compare against the source planes, including the cropped right edge.
- */
-static void check_pixels(void)
-{
-	static const char expected[] = "AVH-VIDEO width=840 height=480 frames=1 adler32=519c4570\n";
-	extern int pipe(int *), dup2(int, int), execve(const char *, char *const *, char *const *);
-	char *args[] = { "/bin/avh-video-sink", "--check", 0 };
-	char *env[] = { 0 };
-	char text[sizeof(expected)];
-	int input[2], output[2], child, status;
-	u32 bytes = 0;
-
-	CHECK(!pipe(input) && !pipe(output));
-	CHECK(write(input[1], parsed, sizeof(parsed)) == sizeof(parsed));
-	CHECK(!close(input[1]));
-	child = fork();
-	CHECK(child >= 0);
-	if (!child) {
-		if (dup2(input[0], 0) != 0 || dup2(output[1], 2) != 2)
-			_exit(1);
-		close(input[0]);
-		close(output[0]);
-		close(output[1]);
-		execve(args[0], args, env);
-		_exit(1);
-	}
-	CHECK(!close(input[0]) && !close(output[1]));
-	while (bytes < sizeof(text)) {
-		int n = read(output[0], text + bytes, sizeof(text) - bytes);
-
-		CHECK(n >= 0);
-		if (!n)
-			break;
-		bytes += n;
-	}
-	CHECK(!close(output[0]));
-	CHECK(waitpid(child, &status, 0) == child && !status);
-	CHECK(bytes == sizeof(expected) - 1 && !memcmp(text, expected, bytes));
-	CHECK(write(1, text, bytes) == (int)bytes);
-}
-
 static void run_profile(u32 fps)
 {
 	struct buffer spare = { .size = 0x90000 };
@@ -232,7 +191,8 @@ static void run_profile(u32 fps)
 	CHECK(!vdi_allocate_dma_memory(0, &spare));
 	vdi_free_dma_memory(0, &spare);
 	omx_vm_release();
-	check_pixels();
+	check_pixels(parsed, sizeof(parsed),
+		     "AVH-VIDEO width=840 height=480 frames=1 adler32=519c4570\n");
 	if (fps == 60)
 		SAY("AVH-VPU negotiated 840x480 60/1, reorder disabled, one software frame");
 	else
