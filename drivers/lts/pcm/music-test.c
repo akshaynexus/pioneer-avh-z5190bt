@@ -21,11 +21,14 @@ extern int snd_pcm_sw_params_malloc(void **);
 extern void snd_pcm_sw_params_free(void *);
 extern int snd_pcm_sw_params_current(void *, void *);
 extern int snd_pcm_sw_params_set_start_threshold(void *, void *, unsigned long);
+extern int snd_pcm_sw_params_set_avail_min(void *, void *, unsigned long);
 extern int snd_pcm_sw_params(void *, void *);
 extern long snd_pcm_writei(void *, const void *, unsigned long);
+extern long snd_pcm_readi(void *, void *, unsigned long);
 extern int snd_pcm_start(void *);
 extern int snd_pcm_recover(void *, int, int);
 extern int snd_pcm_drain(void *);
+extern int snd_pcm_drop(void *);
 extern int snd_pcm_close(void *);
 extern int usleep(unsigned int);
 
@@ -38,7 +41,7 @@ extern int usleep(unsigned int);
     _exit(1); \
 } } while (0)
 
-enum { PERIOD = 512, FRAMES = PERIOD + 1, S24_LE = 6, RW_INTERLEAVED = 3 };
+enum { PERIOD = 512, FRAMES = PERIOD + 1, S16_LE = 2, S24_LE = 6, RW_INTERLEAVED = 3 };
 typedef int32_t frame_t[2];
 
 static void configure(bool delay)
@@ -105,24 +108,31 @@ static void recover_playback(void *pcm, const frame_t *frames)
     printf("Gerda PCM: stock libasound recovered S24_LE underrun on the same handle\n");
 }
 
-static void play(const frame_t *frames, bool delay, bool file)
+static void set_params(void *pcm, int format, unsigned int channels, unsigned int rate,
+                       unsigned int reply_channel)
 {
-    void *pcm, *params;
+    void *params;
     const uint32_t ready[] = {0xffffbbbb, 0};
-    ALSA(snd_pcm_open(&pcm, "hw:2,2", 0, 0));
     ALSA(snd_pcm_hw_params_malloc(&params));
     ALSA(snd_pcm_hw_params_any(pcm, params));
     ALSA(snd_pcm_hw_params_set_access(pcm, params, RW_INTERLEAVED));
-    ALSA(snd_pcm_hw_params_set_format(pcm, params, S24_LE));
-    ALSA(snd_pcm_hw_params_set_channels(pcm, params, 2));
-    ALSA(snd_pcm_hw_params_set_rate(pcm, params, 48000, 0));
+    ALSA(snd_pcm_hw_params_set_format(pcm, params, format));
+    ALSA(snd_pcm_hw_params_set_channels(pcm, params, channels));
+    ALSA(snd_pcm_hw_params_set_rate(pcm, params, rate, 0));
     ALSA(snd_pcm_hw_params_set_period_size(pcm, params, PERIOD, 0));
     ALSA(snd_pcm_hw_params_set_periods(pcm, params, 4, 0));
     // libasound prepares immediately after applying the hardware parameters.
-    if (!file)
-        CHECK(ISC_write(0, 7, ready, sizeof(ready)) == sizeof(ready));
+    if (reply_channel)
+        CHECK(ISC_write(0, reply_channel, ready, sizeof(ready)) == sizeof(ready));
     ALSA(snd_pcm_hw_params(pcm, params));
     snd_pcm_hw_params_free(params);
+}
+
+static void play(const frame_t *frames, bool delay, bool file)
+{
+    void *pcm, *params;
+    ALSA(snd_pcm_open(&pcm, "hw:2,2", 0, 0));
+    set_params(pcm, S24_LE, 2, 48000, file ? 0 : 7);
     // Wait for drain to start playback so scheduling cannot split the writes.
     ALSA(snd_pcm_sw_params_malloc(&params));
     ALSA(snd_pcm_sw_params_current(pcm, params));
@@ -142,6 +152,110 @@ static void play(const frame_t *frames, bool delay, bool file)
     ALSA(snd_pcm_drain(pcm));
     ALSA(snd_pcm_close(pcm));
     check_status(false, delay);
+}
+
+// The microphone endpoint has a 512 KiB window, 16 kHz mono S16_LE and
+// 1,024-byte slots. PREPARE alone counts 320-byte (10 ms) slots.
+static const uint32_t mic_base = 0xa5d00000;
+static const uint32_t mic_start = 0xffffaaaa, mic_end = 0xffffeeee;
+
+static void mic_reply(uint32_t addr, uint32_t len)
+{
+    uint32_t data[] = {addr, len};
+    CHECK(ISC_write(0, 9, data, sizeof(data)) == sizeof(data));
+}
+
+static void mic_packet(uint32_t addr, uint32_t len)
+{
+    bool setup = addr == 0xffffbbbb;
+    uint32_t expected[] = {addr, len, 0, 0, 0x09010c00u + (addr == mic_end),
+                           setup ? 0x06660001 : 0x02000001, setup ? 0 : 1024};
+    uint32_t words[7];
+    int n = -5;
+    for (unsigned int i = 0; i < 2000 && n == -5; ++i) {
+        n = ISC_read(8, words, sizeof(words));
+        if (n == -5)
+            usleep(1000);
+    }
+    CHECK(n == sizeof(words) && !memcmp(words, expected, sizeof(words)));
+}
+
+static void mic_samples(void *pcm, const int16_t *expected, unsigned int count)
+{
+    int16_t got[PERIOD];
+    CHECK(count <= PERIOD);
+    long n = -EAGAIN;
+    for (unsigned int i = 0; i < 2000 && n == -EAGAIN; ++i) {
+        n = snd_pcm_readi(pcm, got, count);
+        if (n == -EAGAIN)
+            usleep(1000);
+    }
+    ALSA((int)n);
+    CHECK(n == (long)count);
+    CHECK(!memcmp(got, expected, count * sizeof(*got)));
+}
+
+static void capture(void)
+{
+    enum { CAPTURE = 1, NONBLOCK = 1, SHORT = 96 };
+    int16_t samples[5 * PERIOD];
+    uint32_t words[7];
+    void *pcm, *params;
+    ALSA(snd_pcm_open(&pcm, "hw:3,0", CAPTURE, NONBLOCK));
+    set_params(pcm, S16_LE, 1, 16000, 9);
+    mic_packet(0xffffbbbb, 0);
+    ALSA(snd_pcm_sw_params_malloc(&params));
+    ALSA(snd_pcm_sw_params_current(pcm, params));
+    ALSA(snd_pcm_sw_params_set_avail_min(pcm, params, 1));
+    ALSA(snd_pcm_sw_params(pcm, params));
+    snd_pcm_sw_params_free(params);
+
+    for (size_t i = 0; i < sizeof(samples) / sizeof(*samples); ++i)
+        samples[i] = (int16_t)(i * 137u + 0x42u);
+    int fd = open("/dev/gerda-peer3", O_WRONLY);
+    CHECK(fd >= 0 && write(fd, samples, sizeof(samples)) == sizeof(samples));
+    CHECK(close(fd) == 0);
+    mic_reply(mic_start, 0);
+    ALSA(snd_pcm_start(pcm));
+    mic_packet(mic_start, 0);
+    // A late first reply, smaller than a period, still contains exactly
+    // these samples. Do not query ALSA while waiting for the producer.
+    usleep(120000);
+    mic_reply(mic_base, 2 * SHORT);
+    usleep(32000);
+    mic_samples(pcm, samples, SHORT);
+    CHECK(ISC_read(8, words, sizeof(words)) == -5);
+    mic_reply(mic_base + 2 * SHORT, 2 * (PERIOD - SHORT));
+    mic_samples(pcm, samples + SHORT, PERIOD - SHORT);
+    mic_packet(mic_base, 1024);
+
+    // A real overrun and a truncated controller reply must both stop the
+    // stream. Recover without closing the handle or renegotiating PREPARE.
+    for (int fault = 0; fault < 2; ++fault) {
+        if (!fault) {
+            for (int i = 1; i <= 4; ++i)
+                mic_reply(mic_base + 1024 * i, 1024);
+        } else {
+            CHECK(ISC_write(0, 9, &mic_base, sizeof(mic_base)) == sizeof(mic_base));
+        }
+        mic_packet(mic_end, 0);
+        long err = snd_pcm_readi(pcm, samples, 1);
+        CHECK(err == -EPIPE);
+        mic_reply(mic_end, 0);
+        ALSA(snd_pcm_recover(pcm, (int)err, 1));
+        CHECK(ISC_read(8, words, sizeof(words)) == -5);
+        mic_reply(mic_start, 0);
+        CHECK(snd_pcm_readi(pcm, samples, 1) == -EAGAIN);
+        mic_packet(mic_start, 0);
+    }
+    mic_reply(mic_base, 1024);
+    mic_samples(pcm, samples, PERIOD);
+    mic_packet(mic_base, 1024);
+    ALSA(snd_pcm_drop(pcm));
+    mic_packet(mic_end, 0);
+    ALSA(snd_pcm_close(pcm));
+    CHECK(ISC_read(8, words, sizeof(words)) == -5);
+    printf("Gerda PCM: stock microphone startup, short replies, overrun and transport recovery matched\n");
 }
 
 static void check_packets(void)
@@ -212,6 +326,8 @@ int main(int argc, char **argv)
     CHECK(output >= 0);
     check_samples(output, delay, file);
     CHECK(close(output) == 0);
+    if (!file && delay)
+        capture();
     printf("USB/local S24_LE %s: 513 stereo frames matched via %s\n",
            argv[2], file ? "ALSA file" : "DAP2, ALSA and Gerda (padding checked)");
     return 0;

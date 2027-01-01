@@ -13,15 +13,15 @@ make -s -j"${JOBS:-$(nproc)}" -C "$work" -f Makefile -f music.mk ARM_SYSROOT="$r
     build/arm/{libavh_dap.so,libavh_isc_bridge.so,music-test}
 install -m755 "$work"/build/arm/libavh_{dap,isc_bridge}.so "$root/lib/"
 install -m755 "$work/build/arm/music-test" "$root/bin/"
-# Keep the stock USB/local endpoint name in the client and resolve the
-# virtual card by ID. The VExpress card can occupy a numeric slot first.
+# Keep the stock endpoint names. Resolve each Gerda card by ID because
+# the built-in VExpress card can occupy a numeric slot first.
 cat > "$root/audio24/alsa.conf" <<'EOF'
 pcm.hw {
     @args [ CARD DEV ]
     @args.CARD { type integer }
     @args.DEV { type integer }
     type hw
-    card "gerda2"
+    card { @func concat strings [ "gerda" $CARD ] }
     device $DEV
 }
 EOF

@@ -112,6 +112,17 @@ on one open handle per route.
 * Late data before the stop reply is discarded. On device 2, an unrelated
   PREPARE reply times out. A subsequent retry succeeds with STOP.
 
+The stock ARM `libasound.so.2` also opens `hw:3,0` for 16 kHz mono
+capture. The virtual peer waits 120 ms before sending 96 frames, then
+sends another 416. Nonblocking `snd_pcm_readi` must return the exact
+samples and release the slot only after both reads. Linux 6.18 normally
+interprets a late sub-period notification as a missed ring wrap. Gerda
+has an explicit producer address and byte count, so the driver timestamps
+a validated short reply under the ALSA lock before reporting progress.
+Four unread periods still cause a real overrun. A truncated reply also
+stops capture. The test checks END, `-EPIPE`, `snd_pcm_recover` and
+automatic restart on the same handle after each fault.
+
 ## Decoded stereo playback
 
 The Linux 6.18 guest first checks all 24 bytes from one synthetic ALAC24

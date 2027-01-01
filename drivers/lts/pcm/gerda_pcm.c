@@ -305,13 +305,17 @@ static void gerda_poll(struct work_struct *work)
 	struct snd_pcm_substream *sub = g->sub;
 	struct gerda_reply reply;
 	u32 addr, len, offset, size = snd_pcm_lib_buffer_bytes(sub);
+	int ret;
 
 	if (!atomic_read(&g->running))
 		return;
+	/* Keep dequeue, position and notification together. A STOP may
+	 * otherwise consume the last reply or race a late notification.
+	 */
+	guard(pcm_stream_lock_irq)(sub);
+	if (!atomic_read(&g->running))
+		return;
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		guard(pcm_stream_lock_irq)(sub);
-		if (!atomic_read(&g->running))
-			return;
 		if (g->check_start) {
 			g->check_start = false;
 			if (sub->runtime->state == SNDRV_PCM_STATE_DRAINING)
@@ -326,13 +330,11 @@ static void gerda_poll(struct work_struct *work)
 		snd_pcm_period_elapsed_under_stream_lock(sub);
 		return;
 	}
-	/* Serialize the capture dequeue with .trigger so an in-flight tick
-	 * cannot consume the END reply needed by XRUN recovery.
-	 */
-	scoped_guard(pcm_stream_lock_irq, sub) {
-		if (!atomic_read(&g->running) || receive(g, &reply))
-			return;
-	}
+	ret = receive(g, &reply);
+	if (ret == -EAGAIN)
+		return;
+	if (ret)
+		goto capture_error;
 
 	addr = le32_to_cpu(reply.addr);
 	len = le32_to_cpu(reply.len);
@@ -343,16 +345,24 @@ static void gerda_poll(struct work_struct *work)
 	 * The copy path splits it into two spans, skipping the unused tail.
 	 */
 	if (!len || offset != g->peer_pos || offset >= g->limit ||
-	    len > g->limit || len >= size || !frame_aligned(sub->runtime, len)) {
-		snd_pcm_stop_xrun(sub);
-		return;
-	}
-	spin_lock_irq(&g->cursor_lock);
+	    len > g->limit || len >= size || !frame_aligned(sub->runtime, len))
+		goto capture_error;
 	g->peer_pos = (offset + len) % g->limit;
 	WRITE_ONCE(g->pos, (g->pos + len) % size);
-	spin_unlock_irq(&g->cursor_lock);
-	/* .text+0xd00 reports each data reply, including a short first one. */
-	snd_pcm_period_elapsed(sub);
+	/* .text+0xd00 reports every data reply, including sub-period reads.
+	 * The validated controller offset and length describe exact progress.
+	 * A late short packet is not a missed whole-buffer interrupt. Timestamp
+	 * it under the stream lock so snd_pcm_update_hw_ptr0() won't infer an
+	 * extra wrap from elapsed jiffies. ALSA still checks actual unread data.
+	 */
+	if (len < snd_pcm_lib_period_bytes(sub))
+		sub->runtime->hw_ptr_jiffies = jiffies;
+	snd_pcm_period_elapsed_under_stream_lock(sub);
+	return;
+
+capture_error:
+	/* A damaged record cannot be skipped without losing slot ownership. */
+	snd_pcm_stop(sub, SNDRV_PCM_STATE_XRUN);
 }
 
 static enum hrtimer_restart gerda_tick(struct hrtimer *timer)
