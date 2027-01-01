@@ -45,6 +45,8 @@ All 73 Material images are emulated with demo inputs. Seven images come from the
 
 Use [the Linux 6.18 build and driver guide](drivers/lts/README.md) to boot a VExpress guest, compare driver behavior with 8.11 and inspect the remaining Gerda board work. The normal firmware build still uses the original Linux payload.
 
+The [remaining work checklist](todo.md) tracks each of the 14 partial ports, the 60 fps target, touch latency and the checks that require a receiver.
+
 [Linux 6 phone projection](drivers/lts/projection/README.md) includes the LIVI-based Android Auto and CarPlay services. Run `./build.sh vm-wireless-6-test` for the virtual radio and USB sessions or `./build.sh vm-wireless-gerda-6-test` to use the one-core Gerda configuration. Android Auto has a simulated phone test. The CarPlay checks cover discovery, media and refusal without a usable accessory. A real iPhone still requires authorized hardware.
 
 ## LIVI interoperability

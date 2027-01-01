@@ -96,10 +96,10 @@ same decoder and DSP through ALSA's file plugin on 3.14 and 6.18.
 | Area | Exercise | Still needed on Gerda |
 | --- | --- | --- |
 | [Board](board/README.md) | Compare original DTB, timer, two serial ports, GPIO and L2 behavior. Boot BusyBox against read-only NOR in QEMU. | Machine initialization, interrupt routing, cache and GPIO activation, DMA coherence and physical boot. |
-| [ISC](isc/transport.c) | 2,064 stock vectors, real `libisc.so` and `funcmng` calls, 32 channels, saturation, slot wakeups and mapping rollback. | Verify the reserved memory and delivery of all five [peer interrupts](isc/peer.c). |
-| [PCM](pcm/README.md) | 22 ALSA endpoints. Match 920 preparation, 22 playback and 13 capture packets against ARM reference code. Test short drains and xrun recovery through the original ALSA library. | Controller-side DMA, clocks, timing and real audio routing. |
+| [ISC](isc/README.md) | 2,064 stock vectors, real `libisc.so` and `funcmng` calls, 32 channels, saturation, slot wakeups and mapping rollback. Run 11 stock `libcom.so` worker lifecycles with 44 exchanges and error recovery. | Verify the reserved memory and delivery of all five [peer interrupts](isc/peer.c). |
+| [PCM](pcm/README.md) | 22 ALSA endpoints. Match 920 preparation, 22 playback and 13 capture packets against ARM reference code. Test short drains, delayed microphone startup and xrun recovery through the original ALSA library. | Controller-side DMA, clocks, timing and real audio routing. |
 | [Buffered stereo](audio.sh) | Decode ALAC24 to S24_LE at 48 kHz, read back DAP2 settings and compare the virtual peer's audio and padding in two DSP modes. | Live client integration and physical output. |
-| [Video](vpu/README.md) | Exercise stock VPU, Bellagio OpenMAX and ScreenStream code. Check the original GStreamer parser at 30 and 60 fps, ring submission and ARM software output. | Physical codec, clock, interrupts and display integration. |
+| [Video](vpu/README.md) | Exercise stock VPU, Bellagio OpenMAX and ScreenStream code. Check the original GStreamer parser at 30 and 60 fps. Submit 120 pictures before and after module reload and decode the captured stream in software. | Physical codec, clock, interrupts and display integration. |
 | [I²C](i2c/README.md) | Bus 3, 89 private controls, 2,053 register accesses across clock setup and 44 transfers, 204 interrupts, timeout recovery, suspend, resume and rebind. | Confirm the clock, pins, interrupt routing and real devices before enabling the board node. |
 | [USB device](usb/README.md) | Panasonic controller model, PIO register sequencing, iAP2 bulk and CDC-NCM traffic both ways, teardown and audio configuration. | Physical controller, PHY and DMA. The separate Panasonic fixture checks UAC2 packets and timing in RAM. |
 | [Android Open Accessory](aoa/aoa-acs.c) | Exercise bulk stalls, asynchronous reports, suspend, reset, disconnect and HID re-registration against a guest gadget. | Physical USB host and phone session. The port uses dynamic device numbers. |
@@ -123,6 +123,9 @@ refresh rate cannot be inferred from the [Linux measurements](../../docs/KERNEL-
 Each clean build verifies the partial ports against both guest logs and the
 board tests before publishing `out/lts/ports.html` and `out/lts/ports.json`.
 The JSON lists the exact markers and log files for each entry. Missing tests,
-including a missing second Ethernet run, stop the build. To check an earlier
-lab directory without altering its checksum manifest, run
-`python3 drivers/lts/port-report.py out/lts --output out/port-checks`.
+including a missing second Ethernet or VPU stream run, stop the build.
+Run `python3 drivers/lts/port-report.py out/lts --output out/port-checks`
+to recheck an existing lab without altering its checksum manifest. Earlier
+builds that lack the new markers need a fresh `./build.sh linux-6`.
+The [remaining work checklist](../../todo.md) tracks open software and
+receiver checks for each stock entry.

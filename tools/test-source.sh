@@ -11,7 +11,7 @@ mkdir -p "$root/tools"
 cp "$(dirname "$0")/source.sh" "$root/tools/"
 cd "$root"
 
-public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
+public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md todo.md build.sh
     "docs/guide with spaces [1].md" docs/receiver/settings/theme.png docs/screenshots/pioneer/home.png
     docs/licenses/NOTICE.txt src/main.rs controls/src/lib.rs state/{pages,coverage}.json
     radio-check/src/main.rs panel/src/home/mod.rs panel/port/avh811/task.S prototype/panel.html.in progress/{Cargo.toml,src/main.rs}
@@ -31,6 +31,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     drivers/lts/board/{gerda-controls.c,gerda-controls.h} drivers/lts/usb/{panasonic_shared.h,shared-test.c}
     drivers/lts/{board/gerda-policy.h,board/gerda-policy.patch,board/smsc911x-gerda.patch,board/smsc911x-vm.patch,i2c/mn-control.patch,usb/udc-release.patch}
     drivers/lts/projection/{Cargo.toml,Cargo.lock,prepare.sh,prepare-cp.sh,src/main.rs,src/cp.rs,src/cp_wired.rs,vexpress.h,video/sink.c,video/reference.rs,audio/avh-phone-audio.c}
+    drivers/lts/{isc/com-test.c,vpu/avc-moving.h,vpu/software-check.h}
     panel/src/surface/mapped.rs state/src/projection_input.rs receiver/platform/video_map.rs receiver/src/{projection,adapter}.rs
     drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,avh-wireless.json,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
