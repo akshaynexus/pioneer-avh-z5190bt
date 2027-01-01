@@ -3,14 +3,24 @@
 # the current watcher against fixture IDs. Module insertion and /sys/module are real.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-vm=$(cd "$here/../../out/vm" && pwd)
+vm=$(cd "${3:-$here/../../out/vm}" && pwd)
 stock=$1 overlay=$2
 work=$(mktemp -d "${TMPDIR:-/tmp}/avh-aic-vm-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{bin,dev,proc,sys,tmp,fixture/usb/1-1,fixture/nodes/001}
 cd "$work/root"
-cp -r "$overlay"/* .
-install -m755 "$here/avh-wifi-setup.sh" usr/sbin/
+if [[ $# == 3 ]]; then
+    release=6.18.71-avh-lab
+    mkdir -p lib/firmware usr/sbin
+    cp "$overlay"/lib/{cfg80211,aic_load_fw,aic8800_fdrv}.ko lib/
+    cp -r "$overlay"/lib/firmware/{aic8800D80,regulatory.db,regulatory.db.p7s} lib/firmware/
+    cp "$overlay/usr/sbin/avh-wifi-setup.sh" usr/sbin/
+    grep -qx 'modules=/lib' usr/sbin/avh-wifi-setup.sh
+else
+    release=3.14.19
+    cp -r "$overlay"/* .
+    install -m755 "$here/avh-wifi-setup.sh" usr/sbin/
+fi
 cp "$stock/bin/busybox" bin/
 for cmd in sh mkdir rmdir insmod sleep printf rm grep cat mv pidof; do ln -s busybox "bin/$cmd"; done
 ln -s tmp run
@@ -57,12 +67,19 @@ echo 8d80 > idProduct
 sleep 3
 [ -d /sys/module/aic_load_fw ]
 [ ! -d /sys/module/aic8800_fdrv ]
+if [ -e /lib/cfg80211.ko ]; then [ ! -d /sys/module/cfg80211 ]; fi
 echo 8d81 > idProduct
 sleep 3
 [ -d /sys/module/aic8800_fdrv ]
+[ -d /sys/module/cfg80211 ]
 rm idVendor
 sleep 3
 grep -q '"state":"NoWifiDetected"' /run/avh-wireless.status
+echo a69c > idVendor
+sleep 3
+grep -q '"state":"RadioDetected"' /run/avh-wireless.status
+[ "$(grep -c 'Inserting aic_load_fw' /run/avh-wifi.log)" = 1 ]
+[ "$(grep -c 'Inserting aic8800_fdrv' /run/avh-wifi.log)" = 1 ]
 : > /tmp/avh-bypass
 sleep 3
 cat /run/avh-wifi.log
@@ -82,6 +99,7 @@ timeout 45 qemu-system-arm -M vexpress-a9 -smp 2 -m 512M -display none -serial s
         exit 1
     }
 tr -d '\000\r' < ../serial > ../console
-sed -n '/^3\.14\.19$/,$p' ../console
-grep -q '^AIC-INSERT-PASS' ../console
-! grep -Eq 'Oops:|Kernel panic|BUG:|Unknown symbol' ../console
+grep -Fxq "$release" ../console
+awk -v release="$release" '$0==release {found=1} found' ../console
+grep -Fxq AIC-INSERT-PASS ../console
+if grep -Eq 'Oops:|Kernel panic|BUG:|Unknown symbol|Failed to insert|failed to load regulatory.db' ../console; then exit 1; fi

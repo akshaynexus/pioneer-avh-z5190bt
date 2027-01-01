@@ -41,3 +41,10 @@ clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os \
 sed 's|^modules=/lib/modules/3.14.19/extra$|modules=/lib|' "$aic/avh-wifi-setup.sh" > "$root/usr/sbin/avh-wifi-setup.sh"
 grep -qx 'modules=/lib' "$root/usr/sbin/avh-wifi-setup.sh"
 chmod 755 "$root/usr/sbin/avh-wifi-setup.sh"
+# Use exactly the USB transaction fixtures and watcher checks from 3.14.
+# Only the test process loads this mock. It stays out of the guest archive.
+clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os \
+    -fuse-ld=lld -Wall -Wextra -Werror -nostdlib -fno-stack-protector \
+    -isystem "$kernel/usr/include" -fPIC -shared -Wl,-z,noexecstack \
+    "$aic/mock-usb.c" "$root/lib/libc.so.6" -o "$work/mock-usb.so"
+python3 "$aic/test-runtime.py" "$root" "$root" "$work/mock-usb.so"

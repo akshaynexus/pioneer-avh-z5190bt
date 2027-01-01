@@ -33,6 +33,9 @@ print("ARMv7 stock glibc: usage, exact CBWs, wrong VID, malformed descriptor, "
 def test_watcher(base):
     # Redirect only the test copy. Keep the production script's paths fixed.
     source = script.read_text()
+    modular_cfg = "modules=/lib\n" in source
+    if modular_cfg:
+        source = source.replace("modules=/lib\n", f"modules={base}/lib\n")
     for path in ("/tmp/avh-bypass", "/run/avh-wifi", "/run/avh-wireless",
                  "/var/run/avh-rcv", "/sys/", "/lib/modules/", "/usr/sbin/avh-receiver",
                  "/etc/avh-wireless.json"):
@@ -53,7 +56,7 @@ sleep() { echo scanned >> scans; /usr/bin/sleep 0.05; }
 """))
     dev = base / "sys/bus/usb/devices/1-1"
     net = dev.with_name("1-1:1.0") / "net"
-    modules = base / "lib/modules/3.14.19/extra"
+    modules = base / ("lib" if modular_cfg else "lib/modules/3.14.19/extra")
     for directory in (dev, net / "eth0", dev.with_name("1-2:1.0") / "net/wlan1", modules,
                       base / "sys/module", base / "var/run", base / "run",
                       base / "tmp", base / "etc", base / "usr/sbin"):
@@ -62,6 +65,8 @@ sleep() { echo scanned >> scans; /usr/bin/sleep 0.05; }
         (dev / name).write_text(f"{value}\n")
     for name in ("usbip-core.ko", "vhci-hcd.ko"):
         (modules / name).touch()
+    if modular_cfg:
+        (modules / "cfg80211.ko").touch()
     config = base / "etc/avh-wireless.json"
     config.write_bytes(Path(__file__).with_name(config.name).read_bytes())
     receiver = base / "usr/sbin/avh-receiver"
@@ -117,8 +122,11 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
         wait_for(lambda: not lock.exists())
     assert log.read_text().count("Watching for") == 1
     assert "Bypass active" in log.read_text()
-    assert (base / "modules").read_text().splitlines() == [
-        "aic_load_fw.ko", "aic8800_fdrv.ko", "usbip-core.ko", "vhci-hcd.ko"]
+    expected = ["aic_load_fw.ko"]
+    if modular_cfg:
+        expected.append("cfg80211.ko")
+    expected.extend(["aic8800_fdrv.ko", "usbip-core.ko", "vhci-hcd.ko"])
+    assert (base / "modules").read_text().splitlines() == expected
     assert wireless.read_text() == (f"pioneer {config} /usr/sbin/wpa_supplicant "
                                     "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n") * 2
 

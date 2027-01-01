@@ -114,6 +114,11 @@ scan() {
                 echo "$key detected $vid:$pid"
                 load_module aic_load_fw || { startup_status DriverUnavailable; last=$key; return; }
                 if [ "$pid" = 8d81 ]; then
+                    # Built in on 3.14. The 6.18 lab ships cfg80211 as a
+                    # module and BusyBox insmod does not resolve dependencies.
+                    if [ -f "$modules/cfg80211.ko" ]; then
+                        load_module cfg80211 || { startup_status DriverUnavailable; last=$key; return; }
+                    fi
                     load_module aic8800_fdrv || { startup_status DriverUnavailable; last=$key; return; }
                 else
                     echo "Waiting for firmware to enumerate a69c:8d81."

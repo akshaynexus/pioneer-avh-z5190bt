@@ -11,7 +11,7 @@ export LC_ALL=C
 export JOBS=${JOBS:-$(nproc)}
 [[ $JOBS =~ ^[1-9][0-9]*$ ]]
 for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-readelf make \
-    git cargo rustc flex bison bc cpio xz unsquashfs qemu-system-arm ffmpeg protoc; do
+    git cargo rustc flex bison bc cpio xz unsquashfs qemu-system-arm qemu-arm readelf python3 ffmpeg protoc; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 base=${TMPDIR:-/tmp}
@@ -60,7 +60,10 @@ mkdir "$avh_logs"
 trap 'avh_stop; exit 130' INT TERM HUP
 avh_start boot "$here/run.sh" "$out"
 avh_start gerda gerda_checks
+avh_start aic env LD_LIBRARY_PATH="$repo/tools/qemu/lib" \
+    "$here/../aic8800/vexpress.sh" "$guest" "$guest" "$out"
 avh_join
+cp "$avh_logs/aic.log" "$out/aic.log"
 trap - INT TERM HUP
 step 6 "Publishing the verified set"
 (

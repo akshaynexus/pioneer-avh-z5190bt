@@ -10,7 +10,7 @@ starts a receiver update or changes the existing 3.14 build targets.
 ## Build on x86-64 Linux
 
 Use GNU make and coreutils, Bash, Git, curl, xz, gzip, cpio, bc, flex,
-bison, Perl, pkg-config, libelf, OpenSSL and liblzo2 development files,
+bison, Perl, Python 3, readelf, qemu-arm, pkg-config, libelf, OpenSSL and liblzo2 development files,
 Clang/LLVM including LLD (tested with LLVM 23), Rust, Cargo and the ARMv7 musl
 target. The project tool bootstrap provides unsquashfs, Unicorn 2 and
 qemu-system-arm. Use a space-free absolute TMPDIR with executable files
@@ -46,6 +46,14 @@ media, radio, USB, I²C and accessory builds run in parallel. The media
 build links PCM and video against the ISC symbols it just built. Each
 module is stripped and checked independently before the sorted inventory
 and guest archives are generated.
+
+The AIC8800D80 test boots a separate guest without any preloaded wireless
+drivers. The same BusyBox watcher and simulated storage, loader, radio,
+disconnect and replug sequence run on 3.14 and 6.18. The latter must load
+cfg80211 between the firmware loader and the network driver. Both builds run
+the same ARM usbfs and receiver startup fixtures. The adapter IDs and USB
+transactions are simulated. Module insertion and sysfs checks run in each
+kernel. The cold-start log is saved as `aic.log`.
 
 A successful build switches `out/lts` to the new result. It contains
 `zImage`, the VExpress DTB, `lab.cpio.gz`, kernel configuration,
