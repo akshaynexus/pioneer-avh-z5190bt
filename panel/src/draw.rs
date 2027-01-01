@@ -334,6 +334,30 @@ const fn cap_width(r: u32, row: u32) -> u32 {
     isqrt_u32(4 * r * r - y * y)
 }
 
+// Slider handles and EQ dots are snapped to whole or half pixels. With
+// Q4 coordinates the squared distances are then multiples of 64. Cache
+// their exact roots through radius 24 plus the half-pixel AA boundary.
+// No working RAM or floating point is needed on the ARM controller.
+static DOT_ROOTS: [u16; 49 * 49 + 1] = {
+    let mut table = [0; 49 * 49 + 1];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = isqrt_u32(i as u32 * 64) as u16;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn dot_distance(squared: u32) -> u32 {
+    if squared.is_multiple_of(64) {
+        if let Some(&value) = DOT_ROOTS.get((squared / 64) as usize) {
+            return u32::from(value);
+        }
+    }
+    isqrt_u32(squared)
+}
+
 #[inline(always)]
 fn fill_words(words: &mut [u32], pixel: u32) {
     // Group stores on the word-aligned ARM framebuffer. Keep the tail exact
@@ -819,7 +843,7 @@ impl<P: Surface> Canvas<P> {
                 sx1 = sx1.min(x1 - inset);
             }
             let a = sx0.max(0) as usize;
-            let b = sx1.min(W as i32) as usize;
+            let b = sx1.clamp(0, W as i32) as usize;
             if a >= b {
                 continue;
             }
@@ -875,18 +899,18 @@ impl<P: Surface> Canvas<P> {
             }
         };
 
-        let r_out = rad as u32;
-        let r_out_sq = (r_out * 2) * (r_out * 2);
+        let width = |r: i32, row: i32| {
+            let r = r as usize;
+            if r <= CAP_RADIUS {
+                u32::from(CAP_WIDTHS[r * (r - 1) / 2 + row as usize])
+            } else {
+                cap_width(r as u32, row as u32)
+            }
+        };
         let ring = 2i32;
 
         for row in 0..rad {
-            let dy2 = (2 * (rad - row) - 1) as u32;
-            let dy2_sq = dy2 * dy2;
-            let dx2 = if r_out_sq > dy2_sq {
-                isqrt_u32(r_out_sq - dy2_sq)
-            } else {
-                0
-            };
+            let dx2 = width(rad, row);
             let full = (dx2 >> 1) as i32;
             let inset = rad - full;
             let span_l = x0 + inset;
@@ -895,13 +919,7 @@ impl<P: Surface> Canvas<P> {
             let inner_inset = if row < ring {
                 span_r - span_l
             } else {
-                let inner_rad = (rad - ring).max(0) as u32;
-                let ir2 = (inner_rad * 2) * (inner_rad * 2);
-                let idx2 = if ir2 > dy2_sq {
-                    isqrt_u32(ir2 - dy2_sq)
-                } else {
-                    0
-                };
+                let idx2 = width(rad - ring, row - ring);
                 rad - (idx2 >> 1) as i32
             };
 
@@ -962,9 +980,9 @@ impl<P: Surface> Canvas<P> {
             if dy16_sq >= r_out_sq {
                 continue;
             }
-            let out_x = (isqrt_u32(r_out_sq - dy16_sq) / 16) as i32;
+            let out_x = (dot_distance(r_out_sq - dy16_sq) / 16) as i32;
             let in_x = if dy16_sq < r_in_sq {
-                let ix = (isqrt_u32(r_in_sq - dy16_sq) / 16) as i32;
+                let ix = (dot_distance(r_in_sq - dy16_sq) / 16) as i32;
                 fill_span(buf, py, cx - ix, cx + ix + 1, px);
                 ix
             } else {
@@ -974,7 +992,7 @@ impl<P: Surface> Canvas<P> {
             let edge_start = in_x + 1;
             for dx in edge_start..=out_x {
                 let dx16 = (dx as u32) * 16;
-                let d16 = isqrt_u32(dx16 * dx16 + dy16_sq);
+                let d16 = dot_distance(dx16 * dx16 + dy16_sq);
                 if d16 >= r_out {
                     continue;
                 }
@@ -1066,13 +1084,16 @@ impl<P: Surface> Canvas<P> {
                 let py1 = (y_center + half_span).min(H as i32 - 1);
                 for py in py0..=py1 {
                     let vdist_q4 = ((py << 4) - y_q4).unsigned_abs();
-                    let perp_q4 = (vdist_q4 << 4) / scale_q4;
-                    if perp_q4 >= R_OUT {
+                    // Reject and fill by exact scaled thresholds. Only
+                    // partially covered edge pixels need a division.
+                    let distance = vdist_q4 << 4;
+                    if distance >= R_OUT * scale_q4 {
                         continue;
                     }
-                    let cov = if perp_q4 <= R_IN {
+                    let cov = if distance < (R_IN + 1) * scale_q4 {
                         255
                     } else {
+                        let perp_q4 = distance / scale_q4;
                         (((R_OUT - perp_q4) * 255 + 8) >> 4).min(255)
                     };
                     let off = (py as usize * W as usize + x as usize) * 4;
@@ -1204,6 +1225,14 @@ impl<P: Surface> Canvas<P> {
     }
     pub fn note(&mut self, r: Area, s: &str, pt: i32) {
         self.text(r, s, pt, self.t.hint, false, false)
+    }
+}
+
+#[test]
+fn dot_table_and_off_grid_distances_are_exact() {
+    for n in 0..=64 * (DOT_ROOTS.len() as u32 + 10) {
+        let v = dot_distance(n);
+        assert!(v * v <= n && (v + 1) * (v + 1) > n);
     }
 }
 

@@ -750,6 +750,34 @@ fn db(v: i8) -> String {
     format!("{} dB", signed(v))
 }
 
+/// The region list always covers every changed pixel. Align button bounds
+/// outwards to four pixels for both RGB565 and packed UYVY conversion.
+#[cfg(not(target_os = "none"))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Damage {
+    Control(Area),
+    Curve([Area; 2]),
+    Slider([Area; 3]),
+}
+
+#[cfg(not(target_os = "none"))]
+impl Damage {
+    pub fn areas(&self) -> &[Area] {
+        match self {
+            Self::Control(area) => core::slice::from_ref(area),
+            Self::Curve(areas) => areas,
+            Self::Slider(areas) => areas,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GainPaint {
+    Row,
+    Controls,
+    Hits,
+}
+
 pub struct Frame {
     native: bool,
     pub(crate) expanded_eq: bool,
@@ -1335,38 +1363,49 @@ impl Frame {
             }
         }
     }
-    fn eq_gain(&mut self, row: Area, a: usize, b: usize, name: &str, m: &Panel) {
+    fn eq_gain(&mut self, row: Area, a: usize, b: usize, name: &str, m: &Panel, paint: GainPaint) {
         let t = self.p.t;
         let mixer = &m.settings.mixer;
         let gain = mixer.group(a, b);
         let k = Knob::Equalize(a, b);
         let y = row.cy();
         let height = row.3;
-        self.p
-            .block(Area(row.0, row.1 + 2, row.2, height - 4), 18, t.rail);
-        self.p.left(Area(128, row.1, 98, height), name, 19, t.text);
-        self.p
-            .label(Area(712, row.1, 94, height), &db(gain as i8), 18, t.key);
+        if paint == GainPaint::Row {
+            self.p
+                .block(Area(row.0, row.1 + 2, row.2, height - 4), 18, t.rail);
+            self.p.left(Area(128, row.1, 98, height), name, 19, t.text);
+        } else if paint == GainPaint::Controls {
+            // The rail, rounded ends and name are unchanged. Clear only
+            // the old buttons, track, thumb and centered numeric label.
+            self.p.block(Area(228, y - 24, 480, 48), 0, t.rail);
+            self.p.block(Area(708, y - 16, 100, 32), 0, t.rail);
+        }
+        if paint != GainPaint::Hits {
+            self.p
+                .label(Area(712, row.1, 94, height), &db(gain as i8), 18, t.key);
 
-        // Keep the calibrated 296..640 sweep. The two buttons have their
-        // own full-height targets, separated from the track by a small gap.
-        let marker = 296 + (gain + 12) * 344 / 24;
-        self.p.block(Area(296, y - 6, 344, 12), 6, t.track);
-        let width = (marker - 468).abs();
-        self.p
-            .block(Area(marker.min(468), y - 6, width, 12), 6, t.key);
-        self.p.block(Area(467, y - 11, 2, 22), 1, t.hint);
-        self.p.dot(marker, y, 15., t.rail);
-        self.p.dot(marker, y, 12., t.key);
+            // Keep the calibrated 296..640 sweep. The two buttons have their
+            // own full-height targets, separated from the track by a small gap.
+            let marker = 296 + (gain + 12) * 344 / 24;
+            self.p.block(Area(296, y - 6, 344, 12), 6, t.track);
+            let width = (marker - 468).abs();
+            self.p
+                .block(Area(marker.min(468), y - 6, width, 12), 6, t.key);
+            self.p.block(Area(467, y - 11, 2, 22), 1, t.hint);
+            self.p.dot(marker, y, 15., t.rail);
+            self.p.dot(marker, y, 12., t.key);
+        }
         self.add(Area(296, row.1, 344, height), Act::Slide(k));
         for (x, d, icon) in [(258, -1, Icon::Minus), (678, 1, Icon::Plus)] {
             // A group moves together. One band at its limit blocks a step
             // in that direction, even if the midpoint is still in range.
             let enabled = (a..=b).all(|band| i32::from(mixer.gain(band)) * d < 12);
-            let fill = if enabled { t.shade } else { t.canvas };
-            self.p.block(Area(x - 29, y - 24, 58, 48), 20, fill);
-            self.p
-                .icon(icon, x, y, 32, if enabled { t.on_shade } else { t.hint });
+            if paint != GainPaint::Hits {
+                let fill = if enabled { t.shade } else { t.canvas };
+                self.p.block(Area(x - 29, y - 24, 58, 48), 20, fill);
+                self.p
+                    .icon(icon, x, y, 32, if enabled { t.on_shade } else { t.hint });
+            }
             if enabled {
                 self.add(Area(x - 34, row.1, 68, height), Act::Adjust(k, d));
             }
@@ -1433,10 +1472,88 @@ impl Frame {
         self.p.block(EQ_HINT, 0, t.canvas);
         self.eq_hint(&next);
         self.p.block(EQ_GAIN, 0, t.canvas);
-        self.eq_curve(&next, Some(band));
+        self.eq_curve(&next, Some((band, band)));
         self.eq_band_controls(&next, false);
         self.add(EQ_MODE, Act::Detail(false));
         self.nav_hits(&next);
+    }
+    fn eq_row(i: usize) -> Area {
+        Area(110, 234 + 62 * i as i32, 700, 62)
+    }
+    fn eq_groups(&mut self, m: &Panel, changed: Option<usize>) {
+        for (i, (name, a, b)) in GROUPS.into_iter().enumerate() {
+            self.eq_gain(
+                Self::eq_row(i),
+                a,
+                b,
+                name,
+                m,
+                match changed {
+                    None => GainPaint::Row,
+                    Some(row) if row == i => GainPaint::Controls,
+                    _ => GainPaint::Hits,
+                },
+            );
+        }
+    }
+
+    /// Update a continuing Linux EQ drag. This requires an intact frame of
+    /// the same page, theme and slider. Rebuild dynamic hit targets even
+    /// where the pixels of unchanged groups can be retained.
+    #[cfg(not(target_os = "none"))]
+    pub fn repaint_slider(&mut self, m: &Panel, act: Act, x: i32) -> Option<Damage> {
+        let Act::Slide(Knob::Equalize(a, b)) = act else {
+            return None;
+        };
+        if m.page != Page::Eq
+            || m.factory_home
+            || m.expanded_eq
+            || m.motion.is_active()
+            || m.pressed_area.is_some()
+            || m.vol_hud_active
+            || m.held_band.is_some()
+        {
+            return None;
+        }
+        let group = if m.fine {
+            if a != b || a != m.band || a >= 13 {
+                return None;
+            }
+            None
+        } else {
+            Some(GROUPS.iter().position(|&(_, lo, hi)| (lo, hi) == (a, b))?)
+        };
+        let row = group.map_or(EQ_GAIN, Self::eq_row);
+        let mut next = m.clone();
+        next.apply(act, x);
+        let undo = Area(724, 14, 88, 56);
+        let left = eq_columns(100, 56, Some(a)).start;
+        let right = eq_columns(100, 56, Some(b)).end;
+        let enabled = next.settings.mixer.undo_ready();
+        let redraw_undo = self.hits.iter().any(|&(_, act)| act == Act::Undo) != enabled;
+        self.hits.retain(|(_, action)| {
+            matches!(action, Act::ExpandEq(true) | Act::Preset(_) | Act::Flat)
+                || (!redraw_undo && *action == Act::Undo)
+        });
+        if redraw_undo {
+            self.p.block(undo, 0, self.p.t.canvas);
+            self.undo_action(enabled);
+        }
+        self.eq_curve(&next, Some((a, b)));
+        if m.fine {
+            self.eq_band_controls(&next, false);
+        } else {
+            self.eq_groups(&next, group);
+        }
+        self.add(EQ_MODE, Act::Detail(!m.fine));
+        self.nav_hits(&next);
+        let graph = Area(left, 76, right - left, if m.fine { 158 } else { 125 });
+        let controls = Area(228, row.cy() - 24, 580, 48);
+        Some(if redraw_undo {
+            Damage::Slider([undo, graph, controls])
+        } else {
+            Damage::Curve([graph, controls])
+        })
     }
     fn eq(&mut self, m: &Panel) {
         if self.expanded_eq {
@@ -1450,9 +1567,7 @@ impl Frame {
         if m.fine {
             self.eq_band_controls(m, true);
         } else {
-            for (i, (name, a, b)) in GROUPS.into_iter().enumerate() {
-                self.eq_gain(Area(110, 234 + 62 * i as i32, 700, 62), a, b, name, m);
-            }
+            self.eq_groups(m, None);
         }
         let (icon, label) = if m.fine {
             (Icon::Quick, "Quick controls")
@@ -1601,15 +1716,29 @@ impl Frame {
         self.p
             .text(Area(310, 419, 220, 44), &db(gain), 28, t.key, true, true);
     }
-    fn eq_curve(&mut self, m: &Panel, drag: Option<usize>) {
+    fn eq_curve(&mut self, m: &Panel, drag: Option<(usize, usize)>) {
         let c = &m.settings.mixer;
         let t = self.p.t;
         let (band_start, band_step) = if m.factory_home { (101, 54) } else { (100, 56) };
-        let columns = eq_columns(band_start, band_step, drag);
+        let columns = match drag {
+            Some((a, b)) => {
+                eq_columns(band_start, band_step, Some(a)).start
+                    ..eq_columns(band_start, band_step, Some(b)).end
+            }
+            None => 0..840,
+        };
+        // The quick EQ has no selected band. Its labels below the curve
+        // never change during a slider drag.
+        let keep_labels = drag.is_some() && !m.fine && !m.factory_home;
         if drag.is_some() {
             // At +12 dB a held thumb extends above the band's hit area.
             self.p.block(
-                Area(columns.start, 76, columns.end - columns.start, 158),
+                Area(
+                    columns.start,
+                    76,
+                    columns.end - columns.start,
+                    if keep_labels { 125 } else { 158 },
+                ),
                 0,
                 t.canvas,
             );
@@ -1619,7 +1748,7 @@ impl Frame {
             let r = Area(band_start + band_step * i as i32, 78, band_step, 156);
             *pt = (r.cx(), 141 - (i32::from(c.gain(i)) * 27 / 7));
             self.add(r, Act::Band(i));
-            if !columns.contains(&r.cx()) {
+            if keep_labels || !columns.contains(&r.cx()) {
                 continue;
             }
             let held = m.factory_home && m.held_band == Some(i);
@@ -1685,7 +1814,12 @@ impl Frame {
                 true,
             );
         }
-        self.eq_gain(EQ_GAIN, m.band, m.band, "Gain", m);
+        let paint = if paint_labels || m.factory_home {
+            GainPaint::Row
+        } else {
+            GainPaint::Controls
+        };
+        self.eq_gain(EQ_GAIN, m.band, m.band, "Gain", m, paint);
     }
     pub fn switch(&mut self, x: i32, y: i32, on: bool) {
         self.switches.push((x, y, on));
@@ -1933,6 +2067,15 @@ impl Frame {
         self.p
             .label(Area(634, 392, 178, 68), "Set maximum", 17, t.on_key);
         self.add(Area(628, 392, 184, 68), Act::Max);
+    }
+    #[cfg(not(target_os = "none"))]
+    pub fn press_control(&mut self, area: Area) -> Damage {
+        self.pressed_ring(area);
+        let x = area.0.clamp(0, 840) & !3;
+        let right = (area.0 + area.2 + 3).clamp(0, 840) & !3;
+        let y = area.1.clamp(0, 480);
+        let bottom = (area.1 + area.3).clamp(0, 480);
+        Damage::Control(Area(x, y, right - x, bottom - y))
     }
     pub(crate) fn pressed_ring(&mut self, area: Area) {
         let t = self.p.t;

@@ -216,8 +216,21 @@ impl Desktop {
             return Ok(());
         }
         if let Some(screen) = &self.display {
-            screen.fb.show(self.ui.frame())?;
+            screen.fb.show_regions(self.ui.frame(), self.ui.regions)?;
             self.paints += 1;
+        }
+        Ok(())
+    }
+    fn new_display(&mut self, output: Output) -> Result<()> {
+        // The previous owner may have left a preview or a pressed control
+        // in the canvas. The new display needs a complete idle frame.
+        self.ui.cancel();
+        self.ui.redraw(None);
+        self.changed = true;
+        self.display = Some(output);
+        if let Err(e) = self.present() {
+            self.display = None;
+            return Err(e);
         }
         Ok(())
     }
@@ -233,14 +246,7 @@ impl Desktop {
             Route::Granted(f, e) => (f, e),
             _ => return Ok(()),
         };
-        let screen = Output::open(fb, event)?;
-        self.ui.cancel();
-        self.display = Some(screen);
-        if let Err(e) = self.present() {
-            self.display = None;
-            return Err(e);
-        }
-        Ok(())
+        self.new_display(Output::open(fb, event)?)
     }
     fn owner(&mut self, request: Request) -> Result<bool> {
         let path = Path::new(SETTINGS);
@@ -305,11 +311,8 @@ impl Desktop {
                 let output = Output::open(f, e)?;
                 self.mapped = None;
                 self.projection = None;
-                self.ui.cancel();
-                self.display = Some(output);
                 self.route = Route::Granted(f, e);
-                if let Err(e) = self.present() {
-                    self.display = None;
+                if let Err(e) = self.new_display(output) {
                     self.route = Route::Released;
                     return Err(e);
                 }
@@ -462,7 +465,11 @@ impl Desktop {
             return Ok(());
         }
         let start = self.profile.as_ref().map(|_| Instant::now());
+        let pending = self.changed;
         self.changed |= self.ui.event(event, Path::new(SETTINGS))?;
+        // A poll or control command may have changed the base before the
+        // display requested its next frame. In that case refresh it all.
+        let regions = if pending { None } else { self.ui.regions };
         if let (Some(p), Some(t)) = (&mut self.profile, start) {
             p[0] += 1;
             p[2] += t.elapsed().as_micros() as u64;
@@ -471,10 +478,15 @@ impl Desktop {
         if self.changed && !matches!(dest, Reply::Rgba(_)) {
             let start = self.profile.as_ref().map(|_| Instant::now());
             if let Reply::Mapped(c) = &mut dest {
-                c.convert(rgba)?;
+                c.convert(rgba, regions)?;
             } else {
+                let regions = if self.yuv.len() == uyvy::SIZE {
+                    regions
+                } else {
+                    None
+                };
                 self.yuv.resize(uyvy::SIZE, 0);
-                uyvy::convert(rgba, &mut self.yuv)?;
+                super::convert(rgba, &mut self.yuv, regions)?;
             }
             if let (Some(p), Some(t)) = (&mut self.profile, start) {
                 p[1] += 1;
@@ -580,8 +592,8 @@ impl Desktop {
             }
         }
         let preview = screen.touch.input.preview();
-        if action.is_some() || preview != previous {
-            self.ui.redraw(preview);
+        let press = screen.touch.input.pressed_control(self.ui.frame());
+        if self.ui.update(previous, preview, press, action.is_some()) {
             self.changed = true;
             self.present()?;
         }

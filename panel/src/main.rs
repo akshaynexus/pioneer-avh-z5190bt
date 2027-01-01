@@ -276,6 +276,30 @@ fn console(path: &str) -> Result<()> {
     }
     Ok(())
 }
+const FRAME_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+fn next_preview(previous: Instant, now: Instant) -> Instant {
+    // Keep a regular cadence despite timer jitter. After idle or a long
+    // render, start a fresh period without queuing catch-up frames.
+    if now < previous || now.duration_since(previous) >= FRAME_PERIOD {
+        now + FRAME_PERIOD
+    } else {
+        previous + FRAME_PERIOD
+    }
+}
+#[test]
+fn preview_deadlines_absorb_jitter_and_drop_missed_ticks() {
+    let base = Instant::now();
+    let mut next = base;
+    for i in 0..60 {
+        next = next_preview(next, base + i * FRAME_PERIOD + Duration::from_micros(900));
+    }
+    assert_eq!(next, base + 60 * FRAME_PERIOD);
+    let late = next + FRAME_PERIOD * 5;
+    assert_eq!(next_preview(next, late), late + FRAME_PERIOD);
+    assert_eq!(next_preview(late, next), next + FRAME_PERIOD);
+}
+
 fn framebuffer(fb: &str, input: &str, path: &str, light: Option<&str>) -> Result<()> {
     let screen = Display::open(fb)?;
     let mut touch = Touch::open(input)?;
@@ -285,7 +309,9 @@ fn framebuffer(fb: &str, input: &str, path: &str, light: Option<&str>) -> Result
     let mut poll = Instant::now();
     let mut level = None;
     let mut shown = None;
-    let mut painted = Instant::now();
+    // Limit continuous previews to display cadence. Input and releases
+    // wake the poll immediately, including while a redraw is pending.
+    let mut next_frame = Instant::now();
     let mut minute = menu::minutes();
     loop {
         let mut dirty = false;
@@ -299,12 +325,11 @@ fn framebuffer(fb: &str, input: &str, path: &str, light: Option<&str>) -> Result
             &m.settings,
             m.page == Page::Settings && m.menu.calibrating(),
         );
-        let wait = if touch.input.preview() == shown {
-            500
-        } else {
-            30
-        };
-        if let Some((a, x)) = touch.wait(&frame, Duration::from_millis(wait))? {
+        let mut wait = Duration::from_millis(500).saturating_sub(poll.elapsed());
+        if touch.input.preview() != shown {
+            wait = wait.min(next_frame.saturating_duration_since(Instant::now()));
+        }
+        if let Some((a, x)) = touch.wait(&frame, wait)? {
             let before = m.settings.clone();
             if let Some(policy) = m.apply_position(a, x, touch.input.last_y()) {
                 if let Err(e) = refresh(&mut m, Some(policy)) {
@@ -330,12 +355,29 @@ fn framebuffer(fb: &str, input: &str, path: &str, light: Option<&str>) -> Result
             }
         }
         let now = touch.input.preview();
-        if dirty
-            || now != shown && (now.is_none() || painted.elapsed() >= Duration::from_millis(33))
-        {
-            frame = m.preview(now);
-            screen.show(&frame)?;
-            painted = Instant::now();
+        let press = touch.input.pressed_control(&frame);
+        if press != m.pressed_area {
+            let first = m.pressed_area.is_none() && now.is_none() && shown.is_none() && !dirty;
+            m.pressed_area = press;
+            if let Some(area) = press.filter(|_| first) {
+                let region = frame.press_control(area);
+                screen.show_regions(&frame, Some(region))?;
+                continue;
+            }
+            dirty = true;
+        }
+        if dirty || now != shown && (now.is_none() || Instant::now() >= next_frame) {
+            next_frame = next_preview(next_frame, Instant::now());
+            let regions = match (shown, now) {
+                (Some((old, _)), Some((act, x))) if old == act && !dirty => {
+                    frame.repaint_slider(&m, act, x)
+                }
+                _ => None,
+            };
+            if regions.is_none() {
+                frame = m.preview_into(Some(frame.p.pixels), now);
+            }
+            screen.show_regions(&frame, regions)?;
             shown = now;
         }
     }

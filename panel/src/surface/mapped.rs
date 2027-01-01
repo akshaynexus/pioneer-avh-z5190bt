@@ -18,6 +18,8 @@ pub(super) struct Channel {
     mapping: *mut u8,
     pending: [u8; 6],
     filled: usize,
+    valid: [bool; SLOTS],
+    regions: Option<super::Regions>,
     pub(super) resumed: bool,
 }
 
@@ -58,6 +60,8 @@ impl Channel {
             mapping: mapping.cast(),
             pending: [0; 6],
             filled: 0,
+            valid: [false; SLOTS],
+            regions: None,
             resumed: false,
         };
         let seals =
@@ -147,7 +151,11 @@ impl Channel {
         }
         Event::read(&self.pending[..5])
     }
-    pub(super) fn convert(&mut self, rgba: &[u8]) -> io::Result<()> {
+    pub(super) fn convert(
+        &mut self,
+        rgba: &[u8],
+        regions: Option<super::Regions>,
+    ) -> io::Result<()> {
         let slot = usize::from(self.pending[5]);
         if slot >= SLOTS {
             return Err(io::ErrorKind::InvalidData.into());
@@ -156,7 +164,18 @@ impl Channel {
         // chosen stride. The next frame does not alias a retained slot.
         let dest =
             unsafe { std::slice::from_raw_parts_mut(self.mapping.add(slot * STRIDE), uyvy::SIZE) };
-        uyvy::convert(rgba, dest)
+        // A retained buffer must stay untouched. With the same drag bounds
+        // all previous frames agree outside the dirty rectangles. Rebuild
+        // each slot once whenever the page or the affected controls change.
+        if regions.is_none() || self.regions.is_some() && self.regions != regions {
+            self.valid.fill(false);
+        }
+        self.regions = regions;
+        let update = if self.valid[slot] { regions } else { None };
+        self.valid[slot] = false;
+        super::convert(rgba, dest, update)?;
+        self.valid[slot] = true;
+        Ok(())
     }
     pub(super) fn reply(&mut self, changed: bool) -> io::Result<()> {
         self.socket.write_all(&[u8::from(changed)])
@@ -210,6 +229,34 @@ pub(super) mod tests {
         }
     }
     #[test]
+    fn damage_is_relative_to_each_retained_slot_and_resets_for_new_content() {
+        use avh_panel::draw::Area;
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let mut channel = Channel::offer(writer).unwrap();
+        let frame = offered_frame(&reader);
+        let mut rgba = vec![0x76; uyvy::SIZE * 2];
+        let mut actual = vec![0; uyvy::SIZE];
+        let mut expected = vec![0; uyvy::SIZE];
+        for i in 0..15 {
+            let x = if i < 7 { 0 } else { 352 };
+            let regions = if i == 0 || i == 11 {
+                rgba.fill(0xa7);
+                None
+            } else {
+                rgba[x * 4..x * 4 + 16].fill(i as u8);
+                Some(super::super::Regions::Control(Area(x as i32, 0, 4, 1)))
+            };
+            let slot = i % SLOTS;
+            channel.pending[5] = slot as u8;
+            channel.convert(&rgba, regions).unwrap();
+            frame
+                .read_exact_at(&mut actual, (slot * STRIDE) as u64)
+                .unwrap();
+            uyvy::convert(&rgba, &mut expected).unwrap();
+            assert!(actual == expected, "slot {slot} iteration {i}");
+        }
+    }
+    #[test]
     fn sealed_frame_remains_readable_and_cannot_be_truncated_or_rewritten() {
         let (writer, reader) = UnixStream::pair().unwrap();
         let mut channel = Channel::offer(writer).unwrap();
@@ -219,13 +266,15 @@ pub(super) mod tests {
         assert!(frame.set_len((LENGTH + 1) as u64).is_err());
         assert!(frame.write_at(b"bad", 0).is_err());
         let rgba = (0..uyvy::SIZE * 2).map(|x| x as u8).collect::<Vec<_>>();
-        channel.convert(&rgba).unwrap();
+        channel.convert(&rgba, None).unwrap();
         for slot in 1..SLOTS {
             channel.pending[5] = slot as u8;
-            channel.convert(&vec![slot as u8; uyvy::SIZE * 2]).unwrap();
+            channel
+                .convert(&vec![slot as u8; uyvy::SIZE * 2], None)
+                .unwrap();
         }
         channel.pending[5] = SLOTS as u8;
-        assert!(channel.convert(&rgba).is_err());
+        assert!(channel.convert(&rgba, None).is_err());
         drop(channel);
         let mut actual = vec![0; uyvy::SIZE];
         frame.read_exact_at(&mut actual, 0).unwrap();

@@ -9,6 +9,16 @@ pub fn convert(frame: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
             "Unexpected frame length",
         ));
     }
+    convert_span(frame, dest)
+}
+
+/// Convert a touched run, preserving the alignment of chroma pairs.
+/// All Linux damage regions use four-pixel widths.
+#[cfg(not(target_os = "none"))]
+pub fn convert_span(frame: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
+    if frame.is_empty() || !frame.len().is_multiple_of(16) || dest.len() != frame.len() / 2 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     // A four-pixel block is short enough to reuse flat color beside glyphs.
     // Compare full pairs. A repeating AB pattern need not be a solid color.
     const _: () = assert!(SIZE.is_multiple_of(8));

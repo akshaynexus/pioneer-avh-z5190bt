@@ -1,6 +1,8 @@
 //! Framebuffer + touchscreen backend for Linux development boards. Kernel
 //! metadata determines geometry, stride, offsets, channels and input ranges.
 //! There are no raw memory, PWM, vendor controller or panel timing writes.
+#[cfg(not(target_os = "none"))]
+use crate::{draw::Area, ui::Damage};
 use crate::{
     draw::{H, W},
     ui::{Act, Frame},
@@ -20,7 +22,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{
     io::Read,
-    mem::{size_of, zeroed},
+    mem::size_of,
     os::fd::{AsFd, BorrowedFd},
     time::Duration,
 };
@@ -144,25 +146,163 @@ impl Screen {
             })
         })
     }
+    fn pack16(pixels: &[[u8; 4]], row: &mut [u8], table: &[[u32; 256]; 4]) {
+        debug_assert_eq!(pixels.len() * 2, row.len());
+        debug_assert!(pixels.len().is_multiple_of(4));
+        // Material has large solid tiles interspersed with glyphs. Compare
+        // 16 pixels without branches, and quantize a solid run only once.
+        // The same byte-safe path handles both RGB565 and BGR565.
+        let (blocks, tail) = pixels.as_chunks::<16>();
+        let (packed, end) = row.as_chunks_mut::<32>();
+        for (src, dst) in blocks.iter().zip(packed) {
+            let first = src[0];
+            let word = u32::from_ne_bytes(first);
+            if src
+                .iter()
+                .fold(0, |d, &p| d | (u32::from_ne_bytes(p) ^ word))
+                == 0
+            {
+                let [r, g, b, _] = first;
+                let value = table[0][r as usize]
+                    | table[1][g as usize]
+                    | table[2][b as usize]
+                    | table[3][255];
+                dst.as_chunks_mut::<2>()
+                    .0
+                    .fill((value as u16).to_le_bytes());
+            } else {
+                Self::pack_groups(src, dst, table);
+            }
+        }
+        Self::pack_groups(tail, end, table);
+    }
+    #[inline]
+    fn pack_groups(pixels: &[[u8; 4]], row: &mut [u8], table: &[[u32; 256]; 4]) {
+        let pack = |p: &[u8; 4]| {
+            table[0][p[0] as usize]
+                | table[1][p[1] as usize]
+                | table[2][p[2] as usize]
+                | table[3][255]
+        };
+        for (src, dst) in pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(row.as_chunks_mut::<8>().0)
+        {
+            let out = dst.as_chunks_mut::<2>().0;
+            if src[0] == src[1] && src[0] == src[2] && src[0] == src[3] {
+                out.fill((pack(&src[0]) as u16).to_le_bytes());
+            } else {
+                for (p, d) in src.iter().zip(out) {
+                    *d = (pack(p) as u16).to_le_bytes();
+                }
+            }
+        }
+    }
+    // Keep one RGB565 staging frame only on a linear 840x480 display. The
+    // next slider position invalidates rectangles, and contiguous rows can
+    // be written in one call without accessing scanout memory directly.
+    fn packed_update(
+        &self,
+        input: &[u8],
+        packed: &mut Vec<u8>,
+        regions: Option<Damage>,
+        mut write: impl FnMut(&[u8], u64) -> io::Result<()>,
+    ) -> Result<()> {
+        const STRIDE: usize = W as usize * 2;
+        const BYTES: usize = STRIDE * H as usize;
+        if input.len() != 2 * BYTES {
+            return Err("Frame shape mismatch".into());
+        }
+        let table = self.channel_map();
+        let base = (self.y0 * STRIDE) as u64;
+        let Some(regions) = regions.filter(|_| packed.len() == BYTES) else {
+            packed.resize(BYTES, 0);
+            Self::pack16(input.as_chunks::<4>().0, packed, &table);
+            return Ok(write(packed, base)?);
+        };
+        for &Area(x, y, w, h) in regions.areas() {
+            if x < 0
+                || y < 0
+                || w <= 0
+                || h <= 0
+                || w % 4 != 0
+                || x > W as i32 - w
+                || y > H as i32 - h
+            {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+            }
+            for line in y..y + h {
+                let at = line as usize * W as usize + x as usize;
+                let end = at + w as usize;
+                Self::pack16(
+                    input[4 * at..4 * end].as_chunks::<4>().0,
+                    &mut packed[2 * at..2 * end],
+                    &table,
+                );
+            }
+            let offset = y as usize * STRIDE;
+            write(
+                &packed[offset..offset + h as usize * STRIDE],
+                base + offset as u64,
+            )?;
+        }
+        Ok(())
+    }
     fn paint(&self, input: &[u8], file: &File) -> Result<()> {
+        self.paint_to(input, |bytes, offset| file.write_all_at(bytes, offset))
+    }
+    fn paint_to(
+        &self,
+        input: &[u8],
+        mut write: impl FnMut(&[u8], u64) -> io::Result<()>,
+    ) -> Result<()> {
         if input.len() != W as usize * H as usize * 4 {
             return Err("Frame shape mismatch".into());
         }
         let table = self.channel_map();
-        let mut buffer = vec![0u8; self.width * self.bpp];
-        for y in 0..self.height {
-            let row = y * H as usize / self.height * W as usize;
-            for (x, dest) in buffer.chunks_exact_mut(self.bpp).enumerate() {
-                let start = (row + x * W as usize / self.width) * 4;
-                let pixel = &input[start..start + 4];
-                let packed = table[0][pixel[0] as usize]
-                    | table[1][pixel[1] as usize]
-                    | table[2][pixel[2] as usize]
-                    | table[3][255];
-                dest.copy_from_slice(&packed.to_le_bytes()[..self.bpp]);
+        let pack = |p: &[u8; 4]| {
+            table[0][p[0] as usize]
+                | table[1][p[1] as usize]
+                | table[2][p[2] as usize]
+                | table[3][255]
+        };
+        // The linear, 16-bit scanout is the common case. Other layouts
+        // still use the validated channel maps, scale and pan offsets.
+        let native = self.width == W as usize && self.bpp == 2;
+        let columns = if native {
+            Vec::new()
+        } else {
+            (0..self.width)
+                .map(|x| x * W as usize / self.width)
+                .collect()
+        };
+        let row_bytes = self.width * self.bpp;
+        // A multi-row write is allowed only without horizontal padding.
+        // Cap the scratch allocation independently of framebuffer size.
+        let rows = if self.stride == row_bytes {
+            (65536 / row_bytes).min(self.height)
+        } else {
+            1
+        };
+        let mut buffer = vec![0u8; row_bytes * rows];
+        for first in (0..self.height).step_by(rows) {
+            let count = rows.min(self.height - first);
+            let band = &mut buffer[..count * row_bytes];
+            for (dy, row) in band.chunks_exact_mut(row_bytes).enumerate() {
+                let start = (first + dy) * H as usize / self.height * W as usize * 4;
+                let pixels = input[start..start + W as usize * 4].as_chunks::<4>().0;
+                if native {
+                    Self::pack16(pixels, row, &table);
+                } else {
+                    for (&x, dest) in columns.iter().zip(row.chunks_exact_mut(self.bpp)) {
+                        dest.copy_from_slice(&pack(&pixels[x]).to_le_bytes()[..self.bpp]);
+                    }
+                }
             }
-            let pos = (self.y0 + y) * self.stride + self.x0 * self.bpp;
-            file.write_all_at(&buffer, pos as u64)?;
+            let pos = (self.y0 + first) * self.stride + self.x0 * self.bpp;
+            write(band, pos as u64)?;
         }
         Ok(())
     }
@@ -170,6 +310,7 @@ impl Screen {
 #[cfg(not(target_os = "none"))]
 pub struct Display {
     file: File,
+    packed: std::cell::RefCell<Vec<u8>>,
     layout: Screen,
 }
 #[cfg(not(target_os = "none"))]
@@ -184,7 +325,11 @@ impl Display {
         let fields: [[u32; 32]; 2] = get(&file, 0x4600)?;
         let var = fields.as_flattened().try_into()?;
         let layout = Screen::from_kernel(var, &fixed)?;
-        Ok(Self { file, layout })
+        Ok(Self {
+            file,
+            layout,
+            packed: Default::default(),
+        })
     }
     /// Only accept scanouts whose complete phone viewport and colour order
     /// are known. Never switch modes or expose the device fd to a decoder.
@@ -207,6 +352,7 @@ impl Display {
         if pixels.len() != 840 * 480 * 2 || self.phone_format().is_none() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.packed.borrow_mut().clear();
         let fmt = &self.layout;
         let start = fmt.y0 * fmt.stride + fmt.x0 * 2;
         if fmt.width == 840 && fmt.stride == 1680 {
@@ -223,7 +369,29 @@ impl Display {
         Ok(())
     }
     pub fn show(&self, frame: &Frame) -> Result<()> {
-        self.layout.paint(frame.p.pixels.data(), &self.file)
+        self.show_regions(frame, None)
+    }
+    pub fn show_regions(&self, frame: &Frame, regions: Option<Damage>) -> Result<()> {
+        let layout = &self.layout;
+        if layout.width != W as usize
+            || layout.height != H as usize
+            || layout.bpp != 2
+            || layout.stride != 2 * W as usize
+            || layout.x0 != 0
+        {
+            return layout.paint(frame.p.pixels.data(), &self.file);
+        }
+        let mut packed = self.packed.borrow_mut();
+        let result = layout.packed_update(
+            frame.p.pixels.data(),
+            &mut packed,
+            regions,
+            |bytes, offset| self.file.write_all_at(bytes, offset),
+        );
+        if result.is_err() {
+            packed.clear();
+        }
+        result
     }
     pub fn size(&self) -> (usize, usize) {
         (self.layout.width, self.layout.height)
@@ -496,23 +664,93 @@ impl Decoder {
 pub struct Touch {
     file: File,
     pub input: Contact,
+    events: Events,
+}
+
+/// evdev returns whole input_event records, often several SYN_REPORTs at
+/// once. Keep the unread tail across a redraw so the next tap uses the new
+/// hit targets. Never split a record or block waiting for a full buffer.
+#[cfg(target_os = "linux")]
+struct Events {
+    bytes: [u8; 32 * size_of::<libc::input_event>()],
+    next: usize,
+    end: usize,
+}
+#[cfg(target_os = "linux")]
+impl Events {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 32 * size_of::<libc::input_event>()],
+            next: 0,
+            end: 0,
+        }
+    }
+    fn pending(&self) -> bool {
+        self.next < self.end
+    }
+    // Peek only inside the current read. Never wait for a later sample or
+    // cross a contact, slot, dropped-event or key boundary to merge motion.
+    fn next_is_motion(&mut self, x: u16, y: u16) -> bool {
+        let saved = self.next;
+        let mut moved = false;
+        let motion = loop {
+            match self.pop().map(|e| (e.type_, e.code)) {
+                Some((3, c)) if c == x || c == y => moved = true,
+                Some((0, 0)) => break moved,
+                _ => break false,
+            }
+        };
+        self.next = saved;
+        motion
+    }
+    fn fill(&mut self, file: &mut File) -> io::Result<()> {
+        if !self.pending() {
+            let n = file.read(&mut self.bytes)?;
+            if n == 0 || !n.is_multiple_of(size_of::<libc::input_event>()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Incomplete touch record",
+                ));
+            }
+            self.next = 0;
+            self.end = n;
+        }
+        Ok(())
+    }
+    fn pop(&mut self) -> Option<libc::input_event> {
+        if !self.pending() {
+            return None;
+        }
+        let pos = self.next;
+        self.next += size_of::<libc::input_event>();
+        // SAFETY: fill accepts only complete records. input_event consists
+        // entirely of integers. The byte array need not be naturally aligned.
+        Some(unsafe {
+            self.bytes
+                .as_ptr()
+                .add(pos)
+                .cast::<libc::input_event>()
+                .read_unaligned()
+        })
+    }
 }
 
 // Wait on both sources in one syscall. A queued display handoff or suspend
 // must be serviced before reading another event from the old input device.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn touch_ready(
     input: Option<BorrowedFd<'_>>,
     control: Option<BorrowedFd<'_>>,
     timeout: Duration,
 ) -> io::Result<bool> {
-    touch_or_frame_ready(input, control, None, timeout)
+    touch_or_frame_ready(input, control, None, false, timeout)
 }
 #[cfg(target_os = "linux")]
 fn touch_or_frame_ready(
     input: Option<BorrowedFd<'_>>,
     control: Option<BorrowedFd<'_>>,
     video: Option<BorrowedFd<'_>>,
+    pending: bool,
     timeout: Duration,
 ) -> io::Result<bool> {
     let mut fds = [input, control, video].map(|fd| libc::pollfd {
@@ -520,10 +758,14 @@ fn touch_or_frame_ready(
         events: libc::POLLIN,
         revents: 0,
     });
-    let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
-    // SAFETY: all descriptors are borrowed for the call. poll ignores
+    let timeout = if pending { Duration::ZERO } else { timeout };
+    let timeout = libc::timespec {
+        tv_sec: timeout.as_secs().min(i32::MAX as u64) as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    // SAFETY: all descriptors are borrowed for the call. ppoll ignores
     // slots with negative descriptors and only writes to the supplied records.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms as i32) };
+    let n = unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as _, &timeout, std::ptr::null()) };
     if n < 0 {
         let e = io::Error::last_os_error();
         return if e.kind() == io::ErrorKind::Interrupted {
@@ -532,10 +774,15 @@ fn touch_or_frame_ready(
             Err(e)
         };
     }
-    if n == 0 || fds[1].revents != 0 || fds[0].revents == 0 {
+    if fds[1].revents != 0 {
         return Ok(false);
     }
-    if fds[0].revents & libc::POLLIN == 0 {
+    if fds[0].revents == 0 {
+        return Ok(pending);
+    }
+    if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        || fds[0].revents & libc::POLLIN == 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "Touch device disconnected",
@@ -581,10 +828,20 @@ impl Touch {
         };
         let mut input = Contact::new(x, y);
         input.decoder.restore_single_touch(px, py);
-        Ok(Self { file, input })
+        Ok(Self {
+            file,
+            input,
+            events: Events::new(),
+        })
     }
     pub fn wait(&mut self, frame: &Frame, timeout: Duration) -> Result<Option<(Act, i32)>> {
-        if !touch_ready(Some(self.file.as_fd()), None, timeout)? {
+        if !touch_or_frame_ready(
+            Some(self.file.as_fd()),
+            None,
+            None,
+            self.events.pending(),
+            timeout,
+        )? {
             return Ok(None);
         }
         self.read_event(frame)
@@ -596,7 +853,8 @@ impl Touch {
         timeout: Duration,
     ) -> Result<Option<(Act, i32)>> {
         let fd = touch.as_ref().map(|t| t.file.as_fd());
-        if !touch_ready(fd, Some(listener.as_fd()), timeout)? {
+        let pending = touch.as_ref().is_some_and(|t| t.events.pending());
+        if !touch_or_frame_ready(fd, Some(listener.as_fd()), None, pending, timeout)? {
             return Ok(None);
         }
         match touch {
@@ -606,6 +864,11 @@ impl Touch {
     }
     pub fn cancel_contact(&mut self) {
         let d = &mut self.input.decoder;
+        // A previous owner's buffered keys or taps must never be replayed
+        // to the new owner. Keep position and whether a finger is still down.
+        while let Some(e) = self.events.pop() {
+            d.track(e.type_, e.code, e.value);
+        }
         d.start = None;
         d.cancelled = d.touched;
         self.input.preview = None;
@@ -623,73 +886,88 @@ impl Touch {
             Some(self.file.as_fd()),
             Some(listener.as_fd()),
             video,
+            self.events.pending(),
             timeout,
         )? {
             return Ok(None);
         }
-        let e = self.raw_event()?;
-        let d = &mut self.input.decoder;
-        if e.type_ == 1 && e.value == 1 && !d.reset {
-            let key = match e.code {
-                163 => Some(Input::Next),
-                165 => Some(Input::Previous),
-                164 => Some(Input::Toggle),
-                102 => Some(Input::Home),
-                158 => Some(Input::Back),
-                _ => None,
-            };
-            if key.is_some() {
-                return Ok(key);
+        self.events.fill(&mut self.file)?;
+        while let Some(e) = self.events.pop() {
+            let d = &mut self.input.decoder;
+            if e.type_ == 1 && e.value == 1 && !d.reset {
+                let key = match e.code {
+                    163 => Some(Input::Next),
+                    165 => Some(Input::Previous),
+                    164 => Some(Input::Toggle),
+                    102 => Some(Input::Home),
+                    158 => Some(Input::Back),
+                    _ => None,
+                };
+                if key.is_some() {
+                    return Ok(key);
+                }
             }
+            let dropped = d.reset;
+            let sync = d.track(e.type_, e.code, e.value);
+            if d.reset {
+                return Ok(gesture.sample(None, false, true));
+            }
+            if dropped && d.x.code == 0 {
+                let (_, x) = Axis::new(&self.file, 0)?;
+                let (_, y) = Axis::new(&self.file, 1)?;
+                d.restore_single_touch(x, y);
+            }
+            if !sync {
+                continue;
+            }
+            // Contact is calibrated to the Material canvas. An 800-wide output
+            // has no black bars, so include its leftmost and rightmost pixels.
+            let x = d.correct_x().map(|x| match panel_width {
+                800 => 20 + (x * 799 + 419) / 839,
+                _ => x,
+            });
+            let result = gesture.sample(x.zip(d.correct_y()), d.touched, d.cancelled);
+            if !d.touched {
+                d.cancelled = false;
+            }
+            return Ok(result);
         }
-        let dropped = d.reset;
-        let sync = d.track(e.type_, e.code, e.value);
-        if d.reset {
-            return Ok(gesture.sample(None, false, true));
-        }
-        if dropped && d.x.code == 0 {
-            let (_, x) = Axis::new(&self.file, 0)?;
-            let (_, y) = Axis::new(&self.file, 1)?;
-            d.restore_single_touch(x, y);
-        }
-        if !sync {
-            return Ok(None);
-        }
-        // Contact is calibrated to the Material canvas. An 800-wide output
-        // has no black bars, so include its leftmost and rightmost pixels.
-        let x = d.correct_x().map(|x| match panel_width {
-            800 => 20 + (x * 799 + 419) / 839,
-            _ => x,
-        });
-        let result = gesture.sample(x.zip(d.correct_y()), d.touched, d.cancelled);
-        if !d.touched {
-            d.cancelled = false;
-        }
-        Ok(result)
-    }
-    fn raw_event(&mut self) -> Result<libc::input_event> {
-        // SAFETY: Linux input_event contains only integers. Read a complete ABI
-        // sized event before examining any fields.
-        let mut event: libc::input_event = unsafe { zeroed() };
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(
-                std::ptr::addr_of_mut!(event).cast(),
-                size_of::<libc::input_event>(),
-            )
-        };
-        self.file.read_exact(buf)?;
-        Ok(event)
+        Ok(None)
     }
     fn read_event(&mut self, frame: &Frame) -> Result<Option<(Act, i32)>> {
-        let event = self.raw_event()?;
-        let dropped = self.input.decoder.reset;
-        let result = self.input.feed(event.type_, event.code, event.value, frame);
-        if dropped && !self.input.decoder.reset && self.input.decoder.x.code == 0 {
-            let (_, x) = Axis::new(&self.file, 0)?;
-            let (_, y) = Axis::new(&self.file, 1)?;
-            self.input.decoder.restore_single_touch(x, y);
+        self.events.fill(&mut self.file)?;
+        let dragging = self.input.preview().is_some();
+        let mut coordinates_only = true;
+        while let Some(event) = self.events.pop() {
+            let dropped = self.input.decoder.reset;
+            let result = self.input.feed(event.type_, event.code, event.value, frame);
+            if dropped && !self.input.decoder.reset && self.input.decoder.x.code == 0 {
+                let (_, x) = Axis::new(&self.file, 0)?;
+                let (_, y) = Axis::new(&self.file, 1)?;
+                self.input.decoder.restore_single_touch(x, y);
+            }
+            let d = &self.input.decoder;
+            if event.type_ == 3 && (event.code == d.x.code || event.code == d.y.code) {
+                continue;
+            }
+            if dragging
+                && coordinates_only
+                && event.type_ == 0
+                && event.code == 0
+                && result.is_none()
+                && self.input.preview().is_some()
+                && self.events.next_is_motion(d.x.code, d.y.code)
+            {
+                // Decode every sample (including out-of-bounds excursions)
+                // but paint only the newest complete position in this batch.
+                continue;
+            }
+            if event.type_ == 0 || result.is_some() {
+                return Ok(result);
+            }
+            coordinates_only = false;
         }
-        Ok(result)
+        Ok(None)
     }
 }
 impl Contact {
@@ -734,6 +1012,19 @@ impl Contact {
     pub fn last_y(&self) -> i32 {
         self.decoder.correct_y().unwrap_or(0)
     }
+    #[cfg(not(target_os = "none"))]
+    pub fn pressed_control(&self, frame: &Frame) -> Option<Area> {
+        let act = self.pressed_act()?;
+        if act.is_slider() || matches!(act, Act::Band(_)) {
+            return None;
+        }
+        frame
+            .hits
+            .iter()
+            .find(|(area, action)| *action == act && area.has(self.last_x(), self.last_y()))
+            .map(|&(area, _)| area)
+    }
+
     pub fn pressed_act(&self) -> Option<Act> {
         let (a, _, _) = self.decoder.start?;
         if !self.decoder.touched || self.decoder.cancelled || self.decoder.reset {
@@ -831,6 +1122,146 @@ mod tests {
     use super::*;
     use crate::ui::{Page, Panel};
     #[test]
+    fn batched_scanout_matches_each_pixel_and_never_writes_padding() {
+        let mut input = vec![0; W as usize * H as usize * 4];
+        for (i, p) in input.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let n = if i % 32 < 16 { i & !15 } else { i };
+            *p = (n as u32).wrapping_mul(2_654_435_761).to_ne_bytes();
+        }
+        for (width, height, bpp, pad, pan) in [
+            (840, 480, 2, 0, 0),
+            (840, 480, 2, 8, 1),
+            (800, 480, 2, 0, 0),
+            (640, 350, 3, 11, 2),
+            (1024, 600, 4, 0, 0),
+            (839, 431, 4, 12, 2),
+        ] {
+            let stride = width * bpp + pad;
+            let screen = Screen {
+                width,
+                height,
+                x0: pan,
+                y0: 2,
+                bpp,
+                stride,
+                offsets: if bpp == 2 {
+                    [11, 5, 0, 0]
+                } else {
+                    [16, 8, 0, 24]
+                },
+                bits: match bpp {
+                    2 => [5, 6, 5, 0],
+                    3 => [8, 8, 8, 0],
+                    _ => [8, 8, 8, 8],
+                },
+            };
+            let table = screen.channel_map();
+            let mut expected = vec![0xad; stride * (height + 4)];
+            let mut actual = expected.clone();
+            for y in 0..height {
+                for x in 0..width {
+                    let i = (y * 480 / height * 840 + x * 840 / width) * 4;
+                    let packed = table[0][input[i] as usize]
+                        | table[1][input[i + 1] as usize]
+                        | table[2][input[i + 2] as usize]
+                        | table[3][255];
+                    let pos = (2 + y) * stride + (pan + x) * bpp;
+                    expected[pos..pos + bpp].copy_from_slice(&packed.to_le_bytes()[..bpp]);
+                }
+            }
+            let mut calls = 0;
+            screen
+                .paint_to(&input, |bytes, offset| {
+                    assert!(bytes.len() <= 65536);
+                    calls += 1;
+                    let at = offset as usize;
+                    actual[at..at + bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(actual == expected, "scanout {width} × {height} × {bpp}");
+            if pad == 0 {
+                assert_eq!(calls, height.div_ceil(65536 / stride));
+            } else {
+                assert_eq!(calls, height);
+            }
+            assert!(screen
+                .paint_to(&input, |_, _| Err(io::ErrorKind::BrokenPipe.into()))
+                .is_err());
+        }
+    }
+    #[test]
+    fn retained_scanout_preserves_pan_and_packs_only_changed_rows() {
+        let screen = Screen {
+            width: 840,
+            height: 480,
+            x0: 0,
+            y0: 2,
+            bpp: 2,
+            stride: 1680,
+            offsets: [11, 5, 0, 0],
+            bits: [5, 6, 5, 0],
+        };
+        let mut packed = Vec::new();
+        let mut actual = vec![0xad; 484 * 1680];
+        let mut input = vec![0x53; 840 * 480 * 4];
+        let regions = [
+            Area(0, 0, 164, 1),
+            Area(555, 298, 12, 13),
+            Area(836, 479, 4, 1),
+        ];
+        for n in 0..6 {
+            let mut expected = actual.clone();
+            for Area(x, y, w, h) in regions {
+                for row in y..y + h {
+                    let start = (row * 840 + x) as usize * 4;
+                    input[start..start + w as usize * 4].fill(33 * n);
+                }
+            }
+            screen
+                .paint_to(&input, |buf, pos| {
+                    let at = pos as usize;
+                    expected[at..at + buf.len()].copy_from_slice(buf);
+                    Ok(())
+                })
+                .unwrap();
+            let mut bytes = 0;
+            screen
+                .packed_update(
+                    &input,
+                    &mut packed,
+                    Some(Damage::Slider(regions)),
+                    |buf, pos| {
+                        bytes += buf.len();
+                        let at = pos as usize;
+                        actual[at..at + buf.len()].copy_from_slice(buf);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(actual == expected);
+            assert_eq!(bytes, if n % 3 == 0 { 480 * 1680 } else { 15 * 1680 });
+            if n == 2 {
+                packed.clear();
+            }
+        }
+        for bad in [
+            Area(-1, 0, 4, 1),
+            Area(0, 0, 5, 1),
+            Area(836, 0, 8, 1),
+            Area(0, 479, 4, 2),
+        ] {
+            assert!(screen
+                .packed_update(
+                    &input,
+                    &mut packed,
+                    Some(Damage::Control(bad)),
+                    |_, _| panic!()
+                )
+                .is_err());
+        }
+    }
+    #[test]
     fn fb565_and_unusual_strides() {
         let mut var = [0; 64];
         var[..20].copy_from_slice(&[
@@ -868,6 +1299,7 @@ mod tests {
             file.write_all_at(&expected, 0).unwrap();
             let mut display = Display {
                 file,
+                packed: Default::default(),
                 layout: Screen {
                     width,
                     height: 480,
@@ -904,6 +1336,206 @@ mod tests {
             display.layout.height = 480;
             display.layout.bits = [5, 5, 5, 1];
             assert_eq!(display.phone_format(), None);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    mod batches {
+        use super::*;
+        use std::os::unix::net::UnixStream;
+
+        fn pair() -> (Touch, UnixStream) {
+            let (rx, tx) = UnixStream::pair().unwrap();
+            let file = File::from(std::os::fd::OwnedFd::from(rx));
+            (
+                Touch {
+                    file,
+                    input: Contact::surface(),
+                    events: Events::new(),
+                },
+                tx,
+            )
+        }
+        fn send(socket: &mut UnixStream, records: &[(u16, u16, i32)]) {
+            let mut packet = Vec::new();
+            for (t, c, v) in records {
+                packet.extend([0; size_of::<libc::input_event>() - 8]);
+                packet.extend(t.to_ne_bytes());
+                packet.extend(c.to_ne_bytes());
+                packet.extend(v.to_ne_bytes());
+            }
+            socket.write_all(&packet).unwrap();
+        }
+        const PRESS: [(u16, u16, i32); 6] = [
+            (3, 0, 44),
+            (3, 1, 143),
+            (1, 330, 1),
+            (0, 0, 0),
+            (1, 330, 0),
+            (0, 0, 0),
+        ];
+
+        #[test]
+        fn queued_reports_stop_for_new_hit_targets_and_control() {
+            let (mut touch, mut tx) = pair();
+            let (control, mut owner) = UnixStream::pair().unwrap();
+            let home = Panel::default().render();
+            let eq = Panel {
+                page: Page::Eq,
+                ..Default::default()
+            }
+            .render();
+            let mut next = PRESS;
+            next[0].2 = 424;
+            next[1].2 = 264;
+            send(&mut tx, &[PRESS, next].concat());
+            assert_eq!(touch.wait(&home, Duration::ZERO).unwrap(), None);
+            assert!(touch.events.pending());
+            owner.write_all(&[1]).unwrap();
+            assert!(!touch_or_frame_ready(
+                Some(touch.file.as_fd()),
+                Some(control.as_fd()),
+                None,
+                true,
+                Duration::ZERO
+            )
+            .unwrap());
+            assert_eq!(
+                touch.wait(&home, Duration::ZERO).unwrap(),
+                Some((Act::Show(Page::Eq), 44))
+            );
+            assert_eq!(touch.wait(&eq, Duration::ZERO).unwrap(), None);
+            assert!(touch.input.preview().is_some());
+            assert!(matches!(
+                touch.wait(&eq, Duration::ZERO).unwrap(),
+                Some((Act::Slide(_), 424))
+            ));
+            assert!(!touch.events.pending());
+        }
+
+        #[test]
+        fn paint_latest_queued_drag_without_skipping_down_release_or_cancellation() {
+            let eq = Panel {
+                page: Page::Eq,
+                ..Default::default()
+            }
+            .render();
+            let (mut t, mut tx) = pair();
+            let down = [(3, 0, 424), (3, 1, 264), (1, 330, 1), (0, 0, 0)];
+            let up = [(1, 330, 0), (0, 0, 0)];
+            let moves = [(3, 0, 440), (0, 0, 0), (3, 0, 487), (0, 0, 0)];
+            send(&mut tx, &[&down[..], &moves, &up].concat());
+            assert_eq!(t.wait(&eq, Duration::ZERO).unwrap(), None);
+            let (act, x) = t.input.preview().unwrap();
+            assert_eq!(x, 424);
+            assert_eq!(t.wait(&eq, Duration::ZERO).unwrap(), None);
+            assert_eq!(t.input.preview(), Some((act, 487)));
+            assert_eq!(t.wait(&eq, Duration::ZERO).unwrap(), Some((act, 487)));
+            assert!(!t.events.pending());
+
+            let escape = [(3, 1, 30), (0, 0, 0), (3, 1, 264), (0, 0, 0)];
+            send(&mut tx, &[&down[..], &moves, &escape, &up].concat());
+            assert_eq!(t.wait(&eq, Duration::ZERO).unwrap(), None);
+            assert!(t.input.preview().is_some());
+            while t.events.pending() {
+                assert_eq!(t.wait(&eq, Duration::ZERO).unwrap(), None);
+                assert!(t.input.preview().is_none());
+            }
+            assert!(!t.input.decoder.touched);
+        }
+
+        #[test]
+        fn never_coalesce_across_drops_keys_slots_or_incomplete_motion() {
+            for event in [
+                (0, 3, 0),
+                (3, 47, 1),
+                (1, 330, 0),
+                (3, 57, -1),
+                (0, 2, 0),
+                (1, 115, 1),
+            ] {
+                let (mut t, mut tx) = pair();
+                send(&mut tx, &[(3, 0, 123), event, (0, 0, 0)]);
+                t.events.fill(&mut t.file).unwrap();
+                assert!(!t.events.next_is_motion(0, 1));
+                assert_eq!(t.events.next, 0);
+            }
+            let (mut t, mut tx) = pair();
+            send(&mut tx, &[(3, 0, 123)]);
+            t.events.fill(&mut t.file).unwrap();
+            assert!(!t.events.next_is_motion(0, 1));
+            assert_eq!(t.events.next, 0);
+        }
+
+        #[test]
+        fn handoff_retires_queued_actions_and_disconnected_input() {
+            let (mut touch, mut tx) = pair();
+            let home = Panel::default().render();
+            send(&mut tx, &[PRESS, PRESS].concat());
+            assert_eq!(touch.wait(&home, Duration::ZERO).unwrap(), None);
+            touch.cancel_contact();
+            assert!(!touch.events.pending());
+            assert!(!touch.input.decoder.touched);
+            assert_eq!(touch.wait(&home, Duration::ZERO).unwrap(), None);
+            send(&mut tx, &PRESS);
+            assert_eq!(touch.wait(&home, Duration::ZERO).unwrap(), None);
+            drop(tx);
+            assert!(touch.wait(&home, Duration::ZERO).is_err());
+        }
+
+        #[test]
+        fn partial_records_and_incomplete_reports_do_not_commit() {
+            let (mut touch, mut tx) = pair();
+            let home = Panel::default().render();
+            send(&mut tx, &PRESS[..3]);
+            assert_eq!(touch.wait(&home, Duration::ZERO).unwrap(), None);
+            assert!(!touch.events.pending());
+            send(&mut tx, &PRESS[3..]);
+            assert_eq!(touch.wait(&home, Duration::ZERO).unwrap(), None);
+            assert_eq!(
+                touch.wait(&home, Duration::ZERO).unwrap(),
+                Some((Act::Show(Page::Eq), 44))
+            );
+            tx.write_all(&[0; 7]).unwrap();
+            assert!(touch.wait(&home, Duration::ZERO).is_err());
+        }
+
+        #[test]
+        fn projection_receives_a_whole_contact_and_keeps_queued_keys_in_order() {
+            use avh_state::projection_input::{Gesture, Input};
+            use std::os::{
+                linux::net::SocketAddrExt,
+                unix::net::{SocketAddr, UnixListener},
+            };
+            let addr = SocketAddr::from_abstract_name(
+                format!("avh-batch-{}", std::process::id()).as_bytes(),
+            )
+            .unwrap();
+            let listener = UnixListener::bind_addr(&addr).unwrap();
+            let (mut touch, mut tx) = pair();
+            let mut gesture = Gesture::default();
+            let mut records = PRESS.to_vec();
+            records.extend([(1, 163, 1), (0, 0, 0)]);
+            send(&mut tx, &records);
+            for expected in [
+                Input::Touch {
+                    x: 24,
+                    y: 143,
+                    down: true,
+                },
+                Input::Touch {
+                    x: 24,
+                    y: 143,
+                    down: false,
+                },
+                Input::Next,
+            ] {
+                assert_eq!(
+                    touch
+                        .project(&listener, &mut gesture, None, 840, Duration::ZERO)
+                        .unwrap(),
+                    Some(expected)
+                );
+            }
         }
     }
     #[test]
