@@ -79,7 +79,8 @@ test_pool() {
         "${gerda_devices[@]}" -kernel "$out/zImage" -dtb "$work/$2.dtb" -initrd "$work/init.cpio" \
         -append "console=ttyAMA0 loglevel=4 maxcpus=2 rdinit=/init LD_LIBRARY_PATH=/lib panic=1 avh_lts_vm=1 avh_gerda_vm=1 avh_test_truncated=$3" \
         </dev/null 2>&1 | tr -d '\r\000' | tee "$log"
-    grep -Fxq "$4" "$log"
+    # Poweroff can cut the marker's newline and append a kernel message to it.
+    grep -Eq "^$4(reboot:.*)?\$" "$log"
     if grep -Eq 'AVH-PCM-GUARD-FAIL|Kernel panic|BUG:|Oops:|WARNING: CPU:|Unknown symbol|invalid module format' "$log"; then exit 1; fi
 }
 test_pool pcm short 0 AVH-PCM-GUARD-PASS
