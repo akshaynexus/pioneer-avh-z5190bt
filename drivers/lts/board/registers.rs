@@ -647,10 +647,10 @@ fn boot_pins(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
         cpu.write(IO + 0x70, &u32::MAX.to_le_bytes());
     }
     let stock = spin(old, BASE + 0x12f68, &[122, IO + 0x70], 400);
-    let port = spin(new, sym("gerda_backup_irq"), &[122, IO], 400);
-    let n = stock.accesses.len().min(port.accesses.len());
-    assert!(n > 8, "backup-off loop did not repeat: {n}");
-    assert_eq!(stock.accesses[..n], port.accesses[..n]);
+    let port = run(new, release, STOP, &[IO], false).1;
+    assert!(stock.accesses.len() > 8);
+    assert_eq!(stock.accesses[..2], port.accesses);
+    assert!(stock.accesses[2..].iter().all(|x| *x == port.accesses[1]));
     println!("AVH-GERDA-BOOT-PINS-PASS");
 }
 

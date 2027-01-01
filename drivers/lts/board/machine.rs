@@ -46,7 +46,10 @@ pub fn placement(zimage: &[u8], entry: u32, avh: &[u8], derived: &[u8]) {
             (0xaf000000, upper_result),
         ] {
             let args = [pc & 0xf8000000, dt];
-            let (base, trace) = run_bounded(&cpu, BASE + entry, STOP, &args, false, 200000);
+            // fdt_check_mem_start walks every property, including disabled
+            // devices. Allow the larger tree a bounded 80 instructions/byte.
+            let limit = 80 * tree.len().max(stock.len());
+            let (base, trace) = run_bounded(&cpu, BASE + entry, STOP, &args, false, limit);
             assert_eq!(base, expected, "zImage placement at PC {pc:#x}");
             assert!(trace.accesses.is_empty());
         }
@@ -163,6 +166,23 @@ pub fn bindings(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
         ([0, 101, 1], 133, 1),
         ([0, 102, 4], 134, 4),
         ([0, 103, 4], 135, 4),
+        // Platform resources supplied outside the pinned FDT. Exercise
+        // their translated SPI cells with both kernels as well.
+        ([0, 90, 1], 122, 1),
+        ([0, 92, 4], 124, 4),
+        ([0, 112, 4], 144, 4),
+        ([0, 128, 4], 160, 4),
+        ([0, 133, 4], 165, 4),
+        ([0, 143, 4], 175, 4),
+        ([0, 144, 4], 176, 4),
+        ([0, 145, 4], 177, 4),
+        ([0, 146, 4], 178, 4),
+        ([0, 201, 4], 233, 4),
+        ([0, 203, 4], 235, 4),
+        ([0, 204, 4], 236, 4),
+        ([0, 221, 4], 253, 4),
+        ([0, 222, 4], 254, 4),
+        ([0, 223, 4], 255, 4),
     ] {
         for cpu in [old, new] {
             for (n, word) in cells.iter().enumerate() {

@@ -55,19 +55,19 @@ echo AVH-GERDA-DTB-PASS
 } > "$out/gerda-linux6.dts"
 # Match the derived header's boot CPU to the only CPU node (reg = <1>).
 "$dtc" -b 1 -I dts -O dtb -o "$out/gerda-linux6.dtb" "$out/gerda-linux6.dts"
-echo "d6666ee86a58d72a3e00f22e6996c6e1f06f385e603033bd069c3f8f06b1ad56  $out/gerda-linux6.dtb" | sha256sum -c --quiet -
-# Keep the stock board record visible without claiming that its legacy
-# Linux IRQ number can be used as a DT interrupt or guessing a clock.
+echo "698724e53772ec8a1e7e095fd67d93c9a10f9c1f4b7b4696ed426f2b9a4e61aa  $out/gerda-linux6.dtb" | sha256sum -c --quiet -
+# Check the newly described resources stay off. No invented clock provider
+# or RAM reservation may make the physical MMIO drivers eligible to bind.
 "$dtc" -I dtb -O dts "$out/gerda-linux6.dtb" | awk '
-    /i2c@9c059100 \{/ { inbus=1; n++ }
-    inbus && /status = "disabled";/ { off++ }
-    inbus && /interrupts =|clocks =/ { bad=1 }
-    inbus && /};/ { inbus=0 }
-    /gerda-pcm \{/ { pcm=1; npcm++ }
-    pcm && /status = "disabled";/ { pcmoff++ }
-    pcm && /memory-region =|reg =/ { bad=1 }
-    pcm && /};/ { pcm=0 }
-    END { if (n != 1 || off != 1 || npcm != 1 || pcmoff != 1 || bad) exit 1 }'
+    /(^|[[:space:]])(i2c@9c059100|gerda-pcm|gerda-isc-memory|usb@9c009000|usb@9c039000|isc@60400000|vpu@9c170000|gpio@9c016000|ethernet@9c041804) \{/ {
+        active=1; node=$1; n++
+    }
+    active && /status = "disabled";/ { off++ }
+    active && /memory-region =|clocks =/ { bad=1 }
+    active && node=="gerda-pcm" && /reg =/ { bad=1 }
+    active && /interrupts =/ { interrupts++ }
+    active && /};/ { active=0 }
+    END { if (n != 9 || off != n || interrupts != 7 || bad) exit 1 }'
 # The ELF symbol value retains the Thumb bit even for the decompressor,
 # whose instruction set may differ from the inner kernel.
 entry=$(llvm-readelf -s "$kernel/arch/arm/boot/compressed/vmlinux" |

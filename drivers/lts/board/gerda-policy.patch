@@ -1,0 +1,24 @@
+--- a/drivers/tty/serial/8250/8250_core.c
++++ b/drivers/tty/serial/8250/8250_core.c
+@@ -15,2 +15,3 @@
+ #include <linux/acpi.h>
++#include <linux/gerda-policy.h>
+ #include <linux/hashtable.h>
+@@ -394,2 +395,3 @@
+-	serial8250_console_write(up, s, count);
++	if (gerda_console_allowed())
++		serial8250_console_write(up, s, count);
+ }
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -13,2 +13,3 @@
+ #include <linux/kernel.h>
++#include <linux/gerda-policy.h>
+ #include <linux/errno.h>
+@@ -1885,2 +1886,4 @@
+-	desc = intf->cur_altsetting;
+-	hdev = interface_to_usbdev(intf);
++	desc = intf->cur_altsetting;
++	hdev = interface_to_usbdev(intf);
++	if (hdev->parent && !gerda_external_hub_allowed())
++		return -ENODEV;

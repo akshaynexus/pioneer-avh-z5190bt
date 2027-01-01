@@ -51,3 +51,17 @@ fn cases() -> Vec<Vec<Message>> {
     v.push(vec![msg(0x31, 0, 2), msg(0x31, RD | NO_RD_ACK, 4)]);
     v
 }
+
+// The real ioctl uses a pointer for reset/get and a scalar for set.
+// The reset cases include the stock zero-delay and zero-attempt branches.
+const RESET: u32 = 0x730;
+const SET_RATE: u32 = 0x731;
+const GET_RATE: u32 = 0x732;
+
+fn controls() -> Vec<(u32, u32)> {
+    let mut ops = vec![(RESET, 250 | (3 << 16)), (RESET, 1 << 16), (RESET, 250)];
+    for rate in (1..=41).chain([u32::MAX, 10]) {
+        ops.extend([(SET_RATE, rate), (GET_RATE, 0)]);
+    }
+    ops
+}

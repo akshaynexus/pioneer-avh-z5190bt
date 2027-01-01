@@ -79,6 +79,55 @@ fn recover(fd: i32, trace: &std::path::Path) {
     println!("AVH-I2C-RECOVERY-PASS");
 }
 
+fn check_trace(input: &mut &[u8], path: &std::path::Path, case: usize) -> Vec<u32> {
+    let count = word(input) as usize;
+    let expected: Vec<_> = (0..count).map(|_| word(input)).collect();
+    let trace = fs::read_to_string(path.join("mn_trace")).unwrap();
+    let actual: Vec<_> = trace
+        .lines()
+        .map(|s| u32::from_str_radix(s, 16).unwrap())
+        .collect();
+    assert_eq!(actual, expected, "I2C trace case {case}");
+    expected
+}
+
+fn check_controls(fd: i32, path: &std::path::Path, input: &mut &[u8]) {
+    let mut total = 0;
+    for (case, (cmd, mut arg)) in controls().into_iter().enumerate() {
+        let rc = if cmd == SET_RATE {
+            unsafe { ioctl(fd, cmd, arg) }
+        } else {
+            unsafe { ioctl(fd, cmd, &mut arg) }
+        };
+        let result = if rc < 0 {
+            -std::io::Error::last_os_error().raw_os_error().unwrap()
+        } else {
+            rc
+        };
+        assert_eq!(result, word(input) as i32, "I2C control {case}");
+        assert_eq!(arg, word(input), "I2C control output {case}");
+        total += check_trace(input, path, case).len();
+    }
+    let too_long = u32::MAX;
+    for (cmd, arg, errno) in [
+        (RESET, 0, 22),
+        (SET_RATE, 0, 22),
+        (GET_RATE, 0, 22),
+        (RESET, 1, 14),
+        (GET_RATE, 1, 14),
+        (RESET, std::ptr::addr_of!(too_long) as usize, 34),
+        (0x733, 1, 25),
+    ] {
+        assert_eq!(unsafe { ioctl(fd, cmd, arg) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(errno));
+    }
+    println!(
+        "Gerda I2C: {} control requests, {total} register accesses matched",
+        controls().len()
+    );
+    println!("AVH-I2C-CONTROL-PASS");
+}
+
 fn main() {
     assert!(fs::read("/proc/device-tree/compatible")
         .unwrap()
@@ -142,23 +191,17 @@ fn main() {
             };
             assert_eq!(rc, expected_rc, "I2C result case {case}");
         }
-        let count = word(&mut input) as usize;
-        let expected: Vec<_> = (0..count).map(|_| word(&mut input)).collect();
-        let trace = fs::read_to_string(path.join("mn_trace")).unwrap();
-        let actual: Vec<_> = trace
-            .lines()
-            .map(|s| u32::from_str_radix(s, 16).unwrap())
-            .collect();
-        assert_eq!(actual, expected, "I2C trace case {case}");
+        let expected = check_trace(&mut input, &path, case);
         // Every IFCT read in the unmodified ARM trace starts one IRQ.
         irqs += expected.iter().filter(|&&v| v >> 16 == 0x20).count() as u32;
-        total += actual.len();
+        total += expected.len();
         for m in msgs {
             let (bytes, rest) = input.split_at(m.data.len());
             assert_eq!(bytes, m.data, "I2C data case {case}");
             input = rest;
         }
     }
+    check_controls(fd, &path, &mut input);
     assert!(input.is_empty());
     println!(
         "Gerda I2C: rate + {} transfers, {total} stock register accesses matched",

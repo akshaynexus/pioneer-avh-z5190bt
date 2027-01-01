@@ -12,6 +12,7 @@ const MSG: u32 = OUT + 0x300;
 const BUF: u32 = OUT + 0x400;
 const MMIO: u32 = OUT + 0x600;
 const IRQ: u32 = 0x270dac;
+const CONTROL: u32 = 0x270b50;
 const RATE: u32 = 0x270954;
 const XFER: u32 = 0x271648;
 
@@ -99,7 +100,20 @@ impl Bus {
                     pc = cpu.reg(LR) - BASE;
                     continue;
                 }
-                0x2709ac => cpu.set(R0, cpu.reg(R0) / cpu.reg(R0 + 1)),
+                0x2709ac | 0x270bbc => cpu.set(R0, cpu.reg(R0) / cpu.reg(R0 + 1)),
+                // i2c_mn_control: adapter lock/unlock and access to a simulated
+                // user word. The pointer check itself still runs on ARM.
+                0x270b9c | 0x270be4 | 0x270bf4 | 0x270c0c | 0x270c1c | 0x270c70 => {}
+                0x270bdc => {
+                    assert_eq!(cpu.reg(R0), BUF);
+                    cpu.write(BUF, &cpu.reg(R0 + 2).to_le_bytes());
+                    cpu.set(R0, 0);
+                }
+                0x270c50 => {
+                    assert_eq!((cpu.reg(R0 + 1), cpu.reg(R0 + 2)), (BUF, 4));
+                    cpu.write(cpu.reg(R0), &cpu.get(BUF).to_le_bytes());
+                    cpu.set(R0, 0);
+                }
                 0x271448 => self.complete(cpu),
                 // Delay, local IRQ mask, locking, timer and wake-up helpers.
                 0x270a78 | 0x271558 | 0x271564 | 0x271598 | 0x2715c4 | 0x2713b8 | 0x2713c0
@@ -191,6 +205,22 @@ fn main() {
             for n in 0..m.data.len() {
                 out.push(cpu.get(BUF + 64 * i as u32 + n as u32) as u8);
             }
+        }
+    }
+    let mut bus = Bus::default();
+    cpu.write(OUT + 8, &(OUT + 4096).to_le_bytes()); // thread_info.addr_limit
+    for (cmd, arg) in controls() {
+        cpu.set(SP, OUT + 4080);
+        cpu.set(R0, ADAPTER);
+        cpu.set(R0 + 1, cmd);
+        cpu.set(R0 + 2, if cmd == SET_RATE { arg } else { BUF });
+        cpu.write(BUF, &arg.to_le_bytes());
+        bus.run(&cpu, CONTROL);
+        out.extend_from_slice(&cpu.reg(R0).to_le_bytes());
+        out.extend_from_slice(&cpu.get(BUF).to_le_bytes());
+        out.extend_from_slice(&(bus.log.len() as u32).to_le_bytes());
+        for val in bus.log.drain(..) {
+            out.extend_from_slice(&val.to_le_bytes());
         }
     }
     std::fs::write(&args[2], out).unwrap();

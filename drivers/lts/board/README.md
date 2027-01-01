@@ -17,7 +17,7 @@ reject an unexpected CPU, RAM range or root partition in the driver and
 wireless guests. The Material observer checks its own mount and CPU identity.
 
 The separate board DTB also records the [MN controller](../i2c/README.md)
-as disabled. A physical clock provider and IRQ mapping are still missing.
+as disabled. Its interrupt is SPI 112. A physical clock provider is still needed.
 
 ## Reproduce the checks
 
@@ -27,7 +27,7 @@ parent's ARM configuration, the standalone steps from the repository root are
 
 ```sh
 drivers/lts/board/integrate.sh "$kernel"
-make -C "$kernel" ARCH=arm LLVM=1 -j8 zImage arm/avh-vexpress-v2p-ca9.dtb modules headers
+make -C "$kernel" ARCH=arm LLVM=1 -j"$(nproc)" zImage arm/avh-vexpress-v2p-ca9.dtb modules headers
 drivers/lts/board/check.sh "$kernel" firmware/CVJ2791-G.avh "$report_dir"
 ```
 
@@ -145,15 +145,28 @@ The stock 3.14.19 GIC translator at `0x1ebf40` and Linux 6.18.71's
 `gic_irq_domain_translate()` agree on these hardware IRQs. Linux allocates
 virtual IRQ numbers separately.
 
-| Source | Stock interrupt cells | Hardware IRQ | Trigger |
+| Source | Interrupt cells | Hardware IRQ | Trigger |
 | --- | --- | ---: | --- |
 | Cortex-A9 TWD | `1 13 0x104` | 29 | Level high |
 | MN-UART | `0 101 1` | 133 | Rising edge |
 | MN-SIOEXT TX | `0 102 4` | 134 | Level high |
 | MN-SIOEXT RX | `0 103 4` | 135 | Level high |
+| Backup-off | `0 90 1` | 122 | Rising edge |
+| SMSC911x | `0 92 4` | 124 | Level high |
+| I²C channel 3 | `0 112 4` | 144 | Level high |
+| USB device ports | `0 128 4`, `0 133 4` | 160, 165 | Level high |
+| USB SDMAC | SPI 143–146 | 175–178 | Level high |
+| VPU | `0 201 4` | 233 | Level high |
+| ISC | SPI 203, 204, 221–223 | 235, 236, 253–255 | Level high |
+
+Only the first four entries are present in the stock tree. Both kernels
+translate the other 15 interrupt specifiers in the ARM test. See the
+[platform records](../GAPS.md#interrupt-numbers) for the numbering.
+The PIO USB nodes omit SDMAC. All nine added nodes are checked for
+disabled status. None supplies a clock or a memory reservation.
 
 [gerda-linux6.dtsi](gerda-linux6.dtsi) amends the verified 8.11 tree.
-The 3,121-byte derived FDT retains the boot arguments, the sole `cpu@1`,
+The 3,869-byte derived FDT retains the boot arguments, the sole `cpu@1`,
 both stock clock rates, the GIC and all device resources. Its boot CPU
 field is 1, matching that node. It drops the empty memory placeholder and
 duplicate legacy phandle properties, normalizes the RAM node name, sets
@@ -204,9 +217,9 @@ new drivers resolve addresses and interrupts through Linux resources.
 | Device | Stock observations | Port coverage |
 | --- | --- | --- |
 | Gerda timer | Init `0x5953e0`, five writes at `0x595464..0x59550c`, sampled read `0x12ee4`, scheduler read `0x12f3c` | 100 MHz chained 16-bit counters, 32-bit inverted result with retry on borrow, scheduler and clocksource registration. The Cortex-A9 TWD clock event and GIC use upstream support. |
-| MN-UART | Probe `0x2150c8`, output `0x214920`, input `0x214b48`, divisor `0x2144d4/0x2144e0` | ttyS0 via serial8250, eight-byte FIFO, unbanked divisor, shared LCR/MCR and mixed byte/word accesses. Tests cover seven data patterns across five writable and seven readable indexes. Only the non-SDMA register path is covered. |
+| MN-UART | Probe `0x2150c8`, output `0x214920`, input `0x214b48`, divisor `0x2144d4/0x2144e0` | ttyS0 via serial8250, eight-byte FIFO, unbanked divisor, shared LCR/MCR and mixed byte/word accesses. Tests cover seven data patterns across five writable and seven readable indexes. The pinned `panasonic,mn-uart` binding uses PIO. The separate SDMA binding is outside this port. |
 | MN-SIOEXT | Operations table `0x4659cc`, probe `0x2168b0`, tty descriptor `0x5d863c`, start/stop `0x2158f0/0x2157f4`, termios `0x215bdc`, IRQ and timeout `0x216134/0x2166a0` | Dedicated serial-core ttySM0, major 4 minor 128, 64-byte FIFO, named RX/TX IRQs, 1 ms timer, forced flow control. The port clock is half of PCLK. Tests cover start, stop, TX-empty, error acknowledgements, seven line formats and sixteen baud rates on each of three simulated revision values. |
-| MN-NOR | Probe `0x240a84`, read `0x240a34`, mapped aperture `0x240e74` | Read-only 64 MiB ROM view, partition layout from the original DT, requires a preconfigured memory aperture with SquashFS magic at `0xb90000`. The logical read granularity is one byte. Write, erase, controller setup and flash recovery are excluded. |
+| MN-NOR | Probe `0x240a84`, read `0x240a34`, mapped aperture `0x240e74` | Read-only 64 MiB ROM view, partition layout from the original DT, requires a preconfigured memory aperture with SquashFS magic at `0xb90000`. The logical read granularity is one byte. Controller setup, program and erase have separate ARM tests and are off by default. Flash recovery is unverified. |
 | SMSC911x | Init `0x595564`, device `0x5cccf0`, resources `0x5ccde0`, platform data `0x5cce18` | Non-DT device 0, 16-bit, unshifted, active-high push-pull IRQ, unspecified PHY interface and no MAC override. The upstream driver uses these settings on QEMU's LAN9118. |
 | GPIO | Resource `0x5ccbd0`, probe `0x1f0124`, sample `0x1efeac`, direction `0x1efef4`, output latch `0x1eff6c`, output mode `0x1effe4`, input mode `0x1f0084` | All 195 lines, both directions, input and output data paths, setting and clearing each output bit. Tests compare the register helpers with stock callbacks. GPIO ownership and physical signal effects remain unknown. |
 | Outer cache | Early map `0x595398`, init `0x595088`, sync `0x12980`, queue `0x129d0/0x12a68`, ranges `0x12bdc`, invalidate `0x12e4c`, clean `0x12e38`, flush `0x12e24` | Compare the early mapping descriptor, four controller start cases, all four queue slots, retried transactions, delayed completion, sync, flush-all and 57 range operations. No physical cache coherency test. |
@@ -223,7 +236,7 @@ The fixture rejects DT overrides of bus width, shift, PHY or MAC settings
 before registering the child. This keeps the VExpress defaults from taking
 priority over the Gerda settings.
 The NOR driver checks all four windows, chip type, chip-select count,
-partition order and geometry before mapping only window zero.
+partition order and geometry before mapping the read-only aperture.
 The stock probe looks up `mx66l51235f` at `0x466dec`. Its descriptor at
 `0x5da154` gives 16,384 sectors of 4 KiB and a 256-byte page. The instructions
 at `0x240d18..0x240dd0` scale the geometry by a controller value. Only
@@ -231,18 +244,20 @@ multiplier 1 matches the 64 MiB window in the pinned tree. The ARM test
 supplies this value without reading the controller. The layout follows
 `include/linux/mtd/mtd.h` and `drivers/mtd/mtdchar.c` in the pinned 3.14.19
 sources. The port reports the geometry through the MTD interface and
-keeps `MTD_ROM` and `MTD_NO_ERASE`. Physical controller state is unverified.
+keeps `MTD_ROM` and `MTD_NO_ERASE` by default. The optional program and
+erase paths require additional register mappings and refuse VExpress.
+The [header policies](../GAPS.md#nor-mn-boardgerda-norc) gate console
+output and external USB hubs. Physical controller state is unverified.
 
 The stock machine supplies the GPIO resource at `0x9c016000..0x9c01609f`.
-There is no GPIO node in the device tree. The stock output-direction routine
+There is no GPIO node in the original device tree. The stock output-direction routine
 ignores the requested initial level. The Linux wrapper first runs the stock
 output-latch sequence to honor that value, then runs the stock direction
 sequence. These two sequences are tested individually. The wrapper's extra
 preload has not been tested electrically. The board file's pin writes run
 at probe. The chip takes base 0 as in 8.11. A disabled
 `panasonic,gerdac-gpio` node also carries interrupt ID 122; the driver
-releases GPIO 150 from that backup-off interrupt and on restart, like
-`backupoff_irq_handler` and `gerdac_restart`. See [the gap list](../GAPS.md).
+releases GPIO 150 once after masking that interrupt and again on restart. See [the gap list](../GAPS.md).
 
 The temporary DT disables the VExpress PSRAM device and leaves the
 `0x48000000` page to QEMU's parked-core code. Separate SRAM pages at

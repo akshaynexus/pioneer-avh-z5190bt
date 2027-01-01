@@ -2,7 +2,8 @@
 // Gerda MN I2C channel 3. The emulator and board share the IRQ and FIFO paths.
 #include <linux/clk.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
+#include <linux/delay.h>
+#include <linux/uaccess.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/completion.h>
@@ -59,7 +60,7 @@ struct mn_bus {
 	u16 pos;
 	bool lose_irq, cancel;
 	u32 regs[20], log[384];
-	unsigned int count;
+	unsigned int count, rate;
 	bool busy, reverse_address;
 	u8 next;
 };
@@ -113,19 +114,53 @@ static void mn_write(struct mn_bus *b, u32 reg, u32 val)
 	}
 }
 
-/* At the 8.11 platform rate of 100 kHz the clock routine programs these
- * four values after clearing the FIFO. No other clock is advertised. */
-static int mn_program_rate(struct mn_bus *b)
+/* 8.11 i2c_mn_reset takes two native-endian 16-bit values. A zero
+ * delay with a nonzero attempt count is a no-op. Bound user-supplied
+ * delays to avoid tying up the bus through suspend or removal.
+ */
+static int mn_reset(struct mn_bus *b, u16 delay, u16 attempts)
 {
-	u32 ready;
-
+	if (!attempts)
+		return -EINVAL;
+	if (!delay)
+		return 0;
+	if ((u32)delay * attempts > 100000)
+		return -ERANGE;
 	mn_write(b, RESET_FIFO, 1);
-	if (read_poll_timeout(mn_read, ready, (ready & 5) == 5, 10, 10000, false, b, READY))
-		return -ETIMEDOUT;
-	mn_write(b, DIVIDER, 250);
-	mn_write(b, SCL_HIGH, 118);
-	mn_write(b, SCL_LOW, 118);
-	mn_write(b, HOLD, 7);
+	while (attempts--) {
+		if ((mn_read(b, READY) & 5) == 5)
+			return 0;
+		mn_write(b, RESET_FIFO, 1);
+		fsleep(delay);
+	}
+	return -EFAULT;
+}
+
+/* Image+0x270954. The public argument is in units of 10 kHz. Keep
+ * the two integer divisions separate to reproduce the ARM rounding.
+ */
+static int mn_program_rate(struct mn_bus *b, unsigned int rate)
+{
+	u32 khz = clamp(rate, 5U, 40U) * 10;
+	u32 high_ns, hold_ns;
+	int ret;
+
+	ret = mn_reset(b, 250, 3);
+	if (ret)
+		return ret;
+	if (khz < 100) {
+		high_ns = 4720 + (472000 - 4720 * khz) / 50;
+		hold_ns = 280 + (28000 - 280 * khz) / 50;
+	} else {
+		high_ns = 1320 + (1360000 - 3400 * khz) / 300;
+		hold_ns = 120 + (64000 - 160 * khz) / 300;
+	}
+	mn_write(b, DIVIDER, 25000 / khz);
+	mn_write(b, SCL_HIGH, high_ns / 40);
+	mn_write(b, SCL_LOW, high_ns / 40);
+	mn_write(b, HOLD, hold_ns / 40);
+	udelay(1);
+	b->rate = khz / 10;
 	return 0;
 }
 
@@ -337,8 +372,51 @@ static u32 mn_functions(struct i2c_adapter *adap)
 	return I2C_FUNC_I2C;
 }
 
+/* Image+0x270b50. Only this algorithm opts into the i2c-dev extension.
+ * Never hold the bus or the PM mutex while touching userspace.
+ */
+static int mn_control(struct i2c_adapter *adap, unsigned int cmd, unsigned long arg)
+{
+	struct mn_bus *b = i2c_get_adapdata(adap);
+	u16 reset[2];
+	u32 divider = 0;
+	int ret = 0;
+
+	if (!arg)
+		return -EINVAL;
+	if (cmd == 0x730 && copy_from_user(reset, (void __user *)arg, sizeof(reset)))
+		return -EFAULT;
+	i2c_lock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+	scoped_guard(mutex, &b->lock) {
+		if (!b->powered) {
+			ret = -ESHUTDOWN;
+		} else {
+			b->count = 0;
+			switch (cmd) {
+			case 0x730:
+				ret = mn_reset(b, reset[0], reset[1]);
+				break;
+			case 0x731:
+				ret = mn_program_rate(b, arg);
+				break;
+			case 0x732:
+				divider = mn_read(b, DIVIDER);
+				if (!divider)
+					ret = -EIO;
+				break;
+			default:
+				ret = -ENOTTY;
+			}
+		}
+	}
+	i2c_unlock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+	if (ret || cmd != 0x732)
+		return ret;
+	return put_user(2500U / divider, (u32 __user *)arg);
+}
+
 static const struct i2c_algorithm mn_algorithm = {
-	.xfer = mn_xfer, .functionality = mn_functions,
+	.xfer = mn_xfer, .functionality = mn_functions, .mn_control = mn_control,
 };
 
 static ssize_t mn_trace_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -377,7 +455,7 @@ static int mn_enable(struct mn_bus *b)
 		mn_write(b, IE, 0);
 		mn_write(b, CLEAR, 0x3ff);
 	}
-	ret = mn_program_rate(b);
+	ret = mn_program_rate(b, b->rate ?: 10);
 	if (ret)
 		clk_disable_unprepare(b->clock);
 	else
@@ -427,6 +505,7 @@ static int mn_board_resources(struct platform_device *pdev, struct mn_bus *b)
 {
 	struct device *dev = &pdev->dev;
 	struct resource *mem;
+	struct irq_data *irq;
 	u32 hz;
 	int ret;
 
@@ -439,9 +518,11 @@ static int mn_board_resources(struct platform_device *pdev, struct mn_bus *b)
 	if (!mem || mem->start != MN_BASE || resource_size(mem) != MN_SPAN ||
 	    device_property_read_u32(dev, "clock-frequency", &hz) || hz != 100000)
 		return -EINVAL;
-	/* The controller latches FIFO state before the parent IRQ is
-	 * unmasked. An edge-only routing has not been verified. */
-	if (!(irq_get_trigger_type(b->irq) & IRQ_TYPE_LEVEL_MASK))
+	/* The 8.11 platform record uses GIC ID 144 (SPI 112). Do not
+	 * confuse that ID with the dynamically assigned Linux IRQ. */
+	irq = irq_get_irq_data(b->irq);
+	if (!irq || irqd_to_hwirq(irq) != 144 ||
+	    irqd_get_trigger_type(irq) != IRQ_TYPE_LEVEL_HIGH)
 		return -EINVAL;
 	b->clock = devm_clk_get(dev, "timing");
 	if (IS_ERR(b->clock))

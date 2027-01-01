@@ -7,6 +7,7 @@
  */
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/gerda-policy.h>
 #include <linux/magic.h>
 #include <linux/module.h>
 #include <linux/mtd/mtd.h>
@@ -106,8 +107,8 @@ static noinline int gerda_nor_read_id(struct gerda_nor_hw *hw, u32 *jedec)
 	writel(1, bank + NOR_ID_ENABLE);
 	ret = gerda_nor_wait(bank + NOR_ID_ENABLE, NOR_ID_BUSY, NOR_ID_BUSY);
 	if (ret)
-		return ret;
-	writel(total ? 0x81 : 1, bank + NOR_ID_CTRL);
+		goto out;
+	writel(0x81, bank + NOR_ID_CTRL);
 	writel(0x9f, bank + NOR_ID_CMD);
 	writel(hw->cs & 1, bank + NOR_ID_CS);
 	writel(1, bank + NOR_ID_START);
@@ -204,14 +205,10 @@ static noinline int gerda_nor_program_unaligned(struct gerda_nor_hw *hw, u32 add
 		writel(addr & ~7U, hw->prog + NOR_PROG_ADDR);
 		writel(get_unaligned_le32(data), hw->prog + NOR_PROG_DATA);
 		writel(get_unaligned_le32(data + 4), hw->prog + NOR_PROG_DATA + 4);
-		writel(1, hw->prog + NOR_PROG_START);
-		*retlen += chunk;
-		cond_resched();
-		ret = gerda_nor_wait(hw->prog + NOR_PROG_START, ~0U, 0);
-		if (!ret)
-			ret = gerda_nor_wait(gerda_nor_bank(hw) + NOR_STATUS, 0xf, 0);
+		ret = gerda_nor_start(hw);
 		if (ret)
 			return ret;
+		*retlen += chunk;
 		addr += chunk;
 		buf += chunk;
 		len -= chunk;
@@ -247,9 +244,11 @@ static noinline __used int gerda_nor_program(struct gerda_nor_hw *hw, u32 to, si
 		for (i = 0; i < burst / 4; i++)
 			writel(get_unaligned_le32(buf + done + 4 * i),
 			       hw->prog + NOR_PROG_DATA + 4 * i);
-		*retlen += burst;
-		done += burst;
 		ret = gerda_nor_start(hw);
+		if (!ret) {
+			*retlen += burst;
+			done += burst;
+		}
 	}
 	if (!ret && done != len)
 		ret = gerda_nor_program_unaligned(hw, hw->phys + to + done,
@@ -407,7 +406,8 @@ static int mn_erase(struct mtd_info *mtd, struct erase_info *instr)
 	int ret;
 
 	div_u64_rem(instr->len, mtd->erasesize, &rem);
-	if (rem || instr->addr > mtd->size || instr->len > mtd->size - instr->addr)
+	if (rem || !IS_ALIGNED(instr->addr, SZ_4K) || instr->addr > mtd->size ||
+	    instr->len > mtd->size - instr->addr)
 		return -EINVAL;
 	mutex_lock(&nor->lock);
 	ret = gerda_nor_erase_range(&nor->hw, instr->addr, instr->len, mtd->size,
@@ -430,15 +430,30 @@ static noinline void mn_nor_geometry(struct mtd_info *mtd, resource_size_t size)
 	mtd->writebufsize = 256;
 }
 
-/*
- * The 8.11 probe reads two words from the "header" partition. Without the
- * magic it silences the debug UART and refuses external USB hubs. Those
- * policies live in the stock 8250 and USB core, which this port does not
- * change. Report the flags so userspace can apply them.
+/* Before the header is read, stock enables the early console and refuses
+ * external hubs. Never impose a receiver policy on the VExpress fixtures.
  */
-static bool mn_nor_flag(struct mn_nor *nor, u32 offset)
+static bool debug_enabled = true;
+static bool hubs_enabled;
+
+bool gerda_console_allowed(void)
 {
-	return readl(nor->window + 0x3bf8000 + offset) == NOR_HEADER_MAGIC;
+	return READ_ONCE(debug_enabled);
+}
+
+bool gerda_external_hub_allowed(void)
+{
+	return READ_ONCE(hubs_enabled) || !of_machine_is_compatible("panasonic,gerdac-hwe") ||
+	       of_machine_is_compatible("arm,vexpress,v2p-ca9");
+}
+
+/* Both words are in the fixed "header" partition. The console hook must
+ * not sleep, read flash, or suppress ordinary tty traffic.
+ */
+static noinline void gerda_nor_policy(void __iomem *header)
+{
+	WRITE_ONCE(debug_enabled, readl(header + NOR_HEADER_DEBUG) == NOR_HEADER_MAGIC);
+	WRITE_ONCE(hubs_enabled, readl(header + NOR_HEADER_USB_HUB) == NOR_HEADER_MAGIC);
 }
 
 static ssize_t debug_serial_show(struct device *dev, struct device_attribute *attr,
@@ -521,10 +536,16 @@ static int mn_nor_probe(struct platform_device *pdev)
 		mtd->_write = mn_write;
 		mtd->_erase = mn_erase;
 	}
-	nor->debug_serial = mn_nor_flag(nor, NOR_HEADER_DEBUG);
-	nor->usb_hub = mn_nor_flag(nor, NOR_HEADER_USB_HUB);
 	platform_set_drvdata(pdev, nor);
-	return mtd_device_parse_register(mtd, parsers, NULL, NULL, 0);
+	ret = mtd_device_parse_register(mtd, parsers, NULL, NULL, 0);
+	if (ret)
+		return ret;
+	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9")) {
+		gerda_nor_policy(nor->window + 0x3bf8000);
+		nor->debug_serial = gerda_console_allowed();
+		nor->usb_hub = gerda_external_hub_allowed();
+	}
+	return 0;
 }
 
 static const struct of_device_id mn_nor_match[] = {

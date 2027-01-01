@@ -225,9 +225,27 @@ fn main() {
     let object = std::fs::read(&args[2]).unwrap();
     let steer = Rc::new(Steer::default());
 
+    // Stock reads two partition-relative words. The rebuilt console
+    // and USB hooks must honor the flags independently, including unset.
+    let mut policy = port(&object, &steer);
+    policy.lab.hook("of_machine_compatible_match", |c| {
+        u32::from(c.cstr(c.get(c.arg(0))) == "panasonic,gerdac-hwe")
+    });
+    let header = policy.lab.alloc(0x8000);
+    let apply = policy.object.sym("gerda_nor_policy");
+    let console = policy.object.sym("gerda_console_allowed");
+    let external = policy.object.sym("gerda_external_hub_allowed");
+    assert_eq!(policy.lab.call(console, &[]), 1);
+    assert_eq!(policy.lab.call(external, &[]), 0);
     for (debug, hub) in [(false, false), (true, false), (false, true), (true, true)] {
         stock(&image, &steer, debug, hub);
+        policy.lab.set(header + 0x7000, if debug { MAGIC } else { !MAGIC });
+        policy.lab.set(header + 0x6000, if hub { MAGIC } else { !MAGIC });
+        policy.lab.call(apply, &[header]);
+        assert_eq!(policy.lab.call(console, &[]), u32::from(debug));
+        assert_eq!(policy.lab.call(external, &[]), u32::from(hub));
     }
+    println!("AVH-GERDA-NOR-POLICY-PASS");
     let mut old = stock(&image, &steer, true, true);
     let mut new = port(&object, &steer);
 

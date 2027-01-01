@@ -70,17 +70,18 @@ static void gerda_gpio_vm_shutdown(struct platform_device *pdev)
 	raw_spin_unlock_irqrestore(&gpio->lock, flags);
 }
 
-/*
- * 8.11 backupoff_irq_handler: supply is going away. It drops the latch and
- * never returns, repeating the write until power is gone.
+/* Stock repeats this same write until power disappears. Drop the latch
+ * under the bank lock and mask the one-shot event. A missing power cut
+ * must not trap Linux in an endless hard interrupt.
  */
-static noinline __used irqreturn_t gerda_backup_irq(int irq, void *base)
+static irqreturn_t gerda_backup_irq(int irq, void *data)
 {
-	void __iomem *data = (void __iomem *)base + GERDA_OUTPUT_VALUE + 0x10;
-	u32 word = readl_relaxed(data) & ~BIT(22);
+	struct gerda_gpio *gpio = data;
 
-	for (;;)
-		writel(word, data);
+	disable_irq_nosync(irq);
+	raw_spin_lock(&gpio->lock);
+	gerda_backup_off(gpio->base);
+	raw_spin_unlock(&gpio->lock);
 	return IRQ_HANDLED;
 }
 
@@ -251,7 +252,7 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 		return irq;
 	return devm_request_irq(dev, irq, gerda_backup_irq,
 				IRQF_TRIGGER_RISING | IRQF_NO_THREAD,
-				"gerdac_backupoff", (void __force *)gpio->base);
+				"gerdac_backupoff", gpio);
 }
 
 static const struct of_device_id gerda_gpio_match[] = {

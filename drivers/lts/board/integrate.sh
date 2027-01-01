@@ -26,3 +26,15 @@ cmp -s "$here/smsc911x-gerda.h" "$smsc/smsc911x-gerda.h" ||
     install -m 644 "$here/smsc911x-gerda.h" "$smsc/smsc911x-gerda.h"
 grep -Fxq '#include "smsc911x-gerda.h"' "$smsc/smsc911x.c" ||
     patch -s -d "$tree" -p1 --no-backup-if-mismatch < "$here/smsc911x-gerda.patch"
+# Only the MN adapter implements the three 8.11 private i2c-dev requests.
+if ! grep -Fq '(*mn_control)' "$tree/include/linux/i2c.h"; then
+    patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/../i2c/mn-control.patch"
+fi
+grep -Fq 'return client->adapter->algo->mn_control(' "$tree/drivers/i2c/i2c-dev.c"
+# The stock header gates only 8250 console output and non-root USB hubs.
+policy=$tree/include/linux/gerda-policy.h
+cmp -s "$here/gerda-policy.h" "$policy" || install -m 644 "$here/gerda-policy.h" "$policy"
+if ! grep -Fq 'gerda_console_allowed()' "$tree/drivers/tty/serial/8250/8250_core.c"; then
+    patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/gerda-policy.patch"
+fi
+grep -Fq 'gerda_external_hub_allowed()' "$tree/drivers/usb/core/hub.c"

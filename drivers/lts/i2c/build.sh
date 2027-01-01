@@ -15,7 +15,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/avh-i2c.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$guest/lib" "$guest/bin"
 cp "$here"/{Kbuild,i2c-mn.c} "$work/"
-make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 M="$work" W=1 modules
+make -s -j"${JOBS:-$(nproc)}" -C "$kernel" ARCH=arm LLVM=1 M="$work" KCFLAGS=-mno-unaligned-access W=1 modules
 install -m644 "$work/i2c-mn.ko" "$guest/lib/"
 rustc --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/reference.rs" -o "$work/reference"
 LD_LIBRARY_PATH="$repo/tools/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

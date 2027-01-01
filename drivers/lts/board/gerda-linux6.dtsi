@@ -14,11 +14,12 @@
 	};
 
 	/* The stock board file supplies channel 3 outside the DT. Keep it
-	 * offline until a bench identifies the clock provider, pin routing
-	 * and GIC interrupt translation. IRQ 144 is a legacy Linux number. */
+	 * offline until a bench identifies the clock provider and pin routing.
+	 * The platform record specifies GIC interrupt ID 144. */
 	i2c@9c059100 {
 		compatible = "panasonic,gerdac-mn-i2c";
 		reg = <0x9c059100 0x80>;
+		interrupts = <0 112 4>;
 		clock-frequency = <100000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -46,6 +47,50 @@
 		compatible = "panasonic,gerdac-smsc911x";
 		reg = <0x9c041804 0x14d>;
 		interrupts = <0 92 4>;
+		status = "disabled";
+	};
+
+	/* PIO uses the first IRQ on each controller. The other two IRQs and
+	 * the shared SDMAC region are deliberately absent. The board banks
+	 * are exclusive, including the clock and reset words used by VPU.
+	 */
+	usb@9c009000 {
+		compatible = "panasonic,gerda-udc";
+		reg = <0x9c009000 0x100>, <0x9c008000 0x30>,
+		      <0x9c010000 0x100>, <0x9c011010 0x20>, <0x9c000000 0x20>;
+		interrupts = <0 128 4>;
+		status = "disabled";
+	};
+
+	usb@9c039000 {
+		compatible = "panasonic,gerda-udc";
+		reg = <0x9c039000 0x100>, <0x9c038000 0x30>,
+		      <0x9c010000 0x100>, <0x9c011010 0x20>, <0x9c000000 0x20>;
+		interrupts = <0 133 4>;
+		status = "disabled";
+	};
+
+	/* ISC notifications use the same order as the five request_irq calls
+	 * in isc_system_init. See GAPS.md for the GIC translation. No device
+	 * has a memory-region until its ownership can be confirmed.
+	 */
+	isc@60400000 {
+		compatible = "panasonic,gerda-isc";
+		reg = <0x60400000 0x1000>;
+		interrupts = <0 203 4>, <0 204 4>, <0 221 4>, <0 222 4>, <0 223 4>;
+		status = "disabled";
+	};
+
+	gerda-isc-memory {
+		compatible = "panasonic,gerda-isc-memory";
+		status = "disabled";
+	};
+
+	vpu@9c170000 {
+		compatible = "panasonic,gerda-vpu";
+		reg = <0x9c170000 0x4000>, <0x9c011010 4>,
+		      <0x9c010004 4>, <0x9c016300 4>;
+		interrupts = <0 201 4>;
 		status = "disabled";
 	};
 

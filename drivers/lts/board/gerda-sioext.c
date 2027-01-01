@@ -498,7 +498,7 @@ static int sio_probe(struct platform_device *pdev)
 	u32 fifo, timeout, cts;
 
 	if (!of_machine_is_compatible("panasonic,gerdac-hwe") ||
-	    (vm && !of_machine_is_compatible("arm,vexpress,v2p-ca9")))
+	    vm != of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 		return -ENODEV;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res || res->start != (vm ? 0x48002000 : 0x9c01c300) ||

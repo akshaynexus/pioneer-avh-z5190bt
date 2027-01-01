@@ -1,0 +1,22 @@
+--- a/include/linux/i2c.h
++++ b/include/linux/i2c.h
+@@ -526,2 +526,3 @@
+  *   from the ``I2C_FUNC_*`` flags.
++ * @mn_control: Optional Gerda channel control operations for i2c-dev.
+  * @reg_target: Register given client to local target mode of this adapter
+@@ -582,2 +583,4 @@
+ #endif
++	int (*mn_control)(struct i2c_adapter *adap, unsigned int cmd,
++			  unsigned long arg);
+ };
+--- a/drivers/i2c/i2c-dev.c
++++ b/drivers/i2c/i2c-dev.c
+@@ -499,2 +499,8 @@
++	case 0x730: /* Gerda MN reset */
++	case 0x731: /* set rate in units of 10 kHz */
++	case 0x732: /* get rate */
++		if (!client->adapter->algo->mn_control)
++			return -ENOTTY;
++		return client->adapter->algo->mn_control(client->adapter, cmd, arg);
+ 	default:
+ 		/* NOTE:  returning a fault code here could cause trouble

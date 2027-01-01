@@ -23,7 +23,9 @@ these stock ARM image paths in Unicorn.
 
 | Image offset | Operation |
 | --- | --- |
-| `0x270954` | Bus speed programming at the board's default rate |
+| `0x27089c` | FIFO reset and ready polling |
+| `0x270954` | Bus speed programming from 50 to 400 kHz |
+| `0x270b50` | Private command dispatch and divider readback |
 | `0x271648` | Master transaction including address and stop handling |
 | `0x271308` | FIFO setup, control and completion |
 | `0x270dac` | Interrupt handler for receive, transmit and errors |
@@ -50,6 +52,23 @@ record the address actually written. The stock handler still rejects a
 latched error flag of `0x402` even with `I2C_M_IGNORE_NAK`. The adapter
 continues to advertise the stock `I2C_FUNC_I2C` capability mask.
 
+## Channel controls
+
+The [private i2c-dev patch](mn-control.patch) dispatches the three 8.11
+requests only when an adapter supplies the MN callback. The adapter locks
+the bus across each operation and preserves the selected rate over resume.
+
+| Request | Argument |
+| --- | --- |
+| `0x730` | Pointer to two 16-bit values for the delay in microseconds and the number of reset attempts |
+| `0x731` | Nonzero scalar in 10 kHz units, clamped to 5 through 40 |
+| `0x732` | Pointer to a 32-bit result in the same units, calculated from the programmed divider |
+
+`AVH-I2C-CONTROL-PASS` checks 89 calls and 303 ordered register accesses
+against the 8.11 ARM routines. The guest also checks invalid user pointers
+and null arguments. The port rejects a total requested reset delay over
+100 ms and treats a zero divider as an I/O error.
+
 ## Platform and power management
 
 The Linux 6 platform driver requests its interrupt from the platform device
@@ -72,13 +91,12 @@ bind must restore them and pass the trace again.
 disabled. The MMIO path uses 32-bit registers in the 128-byte window selected
 by the stock register helpers. Its clock check requires the **effective**
 25 MHz timing input used in the 8.11 rate calculation at image offset
-`0x27099c`. The 100 kHz programming sequence is verified. The physical clock
-provider, divider chain, pins and interrupt translation remain unconfirmed.
-The stock number 144 alone cannot specify a Linux 6 interrupt.
+`0x27099c`. Both GIC translators map SPI 112 to hardware
+interrupt 144. Actual timing, the physical clock provider, divider chain
+and pins still need verification.
 
-The driver refuses to start without an enabled matching device, a verified
-resource window, timing clock and level-triggered IRQ. The lab leaves the
-unverified clock and interrupt properties out of the board tree. Physical
-startup, sleep, timeouts, external clients, bus recovery and private rate
-ioctls have no bench results. The virtual register fixture contains no
-accessory certificate or phone credentials.
+The driver requires an enabled matching device, the expected resource
+window, timing clock and level-triggered interrupt. The derived tree omits
+the clock provider. The virtual register fixture contains no accessory
+certificate or phone credentials. No external client or physical bus has
+been tested.
