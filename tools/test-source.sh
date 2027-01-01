@@ -27,6 +27,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     tools/{probe.rs,vm-profile.h,vm-bench.h,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
     drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
     drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}
+    drivers/lts/board/{gerda-controls.c,gerda-controls.h} drivers/lts/usb/{panasonic_shared.h,shared-test.c}
     drivers/lts/{board/gerda-policy.h,board/gerda-policy.patch,board/smsc911x-gerda.patch,i2c/mn-control.patch,usb/udc-release.patch}
     drivers/lts/projection/{Cargo.toml,Cargo.lock,prepare.sh,prepare-cp.sh,src/main.rs,src/cp.rs,src/cp_wired.rs,vexpress.h,video/sink.c,video/reference.rs,audio/avh-phone-audio.c}
     panel/src/surface/mapped.rs state/src/projection_input.rs receiver/platform/video_map.rs receiver/src/{projection,adapter}.rs

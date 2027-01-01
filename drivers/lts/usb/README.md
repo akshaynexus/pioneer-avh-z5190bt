@@ -219,10 +219,13 @@ and firmware. Availability for this build remains unconfirmed.
 [The platform driver](panasonic_hw.c) requires `physical=1`, a
 `panasonic,gerdac-hwe` machine and an enabled `panasonic,gerda-udc` node.
 Both nodes in [the board description](../board/gerda-linux6.dtsi) default to
-disabled. The driver claims the port's UDC and PHY ranges followed by
-`9c010000/100`, `9c011010/20` and `9c000000/20` (hex base/size), exclusively.
-The shared ranges preclude concurrent ownership by the other port or another
-driver. Only the main level-high GIC interrupt is used, SPI 128 or 133
+disabled. The driver claims the port's UDC and PHY ranges exclusively and
+validates all three board banks. [Gerda controls](../board/gerda-controls.c)
+claims just the nine system words the USB sequences touch. One mutex
+protects the first activation, last shutdown and VPU clock changes at
+`9c011010`. A second port can attach without resetting the first one.
+The test covers all 36 start/stop orderings and 17 failed reservations.
+Only the main level-high GIC interrupt is used, SPI 128 or 133
 (hardware ID 160 or 165). EP0 and EP1–7 use programmed I/O. The driver
 extends the stock PIO tail operation to aligned data. Timing, register
 ownership, power sequencing and actual transfers need board validation.

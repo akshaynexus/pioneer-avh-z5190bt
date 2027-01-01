@@ -25,4 +25,6 @@ rustc --edition 2021 -Dwarnings -L "$lib" "$here/udc-reference.rs" -o "$work/udc
 LD_LIBRARY_PATH="$lib" "$work/udc-reference" "$work" > "$work/udc_vectors.h"
 cc -std=c11 -Wall -Wextra -Werror -O2 -I"$work" "$here/board-test.c" -o "$work/board-test"
 "$work/board-test"
+cc -std=c11 -Wall -Wextra -Werror -O2 "$here/shared-test.c" -o "$work/shared-test"
+"$work/shared-test"
 echo AVH-UDC-REFERENCE-PASS

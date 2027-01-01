@@ -51,8 +51,8 @@
 	};
 
 	/* PIO uses the first IRQ on each controller. The other two IRQs and
-	 * the shared SDMAC region are deliberately absent. The board banks
-	 * are exclusive, including the clock and reset words used by VPU.
+	 * the shared SDMAC region are deliberately absent. Gerda controls
+	 * arbitrates the individual system words, including the VPU clock.
 	 */
 	usb@9c009000 {
 		compatible = "panasonic,gerda-udc";

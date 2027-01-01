@@ -115,6 +115,11 @@ register ranges, in order.
 | `0x9c010004` | 4 bytes | `.text+0x1ae4`, query gate |
 | `0x9c016300` | 4 bytes | `.text+0x1afc`, query value |
 
+The physical clock word is also used by both USB ports. Its
+[owner](../board/gerda-controls.c) serializes the read and masked write
+with the USB activation and shutdown sequences. The optional efuse
+gate stays separate. The RAM guest retains its private clock model.
+
 The interrupt must translate to level-high GIC ID 233, SPI 201
 (`.data+0x90`, `.init.text+0x1ac`, [GAPS.md](../GAPS.md)).
 Linux arms the physical IRQ only after a valid core-zero PM record and

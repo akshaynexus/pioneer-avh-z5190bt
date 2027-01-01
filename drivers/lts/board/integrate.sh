@@ -9,9 +9,14 @@ for field in 'VERSION = 6' 'PATCHLEVEL = 18' 'SUBLEVEL = 71'; do
 done
 target=$tree/drivers/avh-gerda
 mkdir -p "$target"
-for name in Kbuild Kconfig gerda-{machine,uart,timer,nor,sioext,l2,gpio,smsc911x}.c; do
+for name in Kbuild Kconfig gerda-{machine,uart,timer,nor,sioext,l2,gpio,smsc911x,controls}.c; do
     cmp -s "$here/$name" "$target/$name" || install -m 644 "$here/$name" "$target/$name"
 done
+for name in panasonic_seq.h panasonic_shared.h; do
+    cmp -s "$here/../usb/$name" "$target/$name" || install -m 644 "$here/../usb/$name" "$target/$name"
+done
+controls=$tree/include/linux/gerda-controls.h
+cmp -s "$here/gerda-controls.h" "$controls" || install -m 644 "$here/gerda-controls.h" "$controls"
 # Keep the upstream CoreTile description intact for non-emulated targets.
 dts=avh-vexpress-v2p-ca9.dts
 dest=$tree/arch/arm/boot/dts/arm/$dts

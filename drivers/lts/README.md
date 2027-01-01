@@ -96,7 +96,7 @@ same decoder and DSP through ALSA's file plugin on 3.14 and 6.18.
 | [Phone projection](projection/README.md) | Linux 6 runs the LIVI-based Android Auto and CarPlay processes. Virtual Android Auto over USB and wireless, separate CarPlay discovery and loopback media. | Real pairing, trust, the wired authentication chip, complete iPhone session and physical microphone. |
 | [Radios](radio.sh) | Load Bluetooth, Broadcom and AIC8800D80 modules and bring up two simulated Wi-Fi radios. | Chip detection, board data, calibration, RF tests, phone pairing and projection. |
 
-The 6.18.71 test kernel measured 3,496,008 bytes, leaving 26,040 bytes
+The 6.18.71 test kernel measured 3,494,256 bytes, leaving 27,792 bytes
 in the 3,522,048-byte stock kernel field. That size check excludes the
 initramfs and modules. It says nothing about bootloader compatibility.
 

@@ -120,6 +120,9 @@ The [derived tree](board/gerda-linux6.dtsi) describes both PIO USB ports,
 ISC notifications and VPU resources from the stock platform records. Their
 nodes, the ISC memory service and PCM all stay disabled. The stock DT
 does not establish exclusive ownership of the shared-memory pools. The
-two USB ports also claim the same board registers, including clock and
-reset words that overlap VPU resources. Exclusive mappings prevent
-simultaneous use until those registers have a shared owner.
+two USB ports use the same global controls. The [board driver](board/gerda-controls.c)
+now reserves their nine individual words, starts USB on first use and
+stops it on last release. The video clock shares one of those words
+under the same mutex. The host replay tests both port orders and video
+clock updates, including partial reservation failures. The controller's
+own access to these words and physical timing remain unverified.

@@ -4,6 +4,7 @@
  */
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/gerda-controls.h>
 #include <linux/io.h>
 #include <linux/irq.h>
 #include <linux/module.h>
@@ -24,7 +25,8 @@ struct pan_hw {
 	struct usb_gadget_ops ops;
 	struct completion released;
 	struct work_struct kick;
-	void __iomem *base[PAN_BANKS];
+	void __iomem *base[PAN_SYS]; /* The two port-local banks, UDC and PHY. */
+	unsigned int port;
 	bool callbacks;
 };
 
@@ -143,6 +145,8 @@ static int map_resources(struct platform_device *pdev, struct pan_hw *hw)
 		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
 		if (!res || res->start != expected->start || res->end != expected->end)
 			return -EINVAL;
+		if (i >= PAN_SYS)
+			continue; /* Gerda controls owns the shared words. */
 		hw->base[i] = devm_ioremap_resource(&pdev->dev, res);
 		if (IS_ERR(hw->base[i]))
 			return PTR_ERR(hw->base[i]);
@@ -155,6 +159,7 @@ static int map_resources(struct platform_device *pdev, struct pan_hw *hw)
 	    irqd_get_trigger_type(data) != IRQ_TYPE_LEVEL_HIGH)
 		return -EINVAL;
 	hw->dev.gadget.irq = irq;
+	hw->port = port;
 	return 0;
 }
 
@@ -183,8 +188,9 @@ static int pan_probe(struct platform_device *pdev)
 	init_completion(&hw->released);
 	INIT_WORK(&hw->kick, prime);
 	hw->io = (struct pan_io){ hw, bank_read, bank_write };
-	pan_deactivate(&hw->io);
-	pan_activate(&hw->io);
+	rc = gerda_usb_get(hw->port);
+	if (rc)
+		return dev_err_probe(parent, rc, "cannot claim shared USB controls\n");
 	/* .text+0x1f6c loads 0x0ffffe38, 1000 * 268435 at HZ=250. */
 	usleep_range(1000, 1500);
 	controller_write(hw, P_INTR, 0);
@@ -213,7 +219,7 @@ static int pan_probe(struct platform_device *pdev)
 		return 0;
 	wait_for_completion(&hw->released);
 off:
-	pan_deactivate(&hw->io);
+	gerda_usb_put(hw->port);
 	return rc;
 }
 
@@ -223,7 +229,7 @@ static void pan_remove(struct platform_device *pdev)
 
 	usb_del_gadget_udc(&hw->dev.gadget);
 	wait_for_completion(&hw->released);
-	pan_deactivate(&hw->io);
+	gerda_usb_put(hw->port);
 }
 
 static const struct of_device_id pan_match[] = {

@@ -3,6 +3,7 @@
 #include <linux/bitmap.h>
 #include <linux/capability.h>
 #include <linux/fs.h>
+#include <linux/gerda-controls.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irq.h>
@@ -105,6 +106,7 @@ static unsigned int clock_word;
 module_param(clock_word, uint, 0444);
 static u32 *registers;
 static void __iomem *video_io, *regs_io, *clock_io;
+static bool shared_clock;
 static void __iomem *gate_io, *efuse_io;
 static u32 vm_gate;
 static int vpu_irq;
@@ -378,7 +380,9 @@ static long vpu_ioctl(struct file *f, unsigned int cmd, unsigned long data)
 		if (get_user(value, (u32 __user *)arg))
 			return -EFAULT;
 		/* Match the read/modify/write at stock clock bank +0x1010. */
-		if (clock_io) {
+		if (shared_clock) {
+			WRITE_ONCE(clock_word, gerda_vpu_clock_set(!!value));
+		} else if (clock_io) {
 			u32 word = readl(clock_io);
 
 			writel(value ? word | CLK_MASK : word & ~CLK_MASK, clock_io);
@@ -594,6 +598,10 @@ static void drop_windows(void)
 	const struct vpu_window *windows = vm ? vm_windows : hw_windows;
 	unsigned int i = vm ? ARRAY_SIZE(vm_windows) : ARRAY_SIZE(hw_windows);
 
+	if (shared_clock) {
+		gerda_vpu_clock_put();
+		shared_clock = false;
+	}
 	while (i--) {
 		const struct vpu_window *w = &windows[i];
 
@@ -660,6 +668,13 @@ static int __init map_windows(void)
 
 		if (!vm && !allow_efuse && (w->base == &gate_io || w->base == &efuse_io))
 			continue;
+		if (!vm && w->base == &clock_io) {
+			rc = gerda_vpu_clock_get();
+			if (rc)
+				return rc;
+			shared_clock = true;
+			continue;
+		}
 		io = of_io_request_and_map(np, i, w->name);
 		if (IS_ERR(io))
 			return PTR_ERR(io);

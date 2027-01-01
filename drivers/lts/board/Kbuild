@@ -2,3 +2,4 @@
 obj-y += gerda-machine.o gerda-timer.o gerda-uart.o gerda-nor.o gerda-sioext.o gerda-smsc911x.o
 obj-$(CONFIG_AVH_GERDA_DMA_ALIGN) += gerda-l2.o
 obj-$(CONFIG_GPIOLIB) += gerda-gpio.o
+obj-y += gerda-controls.o
