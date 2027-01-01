@@ -1,5 +1,5 @@
-//! Covers are scoped to a source session and track. Decode them outside the
-//! controller. Store eight bytes per 4×4 block in the private ARM arena.
+//! Covers are scoped to a source session and track. The receiver decodes USB
+//! records into eight bytes per 4×4 block in the private ARM arena.
 use crate::{
     draw::{Area, Canvas, Theme, W},
     media::Now,
@@ -10,9 +10,13 @@ use alloc::sync::Arc;
 mod ambient;
 #[cfg(not(target_os = "none"))]
 pub mod encode;
+pub mod jpeg;
+pub mod record;
 
 pub const SIDE: usize = 224;
 pub const BYTES: usize = SIDE * SIDE / 2;
+/// Bytes per 4×4 block: two endpoints and four rows of indices.
+pub const STRIDE: usize = 8;
 
 #[derive(Clone)]
 pub struct Cover {
@@ -44,6 +48,37 @@ pub fn block_colors(a: [u8; 2], b: [u8; 2]) -> [[u8; 3]; 4] {
         core::array::from_fn(|i| ((n * u16::from(a[i]) + (3 - n) * u16::from(b[i])) / 3) as u8)
     };
     [a, b, blend(2), blend(1)]
+}
+
+/// Encode one 4×4 RGB565 cell using its two most distant pixels as endpoints.
+pub fn encode_cell(cell: [[u8; 2]; 16]) -> [u8; STRIDE] {
+    let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
+        (0..3)
+            .map(|i| (i32::from(a[i]) - i32::from(b[i])).pow(2))
+            .sum()
+    };
+    let colors = cell.map(rgb565);
+    let mut best = (-1, 0, 0);
+    for j in 0..16 {
+        for i in 0..j {
+            best = best.max((dist(colors[i], colors[j]), i, j));
+        }
+    }
+    let (a, b) = (cell[best.1], cell[best.2]);
+    let mut out = [a[0], a[1], b[0], b[1], 0, 0, 0, 0];
+    let table = block_colors(a, b);
+    for (bits, row) in out[4..].iter_mut().zip(colors.as_chunks::<4>().0) {
+        for (i, &pixel) in row.iter().enumerate() {
+            let mut index = 0;
+            for j in 1..4 {
+                if dist(pixel, table[j]) < dist(pixel, table[index]) {
+                    index = j;
+                }
+            }
+            *bits |= (index as u8) << (2 * i);
+        }
+    }
+    out
 }
 
 // Weight by population and chroma. Ignore near-neutrals, shadows and glare.

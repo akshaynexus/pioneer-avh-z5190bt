@@ -11,6 +11,8 @@ _Static_assert(sizeof(struct material_port) == 52, "port layout");
 _Static_assert(sizeof(struct material_msg) == 20, "message layout");
 _Static_assert(sizeof(struct material_now) == 256, "playback layout");
 
+extern int32_t material_native_cover(uint32_t focus, uint32_t session, uint32_t item,
+                                       const uint8_t *slot, size_t len, uint32_t event);
 extern int32_t material_native_start(uint8_t *base, size_t bytes, uint32_t minutes);
 extern uint8_t *material_native_pixels(uint32_t focus, uint32_t frame);
 extern int32_t material_native_anim(uint32_t focus, uint32_t ms);
@@ -258,6 +260,15 @@ __attribute__((used, noinline)) static void exercise(void) {
             out.rc = material_native_telemetry(cmd.a, &telemetry, sizeof telemetry);
             break;
         }
+        case 19:
+            REQUIRE(cmd.d <= sizeof cover);
+            read_exact(cover, cmd.d);
+            REQUIRE(material_native_cover(cmd.a, cmd.b, cmd.c + 1, cover, cmd.d, cmd.e) ==
+                    MATERIAL_STALE);
+            REQUIRE(material_native_cover(cmd.a, cmd.b, cmd.c, 0, cmd.d, cmd.e) ==
+                    MATERIAL_INVALID);
+            out.rc = material_native_cover(cmd.a, cmd.b, cmd.c, cover, cmd.d, cmd.e);
+            break;
         default:
             quit(200);
         }

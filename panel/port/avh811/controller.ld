@@ -276,6 +276,10 @@ stock_settings_push = 0x204dadd0;
 stock_fw_version_buf = 0x20399f7c;
 stock_mecha_version = 0x20372a48;
 stock_isc_send = 0x2013eddc;
+/* Artwork record getters, see art.h. */
+stock_art_pending = 0x20371f88;
+stock_art_current = 0x20371fc4;
+stock_art_spare = 0x20372060;
 
 SECTIONS {
     .text : ALIGN(16) {

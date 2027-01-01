@@ -12,6 +12,7 @@
 #endif
 #include "sources.h"
 #include "alignment.h"
+#include "art.h"
 
 /* CVJ2791-G crossover screen, AVH 0x343904..0x343918. These read-only
  * getters populate switch bytes +0xe and +0x1e. The screen disables the
@@ -432,6 +433,7 @@ static void deactivate_services(void) {
     state.last_fb_source = 0;
     state.last_fb_state = 0;
     state.last_fb_item = 0;
+    avh_art_request = 0;
     if (state.light.active && owner() && back())
         avh_light_restore_stock(&state.light);
     avh_light_reset(&state.light);
@@ -518,7 +520,7 @@ enum {
     PLAYBACK = 104,
     PROJECTION = 105,
     SEED = 106,
-    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG, PREFS
+    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG, PREFS, ART
 };
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
@@ -603,6 +605,14 @@ static int32_t application(void *arg) {
         if (!r->payload)
             return MATERIAL_INVALID;
         flags = avh_sound_seed(r->payload);
+    } else if (r->op == ART) {
+        const struct avh_art_job *job = r->payload;
+        flags = material_native_cover(load(&state.focus), job->session, job->item, job->slot,
+                                      job->bytes, job->event);
+        if (flags == MATERIAL_STALE)
+            return 0;
+        if (state.anim_armed && flags >= 0 && (flags & MATERIAL_FRAME))
+            state.anim_active = 1;
     } else if (r->op == VOLUME) {
         flags = material_native_volume(load(&state.focus), (uint8_t)r->value,
                                        (uint8_t)(r->value >> 8), (uint8_t)(r->value >> 16));
@@ -1034,6 +1044,8 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
         return;
     uint32_t sess = state.session;
     uint32_t src = state.source;
+    if (src != MATERIAL_USB || !sess)
+        avh_art_request = 0;
 #ifdef AVH_VM_DISPLAY
     if (sess && src == MATERIAL_BLUETOOTH && word(VM_MEDIA_BASE)) {
         if (state.vm_session == sess && state.vm_seq == VM_MEDIA->seq)
@@ -1105,6 +1117,19 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
                 state.last_fb_source = src;
                 state.last_fb_state = fb->state;
                 state.last_fb_item = fb->item;
+            }
+            /* Bind an announcement to one fresh playback snapshot. Never
+             * reuse an old slot just because the track or grant changed. */
+            if (avh_art_request) {
+                if (reported_front == AVH_SYS_USB && src == MATERIAL_USB &&
+                    stock_usb_media_type() == 1 && !stock_ext_mode() &&
+                    stock_front_source() == front && !load(&state.lost) &&
+                    owner() == root && back()) {
+                    struct avh_art_job job = {sess, fb->item, 0, 0, 0};
+                    avh_art_read(&job);
+                    issue(ART, now, 0, &job, 0, 0);
+                }
+                avh_art_request = 0;
             }
         }
     }
@@ -2412,6 +2437,15 @@ uint32_t avh_drain(void) {
 /* The stock 16-byte message already includes the compact panel's +20 X
  * correction. Forward hardware keys, timers, calls and all service messages. */
 uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
+    /* Kind 0x15 is Pioneer's system event: code in x, payload pointer in y.
+     * Observe artwork announcements and forward them untouched. */
+    if (!ctx && msg && msg->kind == 0x15 && !msg->target &&
+        (msg->x == AVH_ART_USB_EVENT || msg->x == AVH_ART_IPOD_EVENT) &&
+        reserved() && stock_front_source() == AVH_SYS_USB) {
+        avh_art_event((uint32_t)msg->x, (const void *)(uintptr_t)(uint32_t)msg->y);
+        if (avh_art_request)
+            state.want_query = 1;
+    }
     if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
         ready() && !load(&state.bypass)) {
         if (msg->kind == 5 && msg->x == 14 && state.pioneer_mode) {

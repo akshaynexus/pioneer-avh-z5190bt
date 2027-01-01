@@ -1080,6 +1080,85 @@ pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> Strin
     "Tuner settings matched stock callbacks. External tuner, delayed source switch, Bluetooth skips, USB/Disc session changes and Source OFF followed stock without echoing commands.".into()
 }
 
+#[path = "../panel/src/artwork/jpeg/tests/fixtures.rs"]
+mod art_fixtures;
+
+pub(super) fn usb_art(image: &[u8], state: u32) -> String {
+    SourceFixture::new(image, state).run_scoped(|f| {
+        f.reset_stock();
+        f.set_stock_av(16, AVAIL_ALL, 2);
+        let b = &f.b;
+        let d = &b.d;
+        d.write(STSMNG_DISP + 3, &[3]);
+        d.write(STSMNG_DISP + 0x1f6fc, &[4]);
+        d.write(STSMNG_TEXT + 152, b"\x02\x09\x00Track A\0");
+        b.start();
+        b.present(0, true);
+        let focus = b.s(FOCUS);
+        let mut site = 1;
+        b.tick(3100);
+        f.flush_if_dirty(&mut site);
+        let mut ms = 3200;
+        assert!(f.tap_raw(&mut ms, TILE_USB, None).is_empty());
+        f.assert_player(focus);
+        f.flush_if_dirty(&mut site);
+        b.tick(3500);
+        f.flush_if_dirty(&mut site);
+        let raw = || d.bytes(b.s(SURFACE), 840 * 480 * 4);
+        let plain = raw();
+
+        // Current slot 0, pending slot 1. Exercise Pioneer's getters and
+        // leave its selector and record unchanged. Stop at stock_dispatch.
+        const SELECTOR: u32 = 0xa036_d690;
+        const SLOT: u32 = 0xa036_d698 + 0x4b010;
+        const MESSAGE: u32 = 0xa05a_7000;
+        let jpeg = art_fixtures::QUAD_SMALL;
+        d.put(SLOT + 8, 1);
+        d.put(SLOT + 12, jpeg.len() as u32);
+        d.write(SLOT + 16, jpeg);
+        let announce = |status| {
+            d.write(MESSAGE, &[status]);
+            b.write_msg(0x15, 0, 0x10f, MESSAGE);
+            b.forward(0x15);
+            d.write(MESSAGE, &[0]); // stock owns and frees this byte
+        };
+        let show = |ms, site: &mut usize| {
+            b.tick(ms);
+            f.flush_if_dirty(site).expect("missing USB artwork update");
+            f.assert_player(focus);
+        };
+        d.write(SELECTOR, &[0; 6]);
+        announce(1);
+        show(3540, &mut site);
+        assert!(raw() != plain, "cover not visible");
+        assert_eq!(d.bytes(SELECTOR, 6), [0; 6]);
+        assert_eq!(d.bytes(SLOT + 16, jpeg.len()), jpeg);
+        announce(2);
+        show(3580, &mut site);
+        assert!(raw() == plain, "cover not cleared");
+
+        // A stock screen already flipped slot 1 into view.
+        d.write(SELECTOR, &[0x11]);
+        announce(1);
+        show(3620, &mut site);
+        assert!(raw() != plain);
+        d.write(STSMNG_TEXT + 152, b"\x02\x09\x00Track B\0");
+        b.forward_key(5, 9, 0);
+        show(3660, &mut site);
+        let next = raw();
+        announce(2);
+        b.tick(3700);
+        assert!(raw() == next, "a new track inherited the last cover");
+        d.put(SLOT + 12, u32::MAX);
+        announce(1);
+        b.tick(3740);
+        assert!(raw() == next, "invalid slot length accepted");
+        assert_eq!(d.bytes(SELECTOR, 6), [0x11, 0, 0, 0, 0, 0]);
+        b.check_stack();
+    });
+    "USB artwork used both 8.11 slot selectors, cleared on track change and rejected a malformed record.".into()
+}
+
 pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
     SourceFixture::new(image, state).run_scoped(|f| {
         f.reset_stock();

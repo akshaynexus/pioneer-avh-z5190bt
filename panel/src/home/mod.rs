@@ -836,6 +836,9 @@ impl Home {
         if !pixels.is_empty() {
             self.panel.cover = crate::artwork::Cover::from_blocks(n, pixels);
         }
+        Ok(self.paint_cover(had_art))
+    }
+    fn paint_cover(&mut self, repaint: bool) -> i32 {
         let player = self.panel.page == Page::Player;
         let has_art = self.panel.current_cover().is_some();
         if self.anim_enabled
@@ -848,13 +851,13 @@ impl Home {
         {
             self.panel.motion.reset();
             self.panel.motion.focus_cover();
-            return Ok(self.paint_snapshot());
+            return self.paint_snapshot();
         }
-        Ok(if player || had_art || has_art {
+        if player || repaint || has_art {
             self.paint()
         } else {
             0
-        })
+        }
     }
     fn environment(&mut self) {
         self.panel.sync_illumination();

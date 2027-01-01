@@ -465,6 +465,36 @@ impl ArmRunner {
         self.cached_frame = None;
     }
 
+    fn usb_cover(&mut self, n: &Now, jpeg: &[u8]) {
+        use avh_panel::artwork::{record, Cover, BYTES};
+        let mut slot = vec![0; 16];
+        slot[8] = 1;
+        slot[12..16].copy_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        slot.extend_from_slice(jpeg);
+        let mut pixels = vec![0; BYTES];
+        let decoded = record::cover(&slot, record::USB_EVENT, &mut pixels);
+        for word in [
+            19,
+            self.last.info.focus,
+            n.session,
+            n.item,
+            slot.len() as u32,
+            record::USB_EVENT,
+        ] {
+            self.tx.write_all(&word.to_le_bytes()).unwrap();
+        }
+        self.tx.write_all(&slot).unwrap();
+        self.tx.flush().unwrap();
+        let reply = read_reply(&mut self.rx, &mut self.child);
+        assert_eq!(reply.rc, 1, "native cover update failed: {reply:?}");
+        assert_eq!(reply.pixels_ok, 1);
+        assert!(reply.peak < MAX_PEAK);
+        self.renders += 1;
+        self.last = reply;
+        self.shadow.cover = decoded.then(|| Cover::from_blocks(n, &pixels).unwrap());
+        self.cached_frame = None;
+    }
+
     fn check_native_sound_and_stage(&mut self) -> [u8; 13] {
         let rev = self.last.info.revision;
         let srev = self.last.info.sound_revision;
@@ -1485,6 +1515,14 @@ fn run_stress(elf: &Path) {
                 &[(sp.0 as u32 + 90, sp.1 as u32)],
                 false,
             );
+        } else if src == 4 {
+            let plain = r.check_frame();
+            r.usb_cover(&status, art_fixtures::QUAD_420);
+            assert_ne!(plain, r.check_frame());
+            r.usb_cover(&status, art_fixtures::QUAD_PROGRESSIVE);
+            assert_ne!(plain, r.check_frame());
+            r.usb_cover(&status, &art_fixtures::QUAD_420[..128]);
+            assert_eq!(plain, r.check_frame());
         } else if src == 3 {
             let mut full = status;
             full.item = 21;
@@ -1875,6 +1913,8 @@ fn run_gallery(elf: &Path, dir: &Path) {
     );
 }
 
+#[path = "../src/artwork/jpeg/tests/fixtures.rs"]
+mod art_fixtures;
 #[path = "common/cover.rs"]
 mod cover;
 

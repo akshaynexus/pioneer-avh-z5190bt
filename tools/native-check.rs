@@ -277,7 +277,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 266, "stock ABI changed");
+    assert_eq!(expected.len(), 269, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -289,6 +289,9 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("disc_track_no", 0x203e_33a8),
         ("disc_folder_no", 0x203e_3484),
         ("usb_pick", 0x2038_b724),
+        ("art_pending", 0x2037_1f88),
+        ("art_current", 0x2037_1fc4),
+        ("art_spare", 0x2037_2060),
         ("disc_pick", 0x203e_3c64),
         ("cd_pick", 0x203e_3c10),
         ("guidance_volume", 0x2038_45c8),
@@ -3409,6 +3412,10 @@ fn main() {
                     "Priority, interrupt, cancellation and lease guards passed. Stack {used} B."
                 )
             }),
+        ),
+        (
+            "usb-art",
+            Box::new(|img, st, _, _| native_sources::usb_art(img, st)),
         ),
         (
             "bt-player",

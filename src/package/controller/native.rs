@@ -39,7 +39,7 @@ const CALLS: [(usize, usize, &str); 4] = [
     (0x231080, 0x22c784, "avh_present"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 259] = [
+const SERVICES: [(&str, usize); 262] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -279,6 +279,9 @@ const SERVICES: [(&str, usize); 259] = [
     ("stock_usb_title", 0x28c908),
     ("stock_usb_artist", 0x28c928),
     ("stock_usb_album", 0x28c96c),
+    ("stock_art_pending", 0x273988),
+    ("stock_art_current", 0x2739c4),
+    ("stock_art_spare", 0x273a60),
     ("stock_usb_folder", 0x28c8c8),
     ("stock_usb_filename", 0x28c8e8),
     ("stock_usb_repeat", 0x28b11c),
@@ -1316,7 +1319,7 @@ mod tests {
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
         assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 259);
+        assert_eq!(SERVICES.len(), 262);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -1559,6 +1562,9 @@ mod tests {
             ("stock_fw_version_buf", 0x2039_9f7c),
             ("stock_mecha_version", 0x2037_2a48),
             ("stock_isc_send", 0x2013_eddc),
+            ("stock_art_pending", 0x2037_1f88),
+            ("stock_art_current", 0x2037_1fc4),
+            ("stock_art_spare", 0x2037_2060),
         ] {
             assert_eq!(app.symbols[name], expected_vma, "VMA mismatch for {name}");
         }
