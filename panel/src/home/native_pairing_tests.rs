@@ -1,4 +1,4 @@
-use super::{material_native_action_take, push_telemetry};
+use super::{material_native_action_take, material_native_dial_take, push_telemetry};
 use crate::{
     bridge::{NativeTelemetry, AVH_ACT_BT_PIN_SET},
     home::{
@@ -33,8 +33,10 @@ fn pairing() -> Home {
 
 fn tap(m: &mut Home, act: Act, ms: u32) {
     let frame = m.frame.as_ref().unwrap();
-    assert_compact_frame_clean(frame, "Bluetooth PIN");
-    let (x, y) = frame.center(act).expect("missing PIN control");
+    assert_compact_frame_clean(frame, "Phone controls");
+    let (x, y) = frame
+        .center(act)
+        .unwrap_or_else(|| panic!("missing {act:?}"));
     assert_eq!(frame.pick(x, y), Some(act));
     let f = m.focus;
     m.input(f, Input::Down(x as u16, y as u16), ms).unwrap();
@@ -181,4 +183,139 @@ fn pin_confirmation_rejects_mismatch_back_priority_and_pairing_changes() {
     m.release(f).unwrap();
     assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
     assert!(!m.panel.take_bt_pin(|_| panic!("stale grant")));
+}
+
+const DIAL: Act = Act::Menu(Command::Open(View::Dial));
+
+fn idle_hfp() -> NativeTelemetry {
+    let mut t = NativeTelemetry {
+        bt_hfp_state: 1,
+        bt_hfp_slot: 2,
+        bt_generation: 3,
+        bt_call_token: 0x1_0302,
+        ..parked()
+    };
+    t.bt_names[1][..5].copy_from_slice(b"Phone");
+    t
+}
+
+fn dialer() -> Home {
+    let mut m = native_opened();
+    let f = m.focus;
+    m.apply(Act::Show(Page::Settings), 0, 0);
+    m.apply(Act::Menu(Command::Open(View::HandsFree)), 0, 0);
+    push_telemetry(&mut m, f, idle_hfp()).unwrap();
+    tap(&mut m, DIAL, 20);
+    assert_eq!(m.status().detail, 31);
+    assert_eq!(m.panel.menu.current(), Some(View::Dial));
+    m
+}
+
+#[test]
+fn dial_requires_review_and_transfers_exactly_one_number_outside_the_queue() {
+    let mut m = dialer();
+    let f = m.focus;
+    let before = m.snapshot().unwrap();
+    m.apply(Act::DialSend, 0, 0);
+    assert_eq!(m.panel.take_dial(|_| panic!("no review")), 0);
+    tap(&mut m, Act::DialDigit(7), 70);
+    assert!(m.frame.as_ref().unwrap().center(Act::DialReview).is_none());
+    tap(&mut m, Act::DialErase, 120);
+    tap(&mut m, Act::DialDigit(1), 170);
+    tap(&mut m, Act::DialClear, 220);
+    for i in 0..32 {
+        tap(&mut m, Act::DialDigit((i % 10) as u8), 300 + 50 * i);
+    }
+    let frame = m.frame.as_ref().unwrap();
+    assert!(frame.center(Act::DialDigit(9)).is_none());
+    let (x, y) = frame.center(Act::DialReview).unwrap();
+    tap(&mut m, Act::DialReview, 2000);
+    assert_ne!(m.frame.as_ref().unwrap().pick(x, y), Some(Act::DialSend));
+    tap(&mut m, Act::DialEdit, 2080);
+    assert_eq!(m.panel.take_dial(|_| panic!("no consent")), 0);
+    tap(&mut m, Act::DialReview, 2160);
+    tap(&mut m, Act::DialSend, 2240);
+    assert_eq!(m.panel.clone().take_dial(|_| panic!("copy")), 0);
+    assert!(m.native_actions.is_empty());
+    assert!(m.panel.debug_log.is_empty());
+    assert!(m.snapshot().unwrap() == before);
+    assert!(m.frame.as_ref().unwrap().center(Act::DialSend).is_none());
+
+    let _serial = TEST_APP_LOCK.lock().unwrap();
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            *APP.lock() = None;
+        }
+    }
+    let _clear = Clear;
+    *APP.lock() = Some(alloc::boxed::Box::new(m));
+    let mut out = [0xff; 33];
+    // SAFETY: serialized fixture with distinct writable 33-byte output.
+    unsafe {
+        assert_eq!(
+            material_native_dial_take(f, out.as_mut_ptr(), 32),
+            crate::home::INVALID
+        );
+        assert_eq!(material_native_dial_take(0, out.as_mut_ptr(), 33), STALE);
+        assert!(out.iter().all(|&c| c == 0xff));
+        assert_eq!(material_native_dial_take(f, out.as_mut_ptr(), 33), 0x1_0302);
+        assert!(out[..32]
+            .iter()
+            .enumerate()
+            .all(|(i, c)| *c == b'0' + (i % 10) as u8));
+        assert_eq!(out[32], 0);
+        assert_eq!(material_native_dial_take(f, out.as_mut_ptr(), 33), 0);
+    }
+}
+
+#[test]
+fn dial_confirmation_cancels_on_held_release_route_changes_and_loss_of_focus() {
+    for i in 0..10 {
+        let mut m = dialer();
+        let f = m.focus;
+        for act in [Act::DialDigit(1), Act::DialDigit(2), Act::DialReview] {
+            m.apply(act, 0, 0);
+        }
+        let (x, y) = m.frame.as_ref().unwrap().center(Act::DialSend).unwrap();
+        m.input(f, Input::Down(x as u16, y as u16), 300).unwrap();
+        let mut t = idle_hfp();
+        match i {
+            0 => t.parking_brake = 1,
+            1 => t.bt_generation += 1,
+            2 => t.bt_call_token += 1 << 16,
+            3 => t.bt_hfp_slot = 5,
+            4 => t.bt_pin_ready = 2,
+            5 => t.cam_mode = 1,
+            6 => t.bt_hfp_state = 2,
+            7 => t.bt_names = [[0; 24]; 5],
+            8 => t.aap_connected = 1,
+            _ => t.bt_call_token = 0,
+        }
+        push_telemetry(&mut m, f, t).unwrap();
+        assert_eq!(
+            m.input(f, Input::Up(x as u16, y as u16), 340),
+            Err(crate::home::STATE)
+        );
+        assert_eq!(m.panel.menu.current(), Some(View::HandsFree));
+        assert_eq!(m.panel.take_dial(|_| panic!("phone changed")), 0);
+        assert!(m.native_actions.is_empty());
+        push_telemetry(&mut m, f, idle_hfp()).unwrap();
+        tap(&mut m, DIAL, 480);
+        assert!(m.frame.as_ref().unwrap().center(Act::DialErase).is_none());
+        for act in [
+            Act::DialDigit(1),
+            Act::DialDigit(2),
+            Act::DialReview,
+            Act::DialSend,
+        ] {
+            m.apply(act, 0, 0);
+        }
+        if i == 0 {
+            m.release(f).unwrap();
+        } else {
+            push_telemetry(&mut m, f, t).unwrap();
+        }
+        assert_eq!(m.panel.take_dial(|_| panic!("stale submission")), 0);
+    }
 }

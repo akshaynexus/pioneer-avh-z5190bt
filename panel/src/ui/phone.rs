@@ -16,6 +16,19 @@ pub(super) fn busy(t: &NativeTelemetry) -> bool {
         || t.bt_pin_ready == 2
 }
 
+pub(super) fn parked(t: &NativeTelemetry) -> bool {
+    t.bt_pin_ready == 1
+        && t.parking_brake == 2
+        && !busy(t)
+        && (1..=34).contains(&t.front_source)
+        && t.top_window == 43
+        && t.cam_mode == 0
+        && t.proj_audio_focus == 0
+        && t.ext_mode == 0
+        && t.carplay_raw == 0
+        && t.aap_connected == 0
+}
+
 pub(super) fn hands_free_name(t: &NativeTelemetry) -> &str {
     if t.bt_hfp_state != 0 && (1..=5).contains(&t.bt_hfp_slot) {
         t.bt_name_str(usize::from(t.bt_hfp_slot - 1))

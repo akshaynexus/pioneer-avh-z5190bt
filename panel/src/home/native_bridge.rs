@@ -82,6 +82,12 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
             home.cancel();
         }
     }
+    if home.panel.dial_interrupted(&snap) {
+        // Losing the brake or switching the selected HFP registration must
+        // cancel even a held confirmation before ordinary telemetry deferral.
+        home.cancel();
+        home.panel.cancel_dial();
+    }
     let old_call = home
         .panel
         .telemetry
@@ -292,6 +298,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                 home.panel.menu.current(),
                 Some(
                     View::BluetoothPin
+                        | View::Dial
                         | View::PairPhone
                         | View::HandsFree
                         | View::ForgetPhone(_)
@@ -457,6 +464,29 @@ pub unsafe extern "C" fn material_native_telemetry(
 #[no_mangle]
 pub extern "C" fn material_native_log(ms: u32, tag: u8, a: u8, b: u8, val: u32) -> i32 {
     with(|home| push_log(home, ms, tag, a, b, val))
+}
+
+/// Transfer one explicitly reviewed number outside the generic action queue.
+/// Returns the positive route token, zero when idle or a negative ABI error.
+///
+/// # Safety
+/// `out` must be writable for 33 bytes and disjoint from the Material arena.
+#[no_mangle]
+pub unsafe extern "C" fn material_native_dial_take(focus: u32, out: *mut u8, len: usize) -> i32 {
+    if out.is_null() || len != 33 {
+        return INVALID;
+    }
+    with(|home| {
+        home.require(focus)?;
+        let token = home.panel.take_dial(|digits| {
+            // SAFETY: the ABI requires a distinct 33-byte output.
+            unsafe {
+                core::ptr::copy_nonoverlapping(digits.as_ptr(), out, 32);
+                out.add(32).write(0);
+            }
+        });
+        Ok(token as i32)
+    })
 }
 
 /// Dequeue at most one pending outbound hardware action `(op, arg0, arg1)`.

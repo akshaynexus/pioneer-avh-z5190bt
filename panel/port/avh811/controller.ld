@@ -165,6 +165,7 @@ stock_bt_other_hfp = 0x2036b788;
 stock_bt_answer = 0x2036c600;
 stock_bt_hangup = 0x2036c4ec;
 stock_bt_pin_set = 0x2036bf68;
+stock_bt_dial = 0x2036cbec;
 stock_bt_control_bank = 0x20393328;
 stock_bt_ready = 0x2036b6f4;
 stock_bt_busy1 = 0x2036b6e4;

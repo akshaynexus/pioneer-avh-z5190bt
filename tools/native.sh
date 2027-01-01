@@ -139,12 +139,13 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_native_catalog" { catalog = 1 }
         $1 == "material_native_log" { has_log = 1 }
         $1 == "material_native_action_take" { act = 1 }
+        $1 == "material_native_dial_take" { dial = 1 }
         $1 == "material_native_prefs" { prefs = 1 }
         $1 == "material_native_prefs_restore" { prefs_restore = 1 }
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover && native_cover && prefs && prefs_restore) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover && native_cover && prefs && prefs_restore && dial) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"

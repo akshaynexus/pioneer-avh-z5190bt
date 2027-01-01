@@ -39,7 +39,7 @@ const CALLS: [(usize, usize, &str); 4] = [
     (0x231080, 0x22c784, "avh_present"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 263] = [
+const SERVICES: [(&str, usize); 264] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -222,6 +222,7 @@ const SERVICES: [(&str, usize); 263] = [
     ("stock_bt_answer", 0x26e000),
     ("stock_bt_hangup", 0x26deec),
     ("stock_bt_pin_set", 0x26d968),
+    ("stock_bt_dial", 0x26e5ec),
     ("stock_bt_control_bank", 0x294d28),
     ("stock_cam_setting", 0x285190),
     ("stock_cam_polarity", 0x28519c),
@@ -444,6 +445,8 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         "material_native_log",
         "material_native_action_take",
         "material_native_catalog",
+        "material_native_cover",
+        "material_native_dial_take",
         "material_native_prefs",
         "material_native_prefs_restore",
         "MATERIAL_SOURCE",
@@ -1225,6 +1228,8 @@ mod tests {
             "material_native_log",
             "material_native_action_take",
             "material_native_catalog",
+            "material_native_cover",
+            "material_native_dial_take",
             "material_native_prefs",
             "material_native_prefs_restore",
         ];
@@ -1349,7 +1354,7 @@ mod tests {
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
         assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 263);
+        assert_eq!(SERVICES.len(), 264);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -1573,6 +1578,7 @@ mod tests {
             ("stock_bt_answer", 0x2036_c600),
             ("stock_bt_hangup", 0x2036_c4ec),
             ("stock_bt_pin_set", 0x2036_bf68),
+            ("stock_bt_dial", 0x2036_cbec),
             ("stock_bt_control_bank", 0x2039_3328),
             ("stock_cam_setting", 0x2038_3790),
             ("stock_cam_polarity", 0x2038_379c),
@@ -1616,6 +1622,10 @@ mod tests {
         assert_eq!(app.symbols["material_native_log"], XIP + 25 * 4);
         assert_eq!(app.symbols["material_native_action_take"], XIP + 26 * 4);
         assert_eq!(app.symbols["material_native_catalog"], XIP + 27 * 4);
+        assert_eq!(app.symbols["material_native_cover"], XIP + 28 * 4);
+        assert_eq!(app.symbols["material_native_dial_take"], XIP + 29 * 4);
+        assert_eq!(app.symbols["material_native_prefs"], XIP + 30 * 4);
+        assert_eq!(app.symbols["material_native_prefs_restore"], XIP + 31 * 4);
 
         // Source digest mismatches must be rejected.
         assert!(application(&valid, &"b1".repeat(32)).is_err());
@@ -1700,6 +1710,8 @@ mod tests {
             "material_native_log",
             "material_native_action_take",
             "material_native_catalog",
+            "material_native_cover",
+            "material_native_dial_take",
             "material_native_prefs",
             "material_native_prefs_restore",
         ] {

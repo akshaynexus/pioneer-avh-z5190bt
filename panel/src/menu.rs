@@ -17,6 +17,8 @@ use avh_state::{
     connection::Mode,
 };
 
+#[path = "ui/dial.rs"]
+mod dial;
 #[path = "ui/guidance.rs"]
 mod guidance;
 #[path = "ui/mix.rs"]
@@ -74,6 +76,7 @@ pub enum View {
     PairPhone,
     BluetoothPin,
     HandsFree,
+    Dial,
     ForgetPhone(Option<u8>),
     Code(Id),
 }
@@ -122,6 +125,7 @@ pub struct Menu {
     fine_cal: bool,
     digits: String,
     pin_editor: pairing::PinEditor,
+    dial: dial::DialEditor,
     forget_names: Option<alloc::boxed::Box<[[u8; 24]; 5]>>,
     forget_generation: u8,
 }
@@ -329,6 +333,15 @@ impl Panel {
     }
     pub fn menu_action(&mut self, cmd: Command, x: i32) {
         use Command::*;
+        if cmd == Open(View::Dial) {
+            return self.start_dial();
+        }
+        if self.menu.current() == Some(View::Dial) {
+            self.cancel_dial();
+            if cmd == Back {
+                return;
+            }
+        }
         // A press or an open choice list may predate a change in receiver state.
         if let Tap(id)
         | Delta(id, _)
@@ -2256,17 +2269,19 @@ impl Frame {
             (_, 0) => "No hands-free connection",
             _ => "Hands-free connected",
         };
+        let can_dial = m.dial_ticket().is_some();
+        let width = if can_dial { 382 } else { 550 };
         self.p.block(Area(112, 82, 700, 120), 32, t.shade);
         self.p
             .icon(Icon::Symbol('\u{e0cd}'), 167, 142, 38, t.on_shade);
         self.p.left(
-            Area(217, 94, 550, 53),
+            Area(217, 94, width, 53),
             if name.is_empty() { status } else { name },
             25,
             t.on_shade,
         );
         self.p.left(
-            Area(217, 147, 550, 34),
+            Area(217, 147, width, 34),
             if name.is_empty() {
                 "Bluetooth hands-free"
             } else {
@@ -2275,6 +2290,14 @@ impl Frame {
             17,
             t.on_shade,
         );
+        if can_dial {
+            self.text_action(
+                Area(615, 104, 176, 76),
+                "Dial pad",
+                Act::Menu(Command::Open(View::Dial)),
+                true,
+            );
+        }
         let answer = match m.bt_blocked("answer") {
             Some(reason) => Err(reason),
             None => Ok(m.bt_switch("answer") == Some(true)),
@@ -2732,6 +2755,7 @@ impl Frame {
             }
             Some(View::PairPhone) => self.pair_phone(m),
             Some(View::BluetoothPin) => self.bluetooth_pin(m),
+            Some(View::Dial) => self.dial_pad(m),
             Some(View::HandsFree) => {
                 self.header("Phone", true, true);
                 self.hands_free(m);

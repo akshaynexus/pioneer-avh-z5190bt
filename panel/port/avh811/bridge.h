@@ -270,7 +270,7 @@ struct avh_telemetry {
     uint8_t proj_phone_name[36]; /* Active CarPlay/AA phone or track label */
     uint8_t media_folder[40];    /* Active USB or Disc folder/album label */
     /* v3 tail. Never transport PIN digits or a phone number in a snapshot. */
-    uint32_t bt_call_token;
+    uint32_t bt_call_token; /* HFP 1: parked dial ticket. HFP 2..4: call serial. */
     uint8_t bt_pin_ready; /* 0 blocked, 1 editable, 2 pairing */
     uint8_t ta_steps[5];  /* Front L/R, rear L/R, subwoofer */
     uint8_t ta_mask;      /* TA channels 0..4, full-range pair 5, DAP2 build 6, TA writable 7 */
@@ -317,6 +317,10 @@ extern int32_t material_native_telemetry(uint32_t focus, const struct avh_teleme
  * log (stored in ARENA heap, zero C .bss). Returns MATERIAL_FRAME if the Debug
  * Log page is currently open, else 0. */
 extern int32_t material_native_log(uint32_t ms, uint8_t tag, uint8_t a, uint8_t b, uint32_t val);
+
+/* One-shot parked dial. Returns a positive route ticket and writes 33
+ * zero-padded bytes, 0 if empty or a negative error. Never log the buffer. */
+extern int32_t material_native_dial_take(uint32_t focus, uint8_t *number, size_t bytes);
 
 /* Pop at most one pending hardware action emitted by Material UI.
  * Returns 1 if an action was popped (*op_out != AVH_ACT_NONE), 0 if empty, <0 on error. */

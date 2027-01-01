@@ -27,7 +27,7 @@ impl Clone for PinEditor {
     }
 }
 
-fn wipe(bytes: &mut [u8]) {
+pub(super) fn wipe(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: each byte is exclusively borrowed and valid for writes.
         unsafe { core::ptr::write_volatile(byte, 0) };
@@ -53,18 +53,7 @@ impl Panel {
     pub(crate) fn bt_pin_ready(&self) -> bool {
         self.factory_home
             && self.page == Page::Settings
-            && self.telemetry.as_ref().is_some_and(|t| {
-                t.bt_pin_ready == 1
-                    && t.parking_brake == 2
-                    && !phone::busy(t)
-                    && (1..=34).contains(&t.front_source)
-                    && t.top_window == 43
-                    && t.cam_mode == 0
-                    && t.proj_audio_focus == 0
-                    && t.ext_mode == 0
-                    && t.carplay_raw == 0
-                    && t.aap_connected == 0
-            })
+            && self.telemetry.as_ref().is_some_and(phone::parked)
     }
 
     pub(crate) fn cancel_bt_pin(&mut self) {

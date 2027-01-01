@@ -178,9 +178,12 @@ struct log_entry {
     uint32_t ms, value;
     uint8_t tag, a, b;
 };
+enum { AVH_ACT_BT_DIAL = 63 }; /* Private dispatch only. Never queue or log. */
+static int dial_page(void);
 struct native_action {
     uint32_t op;
     int32_t a, b;
+    uint8_t number[33];
 };
 static struct {
     uint32_t cookie, busy, disabled, visible, lost, repaint;
@@ -250,6 +253,7 @@ static struct {
     uint32_t flush_task;
     uintptr_t flush_dst;
     uint8_t drawn;
+    uint32_t dial_route, dial_epoch;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -436,6 +440,7 @@ static void deactivate_services(void) {
     state.telemetry_valid = 0;
     state.guide_sample = 0;
     state.call_route = 0;
+    state.dial_route = 0;
     state.want_query = 0;
     state.proj_packed = 0;
     state.source_sampled = 0;
@@ -624,6 +629,15 @@ static int32_t application(void *arg) {
         flags = rc ? MATERIAL_FRAME : 0;
     } else if (r->op == TAKE_ACTION) {
         struct native_action *a = (struct native_action *)r->payload;
+        if (dial_page()) {
+            int32_t key = material_native_dial_take(load(&state.focus), a->number, sizeof a->number);
+            if (key < 0) return key;
+            if (key) {
+                a->op = AVH_ACT_BT_DIAL;
+                a->a = key;
+                return 0;
+            }
+        }
         int32_t rc = material_native_action_take(load(&state.focus), &a->op, &a->a, &a->b);
         return rc < 0 ? rc : 0; /* A dequeued action is not a frame. */
     } else {
@@ -1224,6 +1238,7 @@ static uint32_t read_bt_devices(struct avh_telemetry *t) {
 }
 
 #include "pairing.h"
+#include "dial.h"
 
 /* Single-phone hook at 0x204775b0. TEL (7) is a valid front here only.
  * 0x2036c600 and 0x2036c4ec target the current call slot implicitly.
@@ -1255,7 +1270,9 @@ static void next_call_serial(void) {
 static int call_changed(uint32_t now) {
     uint32_t route = single_call_route();
     uint32_t gap = __atomic_exchange_n(&state.call_gap, 0, __ATOMIC_ACQ_REL);
-    if (route == state.call_route && !(gap && route)) return 0;
+    int changed = dial_page() && state.dial_route && (gap || dial_route() != state.dial_route);
+    if (changed) state.dial_route = 0;
+    if (route == state.call_route && !(gap && route) && !changed) return 0;
     state.call_route = route;
     next_call_serial();
     state.telemetry_ms = now - TELEMETRY_POLL_MS;
@@ -1263,6 +1280,7 @@ static int call_changed(uint32_t now) {
 }
 
 static void read_phone(struct avh_telemetry *t) {
+    read_dial(t);
     uint32_t route = ((uint32_t)t->front_source << 16) |
                      ((uint32_t)t->bt_hfp_slot << 8) | t->bt_hfp_state;
     if (route && route == state.call_route && route == single_call_route())
@@ -2120,7 +2138,7 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
 __attribute__((noinline))
 static void dispatch_native_actions(uint32_t now, uint32_t root) {
     struct native_action action = {0};
-    _Static_assert(sizeof action == offsetof(struct native_action, a) + 8,
+    _Static_assert(offsetof(struct native_action, number) == offsetof(struct native_action, a) + 8,
                    "PIN transfer needs two adjacent little-endian words");
     uint8_t *payload = (uint8_t *)&action + offsetof(struct native_action, a);
     if (load(&state.selecting) || !grant_live(root) || owner() != root) {
@@ -2140,6 +2158,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     if (!selecting && !transport &&
         (issue(TAKE_ACTION, now, 0, &action, 0, 0) < 0 || !action.op)) {
         erase_pin(payload);
+        erase_dial(action.number);
         leave();
         return;
     }
@@ -2149,6 +2168,11 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
 
     /* Keep the PIN out of the ordinary action and diagnostic paths even
      * when a priority window interrupts the request after dequeue. */
+    if (action.op == AVH_ACT_BT_DIAL) {
+        perform_dial(&action, root, focus);
+        store(&state.selecting, 0);
+        return;
+    }
     if (action.op == AVH_ACT_BT_PIN_SET) {
         perform_pin_change(payload, root, focus);
         store(&state.selecting, 0);

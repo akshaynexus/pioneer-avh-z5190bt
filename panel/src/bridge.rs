@@ -258,6 +258,7 @@ pub struct NativeTelemetry {
     pub media_shuffle: u8,
     pub proj_phone_name: [u8; 36],
     pub media_folder: [u8; 40],
+    /// Idle HFP carries the parked dial ticket. Phases 2..4 carry a call serial.
     pub bt_call_token: u32,
     pub bt_pin_ready: u8,
     pub ta_steps: [u8; 5],

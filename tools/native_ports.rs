@@ -493,3 +493,76 @@ fn calls(image: &[u8], state: u32) {
         assert_eq!(d.bytes(state + 26 * 4, 8 * 20), [0; 8 * 20]);
     });
 }
+
+// Run Material's real keypad and stop at the stock direct-number wrapper.
+// All registrations, digits and controller events are synthetic guest data.
+pub(crate) fn direct_dial(image: &[u8], state: u32, avh: u32) -> String {
+    const DIAL: u32 = 0x2036_cbec;
+    const LIST: u32 = STS_BASE0 + 0x1ca1c;
+    const PHONE: u32 = LIST + 0x80;
+    for change in [
+        None,
+        Some((BRAKE, 0)),
+        Some((MODE_BASE + 0x4dc, 3)), // selected phone
+        Some((MODE_BASE + 0x4b4, 3)), // second hands-free connection
+        Some((MODE_BASE + 0x480, 3)), // pairing initiated
+        Some((PHONE + 0x0d + 11, b'3')), // same displayed name, new registration
+    ] {
+        let b = board(image, state);
+        let d = &b.d;
+        d.write(LIST, &[1, 0]);
+        d.write(PHONE + 0x0d, b"020000000002");
+        d.write(PHONE + 0x2d, b"Fixture\0");
+        d.write(STS_BASE0 + 0x1c9d2, &[1]);
+        d.write(MODE_BASE + 0x485, &[1]);
+        d.write(MODE_BASE + 0x4b3, &[2, 0]);
+        d.write(MODE_BASE + 0x4dc, &[2]);
+        return_byte(d, DIAL, 1);
+        let calls = Cell::new(0);
+        d.with_code_hook(
+            DIAL,
+            DIAL,
+            |_| {
+                let bytes = d.bytes(d.reg(R0), 33);
+                assert!(bytes[..2] == *b"00" && bytes[2..].iter().all(|&v| v == 0));
+                calls.set(calls.get() + 1);
+            },
+            || {
+                let t = b.sample_payload(avh, 108, crate::TELEMETRY_BYTES, 3100);
+                assert_eq!(&t[384..386], &[2, t[147]], "dial ticket");
+                assert_ne!(t[386], 0);
+                let present = || {
+                    if b.s(DIRTY) != 0 {
+                        b.present(0, true);
+                    }
+                };
+                for (ms, x, y) in [
+                    (3300, 44, 423), // Settings
+                    (3500, 284, 270), // Phone and Bluetooth
+                    (3700, 284, 222), // Calls
+                    (3900, 703, 142), // Dial pad
+                    (4100, 284, 400),
+                    (4300, 284, 400),
+                    (4500, 617, 389), // Review
+                ] {
+                    present();
+                    b.touch(ms, 0, x, y);
+                    b.touch(ms + 60, 1, x, y);
+                    assert_eq!(calls.get(), 0, "dialed before confirmation");
+                }
+                present();
+                assert_eq!(b.s(DETAIL), 31);
+                b.touch(4700, 0, 617, 286);
+                if let Some((at, byte)) = change {
+                    d.write(at, &[byte]);
+                }
+                b.touch(4760, 1, 617, 286);
+                present();
+                b.tick(4900);
+                assert_eq!(calls.get(), u32::from(change.is_none()), "{change:?}");
+                b.check_stack();
+            },
+        );
+    }
+    "Parked dial required review, rechecked the selected registration and stopped at the guest call boundary.".into()
+}

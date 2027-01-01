@@ -449,6 +449,7 @@ impl Home {
             sound_revision: self.sound_revision,
             detail: match (self.panel.page, self.panel.menu.current()) {
                 (Page::Settings, Some(View::Leaf(id))) => avh_state::catalog::detail_code(id),
+                (Page::Settings, Some(View::Dial)) => avh_state::catalog::detail_code("calls"),
                 (Page::Settings, Some(View::WheelKey { .. })) => {
                     avh_state::catalog::detail_code("wheel_learn")
                 }
@@ -563,6 +564,7 @@ impl Home {
         self.front_baseline = None;
         self.readback_due = false;
         self.panel.cancel_bt_pin();
+        self.panel.cancel_dial();
         while matches!(
             self.panel.menu.current(),
             Some(
@@ -1147,6 +1149,24 @@ impl Home {
             };
         }
         if self.panel.factory_home {
+            if matches!(
+                act,
+                Act::DialDigit(_)
+                    | Act::DialErase
+                    | Act::DialClear
+                    | Act::DialReview
+                    | Act::DialEdit
+                    | Act::DialSend
+            ) {
+                self.panel.edit_dial(act);
+                return self.paint();
+            }
+            if self.panel.menu.current() == Some(View::Dial) {
+                self.panel.cancel_dial();
+                if act == Act::Menu(Command::Back) {
+                    return self.paint();
+                }
+            }
             if matches!(
                 act,
                 Act::BtPinDigit(_) | Act::BtPinErase | Act::BtPinNext | Act::BtPinSet

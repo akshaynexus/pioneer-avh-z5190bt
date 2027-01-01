@@ -139,6 +139,12 @@ pub enum Act {
     BtPinErase,
     BtPinNext,
     BtPinSet,
+    DialDigit(u8),
+    DialErase,
+    DialClear,
+    DialReview,
+    DialEdit,
+    DialSend,
     SmartphoneMode(u8),
     BrowseMedia(bool),
     FolderStep(i8),
@@ -523,6 +529,12 @@ impl Panel {
             | BtPinErase
             | BtPinNext
             | BtPinSet
+            | DialDigit(_)
+            | DialErase
+            | DialClear
+            | DialReview
+            | DialEdit
+            | DialSend
             | SmartphoneMode(_)
             | FolderStep(_)
             | DiscOpen

@@ -277,7 +277,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 270, "stock ABI changed");
+    assert_eq!(expected.len(), 271, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -315,6 +315,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("bt_answer", 0x2036_c600),
         ("bt_hangup", 0x2036_c4ec),
         ("bt_pin_set", 0x2036_bf68),
+        ("bt_dial", 0x2036_cbec),
         ("av_setting", 0x2038_3174),
         ("av_options", 0x204d_8afc),
         ("beep_setting", 0x2038_b964),
@@ -3514,6 +3515,10 @@ fn main() {
         (
             "material-files",
             Box::new(|img, st, _, m| native_services::ports::catalog::verify(img, st, m.avh_call)),
+        ),
+        (
+            "direct-dial",
+            Box::new(|img, st, _, m| native_services::ports::direct_dial(img, st, m.avh_call)),
         ),
         (
             "material-ports",
