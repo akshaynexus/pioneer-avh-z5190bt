@@ -13,6 +13,11 @@ export KBUILD_BUILD_TIMESTAMP="2026-12-23 00:00:00 +0000" KBUILD_BUILD_VERSION=1
 if ! grep -Fxq 'static int percpu_pagelist_high_fraction = 384;' mm/page_alloc.c; then
     patch -s --fuzz=0 -p1 --no-backup-if-mismatch < "$here/percpu-pages.patch"
 fi
+# Keep single-reader Unix packet handoffs local when CPU affinity allows.
+# Check the entire patch on reused private trees before skipping it.
+if ! patch -s -f -R --dry-run --fuzz=0 -p1 < "$here/unix-seqpacket.patch" >/dev/null; then
+    patch -s --forward --fuzz=0 -p1 --no-backup-if-mismatch < "$here/unix-seqpacket.patch"
+fi
 # Keep -Os for most of the image. The per-object flags follow the global
 # option in Kbuild and cover process launch, page faults, the XZ root and
 # the socket path used by the compositor. Do not change the ARM ABI, PAN,

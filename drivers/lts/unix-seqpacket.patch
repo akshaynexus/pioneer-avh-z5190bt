@@ -1,0 +1,82 @@
+Subject: Keep a lone Unix sequenced-packet receiver close to its sender
+
+A poll or blocking read on a newly nonempty connected packet socket
+often leads to an immediate local reply. Waking an idle CPU for each
+message adds interrupt and task-switch overhead to this exchange.
+
+Use Linux's current-CPU placement hint only for a lone waiter with a
+single packet pending on an established Unix sequenced-packet socket.
+The scheduler checks allowed CPUs. The wait mode, poll key, asynchronous
+I/O notification, peer credentials, message contents and queue handling
+stay the same. Listeners, bursts with a backlog and multiple waiters
+retain the normal synchronous wake. Stream and datagram sockets retain
+their original callback. The hint helper is internal to vmlinux, so the
+modular Unix driver also retains its original callback.
+
+Keep the callback in step with sock_def_readable() in net/core/sock.c.
+skwq_has_sleeper() supplies the ordering barrier for the waiter check.
+Queue length and waiter count are racy snapshots used solely for
+placement. Both alternatives wake the same set of eligible readers
+under the wait queue lock, including when a snapshot becomes stale.
+
+The 6.18.71 ARM guest measured fewer instructions in the context switch
+and interprocessor interrupt paths during packet exchanges. Check with
+tools/compare-kernels.sh on two VExpress CPUs. Also exercise the
+receiver volume and preferences sockets and peers bound to opposite
+CPUs. Real panel timings require board measurements.
+
+---
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -107,6 +107,7 @@
+ #include <net/net_namespace.h>
+ #include <net/scm.h>
+ #include <net/tcp_states.h>
++#include <trace/events/sock.h>
+ #include <uapi/linux/sockios.h>
+ #include <uapi/linux/termios.h>
+ 
+@@ -609,6 +610,33 @@
+ 	rcu_read_unlock();
+ }
+ 
++/*
++ * On the receiver, a lone reader of a newly nonempty Unix packet queue
++ * can run on the sender's CPU. This avoids waking an idle core just to
++ * return a reply. The scheduler still enforces affinity. Preserve normal
++ * placement for listeners, backlogs and shared waits.
++ */
++static void unix_seqpacket_readable(struct sock *sk)
++{
++	const __poll_t events = EPOLLIN | EPOLLPRI | EPOLLRDNORM | EPOLLRDBAND;
++	struct socket_wq *wq;
++
++	trace_sk_data_ready(sk);
++	rcu_read_lock();
++	wq = rcu_dereference(sk->sk_wq);
++	if (skwq_has_sleeper(wq)) {
++		if (READ_ONCE(sk->sk_state) == TCP_ESTABLISHED &&
++		    skb_queue_len_lockless(&sk->sk_receive_queue) == 1 &&
++		    wq_has_single_sleeper(&wq->wait))
++			__wake_up_on_current_cpu(&wq->wait, TASK_INTERRUPTIBLE,
++						 poll_to_key(events));
++		else
++			wake_up_interruptible_sync_poll(&wq->wait, events);
++	}
++	sk_wake_async_rcu(sk, SOCK_WAKE_WAITD, POLL_IN);
++	rcu_read_unlock();
++}
++
+ static void scm_stat_add(struct sock *sk, struct sk_buff *skb)
+ {
+ 	struct scm_fp_list *fp = UNIXCB(skb).fp;
+@@ -1162,6 +1190,8 @@
+ 	sk->sk_hash		= unix_unbound_hash(sk);
+ 	sk->sk_allocation	= GFP_KERNEL_ACCOUNT;
+ 	sk->sk_write_space	= unix_write_space;
++	if (IS_BUILTIN(CONFIG_UNIX) && type == SOCK_SEQPACKET)
++		sk->sk_data_ready = unix_seqpacket_readable;
+ 	sk->sk_max_ack_backlog	= READ_ONCE(net->unx.sysctl_max_dgram_qlen);
+ 	sk->sk_destruct		= unix_sock_destructor;
+ 	lock_set_cmp_fn(&sk->sk_receive_queue.lock, unix_recvq_lock_cmp_fn, NULL);
