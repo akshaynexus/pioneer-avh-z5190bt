@@ -86,18 +86,23 @@ or resume callbacks and the platform file adds no reset or clock setup.
 | Physical resource and interrupt (ID 124) | added, DT node disabled |
 | NOR driver claiming the page that holds the bridge | fixed: it maps the page without claiming it |
 
-`integrate.sh` adds the ops to the private 6.18 `smsc911x.c`; the memory-mapped
-path used by the VM is unchanged. `smsc-reference.rs` compares both ops tables
-on 120 register and FIFO transfers with delayed and stuck busy bits.
+[The bridge replay](board/smsc-reference.rs) matches the return values,
+locks, register widths and delays of 234 stock ARM transfers. Both drivers
+skip the data register and return zero for a half-word if the tenth poll is
+the first idle sample. A bridge that is still busy at that point follows
+the separate stock delay and read path.
 
-One deliberate difference: if the bridge clears on the tenth poll, stock skips
-the data register and returns zero for that half-word. The port reads it. The
-test asserts both behaviours.
+[The board check](board/check.sh) uses the same Gerda register and FIFO
+callbacks on the 16-bit VExpress LAN9118. Only the last half-word access
+is translated to the virtual chip. The guest sends 80 UDP datagrams and
+checks 80 replies on each of two complete module loads. Clearing the receive
+interrupt after an empty FIFO sample could strand the last frame of a burst.
+The Gerda poller now reads the queue again before relinquishing it. With
+the same guest, eight paired boots completed five full runs before the
+fix and eight after it. This test has no external network route.
 
-Unverifiable without the board: what the bridge and chip answer, bus timing,
-and the interrupt's electrical polarity beyond the platform data's active-high
-setting. No bridge model exists in QEMU, so the probe path has only run with
-the memory-mapped LAN9118.
+The physical bridge responses, bus timing and electrical interrupt polarity
+still need measurement on a board. The physical device tree stays disabled.
 
 
 ## MN serial and I²C

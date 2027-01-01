@@ -118,7 +118,10 @@ fn stock(image: &[u8]) -> Side {
     let udelay = lab.get(ARM_DELAY_OPS + 4);
     lab.intercept(udelay, "udelay");
     let ops = std::array::from_fn(|i| lab.get(STOCK_OPS + 4 * i as u32));
-    for (op, name) in ops.iter().zip(["reg_read", "reg_write", "rx_readfifo", "tx_writefifo"]) {
+    for (op, name) in ops
+        .iter()
+        .zip(["reg_read", "reg_write", "rx_readfifo", "tx_writefifo"])
+    {
         assert_eq!(*op, symbols.at(&format!("gerdac_smsc911x_{name}")));
     }
     let side = side(lab, ops);
@@ -181,7 +184,7 @@ fn main() {
     // 0x00/0x20 are the FIFOs; 0x50..0xac are control registers.
     let registers = [0x00u32, 0x20, 0x50, 0x64, 0x84, 0xa4, 0xac];
     for reg in registers {
-        for busy in [0, 1, 2, 7, 8, 10, 11, 25] {
+        for busy in [0, 1, 2, 7, 8, 9, 10, 11, 25] {
             let plan = [busy, busy];
             for op in [Op::Read(reg), Op::Write(reg, 0x1234_abcd ^ reg)] {
                 let (a, ta) = old.run(op, &plan);
@@ -203,45 +206,37 @@ fn main() {
         }
     }
 
-    // A bridge that clears on the tenth poll: stock skips the data register
-    // and returns zero for that half. The port reads it. Writes are equal.
-    for (plan, lost) in [([9, 0], 0xffff_0000u32), ([0, 9], 0x0000_ffff)] {
-        let (a, mut ta) = old.run(Op::Read(0x64), &plan);
-        let (b, tb) = new.run(Op::Read(0x64), &plan);
-        let data = |t: &[Event]| {
-            t.iter()
-                .filter(|e| matches!(e, Event::Read(RDATA, ..)))
-                .count()
-        };
-        assert_eq!((data(&ta), data(&tb)), (1, 2));
-        assert_eq!(a[0], b[0] & lost);
-        assert_ne!(b[0] & !lost, 0);
-        // Apart from that read, the sequences are identical.
-        let extra = tb
-            .iter()
-            .enumerate()
-            .find(|(i, e)| ta.get(*i) != Some(e))
-            .map(|(i, e)| (i, e.clone()))
-            .unwrap();
-        assert!(matches!(extra.1, Event::Read(RDATA, 2, _)));
-        ta.insert(extra.0, extra.1);
-        let strip = |t: Vec<Event>| -> Vec<Event> {
-            t.into_iter()
-                .filter(|e| !matches!(e, Event::Read(RDATA, ..)))
-                .collect()
-        };
-        same_trace(&strip(ta), &strip(tb), "tenth-poll read");
-    }
-    for op in [Op::Write(0x64, 0xfeed_beef), Op::Tx(2)] {
-        let (_, ta) = old.run(op, &[9, 9, 9, 9]);
-        let (_, tb) = new.run(op, &[9, 9, 9, 9]);
-        same_trace(&ta, &tb, "tenth-poll write");
+    // Poll 10 is special. When it is the first idle sample, 8.11
+    // skips that half-word. Check the full MMIO trace including the
+    // absence of RDATA on both halves, including inside a locked FIFO.
+    for lo in [0, 8, 9, 10, 11] {
+        for hi in [0, 8, 9, 10, 11] {
+            let plan = [lo, hi, hi, lo, 9, 9, 10, 10];
+            for op in [
+                Op::Read(0x64),
+                Op::Write(0x64, 0xfeed_beef),
+                Op::Rx(4),
+                Op::Tx(4),
+            ] {
+                let (a, ta) = old.run(op, &plan);
+                let (b, tb) = new.run(op, &plan);
+                same_trace(&ta, &tb, "tenth-poll boundary");
+                assert_eq!(a, b);
+                if matches!(op, Op::Read(_)) {
+                    assert_eq!(a[0] & 0xffff == 0, lo == 9);
+                    assert_eq!(a[0] >> 16 == 0, hi == 9);
+                }
+                traces += 1;
+            }
+        }
     }
 
     // The trace comparison must see the data that distinguishes directions.
     let (_, t) = new.run(Op::Write(0x64, 0x1234_5678), &[]);
     assert!(t.contains(&Event::Write(DIR, 4, 1)));
-    assert!(t.contains(&Event::Write(0x13c, 4, 0x5678)) && t.contains(&Event::Write(0x13c, 4, 0x1234)));
+    assert!(
+        t.contains(&Event::Write(0x13c, 4, 0x5678)) && t.contains(&Event::Write(0x13c, 4, 0x1234))
+    );
     println!("Gerda SMSC911x bridge: {traces} traces matched the 8.11 operations");
     println!("AVH-GERDA-SMSC911X-BRIDGE-PASS");
 }

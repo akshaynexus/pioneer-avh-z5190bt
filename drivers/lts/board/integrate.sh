@@ -31,6 +31,8 @@ cmp -s "$here/smsc911x-gerda.h" "$smsc/smsc911x-gerda.h" ||
     install -m 644 "$here/smsc911x-gerda.h" "$smsc/smsc911x-gerda.h"
 grep -Fxq '#include "smsc911x-gerda.h"' "$smsc/smsc911x.c" ||
     patch -s -d "$tree" -p1 --no-backup-if-mismatch < "$here/smsc911x-gerda.patch"
+grep -Fq 'bool gerda_vm_bus;' "$smsc/smsc911x.c" ||
+    patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/smsc911x-vm.patch"
 # Only the MN adapter implements the three 8.11 private i2c-dev requests.
 if ! grep -Fq '(*mn_control)' "$tree/include/linux/i2c.h"; then
     patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/../i2c/mn-control.patch"

@@ -1,0 +1,56 @@
+--- a/drivers/net/ethernet/smsc/smsc911x.c
++++ b/drivers/net/ethernet/smsc/smsc911x.c
+@@ -140,4 +140,7 @@
+ 	/* clock */
+ 	struct clk *clk;
++
++	/* Explicit VExpress translation of Gerda half-word transfers. */
++	bool gerda_vm_bus;
+ };
+ 
+@@ -1210,4 +1213,6 @@
+ }
+ 
++static const struct smsc911x_ops gerda_smsc911x_ops;
++
+ /* NAPI poll function */
+ static int smsc911x_poll(struct napi_struct *napi, int budget)
+@@ -1225,8 +1230,15 @@
+ 
+ 		if (!rxstat) {
++			/* A packet can arrive after the empty sample but before
++			 * RSFL is cleared. Check again while NAPI still owns the
++			 * queue. A later arrival will raise a fresh interrupt.
++			 */
++			smsc911x_reg_write(pdata, INT_STS, INT_STS_RSFL_);
++			if (pdata->ops == &gerda_smsc911x_ops)
++				rxstat = smsc911x_rx_get_rxstatus(pdata);
++		}
++		if (!rxstat) {
+ 			unsigned int temp;
+-			/* We processed all packets available.  Tell NAPI it can
+-			 * stop polling then re-enable rx interrupts */
+-			smsc911x_reg_write(pdata, INT_STS, INT_STS_RSFL_);
++
+ 			napi_complete(napi);
+ 			temp = smsc911x_reg_read(pdata, INT_EN);
+@@ -2509,5 +2521,11 @@
+ 		pdata->ops = &shifted_smsc911x_ops;
+ 	/* Panasonic's indirect bus bridge, named by the board description. */
+-	if (device_property_read_bool(&pdev->dev, "panasonic,gerda-bridge")) {
++	pdata->gerda_vm_bus =
++		of_device_is_compatible(pdev->dev.of_node, "pioneer,gerda-smsc911x-vm") &&
++		of_machine_is_compatible("arm,vexpress,v2p-ca9") &&
++		of_machine_is_compatible("panasonic,gerdac-hwe") &&
++		res->start == 0x4e000000;
++	if (pdata->gerda_vm_bus ||
++	    device_property_read_bool(&pdev->dev, "panasonic,gerda-bridge")) {
+ 		if (!(pdata->config.flags & SMSC911X_USE_16BIT) ||
+ 		    pdata->config.shift || res_size != GERDA_BRIDGE_SIZE) {
+@@ -2516,4 +2534,6 @@
+ 		}
+ 		pdata->ops = &gerda_smsc911x_ops;
++		if (pdata->gerda_vm_bus)
++			dev_info(&pdev->dev, "Gerda FIFO ops on VExpress LAN9118\n");
+ 	}
+ 

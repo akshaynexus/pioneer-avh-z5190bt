@@ -12,29 +12,42 @@
 #define GERDA_BRIDGE_START	0x148	/* write 1, reads nonzero while busy */
 #define GERDA_BRIDGE_SIZE	0x14d
 
-/* Stock polls ten times, 1 ms apart, and carries on after the last one. */
-static void gerda_smsc_start(struct smsc911x_data *pdata)
+/*
+ * 8.11 suppresses RDATA only if the tenth sample is the first idle one.
+ * When all ten are busy it delays once more and still samples RDATA.
+ * Keep this boundary identical for each half-word, including FIFO reads.
+ */
+static bool gerda_smsc_start(struct smsc911x_data *pdata)
 {
 	int i;
 
 	writel(1, pdata->ioaddr + GERDA_BRIDGE_START);
 	for (i = 0; i < 10; i++) {
 		if (!readl(pdata->ioaddr + GERDA_BRIDGE_START))
-			return;
+			return i != 9;
 		udelay(1000);
 	}
+	return true;
 }
 
 static u32 gerda_smsc_read16(struct smsc911x_data *pdata, u32 reg)
 {
+	/* Only the validated VM maps the LAN9118 registers directly. */
+	if (pdata->gerda_vm_bus)
+		return readw(pdata->ioaddr + reg);
 	writel(0, pdata->ioaddr + GERDA_BRIDGE_DIR);
 	writel(reg, pdata->ioaddr + GERDA_BRIDGE_ADDR);
-	gerda_smsc_start(pdata);
+	if (!gerda_smsc_start(pdata))
+		return 0;
 	return readw(pdata->ioaddr + GERDA_BRIDGE_RDATA);
 }
 
 static void gerda_smsc_write16(struct smsc911x_data *pdata, u32 reg, u32 val)
 {
+	if (pdata->gerda_vm_bus) {
+		writew(val, pdata->ioaddr + reg);
+		return;
+	}
 	writel(1, pdata->ioaddr + GERDA_BRIDGE_DIR);
 	writel(reg, pdata->ioaddr + GERDA_BRIDGE_ADDR);
 	writel(val, pdata->ioaddr + GERDA_BRIDGE_WDATA);

@@ -118,10 +118,16 @@ No proprietary image or disassembly is committed here.
   order, verifies the interface belongs to `smsc911x.0` and uses stock
   BusyBox arping during the serial tests. A private Unix socket pair
   connects QEMU to [ethernet.rs](ethernet.rs), which checks and answers
-  three Ethernet ARP frames per cycle. The guest checks the carrier and
-  both packet counters, unloads the modules, verifies device removal
-  and repeats the cycle for six exchanges in total.
-  There is no host interface, external route, listener or physical NIC.
+  three ARP probes per cycle and handles neighbor resolution.
+* `AVH-GERDA-SMSC911X-UDP-PASS` runs [the stock glibc client](ethernet-guest.c)
+  against the same private link. Each module load must exchange 80 datagrams
+  in bursts of four, with 20 lengths from 1 to 1,472 bytes. Each side checks
+  the distinct sequence and every payload byte. The peer verifies the IPv4
+  and UDP checksums and replies with transformed data. The test allows
+  reordering within a burst, checks the carrier and packet counters, requires
+  zero drops and errors, unloads the modules, verifies device removal and
+  repeats after loading a fresh PHY stack. No host interface or listener is
+  used.
 
 ## Machine selection and memory
 
@@ -218,7 +224,7 @@ new drivers resolve addresses and interrupts through Linux resources.
 | Device | Stock observations | Port coverage |
 | --- | --- | --- |
 | Gerda timer | Init `0x5953e0`, five writes at `0x595464..0x59550c`, sampled read `0x12ee4`, scheduler read `0x12f3c` | 100 MHz chained 16-bit counters, 32-bit inverted result with retry on borrow, scheduler and clocksource registration. The Cortex-A9 TWD clock event and GIC use upstream support. |
-| MN-UART | Probe `0x2150c8`, output `0x214920`, input `0x214b48`, divisor `0x2144d4/0x2144e0` | ttyS0 via serial8250, eight-byte FIFO, unbanked divisor, shared LCR/MCR and mixed byte/word accesses. Tests cover seven data patterns across five writable and seven readable indexes. The pinned `panasonic,mn-uart` binding uses PIO. The separate SDMA binding is outside this port. |
+| MN-UART | Probe `0x2150c8`, output `0x214920`, input `0x214b48`, divisor `0x2144d4/0x2144e0` | ttyS0 via serial8250, eight-byte FIFO, unbanked divisor, shared LCR/MCR and mixed byte/word accesses. Tests cover ten data patterns and the stock port verification callback at `0x215ab8`. The pinned `panasonic,mn-uart` binding uses PIO. The separate SDMA binding is outside this port. |
 | MN-SIOEXT | Operations table `0x4659cc`, probe `0x2168b0`, tty descriptor `0x5d863c`, start/stop `0x2158f0/0x2157f4`, termios `0x215bdc`, IRQ and timeout `0x216134/0x2166a0` | Dedicated serial-core ttySM0, major 4 minor 128, 64-byte FIFO, named RX/TX IRQs, 1 ms timer, forced flow control. The port clock is half of PCLK. Tests cover start, stop, TX-empty, error acknowledgements, seven line formats and sixteen baud rates on each of three simulated revision values. |
 | MN-NOR | Probe `0x240a84`, read `0x240a34`, mapped aperture `0x240e74` | Read-only 64 MiB ROM view, partition layout from the original DT, requires a preconfigured memory aperture with SquashFS magic at `0xb90000`. The logical read granularity is one byte. Controller setup, program and erase have separate ARM tests and are off by default. Flash recovery is unverified. |
 | SMSC911x | Init `0x595564`, device `0x5cccf0`, resources `0x5ccde0`, platform data `0x5cce18` | Non-DT device 0, 16-bit, unshifted, active-high push-pull IRQ, unspecified PHY interface and no MAC override. The upstream driver uses these settings on QEMU's LAN9118. |
@@ -229,9 +235,9 @@ The SMSC resource `0x9c041804..0x9c041950` lies inside the second NOR
 resource and is an indirect bridge, not the chip's register file. The tree
 has a disabled node for it with interrupt ID 124 (see [GAPS.md](../GAPS.md));
 that node selects the stock bridge operations added to the private copy of
-`smsc911x.c`. On the explicit VExpress test node the board driver instead
-uses the VExpress address `0x4e000000`, platform-mapped IRQ and supply
-references. The upstream 6.18 driver reads firmware properties before
+`smsc911x.c`. The explicit VExpress node uses the same register and FIFO
+routines. The final half-word access goes to QEMU at `0x4e000000` with
+a platform-mapped IRQ and supply references. The upstream 6.18 driver reads firmware properties before
 platform data, so the port supplies matching width and IRQ properties.
 The fixture rejects DT overrides of bus width, shift, PHY or MAC settings
 before registering the child. This keeps the VExpress defaults from taking
@@ -264,8 +270,10 @@ The temporary DT disables the VExpress PSRAM device and leaves the
 `0x48000000` page to QEMU's parked-core code. Separate SRAM pages at
 `0x48001000`, `0x48002000` and `0x48003000` back MN-UART, MN-SIOEXT and GPIO.
 The serial fixtures only return transmitted bytes with `TIOCM_LOOP` set.
-They exercise 8250 polling and the MN-SIOEXT 1 ms timer, with a simulated
-revision 1. In loopback the MN-SIOEXT fixture connects RTS to the emulated
+The guest delivers three simulated interrupts through the Linux IRQ
+handlers. The physical tree identifies GIC ID 133 as rising edge and
+TX 134 and RX 135 as level high. The simulated revision is 1 and
+MN-SIOEXT retains its 1 ms progress timer. In loopback the MN-SIOEXT fixture connects RTS to the emulated
 GPIO 81 input. Clearing RTS raises that input and pauses normal transmission.
 The fixture does not deliver physical serial IRQs.
 The loopback tests keep the console on ttyAMA0.

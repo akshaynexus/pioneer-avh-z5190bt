@@ -188,10 +188,12 @@ cp "$work/gpio-test/gpio-irq-test.ko" lib/
 ln -s ld-2.19-2014.04.so lib/ld-linux-armhf.so.3
 ln -s libc-2.19-2014.04.so lib/libc.so.6
 ln -s busybox bin/sh
-clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os \
-    -I"$kernel/usr/include" -fuse-ld=lld -Wall -Wextra -Werror -nostdlib -fno-stack-protector \
-    -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-z,noexecstack \
-    "$here/board-test.c" lib/libc.so.6 -o bin/board-test
+for app in board-test ethernet-guest; do
+    clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os \
+        -I"$kernel/usr/include" -fuse-ld=lld -Wall -Wextra -Werror -nostdlib -fno-stack-protector \
+        -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-z,noexecstack \
+        "$here/$app.c" lib/libc.so.6 -o "bin/$app"
+done
 mkdir -p dev proc sys mnt
 cat > init <<'INIT'
 #!/bin/sh
@@ -278,8 +280,13 @@ for attempt in 1 2; do
     fi
     busybox arping -b -c 3 -w 12 -I eth0 192.0.2.2
     [ "$(busybox cat /sys/class/net/eth0/carrier)" = 1 ]
-    [ "$(busybox cat /sys/class/net/eth0/statistics/rx_packets)" -ge 3 ]
-    [ "$(busybox cat /sys/class/net/eth0/statistics/tx_packets)" -ge 3 ]
+    /bin/ethernet-guest
+    [ "$(busybox cat /sys/class/net/eth0/statistics/rx_packets)" -ge 83 ]
+    [ "$(busybox cat /sys/class/net/eth0/statistics/tx_packets)" -ge 83 ]
+    for field in rx_errors tx_errors rx_dropped tx_dropped; do
+        [ "$(busybox cat "/sys/class/net/eth0/statistics/$field")" = 0 ]
+    done
+    echo AVH-GERDA-SMSC911X-UDP-PASS
     if [ "$attempt" = 1 ]; then
         wait "$serial_pid"
     fi
@@ -391,6 +398,8 @@ if ((rc)) || ! grep -Fxq AVH-GERDA-ROM-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-UART-TTY-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SIOEXT-TTY-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SERIAL-IRQ-PASS "$out/rom.log" ||
+    [[ $(grep -Fc 'Gerda FIFO ops on VExpress LAN9118' "$out/rom.log") != 2 ]] ||
+    [[ $(grep -Fxc AVH-GERDA-SMSC911X-UDP-PASS "$out/rom.log") != 2 ]] ||
     ! grep -Fxq AVH-GERDA-SMSC911X-PASS "$out/rom.log" ||
     grep -Eq "$errors" "$out/rom.log"; then
     tail -n 40 "$out/rom.log"
