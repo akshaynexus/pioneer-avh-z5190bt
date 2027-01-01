@@ -1,39 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Link directly to the stock ARM VDI library in the initramfs.
-typedef unsigned int u32;
-typedef unsigned short u16;
-struct buffer {
-	u32 size, offset, cookie;
-	unsigned char *user;
-};
+#include "vpu-test.h"
 
-extern int vdi_init(u32), vdi_release(u32);
-extern int vdi_open_instance(u32, u32), vdi_close_instance(u32, u32);
-extern int vdi_get_instance_num(u32);
-extern int vdi_allocate_dma_memory(u32, struct buffer *);
-extern void vdi_free_dma_memory(u32, struct buffer *);
-extern int vdi_get_common_memory(u32, struct buffer *);
 extern int vdi_set_bit_firmware_to_pm(u32, const u16 *);
 extern int vdi_hw_reset(u32), vdi_set_clock_gate(u32, u32), vdi_get_clock_gate(u32);
-extern int vdi_write_register(u32, u32, u32);
-extern u32 vdi_read_register(u32, u32);
-extern int VPU_WaitInterrupt(u32, int);
-extern void VPU_ClearInterrupt(u32);
-extern int open(const char *, int, ...), close(int), ioctl(int, u32, ...);
-extern int write(int, const void *, u32), read(int, void *, u32);
-extern int *__errno_location(void);
-extern int fork(void), waitpid(int, int *, int), getpid(void), usleep(u32);
-extern int fcntl(int, int, ...);
+extern int getpid(void), fcntl(int, int, ...);
+extern int vdi_lock(u32);
+extern void SetPendingInst(u32, void *);
+extern void *GetPendingInst(u32), *vdi_get_instance_pool(u32);
+extern u32 alarm(u32);
 typedef void (*handler_t)(int);
 extern handler_t signal(int, handler_t);
-extern void _exit(int) __attribute__((noreturn));
-extern void *mmap(void *, u32, int, int, int, u32);
-extern int munmap(void *, u32);
-
-#define STR1(x) #x
-#define STR(x) STR1(x)
-#define SAY(s) write(1, s "\n", sizeof(s))
-#define CHECK(c) do { if (!(c)) { SAY("VPU FAIL line " STR(__LINE__) " " #c); _exit(1); } } while (0)
 
 static u16 words[512];
 struct step {
@@ -78,7 +55,7 @@ static void check_allocator(int fd)
 
 /* Linux ARM EABI values. These tests link the receiver's libc directly. */
 enum { WAIT_IRQ = 0x5602, ETIME = 62, SIGIO = 29, F_SETOWN = 8, F_SETFL = 4,
-       O_ASYNC = 0x2000, STATUS = 0x10, CLEAR = 0x0c, REASON = 0x174 };
+       O_ASYNC = 0x2000 };
 static volatile int notified;
 
 static void on_irq(int sig)
@@ -87,12 +64,22 @@ static void on_irq(int sig)
 }
 
 /* Inject a dispatch only. The caller supplies status and reason values. */
-static void trigger(void)
+void trigger(void)
 {
 	int fd = open("/sys/class/misc/vpu/vm_irq", 1);
 
 	CHECK(fd >= 0 && write(fd, "1", 1) == 1);
 	CHECK(close(fd) == 0);
+}
+
+void check_staged(void)
+{
+	char text[8];
+	int param = open("/sys/module/vpu/parameters/firmware_bytes", 0);
+
+	CHECK(param >= 0 && read(param, text, sizeof(text)) == 5);
+	CHECK(text[0] == '1' && text[1] == '0' && text[2] == '3' && text[3] == '6');
+	CHECK(close(param) == 0);
 }
 
 static void check_gate(int on)
@@ -181,8 +168,45 @@ static void check_abandoned(int fd)
 	CHECK(p[0] == 9 && !p[3 * 32768 / 4] && p[131072 / 4] == 2);
 	for (u32 i = 1; i <= 4; i++)
 		CHECK(p[pool.size / 4 - i] == ABANDONED_WORD);
+	/* Opening another view must preserve a surviving client's live pool. */
+	u32 *view = mmap(0, pool.size, 3, 1, fd, pool.offset);
+	CHECK(view != (void *)-1 && view[0] == 9 && view[131072 / 4] == 2);
+	CHECK(munmap(view, pool.size) == 0);
 	CHECK(munmap(p, pool.size) == 0);
+	/* A registered context also prevents reset, even without a VMA. */
+	context[1] = 1;
+	CHECK(ioctl(fd, 0x5609, context) == 0);
+	view = mmap(0, pool.size, 3, 1, fd, pool.offset);
+	CHECK(view != (void *)-1 && view[0] == 9 && view[131072 / 4] == 2);
+	CHECK(munmap(view, pool.size) == 0 && ioctl(fd, 0x560a, context) == 0);
 	SAY("AVH-VPU-RECOVERY-PASS");
+}
+
+/* Reproduce a client exiting between the library's lock and its completion
+ * call. An observer keeps the device open across both VDI sessions.
+ */
+static void check_restart(void)
+{
+	int observer = open("/dev/vpu", 2), status;
+	int child = fork();
+
+	CHECK(observer >= 0 && child >= 0);
+	if (!child) {
+		CHECK(vdi_init(0) == 0 && vdi_open_instance(0, 0) == 0);
+		CHECK(vdi_lock(0) == 0);
+		SetPendingInst(0, vdi_get_instance_pool(0));
+		CHECK(GetPendingInst(0));
+		_exit(0);
+	}
+	CHECK(waitpid(child, &status, 0) == child && !status);
+	alarm(5); /* Stock vdi_lock retries a busy mutex nearly indefinitely. */
+	CHECK(vdi_init(0) == 0);
+	CHECK(!GetPendingInst(0) && !vdi_get_instance_num(0));
+	CHECK(vdi_open_instance(0, 0) == 0 && vdi_close_instance(0, 0) == 0);
+	CHECK(vdi_release(0) == 0);
+	alarm(0);
+	CHECK(close(observer) == 0);
+	SAY("AVH-VPU-RESTART-PASS");
 }
 
 void _start(void)
@@ -193,6 +217,9 @@ void _start(void)
 	char text[8];
 	unsigned char *map;
 
+	/* Never run the register stimuli on a physical binding. */
+	fd = open("/sys/class/misc/vpu/vm_irq", 1);
+	CHECK(fd >= 0 && close(fd) == 0);
 	CHECK(vdi_init(0) == 0);
 	CHECK(vdi_get_instance_num(0) == 0);
 	CHECK(vdi_get_common_memory(0, &common) == 0);
@@ -271,10 +298,7 @@ void _start(void)
 	for (u32 i = 0; i < 512; i++)
 		words[i] = (u16)(i * 37);
 	CHECK(vdi_set_bit_firmware_to_pm(0, words) == 0);
-	param = open("/sys/module/vpu/parameters/firmware_bytes", 0);
-	CHECK(param >= 0 && read(param, text, sizeof(text)) == 5);
-	CHECK(text[0] == '1' && text[1] == '0' && text[2] == '3' && text[3] == '6');
-	CHECK(close(param) == 0);
+	check_staged();
 	check_interrupts(fd);
 	trigger(); /* leave a pending interrupt to test last-close cleanup */
 	CHECK(close(fd) == 0);
@@ -293,6 +317,8 @@ void _start(void)
 	param = open("/sys/module/vpu/parameters/firmware_bytes", 0);
 	CHECK(param >= 0 && read(param, text, sizeof(text)) == 2 && text[0] == '0');
 	CHECK(close(param) == 0);
+	check_decoder();
+	check_restart();
 	SAY("AVH-VPU-PASS");
 	_exit(0);
 }

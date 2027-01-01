@@ -18,8 +18,8 @@ done
 for name in libdl.so.2 librt.so.1 libpthread.so.0 libm.so.6; do
     install -m755 "$stock/lib/${name%%.*}-2.19-2014.04.so" "$guest/lib/$name"
 done
-clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os -I"$work" \
+clang --target=armv7-linux-gnueabihf -march=armv7-a -mno-unaligned-access -Os -fPIC -I"$work" \
     -fuse-ld=lld -Wall -Wextra -Werror -nostdlib -fno-stack-protector \
     -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-z,noexecstack \
-    "$here/vpu-test.c" "$guest/lib/libvpu.so.0" "$guest/lib/libc.so.6" \
+    "$here/vpu-test.c" "$here/avc-test.c" "$guest/lib/libvpu.so.0" "$guest/lib/libc.so.6" \
     -o "$guest/bin/vpu-test"

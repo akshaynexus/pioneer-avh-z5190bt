@@ -25,6 +25,49 @@ The ARM guest produced `AVH-VPU-PASS` for these operations.
   clock mask, reject a bad pointer and confirm the stock reset request returns
   success without changing register state.
 
+## AVC input and decoder commands
+
+Both VExpress guests produced `AVH-VPU-AVC-PASS` before and after unloading
+and reloading the module. The [decoder probe](avc-test.c) uses the unchanged
+8.11 ARM library. It first checks that the VM-only interrupt fixture is
+present. The library stages its own firmware through the driver and copies
+all 94,208 words from `bit_code` to the mapped code buffer. The probe verifies
+each four-word group, the final download write and the 1036-byte PM record.
+Cold initialization returns zero and a second initialization returns 12.
+
+The [input helper](avc-stream.h) queues bytes directly to the live input
+mapping. It checks both cursor addresses, leaves the stock 2049-byte margin
+and rounds the available space down to a multiple of 512. A full ring
+returns immediately. Wrapping requires two copies and one cursor update.
+The guest exercises writes both before and during a pending command. It
+checks recovery from a rejected sequence, then splits a 59-byte Annex B
+access unit across the ring boundary and checks both parts in RAM.
+
+The guest supplies **simulated register responses** for initialization,
+sequence metadata, frame registration, picture completion and close. The
+ARM library checks the descriptor count and stride, registers two 64 × 64
+frame buffers and issues the picture command. The test requires the
+no-picture result, with both frame indices at −1 and decode success clear.
+No VPU firmware runs in QEMU. This tests the ARM client, mapping, IRQ and
+command paths. It supplies no evidence of pixel decoding or hardware speed.
+
+| 8.11 Thumb location | Behavior used by the probe |
+| --- | --- |
+| `libvpu` `0x4234`, `0x4570`, `0xd3d0`, `0xd440` | Code, work and parameter addresses come from the exported 96-byte decoder workspace. The code loader adds the userspace bias at byte 68. |
+| `0x47cc`, `0xd638`, `0x76fc`, `0x77d0` | Open copies 80 bytes. The start must be 512-byte aligned and the size a multiple of 1024. The pending instance uses the read and write registers at 0x120 and 0x124. |
+| `0x5b50`, `0x5e64`, `0x6560`, `0x7650` | Sequence issue and completion use the same pending slot. Frame descriptors are 48 bytes. AVC registration also needs a 0x17e800-byte slice workspace. |
+| `0x7d04`, `0x86ac`, `0x4da4` | Submit a picture command, read back its status and close the sequence. The client releases its attached slice, motion-vector and parameter-set buffers. |
+
+The stock OMX component `libomxvpu.so.0.0.0` (SHA-256
+`521e69a1acab69ddf817f5fb4e794aad8ea37b80752446f7e98523e9082bdd0b`)
+normally maps 56 MiB through `/dev/mem` at `0xa2800000` in its constructor
+at `0x26ac`. The probe does not load that component or access physical
+memory. It partitions the VDI common buffer into code, work and parameters,
+obtains private VDI buffers for the other slots and attaches anonymous RAM
+for the additional slice workspace. Its VM token is outside the video
+pool and grants no driver mapping or release rights. The probe verifies
+that close unmaps it and that the private allocation budget is reusable.
+
 ## Video memory
 
 The [reference](reference.rs) executes the pinned ARM module's
@@ -100,6 +143,16 @@ Library addresses are Thumb instruction addresses.
 The additional guest checks print `AVH-VPU-RECOVERY-PASS`. Run
 [build-test.sh](build-test.sh) through the LTS lab to generate the
 reference vectors and build the guest.
+
+The separate `AVH-VPU-RESTART-PASS` test leaves a diagnostics file open
+while a client exits holding the process-shared mutex with a pending
+instance. The original library retries a busy lock at `0x1649c` every
+millisecond. The original four tail markers leave that mutex locked.
+On the next VM mapping of an abandoned 131252-byte pool, the driver clears
+the pool only if no mapping or registered context survives. The next
+`vdi_init` initializes the mutexes itself. Both live-owner cases are
+checked separately. Physical recovery still requires a verified way to
+quiesce outstanding work.
 
 ## Physical binding and limits
 

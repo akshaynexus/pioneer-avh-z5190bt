@@ -80,6 +80,7 @@ struct region {
 	struct file *owner;
 	struct buffer desc;
 	unsigned int kind;
+	bool abandoned;
 	void *mem;
 };
 static bool vm;
@@ -422,6 +423,28 @@ static const struct vm_operations_struct map_ops = {
 	.open = map_open, .close = map_close,
 };
 
+/* libvpu holds its process-shared mutex from IssueSeqInit until Complete.
+ * Its trylock loop at 0x1649c can otherwise outlive the dead owner even
+ * when the only remaining file is a diagnostic fd. Only a fresh VM mapping
+ * may restart this pool. Never edit a live pthread mutex, or assume an
+ * abandoned command has stopped on a physical engine.
+ */
+static void restart_idle_pool(struct region *r)
+{
+	unsigned int i;
+
+	if (!vm || !r->abandoned || kref_read(&r->ref) != 1)
+		return;
+	for (i = 0; i < ARRAY_SIZE(contexts); i++)
+		if (contexts[i])
+			return;
+	/* The list reference is the only one left. The ioctl mutex excludes
+	 * new mappings and contexts. Let vdi_init initialize both mutexes.
+	 */
+	memset(r->mem, 0, INSTANCE_BYTES);
+	r->abandoned = false;
+}
+
 static int vpu_mmap(struct file *f, struct vm_area_struct *area)
 {
 	struct region *r;
@@ -439,6 +462,8 @@ static int vpu_mmap(struct file *f, struct vm_area_struct *area)
 		    area->vm_end - area->vm_start != PAGE_ALIGN(r->desc.size))
 			continue;
 		if (r->mem) {
+			if (r->kind == POOL)
+				restart_idle_pool(r);
 			rc = remap_vmalloc_range(area, r->mem, 0);
 		} else {
 			u32 start = r->kind == REGS ? (vm ? VM_REGS : HW_REGS) :
@@ -516,6 +541,7 @@ static void abandon_instance(unsigned int index)
 
 		if (r->kind != POOL || r->desc.size != INSTANCE_BYTES)
 			continue;
+		r->abandoned = true;
 		WRITE_ONCE(*(u32 *)(r->mem + index * INSTANCE_STRIDE), 0);
 		count = r->mem + INSTANCE_COUNT;
 		active = READ_ONCE(*count);
