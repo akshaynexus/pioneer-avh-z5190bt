@@ -16,7 +16,7 @@ const TIMER: u32 = OUT + 0x900;
 
 fn run(cpu: &Cpu, start: u32, end: u32) {
     let result = unsafe { uc_emu_start(cpu.0, (TEXT + start).into(), (TEXT + end).into(), 0, 250) };
-    assert_eq!(result, 0, "stock code at {:#x}", cpu.reg(PC));
+    assert_eq!(result, 0, "stock {start:x}..{end:x} at {:#x}", cpu.reg(PC));
     assert_eq!(cpu.reg(PC), TEXT + end);
 }
 
@@ -535,6 +535,94 @@ fn mono_replies(cpu: &Cpu, data: &[u8]) -> Vec<u8> {
     records
 }
 
+// Run the actual START trigger through its 50th receive attempt. Feed
+// PREPARE replies before a final START or one more unrelated command.
+fn capture_start(cpu: &Cpu, data: &[u8], success: bool) -> Vec<u8> {
+    cpu.flush_tb();
+    prepare(cpu, data, 3, 0, 48000, 6, 1);
+    for (ptr, val) in [
+        (CHIP + 32, OPS),
+        (STREAM + 12, 9),
+        (RUNTIME + 0xfc, 512 * 1024),
+        (STREAM + 0x50, 77),
+    ] {
+        cpu.write(ptr, &val.to_le_bytes());
+    }
+    cpu.write(OUT + 3200, &[0; 384]);
+    cpu.set(R0, OUT);
+    cpu.set(R0 + 1, 1);
+    cpu.set(SP, OUT + 3584);
+    cpu.set(LR, STOP);
+    run(cpu, 0x2c7c, 0x2dfc);
+    cpu.set(R0, cpu.reg(R0) / cpu.reg(R0 + 1));
+    run(cpu, 0x2e00, 0x12e0);
+    let mut record = Vec::new();
+    sent_packet(cpu, 3, &mut record);
+    run(cpu, 0x12e4, 0x2e78);
+    for off in [0x28, 0x2c, 0x38] {
+        assert_eq!(cpu.get(STREAM + off), cpu.get(RAM));
+    }
+    assert_eq!(cpu.get(STREAM + 0x50), 0);
+    for i in 1..=50 {
+        cpu.write(cpu.reg(R0), &[0; 8]);
+        run(cpu, 0x2e7c, 0x230);
+        assert_eq!((cpu.reg(R0), cpu.reg(R0 + 2)), (9, 8));
+        let addr = if success && i == 50 {
+            0xffffaaaau32
+        } else {
+            0xffffbbbb
+        };
+        cpu.write(cpu.reg(R0 + 1), &addr.to_le_bytes());
+        cpu.set(R0, 8);
+        if i != 50 {
+            run(cpu, 0x234, 0x2e78);
+        } else if success {
+            run(cpu, 0x234, 0x2ed0); // timer start
+            assert_eq!((cpu.get(STREAM + 0x44) >> 16) & 255, 1);
+        } else {
+            run(cpu, 0x234, 0x2eec); // printk
+            run(cpu, 0x2ef0, STOP - TEXT);
+            assert_eq!(cpu.reg(R0) as i32, -16);
+            assert_eq!((cpu.get(STREAM + 0x44) >> 16) & 255, 2);
+        }
+    }
+    record
+}
+
+// +0x2bec calls the playback reply loop with flags=5. Feed each command
+// at the real isc_receive relocation and follow the trigger's return test.
+fn pause_results(cpu: &Cpu, data: &[u8]) {
+    cpu.flush_tb();
+    prepare(cpu, data, 0, 0, 8000, 2, 2);
+    cpu.write(STREAM + 12, &3u32.to_le_bytes());
+    cpu.write(RUNTIME + 0x4c, &2048u32.to_le_bytes());
+    for (command, flag) in [
+        (0xffffddddu32, 4),
+        (0xffffcccc, 8),
+        (0xffffeeee, 2),
+        (0xffffbbbb, 16),
+    ] {
+        cpu.set(R0, OUT);
+        cpu.set(R0 + 1, 5);
+        cpu.flush_tb(); // The previous case ran through the current return breakpoint.
+        cpu.set(R0 + 5, 0); // timer stop returned success
+        cpu.set(SP, OUT + 3584);
+        cpu.set(LR, TEXT + 0x2bf0);
+        run(cpu, 0x29c, 0x2f0);
+        cpu.set(R0, cpu.reg(R0) / cpu.reg(R0 + 1));
+        run(cpu, 0x2f4, 0x340);
+        cpu.write(cpu.reg(R0), &[0; 8]);
+        run(cpu, 0x344, 0x230);
+        assert_eq!(cpu.reg(R0), 3);
+        cpu.write(cpu.reg(R0 + 1), &command.to_le_bytes());
+        cpu.set(R0, 8);
+        run(cpu, 0x234, 0x2bf0);
+        assert_eq!(cpu.reg(R0), flag);
+        run(cpu, 0x2bf0, if flag == 4 { 0x2c04 } else { 0x2bfc });
+        assert_eq!(cpu.reg(R0) as i32, if flag == 4 { -22 } else { 0 });
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let cpu = Cpu::new(false);
@@ -572,5 +660,9 @@ fn main() {
     for (id, device) in [(0, 2), (0, 0), (3, 0)] {
         records.extend(recovery(&cpu, &data, id, device));
     }
+    let start = capture_start(&cpu, &data, true);
+    assert_eq!(start, capture_start(&cpu, &data, false));
+    records.extend(start);
+    pause_results(&cpu, &data);
     std::fs::write(&args[3], records).unwrap();
 }

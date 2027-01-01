@@ -147,6 +147,8 @@ fn playback(isc: &File, reference: &[u8]) {
     assert_eq!(&copy[6656..], &[0u8; 1536]);
     empty(isc, 0);
     command(&play, 0x4142).unwrap();
+    // A command other than PAUSE satisfies the stock stop-result test.
+    ack(isc, 0, 0xffffbbbb, 0);
     assert_eq!(unsafe { ioctl(play.as_raw_fd(), 0x40044145, 1u32) }, 0);
     assert_eq!(packet(isc, 0), expected.next().unwrap());
     std::thread::sleep(Duration::from_millis(80));
@@ -315,6 +317,19 @@ fn mono_replies(isc: &File, reference: &mut &[u8]) {
     command(&play, 0x4143).unwrap();
     assert_eq!(packet(isc, 1)[..4], 0xffffccccu32.to_le_bytes());
     empty(isc, 1);
+    // DROP leaves ALSA in SETUP. A stale PREPARE cannot release the
+    // previous stream. No new negotiation is sent on a failed fence.
+    ack(isc, 1, 0xffffbbbb, 0);
+    assert_eq!(
+        command(&play, 0x4140).unwrap_err().raw_os_error(),
+        Some(110)
+    );
+    empty(isc, 1);
+    ack(isc, 1, 0xffffcccc, 0);
+    ack(isc, 1, 0xffffbbbb, 0);
+    command(&play, 0x4140).unwrap();
+    assert_eq!(packet(isc, 1)[..4], 0xffffbbbbu32.to_le_bytes());
+    empty(isc, 1);
     println!("Gerda PCM: device 4 mono position matched {pos} words across four replies");
 }
 
@@ -343,6 +358,7 @@ fn recovery(isc: &File, mut record: &[u8]) {
     command(&file, 0x4140).unwrap();
     empty(isc, id);
     if capture {
+        ack(isc, id, 0xffffaaaa, 0);
         command(&file, 0x4142).unwrap();
         assert_eq!(packet(isc, id)[..4], 0xffffaaaau32.to_le_bytes());
         ack(isc, id, base, 1024);
@@ -377,6 +393,7 @@ fn recovery(isc: &File, mut record: &[u8]) {
             .unwrap()
             .write_all(&pattern)
             .unwrap();
+        ack(isc, id, 0xffffaaaa, 0);
         command(&file, 0x4142).unwrap();
         assert_eq!(packet(isc, id)[..4], 0xffffaaaau32.to_le_bytes());
         ack(isc, id, base, 1024);
@@ -423,6 +440,7 @@ fn capture(isc: &File, reference: &mut &[u8]) -> u32 {
         .unwrap()
         .write_all(&data)
         .unwrap();
+    ack(isc, 3, 0xffffaaaa, 0);
     command(&cap, 0x4142).unwrap();
     let start = packet(isc, 3);
     let stride = u32::from_le_bytes(start[24..].try_into().unwrap()) as usize;
@@ -540,8 +558,23 @@ fn main() {
     ack(&isc, 3, 0xffffbbbb, 0);
     command(&cap, 0x4140).unwrap();
     packet(&isc, 3);
+    let (rest, expected_start) = remaining.split_at(remaining.len() - 28);
+    remaining = rest;
+    // On attempt 50, only the corresponding START can arm the timer.
+    for _ in 0..50 {
+        ack(&isc, 3, 0xffffbbbb, 0);
+    }
+    assert_eq!(command(&cap, 0x4142).unwrap_err().raw_os_error(), Some(16));
+    assert_eq!(packet(&isc, 3), expected_start);
+    empty(&isc, 3);
+    for _ in 0..49 {
+        ack(&isc, 3, 0xffffbbbb, 0);
+    }
+    ack(&isc, 3, 0xffffaaaa, 0);
     command(&cap, 0x4142).unwrap();
     let start = packet(&isc, 3);
+    assert_eq!(start, expected_start);
+    println!("Gerda PCM: capture START failure and final-attempt acknowledgment matched");
     assert_eq!(start[..4], 0xffffaaaau32.to_le_bytes());
     assert_eq!(&start[16..], &[0, 12, 1, 4, 2, 0, 0, 1, 0, 8, 0, 0]);
     OpenOptions::new()

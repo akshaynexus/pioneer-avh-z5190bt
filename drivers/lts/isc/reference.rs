@@ -305,6 +305,78 @@ fn attachment_vectors(cpu: &Cpu) {
     println!("}};");
 }
 
+// Capture synthetic allocator metadata only. The controller alias is an
+// integer used by ARM attach arithmetic, never mapped into Unicorn.
+fn table_trace(cpu: &Cpu, path: String) {
+    const PAGE: u32 = 4096;
+    const ENTRIES: [u32; 6] = [0x10108c, 0x101158, 0x10124c, 0x10137c, 0x101468, 0x10151c];
+    const BASE: u32 = 0xa2000000;
+    const ATTACHED: u32 = MEM + 8 + 256 * 4 + 2 * 32;
+    let mut bytes = Vec::new();
+    cpu.write(MEM + 8, &[0; 4096 - 8]);
+    cpu.write(CONTROL + 9, &[0xc0]);
+    cpu.write(RX_FIFO + 8, &BASE.to_le_bytes());
+    call(cpu, 0x1016dc, [MGR + 12, MGR + 20, 1, 255]);
+    call(cpu, 0x10164c, [MGR, 1, 0, 0]);
+    let mut step = |cmd: u32, page: u32, count: u32| {
+        cpu.write(OUT, &page.to_le_bytes());
+        cpu.write(OUT + 4, &(count * PAGE).to_le_bytes());
+        let result = if cmd <= 6 {
+            call(cpu, ENTRIES[cmd as usize - 1], [OUT, count * PAGE, 0, 0])
+        } else {
+            let addr = ATTACHED + (cmd - 7) * 64 + page / 32 * 4;
+            let mask = 1 << (page % 32);
+            let word = (cpu.get(addr) & !mask) | (count * mask);
+            cpu.write(addr, &word.to_le_bytes());
+            0
+        };
+        let p = cpu.get(OUT) & 0xffff;
+        if cmd == 3 && result == 0 {
+            assert_eq!(cpu.get(OUT + 8), BASE + p * PAGE);
+        }
+        assert_eq!(cpu.get(CONTROL + 8) & 0xff00, 0xc000);
+        let errno: i32 = match (cmd, result) {
+            (5 | 6, _) | (_, 0) => 0,
+            (_, -3) => -16,
+            (_, -4) => -12,
+            _ => panic!("unexpected command {cmd} result {result}"),
+        };
+        for value in [cmd, p, count, errno as u32] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for off in (0..8 + 256 * 4 + 6 * 32).step_by(4) {
+            bytes.extend(cpu.get(MEM + off).to_le_bytes());
+        }
+        p
+    };
+    let mut blocks = Vec::new();
+    for n in [1, 30, 1, 1, 2, 3, 30, 32, 2, 1, 2, 33, 1, 1, 115] {
+        let p = step(1, 0, n);
+        assert_ne!(p, 0);
+        blocks.push((p, n));
+        step(3, p, n);
+        step(3, p, n);
+        step(2, p, n);
+        step(5, p, n);
+        step(4, p, n);
+        step(6, p, n);
+        for flag in [7, 8] {
+            step(flag, p, 1);
+            step(2, p, n);
+            step(flag, p, 0);
+        }
+    }
+    assert_eq!(step(1, 0, 1), 0);
+    for i in [2, 3, 1, 10, 8, 6, 4, 11, 13, 0, 5, 14, 7, 9, 12] {
+        let (p, n) = blocks[i];
+        step(2, p, n);
+        let q = step(1, 0, 1);
+        step(2, q, 1);
+    }
+    cpu.write(CONTROL + 9, &[0]);
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn main() {
     let c = Cpu::new(false);
     let code = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
@@ -362,4 +434,7 @@ fn main() {
     memory_vectors(&c);
     attachment_vectors(&c);
     interrupt_vectors(&c, requests);
+    if let Some(path) = std::env::args().nth(2) {
+        table_trace(&c, path);
+    }
 }

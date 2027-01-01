@@ -52,8 +52,8 @@ Classes 1 through 5 use bits 11, 12, 29, 30 and 31 respectively. Class 0
 and rejected sends leave the notification page unchanged.
 
 The VM registers five Linux IRQ handlers on synthetic descriptors backed
-by the built-in dummy chip. The original Linux IRQ numbers are checked only
-in the ARM reference. After a handler runs, a sequence counter lets a reader
+by the built-in dummy chip. The physical path checks the translated GIC IDs independently of Linux
+IRQ numbering. After a handler runs, a sequence counter lets a reader
 detect an interrupt between checking its channel and going to sleep.
 The original `isc_notify_wait` at `0x5c0` uses a shared pending flag and an
 uninterruptible one-jiffy timeout. Linux 6 uses interruptible waits and
@@ -85,17 +85,63 @@ reference cases exercise the boundaries for 1, 2 and 33 pages through
 the ARM attach, detach, post and free routines. The guest checks that a
 full-length reattachment retains data written using the payload length.
 
-The VM keeps the existing 16 MiB and 128 live block limits. These are
-lab limits. Each block has separate zeroed backing. The page ID forms
+The VM keeps a 16 MiB payload limit. Both paths limit Linux to 128 live
+block descriptors. These are port limits. Each block has separate zeroed backing. The page ID forms
 an mmap token and never identifies physical memory. `AVH-ISC-MEMORY-PASS`
 also tests the descriptor limit, reuse of 64 isolated holes, rejection
 of an interior page as a block ID and the two-phase attach and detach
 protocol across processes.
 
-## Hardware boundary
+### Shared page table
 
-The physical path requires a matching Gerda machine, an explicit ISC
-device-tree node, a reserved control window and five mapped interrupts.
-The stock device tree does not establish those bindings. Controller memory
-ownership, cache coherency and shared locking on the board remain unverified.
-The memory ioctls and the synthetic peer are restricted to the VM.
+Both paths use [the 8.11 allocator layout](table.h). The physical path
+takes bit 0 of control byte 9, separately from the transmit lock in byte 8.
+It snapshots the metadata and checks all runs and the full ordered free list
+before modifying it. A cycle, out-of-range link, inconsistent allocation bit
+or attachment on a free page rejects the operation. No userspace access,
+allocation or sleeping wait occurs under the shared lock.
+
+| Stock ISC module offset | Interpretation |
+| --- | --- |
+| `+0xdb4..+0xdc4`, `+0x1844` | Control word 4 gives the byte length of the metadata prefix at `0xa2000000`. Header halfwords 0 and 2 give the page shift and count. The first usable page is prefix length shifted right by the page shift. |
+| `+0x1848..+0x18a4`, `+0x118c..+0x1204` | After eight header bytes come two 16-bit links per page, then six bitmaps rounded to 32-bit words. They hold allocation, singleton, CPU 0 and CPU 1 attachment, CPU 0 and CPU 1 transaction bits. |
+| `+0x15d0`, `+0x164c`, `+0x16dc`, `+0x18ac`, `+0x1a20` | Entry zero anchors the sorted free list. Longer runs keep their page count in the second and last entries. Splits and two-sided merges update both the links and the bitmaps. |
+| `+0x124c..+0x15cc` | ATTACH computes the CPU's FIFO word at byte 8 plus the block ID shifted by the page shift. Both PRE operations set the pending bit. POST publishes the attachment state and clears pending. Free checks both CPUs. |
+
+[reference.sh](reference.sh) runs the pinned module in Unicorn, then
+[table-test.c](table-test.c) compares every word of synthetic metadata after
+241 transitions, including bitmap boundaries, peer holds, exhaustion and
+two-sided merges. It also injects invalid links, a cycle, a bad run length
+and a stale pending bit. A separate 4097-page test reserves five prefix
+pages and exercises the final bitmap word. Success prints `AVH-ISC-TABLE-PASS`.
+The ARM guest's `AVH-ISC-MAP-GUARD-PASS` additionally checks the wrong fd,
+page zero, interior pages, wrong sizes, private and executable mappings,
+a POST without a mapping and rollback on close.
+
+## Physical binding and limits
+
+The physical path requires a Gerda machine with local MPIDR low bits 1,
+an enabled `panasonic,gerda-isc` node, an exact 16 KiB exclusive no-map
+control reservation at `0x00104000` and one 4 KiB doorbell page at
+`0x60400000`. The five OF interrupts must resolve in order to level-high
+GIC IDs 235, 236, 253, 254 and 255 (SPIs 203, 204, 221, 222 and 223).
+The translation is described in [GAPS.md](../GAPS.md). The driver checks
+all five before registering handlers. FIFO cursor barriers also apply on
+uniprocessor kernels because the controller runs outside Linux.
+
+An absent or disabled `panasonic,gerda-isc-memory` leaves only the message
+transport. Enabling this separate node requires one exclusive no-map
+reservation for the **entire** pool, based at `0xa2000000`. The port
+requires 4 KiB pages, the RX FIFO base equal to that physical base and
+the header page count equal to the reservation length in pages. It maps
+only the metadata prefix into the kernel. An inconsistent enabled node
+fails initialization. The VM alone seeds a new table.
+
+Physical memory operations require `CAP_SYS_RAWIO`. A mapping needs the
+same file's active attachment, a validated start and length, and an
+unchanged pending bit. No arbitrary PFN is accepted. Linux can attach
+a controller-created block but only frees allocations it made itself.
+Unload leaves shared blocks alone. A failed peer transaction may require
+controller recovery. The stock module supplies neither a fixed pool
+length nor evidence of exclusive ownership, memory attributes, working
+exclusive accesses or board interrupt delivery. No reservation is inferred.

@@ -48,7 +48,7 @@ until its final mapping closes.
 
 The ARM guest also produced `AVH-VPU-IRQ-PASS`. The module allocates a virtual
 IRQ descriptor and registers a handler with Linux. Only the VExpress guest
-can load this module. A privileged test writes `1` to
+exposes the injection attribute. A privileged test writes `1` to
 `/sys/class/misc/vpu/vm_irq` to dispatch the IRQ. This does not create a
 codec result. The test supplies its own status and reason words in RAM.
 
@@ -77,17 +77,64 @@ Library addresses are Thumb instruction addresses.
 | `.text+0x1468` → `+0x14e0` | Request 0x5604 is a no-op in this build. |
 | `libvpu.so.0.0.0` `0x17008`, `0x3d50`, `0x3da0` | VDI passes the timeout to ioctl. The higher-level wrapper reads +0x174 and writes 1 to +0x0c on success. Clear writes 0 at +0x174. |
 
-## Hardware boundary
+## Further 8.11 software behavior
 
-All mapping offsets and cookies are guest tokens. The VM limits the separate
-instance pool to 8 MiB. The stock library logs an efuse value of zero after ignoring a failed
-query. The driver returns `EOPNOTSUPP` for that request.
+* The `0x560c` jump-table entry at `.text+0x1488` selects `+0x1ad0`.
+  It sets bit 15 at system bank offset 4, reads the word back, reads
+  offset `0x6300`, stores the latter into the user's 32-bit argument
+  and returns the written gate word. The port uses a checked user copy.
+  The VM models the gate in RAM with zero as the synthetic efuse value.
+  The ARM reference checks three pairs of input words and preservation
+  of unrelated gate bits.
+* `vpu_release` at `+0x1260..+0x1318` repairs an abandoned instance.
+  For the 131252-byte library pool it clears the first word of the
+  corresponding 32 KiB slot, decrements the count at offset 131072 and
+  writes `0xdead10cc` into each of the last four words. Linux guards a
+  zero count against underflow and skips other pool layouts. Normal
+  CLOSE_CTX leaves library bookkeeping to userspace. The reference
+  executes all four slot cases. The ARM guest checks the two different
+  close paths using a second file and a surviving pool mapping.
+* `read` returns `-EPERM` (`+0x110`). Request `0x5607` reaches the
+  successful no-op at `+0x1c90`. Unrecognized requests remain `ENOTTY`.
 
-The stock module hard-codes a 16 KiB register bank at `0x9c170000`, a clock
-bank at `0x9c010000`, Linux IRQ 233, and 3 MiB of video memory starting at
-`0xa539dc00` (`.data+0`, `.data+0x90`, and `.init.text+0x50`,
-`+0x90`, `+0x1dc`). The stock Gerda DT supplies no VPU node. The IRQ number
-alone does not establish a 6.18 interrupt mapping. The video pool begins
-inside a page, so page ownership and DMA coherency need board evidence.
-None of these addresses are mapped in the guest. The clock word is a software
-shadow. No firmware runs and no video frames are decoded by this module.
+The additional guest checks print `AVH-VPU-RECOVERY-PASS`. Run
+[build-test.sh](build-test.sh) through the LTS lab to generate the
+reference vectors and build the guest.
+
+## Physical binding and limits
+
+The physical path requires a non-VExpress Gerda machine, an explicitly
+enabled `panasonic,gerda-vpu` node and an exclusive no-map video
+reservation outside System RAM. The DT must describe exactly these four
+register ranges, in order.
+
+| Address | Length | Stock evidence |
+| --- | --- | --- |
+| `0x9c170000` | 16 KiB | `.data+0`, `.init.text+0x50`, codec registers |
+| `0x9c011010` | 4 bytes | `.init.text+0x90`, `.text+0x19b4`, clock mask `0x180` |
+| `0x9c010004` | 4 bytes | `.text+0x1ae4`, query gate |
+| `0x9c016300` | 4 bytes | `.text+0x1afc`, query value |
+
+The interrupt must translate to level-high GIC ID 233, SPI 201
+(`.data+0x90`, `.init.text+0x1ac`, [GAPS.md](../GAPS.md)).
+Linux arms the physical IRQ only after a valid core-zero PM record and
+disables it on last close. Open never clears physical codec registers.
+Physical access requires `CAP_SYS_RAWIO`. The gate and efuse words are
+only claimed with `allow_efuse=1`. Otherwise a physical query returns
+`-EPERM`. The default avoids the gate write. The driver never programs
+an efuse. Last close clears only the VM clock shadow.
+
+The stock mapping starts at `0xa539dc00` with length `0x300000`
+(`.init.text+0x1dc`). The allocator at `.text+0xb54` rounds the base up to
+`0xa53a0000` and keeps 192 units of 16 KiB. Its last unit would extend
+`0x2400` bytes past the requested mapping. The physical driver requires
+exactly the **191 complete units** at `0xa53a0000`, length `0x2fc000`.
+It reports this reduced capacity and returns DMA addresses for live
+allocations. The VM retains 192 units with guest tokens and a private
+8 MiB instance pool limit. Neither path exposes a kernel pointer or
+permits an arbitrary PFN mapping.
+
+The binary does not prove ownership of these pages, the DMA address
+translation, coherency, register side effects or interrupt delivery.
+The binding stays disabled pending that evidence. No firmware was
+executed and no frame decoding or hardware result is claimed.

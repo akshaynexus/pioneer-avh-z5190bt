@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// VExpress VDI endpoint using RAM-backed register banks. No firmware execution.
+// Gerda VDI endpoint. VExpress uses isolated RAM and a synthetic IRQ.
 #include <linux/bitmap.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -12,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -25,6 +27,7 @@
 #define HW_RESET 0x5604
 #define POOL     0x5605
 #define COMMON   0x5606
+#define UNUSED   0x5607
 #define VIDEO_INFO 0x5608
 #define OPEN_CTX 0x5609
 #define CLOSE_CTX 0x560a
@@ -42,6 +45,23 @@
 #define VM_VIDEO   0x6a800000
 #define VM_REGS    0x48008000
 #define VM_CLOCK   0x48006010
+
+/* .init.text+0x1dc and vmem_init+0x10. The stock allocator rounds
+ * its start up without subtracting the prefix from the available bytes.
+ * Never use the partially backed final unit on a physical binding.
+ */
+#define STOCK_VIDEO 0xa539dc00U
+#define HW_VIDEO    ALIGN(STOCK_VIDEO, SZ_16K)
+#define HW_BYTES    round_down(STOCK_VIDEO + VIDEO_SIZE - HW_VIDEO, SZ_16K)
+#define HW_REGS     0x9c170000
+#define HW_CLOCK    0x9c011010
+#define HW_GATE     0x9c010004
+#define HW_EFUSE    0x9c016300
+#define HW_IRQ      233
+#define INSTANCE_BYTES 131252
+#define INSTANCE_STRIDE SZ_32K
+#define INSTANCE_COUNT  SZ_128K
+#define MUTEX_DESTROYED 0xdead10cc
 
 struct buffer {
 	u32 size, offset, cookie, user;
@@ -63,16 +83,17 @@ struct region {
 };
 static bool vm;
 module_param(vm, bool, 0400);
+static bool allow_efuse;
+module_param(allow_efuse, bool, 0400);
+MODULE_PARM_DESC(allow_efuse, "Permit the stock physical efuse gate write on query");
 static unsigned int firmware_bytes;
 module_param(firmware_bytes, uint, 0444);
 static DEFINE_MUTEX(lock);
 static LIST_HEAD(regions);
 static struct file *contexts[4];
 static unsigned int users;
-/* The 3 MiB video range is represented by guest tokens. Back each allocation
- * separately so mmap cannot expose an adjacent client's private buffer.
- */
-static const struct buffer video = {
+/* Physical VDI packets carry DMA addresses. Only the VM uses tokens. */
+static struct buffer video = {
 	.size = VIDEO_SIZE, .offset = SZ_1M, .cookie = SZ_1M,
 };
 static DECLARE_BITMAP(video_used, VIDEO_UNITS);
@@ -84,7 +105,10 @@ static unsigned int clock_word;
 module_param(clock_word, uint, 0444);
 static u32 *registers;
 static void __iomem *video_io, *regs_io, *clock_io;
-static int vm_irq;
+static void __iomem *gate_io, *efuse_io;
+static u32 vm_gate;
+static int vpu_irq;
+static bool irq_armed;
 static DECLARE_WAIT_QUEUE_HEAD(irq_wait);
 static atomic_t irq_pending = ATOMIC_INIT(0);
 static struct fasync_struct *subscribers;
@@ -124,7 +148,7 @@ static ssize_t vm_irq_store(struct device *dev, struct device_attribute *attr,
 	guard(mutex)(&lock);
 	if (!users)
 		return -ENODEV;
-	rc = generic_handle_irq_safe(vm_irq);
+	rc = generic_handle_irq_safe(vpu_irq);
 	return rc ? rc : (ssize_t)len;
 }
 static DEVICE_ATTR_WO(vm_irq);
@@ -147,7 +171,7 @@ static u32 video_allocate(u32 size)
 	u32 units = DIV_ROUND_UP(size, SZ_16K);
 
 	guard(spinlock)(&video_lock);
-	for_each_clear_bitrange(first, end, video_used, VIDEO_UNITS) {
+	for_each_clear_bitrange(first, end, video_used, video.size / SZ_16K) {
 		if (end - first >= units && end - first < span) {
 			span = end - first;
 			best = first;
@@ -183,14 +207,14 @@ static void detach(struct region *r)
 	kref_put(&r->ref, reclaim);
 }
 
-/* Token values are page aligned for stock mmap2. Never publish physical addresses. */
+/* Never expose a kernel pointer in the VDI cookie or instance pool token. */
 static struct region *reserve(struct file *owner, unsigned int kind, u32 size)
 {
 	struct region *r;
 
 	if (!size || (kind == POOL && size > POOL_MAX))
 		return ERR_PTR(-EINVAL);
-	if (kind != POOL && size > VIDEO_SIZE)
+	if (kind != POOL && size > video.size)
 		return ERR_PTR(-ENOMEM);
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	if (!r)
@@ -201,7 +225,7 @@ static struct region *reserve(struct file *owner, unsigned int kind, u32 size)
 	r->desc.size = size;
 	if (kind == POOL) {
 		/* The factory instance pool is vmalloc'ed outside s_video_memory. */
-		r->desc.offset = video.offset + VIDEO_SIZE;
+		r->desc.offset = SZ_1M + VIDEO_SIZE;
 	} else if (kind != REGS) {
 		r->desc.offset = video_allocate(size);
 		if (!r->desc.offset) {
@@ -217,8 +241,11 @@ static struct region *reserve(struct file *owner, unsigned int kind, u32 size)
 		void __iomem *ptr = kind == REGS ? regs_io :
 			video_io + (r->desc.offset - video.offset);
 
-		memset_io(ptr, 0, PAGE_ALIGN(size));
-		wmb();
+		/* Never clear live hardware registers at open. */
+		if (vm || kind != REGS) {
+			memset_io(ptr, 0, PAGE_ALIGN(size));
+			wmb();
+		}
 	} else {
 		r->mem = vmalloc_user(PAGE_ALIGN(size));
 		if (!r->mem) {
@@ -293,11 +320,36 @@ static long instances(struct file *f, unsigned int cmd, void __user *arg)
 	return 0;
 }
 
+/* Stock 0x560c returns the written gate word and separately stores
+ * bank+0x6300 through the argument. No efuse programming operation.
+ */
+static long read_efuse(u32 __user *out)
+{
+	u32 gate, value = 0;
+
+	if (!out || !access_ok(out, sizeof(*out)))
+		return -EFAULT;
+	if (vm) {
+		vm_gate |= BIT(15);
+		gate = vm_gate;
+	} else {
+		if (!allow_efuse || !capable(CAP_SYS_RAWIO))
+			return -EPERM;
+		gate = readl(gate_io) | BIT(15);
+		writel(gate, gate_io);
+		readl(gate_io);
+		value = readl(efuse_io);
+	}
+	return put_user(value, out) ? -EFAULT : (long)gate;
+}
+
 static long vpu_ioctl(struct file *f, unsigned int cmd, unsigned long data)
 {
 	void __user *arg = (void __user *)data;
 	u32 value;
 
+	if (!vm && !capable(CAP_SYS_RAWIO))
+		return -EPERM;
 	/* 8.11 .text+0x1910 takes milliseconds by value, unlike CLOCK. Never
 	 * hold the allocation mutex over a sleep. One IRQ releases one waiter.
 	 */
@@ -338,10 +390,11 @@ static long vpu_ioctl(struct file *f, unsigned int cmd, unsigned long data)
 		WRITE_ONCE(clock_enabled, !!value);
 		return 0;
 	case HW_RESET:
-		/* The stock jump table routes 0x5604 directly to return 0. */
+	case UNUSED:
+		/* .text+0x1468 and +0x1474 both reach return 0. */
 		return 0;
 	case EFUSE:
-		return -EOPNOTSUPP;
+		return read_efuse(arg);
 	default:
 		return -ENOTTY;
 	}
@@ -370,6 +423,8 @@ static int vpu_mmap(struct file *f, struct vm_area_struct *area)
 	struct region *r;
 	int rc;
 
+	if (!vm && !capable(CAP_SYS_RAWIO))
+		return -EPERM;
 	if (!(area->vm_flags & VM_SHARED) || (area->vm_flags & VM_EXEC))
 		return -EINVAL;
 	vm_flags_clear(area, VM_MAYEXEC);
@@ -382,8 +437,8 @@ static int vpu_mmap(struct file *f, struct vm_area_struct *area)
 		if (r->mem) {
 			rc = remap_vmalloc_range(area, r->mem, 0);
 		} else {
-			u32 start = r->kind == REGS ? VM_REGS :
-				VM_VIDEO + (r->desc.offset - video.offset);
+			u32 start = r->kind == REGS ? (vm ? VM_REGS : HW_REGS) :
+				(vm ? VM_VIDEO : HW_VIDEO) + (r->desc.offset - video.offset);
 
 			/* Only this file's exact live allocation reaches here. */
 			vm_flags_set(area, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
@@ -408,6 +463,8 @@ static ssize_t vpu_write(struct file *f, const char __user *buf, size_t len, lof
 {
 	struct firmware fw;
 
+	if (!vm && !capable(CAP_SYS_RAWIO))
+		return -EPERM;
 	if (len != sizeof(fw))
 		return -EINVAL;
 	if (copy_from_user(&fw, buf, len))
@@ -417,6 +474,10 @@ static ssize_t vpu_write(struct file *f, const char __user *buf, size_t len, lof
 	guard(mutex)(&lock);
 	staged = fw;
 	WRITE_ONCE(firmware_bytes, len);
+	if (!vm && !irq_armed) {
+		enable_irq(vpu_irq);
+		irq_armed = true;
+	}
 	return len;
 }
 
@@ -424,6 +485,8 @@ static int vpu_open(struct inode *inode, struct file *f)
 {
 	struct region *r;
 
+	if (!vm && !capable(CAP_SYS_RAWIO))
+		return -EPERM;
 	guard(mutex)(&lock);
 	if (!users) {
 		r = reserve(NULL, REGS, SZ_16K);
@@ -435,6 +498,37 @@ static int vpu_open(struct inode *inode, struct file *f)
 	return 0;
 }
 
+/* .text+0x12c4..0x1318 repairs shared libvpu state when a process
+ * disappears with a context still open. Only the verified pool layout
+ * has these fields. Shared state can also be modified by userspace.
+ */
+static void abandon_instance(unsigned int index)
+{
+	struct region *r;
+
+	list_for_each_entry(r, &regions, node) {
+		u32 *count, *tail, active;
+		unsigned int i;
+
+		if (r->kind != POOL || r->desc.size != INSTANCE_BYTES)
+			continue;
+		WRITE_ONCE(*(u32 *)(r->mem + index * INSTANCE_STRIDE), 0);
+		count = r->mem + INSTANCE_COUNT;
+		active = READ_ONCE(*count);
+		if (active)
+			WRITE_ONCE(*count, active - 1);
+		tail = r->mem + INSTANCE_BYTES - 16;
+		for (i = 0; i < 4; i++)
+			WRITE_ONCE(tail[i], MUTEX_DESTROYED);
+		return;
+	}
+}
+
+static ssize_t vpu_read(struct file *f, char __user *buf, size_t len, loff_t *pos)
+{
+	return -EPERM; /* .text+0x110 returns -1 */
+}
+
 static int vpu_release(struct inode *inode, struct file *f)
 {
 	struct region *r, *next;
@@ -444,16 +538,23 @@ static int vpu_release(struct inode *inode, struct file *f)
 	guard(mutex)(&lock);
 	users--;
 	for (i = 0; i < ARRAY_SIZE(contexts); i++)
-		if (contexts[i] == f)
+		if (contexts[i] == f) {
+			abandon_instance(i);
 			contexts[i] = NULL;
+		}
 	list_for_each_entry_safe(r, next, &regions, node)
 		if (!users || r->owner == f)
 			detach(r);
 	if (!users) {
+		if (irq_armed) {
+			disable_irq(vpu_irq);
+			irq_armed = false;
+		}
 		memzero_explicit(&staged, sizeof(staged));
 		WRITE_ONCE(firmware_bytes, 0);
-		if (clock_io)
+		if (vm && clock_io)
 			writel(readl(clock_io) & ~CLK_MASK, clock_io);
+		vm_gate = 0;
 		WRITE_ONCE(clock_enabled, false);
 		WRITE_ONCE(clock_word, 0);
 		registers = NULL;
@@ -465,67 +566,105 @@ static int vpu_release(struct inode *inode, struct file *f)
 static const struct file_operations vpu_ops = {
 	.owner = THIS_MODULE, .open = vpu_open, .release = vpu_release,
 	.mmap = vpu_mmap, .unlocked_ioctl = vpu_ioctl, .write = vpu_write,
-	.fasync = vpu_fasync,
+	.fasync = vpu_fasync, .read = vpu_read,
 };
 static struct miscdevice vpu_dev = {
 	.minor = MISC_DYNAMIC_MINOR, .name = "vpu", .fops = &vpu_ops, .mode = 0600,
-	.groups = vpu_groups,
+};
+
+/* Map just the words the stock code touches in the shared system bank. */
+struct vpu_window {
+	u32 address, bytes;
+	void __iomem **base;
+	const char *name;
+};
+static const struct vpu_window hw_windows[] = {
+	{ HW_REGS, SZ_16K, &regs_io, "gerda-vpu-regs" },
+	{ HW_CLOCK, 4, &clock_io, "gerda-vpu-clock" },
+	{ HW_GATE, 4, &gate_io, "gerda-vpu-gate" },
+	{ HW_EFUSE, 4, &efuse_io, "gerda-vpu-efuse" },
+};
+static const struct vpu_window vm_windows[] = {
+	{ VM_REGS, SZ_16K, &regs_io, "gerda-vpu-regs" },
+	{ VM_CLOCK, 4, &clock_io, "gerda-vpu-clock" },
 };
 
 static void drop_windows(void)
 {
-	if (clock_io) {
-		iounmap(clock_io);
-		release_mem_region(VM_CLOCK, 4);
-	}
-	if (regs_io) {
-		iounmap(regs_io);
-		release_mem_region(VM_REGS, SZ_16K);
+	const struct vpu_window *windows = vm ? vm_windows : hw_windows;
+	unsigned int i = vm ? ARRAY_SIZE(vm_windows) : ARRAY_SIZE(hw_windows);
+
+	while (i--) {
+		const struct vpu_window *w = &windows[i];
+
+		if (*w->base) {
+			iounmap(*w->base);
+			release_mem_region(w->address, w->bytes);
+		}
 	}
 	if (video_io) {
 		iounmap(video_io);
-		release_mem_region(VM_VIDEO, VIDEO_SIZE);
+		release_mem_region(vm ? VM_VIDEO : HW_VIDEO, video.size);
 	}
 }
 
-/* The Gerda VM uses the same memory reservation checks as ISC and audio.
- * A production VPU would need a separate binding and verified ownership
- * of the pages after applying the stock allocator's alignment rule.
- */
 static int __init map_windows(void)
 {
-	struct device_node *np __free(device_node) =
-		of_find_compatible_node(NULL, NULL, "avh,gerda-vpu-vexpress");
-	struct resource regs, clock, pool;
-	void __iomem *io;
+	const struct vpu_window *windows = vm ? vm_windows : hw_windows;
+	unsigned int i, count = vm ? ARRAY_SIZE(vm_windows) : ARRAY_SIZE(hw_windows);
+	struct device_node *np __free(device_node) = of_find_compatible_node(NULL, NULL,
+		vm ? "avh,gerda-vpu-vexpress" : "panasonic,gerda-vpu");
+	u32 base = vm ? VM_VIDEO : HW_VIDEO;
+	struct resource res;
 	int rc;
 
 	if (!np)
 		return -ENODEV;
-	rc = gerda_reserved_window(np, VM_VIDEO, VIDEO_SIZE, &pool);
+	rc = gerda_reserved_window(np, base, video.size, &res);
 	if (rc)
 		return rc;
-	if (of_property_count_u32_elems(np, "reg") != 4 ||
-	    of_address_to_resource(np, 0, &regs) || regs.start != VM_REGS ||
-	    resource_size(&regs) != SZ_16K ||
-	    of_address_to_resource(np, 1, &clock) || clock.start != VM_CLOCK ||
-	    resource_size(&clock) != 4)
+	if (of_property_count_u32_elems(np, "reg") != 2 * count)
 		return -EINVAL;
-	if (!request_mem_region(VM_VIDEO, VIDEO_SIZE, "gerda-vpu-video"))
+	for (i = 0; i < count; i++) {
+		const struct vpu_window *w = &windows[i];
+
+		if (of_address_to_resource(np, i, &res) || res.start != w->address ||
+		    resource_size(&res) != w->bytes ||
+		    region_intersects(w->address, w->bytes, IORESOURCE_SYSTEM_RAM,
+				      IORES_DESC_NONE) != REGION_DISJOINT)
+			return -EINVAL;
+	}
+	if (!vm) {
+		struct irq_data *data;
+
+		if (of_irq_count(np) != 1)
+			return -EINVAL;
+		vpu_irq = of_irq_get(np, 0);
+		if (vpu_irq <= 0)
+			return vpu_irq ?: -EINVAL;
+		data = irq_get_irq_data(vpu_irq);
+		if (!data || irqd_to_hwirq(data) != HW_IRQ ||
+		    irqd_get_trigger_type(data) != IRQ_TYPE_LEVEL_HIGH)
+			return -EINVAL;
+	}
+	if (!request_mem_region(base, video.size, "gerda-vpu-video"))
 		return -EBUSY;
-	video_io = ioremap_wc(VM_VIDEO, VIDEO_SIZE);
+	video_io = ioremap_wc(base, video.size);
 	if (!video_io) {
-		release_mem_region(VM_VIDEO, VIDEO_SIZE);
+		release_mem_region(base, video.size);
 		return -ENOMEM;
 	}
-	io = of_io_request_and_map(np, 0, "gerda-vpu-regs");
-	if (IS_ERR(io))
-		return PTR_ERR(io);
-	regs_io = io;
-	io = of_io_request_and_map(np, 1, "gerda-vpu-clock");
-	if (IS_ERR(io))
-		return PTR_ERR(io);
-	clock_io = io;
+	for (i = 0; i < count; i++) {
+		const struct vpu_window *w = &windows[i];
+		void __iomem *io;
+
+		if (!vm && !allow_efuse && (w->base == &gate_io || w->base == &efuse_io))
+			continue;
+		io = of_io_request_and_map(np, i, w->name);
+		if (IS_ERR(io))
+			return PTR_ERR(io);
+		*w->base = io;
+	}
 	return 0;
 }
 
@@ -534,32 +673,42 @@ static int __init vpu_init(void)
 	int rc;
 
 	static_assert(sizeof(struct firmware) == 0x40c);
-	if (!vm || !of_machine_is_compatible("arm,vexpress,v2p-ca9"))
+	static_assert(HW_VIDEO == 0xa53a0000 && HW_BYTES == 191 * SZ_16K);
+	if (vm != of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 		return -ENODEV;
+	if (!vm) {
+		if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
+			return -ENODEV;
+		video = (struct buffer){ .size = HW_BYTES, .offset = HW_VIDEO, .cookie = HW_VIDEO };
+	}
+	firmware_bytes = 0;
 	if (of_machine_is_compatible("panasonic,gerdac-hwe")) {
 		rc = map_windows();
 		if (rc)
 			goto unmap;
 	}
-	/* The built-in dummy chip needs no module reference. A descriptor
-	 * owned by THIS_MODULE would pin this client until free_irq in exit.
-	 */
-	vm_irq = __irq_alloc_descs(-1, 1, 1, NUMA_NO_NODE, NULL, NULL);
-	if (vm_irq < 0) {
-		rc = vm_irq;
-		goto unmap;
+	if (vm) {
+		vpu_dev.groups = vpu_groups;
+		vpu_irq = __irq_alloc_descs(-1, 1, 1, NUMA_NO_NODE, NULL, NULL);
+		if (vpu_irq < 0) {
+			rc = vpu_irq;
+			goto unmap;
+		}
+		irq_set_chip_and_handler(vpu_irq, &dummy_irq_chip, handle_simple_irq);
+		irq_clear_status_flags(vpu_irq, IRQ_NOREQUEST);
 	}
-	irq_set_chip_and_handler(vm_irq, &dummy_irq_chip, handle_simple_irq);
-	irq_clear_status_flags(vm_irq, IRQ_NOREQUEST);
-	rc = request_irq(vm_irq, vpu_interrupt, IRQF_NO_THREAD, "avh-vpu-vm", &vpu_dev);
+	/* An unarmed core cannot acknowledge a level interrupt. */
+	rc = request_irq(vpu_irq, vpu_interrupt, vm ? IRQF_NO_THREAD : IRQF_NO_AUTOEN,
+			 vm ? "avh-vpu-vm" : "gerda-vpu", &vpu_dev);
 	if (rc)
 		goto release_desc;
 	rc = misc_register(&vpu_dev);
 	if (!rc)
 		return 0;
-	free_irq(vm_irq, &vpu_dev);
+	free_irq(vpu_irq, &vpu_dev);
 release_desc:
-	irq_free_desc(vm_irq);
+	if (vm)
+		irq_free_desc(vpu_irq);
 unmap:
 	drop_windows();
 	return rc;
@@ -568,12 +717,13 @@ unmap:
 static void __exit vpu_exit(void)
 {
 	misc_deregister(&vpu_dev);
-	free_irq(vm_irq, &vpu_dev);
-	irq_free_desc(vm_irq);
+	free_irq(vpu_irq, &vpu_dev);
+	if (vm)
+		irq_free_desc(vpu_irq);
 	drop_windows();
 }
 
 module_init(vpu_init);
 module_exit(vpu_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Gerda VDI buffer, PM and interrupt ABI for VExpress");
+MODULE_DESCRIPTION("Gerda VDI buffers, PM and interrupt ABI with optional VExpress fixture");

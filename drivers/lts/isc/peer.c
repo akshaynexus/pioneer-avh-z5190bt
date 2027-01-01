@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Gerda-C ISC control page and doorbells. Never infer a Linux IRQ number
-// from an old kernel's virtual IRQs. The stock FDT lacks the IRQ mapping.
+// Gerda-C ISC control page and doorbells. Resolve Linux IRQs through OF.
+#include <asm/cputype.h>
 #include <linux/ioport.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
@@ -179,9 +179,14 @@ static int virtual_peer(struct isc_link *l)
  * window. No numeric IRQ fallback and no host /dev/mem access. */
 static int gerda_peer(struct isc_link *l, struct device_node *np)
 {
+	static const unsigned int ids[ISC_BELLS] = { 235, 236, 253, 254, 255 };
 	int i, rc;
 
-	if (!of_device_is_available(np) || of_irq_count(np) != ARRAY_SIZE(bell))
+	/* isc_start +0xe18 selects the local FIFO by MPIDR[1:0]. This
+	 * binding only describes Linux on CPU 1 with the controller on 0.
+	 */
+	if ((read_cpuid_mpidr() & 3) != 1 || !of_device_is_available(np) ||
+	    of_irq_count(np) != ARRAY_SIZE(bell))
 		return -ENODEV;
 	rc = map_link(l, np);
 	if (rc)
@@ -190,12 +195,19 @@ static int gerda_peer(struct isc_link *l, struct device_node *np)
 	if (rc)
 		return rc;
 	for (i = 0; i < ARRAY_SIZE(bell); i++) {
+		struct irq_data *data;
 		int irq = of_irq_get(np, i);
 
 		if (irq <= 0)
 			return irq ?: -EINVAL;
+		data = irq_get_irq_data(irq);
+		if (!data || irqd_to_hwirq(data) != ids[i] ||
+		    irqd_get_trigger_type(data) != IRQ_TYPE_LEVEL_HIGH)
+			return -EINVAL;
 		l->notice[i].irq = irq;
-		rc = request_irq(irq, notify, 0, "isc-notify", l);
+	}
+	for (i = 0; i < ARRAY_SIZE(bell); i++) {
+		rc = request_irq(l->notice[i].irq, notify, 0, "isc-notify", l);
 		if (rc)
 			return rc;
 		l->registered++;
@@ -256,13 +268,11 @@ static u8 tx_mask(const struct isc_link *l)
 	return l->loopback ? BIT(0) | BIT(1) : BIT(0);
 }
 
-int isc_tx_lock(struct isc_link *l)
+int isc_shared_lock(u8 *lock, u8 mask)
 {
-	u8 *lock = l->control->lock;
-	u8 mask = tx_mask(l);
 	unsigned int retry;
 
-	/* Bound contention while local interrupts are disabled. */
+	/* Bound contention even in the IRQ-disabled TX path. */
 	mb();
 	for (retry = 0; retry < 1024; retry++) {
 		u8 old = READ_ONCE(*lock);
@@ -276,12 +286,13 @@ int isc_tx_lock(struct isc_link *l)
 	return -4;
 }
 
+int isc_tx_lock(struct isc_link *l)
+{
+	return isc_shared_lock(l->control->lock, tx_mask(l));
+}
+
 void isc_tx_finish(struct isc_link *l, unsigned int notification)
 {
-	u8 *lock = l->control->lock;
-	u8 mask = tx_mask(l);
-	u8 old;
-
 	if (notification) {
 		unsigned int i = notification - 1;
 
@@ -296,11 +307,18 @@ void isc_tx_finish(struct isc_link *l, unsigned int notification)
 						    notification);
 		}
 	}
+	isc_shared_unlock(l->control->lock, tx_mask(l));
+}
+
+void isc_shared_unlock(u8 *lock, u8 mask)
+{
+	u8 old;
+
 	/* Match the system-wide barriers around the ARM byte unlock. */
 	mb();
 	do {
 		old = READ_ONCE(*lock);
 	} while (cmpxchg(lock, old, old & ~mask) != old);
-	/* Complete the byte unlock before local interrupts are restored. */
+	/* Complete the byte unlock before returning to the caller. */
 	mb();
 }

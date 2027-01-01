@@ -115,7 +115,8 @@ struct gerda {
 	/* Absolute playback byte counts, independent of both ring sizes. */
 	u64 written, sent, acked, played, clock_base;
 	ktime_t started;
-	bool ended;
+	bool ended, capture_active;
+	u32 pending_stop;
 	unsigned int prefetched;
 	u8 rate;
 };
@@ -209,7 +210,7 @@ static int receive(struct gerda *g, struct gerda_reply *reply)
 	return ret == sizeof(*reply) ? 0 : -EIO;
 }
 
-/* Called from .prepare with polling stopped. Older data replies can still
+/* Called with polling stopped. Older data replies can still
  * precede the expected command. Consume them without sleeping between
  * queued records, but bound the entire wait even if a peer keeps sending.
  */
@@ -231,6 +232,43 @@ static int wait_for_reply(struct gerda *g, u32 command)
 			cond_resched();
 	} while (time_before(jiffies, end));
 	return -ETIMEDOUT;
+}
+
+/* The ARM trigger at +0x2e58 consumes up to 50 replies before it
+ * permits capture polling. Do not publish a position until START arrives.
+ * Linux uses sleepable ALSA callbacks instead of the stock delay loops.
+ */
+static int wait_capture_start(struct gerda *g)
+{
+	struct gerda_reply reply;
+	unsigned int attempt;
+
+	for (attempt = 0; attempt < 50; attempt++) {
+		int rc = receive(g, &reply);
+
+		if (!rc && le32_to_cpu(reply.addr) == START_CAPTURE)
+			return 0;
+		if (rc && rc != -EAGAIN)
+			return rc;
+		if (rc)
+			usleep_range(4000, 5000);
+	}
+	return -EBUSY;
+}
+
+/* STOP and END remain outstanding across DROP, XRUN and suspend. A new
+ * prepare can reuse the window only after its owner returns it.
+ */
+static int last_wait(struct gerda *g)
+{
+	int rc;
+
+	if (!g->pending_stop)
+		return 0;
+	rc = wait_for_reply(g, g->pending_stop);
+	if (!rc)
+		g->pending_stop = 0;
+	return rc;
 }
 
 /* Stock playback schedules from .pointer on timer notifications. Capture
@@ -322,6 +360,14 @@ static int gerda_close(struct snd_pcm_substream *sub)
 	struct gerda *g = snd_pcm_substream_chip(sub);
 
 	gerda_sync_stop(sub);
+	/* The VM peer belongs to this open and may already have exited.
+	 * Physical reopens must still fence an unacknowledged stop.
+	 */
+	if (vm)
+		g->pending_stop = 0;
+	else if (last_wait(g))
+		dev_warn_ratelimited(parent, "card %d still waiting for controller stop\n",
+				     g->id);
 	g->sub = NULL;
 	atomic_set(&g->open, 0);
 	return 0;
@@ -342,16 +388,9 @@ static int gerda_prepare(struct snd_pcm_substream *sub)
 	int i, ret;
 
 	gerda_sync_stop(sub);
-	/* The ARM timer callbacks clear the pending stop before last_wait
-	 * can finish. The VM timer is already stopped, so collect that
-	 * acknowledgment here before reusing the window after an XRUN.
-	 */
-	if (rt->state == SNDRV_PCM_STATE_XRUN) {
-		ret = wait_for_reply(g, sub->stream == SNDRV_PCM_STREAM_CAPTURE ?
-				     END_STREAM : STOP_PLAYBACK);
-		if (ret)
-			return ret;
-	}
+	ret = last_wait(g);
+	if (ret)
+		return ret;
 	for (i = 0; i < ARRAY_SIZE(playback_rates); i++)
 		if (rt->rate == playback_rates[i])
 			break;
@@ -368,6 +407,7 @@ static int gerda_prepare(struct snd_pcm_substream *sub)
 	g->written = g->sent = g->acked = g->played = 0;
 	g->prefetched = 0;
 	g->ended = false;
+	g->capture_active = false;
 	/* gerda_hrtimer_capture_prepare halves the frame count before rounding
 	 * up to nanoseconds, including for odd-sized ALSA periods.
 	 */
@@ -386,6 +426,59 @@ static int gerda_prepare(struct snd_pcm_substream *sub)
 	return ret ?: wait_for_reply(g, PREPARE_STREAM);
 }
 
+/* Caller holds cursor_lock. The device 4 counter increments by complete
+ * 32-bit words per reply, including mono S16_LE (+0x3f8).
+ */
+static int acknowledge(struct gerda *g, const struct gerda_reply *reply)
+{
+	u32 address = le32_to_cpu(reply->addr), len = le32_to_cpu(reply->len);
+
+	if (address != window_base[g->id] + g->peer_pos || !len ||
+	    len > g->limit - g->peer_pos || len > g->sent - g->acked ||
+	    !frame_aligned(g->sub->runtime, len))
+		return -EIO;
+	g->acked += len;
+	g->peer_pos = (g->peer_pos + len) % g->limit;
+	if (g->sub->pcm->device == 4)
+		g->pos = (g->pos + (len >> 2)) % g->sub->runtime->buffer_size;
+	return 0;
+}
+
+/* +0x2bec tests bit 2 of the receive result. A PAUSE reply returns 4
+ * (+0x450), so the stock trigger rejects it. Other command replies and
+ * the end of the polling interval return the timer stop result (zero).
+ */
+static int pause_playback(struct gerda *g)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(250);
+	struct gerda_reply reply;
+	int rc = gerda_send(g, PAUSE_PLAYBACK, 0);
+
+	if (rc)
+		return rc;
+	do {
+		u32 addr;
+
+		rc = receive(g, &reply);
+		if (rc == -EAGAIN) {
+			usleep_range(500, 1000);
+			continue;
+		}
+		if (rc)
+			return rc;
+		addr = le32_to_cpu(reply.addr);
+		if (addr == PAUSE_PLAYBACK)
+			return -EINVAL;
+		if (addr == PREPARE_STREAM || addr == STOP_PLAYBACK || addr == END_STREAM)
+			return 0;
+		scoped_guard(spinlock_irqsave, &g->cursor_lock) {
+			if (acknowledge(g, &reply))
+				return -EIO;
+		}
+	} while (time_before(jiffies, end));
+	return 0;
+}
+
 static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
 {
 	struct gerda *g = snd_pcm_substream_chip(sub);
@@ -396,10 +489,20 @@ static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (capture && cmd == SNDRV_PCM_TRIGGER_PAUSE_RELEASE)
+			return 0;
+		ret = last_wait(g);
+		if (ret)
+			return ret;
 		if (capture) {
 			ret = gerda_send(g, START_CAPTURE, 0);
 			if (ret)
 				return ret;
+			g->peer_pos = g->pos = g->slot = g->partial = 0;
+			ret = wait_capture_start(g);
+			if (ret)
+				return ret;
+			g->capture_active = true;
 		} else {
 			g->clock_base = g->played;
 			g->started = ktime_get();
@@ -408,18 +511,36 @@ static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
 		hrtimer_start(&g->timer, g->interval, HRTIMER_MODE_REL_SOFT);
 		return 0;
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		ret = gerda_send(g, PAUSE_PLAYBACK, 0);
-		if (!ret)
-			atomic_set(&g->running, 0);
+		if (capture)
+			return 0;
+		atomic_set(&g->running, 0);
+		hrtimer_cancel(&g->timer);
+		ret = pause_playback(g);
+		if (ret) {
+			/* A failed ALSA pause leaves the stream running. Avoid
+			 * hanging it with the timer stopped. Force recovery.
+			 */
+			scoped_guard(spinlock_irqsave, &g->cursor_lock)
+				g->transfer_failed = true;
+			atomic_set(&g->running, 1);
+			schedule_work(&g->poll);
+		}
 		return ret;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		atomic_set(&g->running, 0);
-		return capture ? gerda_send(g, END_STREAM, 0) : 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 		atomic_set(&g->running, 0);
-		if (!capture && g->ended)
+		if (g->pending_stop || (capture && !g->capture_active))
 			return 0;
-		return gerda_send(g, capture ? END_STREAM : STOP_PLAYBACK, 0);
+		if (!capture && (cmd == SNDRV_PCM_TRIGGER_SUSPEND || g->ended ||
+		    (sub->runtime->state != SNDRV_PCM_STATE_RUNNING &&
+		     sub->runtime->state != SNDRV_PCM_STATE_DRAINING)))
+			return 0;
+		/* Even a failed submit does not give Linux ownership back.
+		 * Leave the fence in place until a matching reply arrives.
+		 */
+		g->pending_stop = capture ? END_STREAM : STOP_PLAYBACK;
+		g->capture_active = false;
+		return gerda_send(g, g->pending_stop, 0);
 	default:
 		return -EINVAL;
 	}
@@ -456,28 +577,14 @@ static int playback_replies(struct gerda *g)
 	unsigned int i;
 
 	for (i = 0; i < 128; i++) {
-		u32 address, len;
 		int ret = receive(g, &reply);
 
 		if (ret == -EAGAIN)
 			break;
 		if (ret)
 			return ret;
-		address = le32_to_cpu(reply.addr);
-		len = le32_to_cpu(reply.len);
-		if (address >= START_CAPTURE)
-			continue;
-		if (address != window_base[g->id] + g->peer_pos || !len ||
-		    len > g->limit - g->peer_pos || len > g->sent - g->acked ||
-		    !frame_aligned(g->sub->runtime, len))
+		if (le32_to_cpu(reply.addr) < START_CAPTURE && acknowledge(g, &reply))
 			return -EIO;
-		g->acked += len;
-		g->peer_pos = (g->peer_pos + len) % g->limit;
-		/* .text+0x3f8 counts 32-bit words independently per reply,
-		 * even on the mono S16_LE route where frames are two bytes.
-		 */
-		if (g->sub->pcm->device == 4)
-			g->pos = (g->pos + (len >> 2)) % g->sub->runtime->buffer_size;
 	}
 	return 0;
 }
@@ -514,6 +621,8 @@ static snd_pcm_uframes_t playback_pointer(struct gerda *g)
 			u32 tail = g->written - g->sent;
 
 			if (tail) {
+				if (g->sent + g->stride - g->acked > g->limit)
+					return SNDRV_PCM_POS_XRUN;
 				silence(g, g->slot + tail, g->stride - tail);
 				if (submit_playback(g, g->sent + g->stride, 1))
 					return SNDRV_PCM_POS_XRUN;
@@ -521,6 +630,7 @@ static snd_pcm_uframes_t playback_pointer(struct gerda *g)
 			if (gerda_send(g, END_STREAM, 0))
 				return SNDRV_PCM_POS_XRUN;
 			g->ended = true;
+			g->pending_stop = END_STREAM;
 		}
 		frames = div_u64(g->played, rt->frame_bits / 8);
 	}
@@ -732,6 +842,8 @@ static int create_card(struct gerda *g, int id, void __iomem *pool)
 		ret = snd_pcm_new(g->card, "gerda-pcm", dev, !capture, capture, &pcm);
 		if (ret)
 			return ret;
+		/* Trigger handshakes can sleep. Timer callbacks only queue work. */
+		pcm->nonatomic = true;
 		pcm->private_data = g;
 		strscpy(pcm->name, "gerda-pcm pcm");
 		snd_pcm_set_ops(pcm, capture ? SNDRV_PCM_STREAM_CAPTURE :

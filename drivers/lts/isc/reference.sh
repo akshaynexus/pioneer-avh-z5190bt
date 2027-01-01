@@ -9,5 +9,7 @@ echo "02cbd0021f042df55e7d9a66e7fa3e76b78514612753aec7a4e24c8bfec2ba8a  $2/usr/l
 ld.lld -m armelf -T "$here/reference.ld" --unresolved-symbols=ignore-all -o "$work/stock.elf" "$module"
 llvm-objcopy --dump-section ".text=$work/text" "$work/stock.elf" "$work/stock.copy"
 rustc --edition 2021 -Dwarnings -L "$lib" "$here/reference.rs" -o "$work/reference"
-LD_LIBRARY_PATH="$lib" "$work/reference" "$work/text" > "$work/vectors.h"
+LD_LIBRARY_PATH="$lib" "$work/reference" "$work/text" "$work/table.bin" > "$work/vectors.h"
+cc -std=c11 -Wall -Wextra -Werror -O2 "$here/table-test.c" -o "$work/table-test"
+"$work/table-test" "$work/table.bin"
 echo AVH-ISC-REFERENCE-PASS

@@ -150,6 +150,41 @@ static void check_interrupts(int fd)
 	SAY("AVH-VPU-IRQ-PASS");
 }
 
+/* One file owns the instance, another holds a mapping of the library
+ * pool. A normal CLOSE_CTX must leave library bookkeeping to userspace.
+ */
+static void check_abandoned(int fd)
+{
+	struct buffer pool = { .size = 131252 };
+	u32 context[] = { 0, 3, 0 };
+	u32 *p, fuse = 0xffffffff;
+	int owner = open("/dev/vpu", 2);
+
+	CHECK(owner >= 0);
+	CHECK(ioctl(fd, 0x560c, 0) == -1 && *__errno_location() == 14);
+	CHECK(ioctl(fd, 0x560c, &fuse) == (int)GATE_RESULT && fuse == FUSE_RESULT);
+	CHECK(ioctl(fd, 0x5607, 0) == 0);
+	CHECK(read(fd, &fuse, 4) == -1 && *__errno_location() == 1);
+	CHECK(ioctl(fd, 0x5605, &pool) == 0);
+	p = mmap(0, pool.size, 3, 1, fd, pool.offset);
+	CHECK(p != (void *)-1);
+	p[0] = 9;
+	p[3 * 32768 / 4] = 1;
+	p[131072 / 4] = 3;
+	CHECK(ioctl(owner, 0x5609, context) == 0 && context[2] == 1);
+	CHECK(ioctl(fd, 0x560a, context) == -1);
+	CHECK(ioctl(owner, 0x560a, context) == 0 && context[2] == 0);
+	CHECK(p[3 * 32768 / 4] == 1 && p[131072 / 4] == 3);
+	CHECK(ioctl(owner, 0x5609, context) == 0 && context[2] == 1);
+	CHECK(close(owner) == 0);
+	CHECK(ioctl(fd, 0x560b, context) == 0 && context[2] == 0);
+	CHECK(p[0] == 9 && !p[3 * 32768 / 4] && p[131072 / 4] == 2);
+	for (u32 i = 1; i <= 4; i++)
+		CHECK(p[pool.size / 4 - i] == ABANDONED_WORD);
+	CHECK(munmap(p, pool.size) == 0);
+	SAY("AVH-VPU-RECOVERY-PASS");
+}
+
 void _start(void)
 {
 	struct buffer a = { .size = 8193 }, b = { .size = 4096 }, common = {0};
@@ -253,6 +288,7 @@ void _start(void)
 	fd = open("/dev/vpu", 2);
 	CHECK(fd >= 0 && ioctl(fd, WAIT_IRQ, 0) == -1 && *__errno_location() == ETIME);
 	check_allocator(fd);
+	check_abandoned(fd);
 	CHECK(close(fd) == 0);
 	param = open("/sys/module/vpu/parameters/firmware_bytes", 0);
 	CHECK(param >= 0 && read(param, text, sizeof(text)) == 2 && text[0] == '0');

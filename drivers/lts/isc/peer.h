@@ -46,6 +46,9 @@ struct isc_link {
 
 int isc_link_open(struct isc_link *link, bool vm);
 void isc_link_close(struct isc_link *link);
+int isc_shared_lock(u8 *lock, u8 mask);
+void isc_shared_unlock(u8 *lock, u8 mask);
+int isc_memory_init(struct isc_link *link);
 int isc_tx_lock(struct isc_link *link);
 void isc_tx_finish(struct isc_link *link, unsigned int notification);
 

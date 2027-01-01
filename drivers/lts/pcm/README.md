@@ -71,7 +71,7 @@ five cursors and reach timer setup without sending another packet. The
 capture trace assumes START was acknowledged and uses a zeroed stack for
 the unused route byte.
 
-In Linux 6 the timer has already stopped when recovery starts. The VM
+In Linux 6 the timer has already stopped when recovery starts. The driver
 collects the previous playback STOP (`0xffffcccc`) or capture END
 (`0xffffeeee`) reply in prepare. The guest checks the following cases
 on one open handle per route.
@@ -132,14 +132,47 @@ VM implementations and ALSA PCM support compiled for its kernel. The
 receiver's stock modules expect board hardware. Neither VM starts the
 receiver's media clients or a phone session.
 
-## Remaining board work
+## Trigger and ownership checks
 
-Loading requires `vm=1` on VExpress. Packet addresses identify simulated windows.
-Actual board memory reservation, cache coherency, controller interrupts,
-real-time timing, audio routing and speaker output remain unverified. The ARM
-reference uses deterministic elapsed frames and models controller replies.
-The pause trace stops at the reply wait and the final timer callbacks. The VM uses a
-nonblocking submit on pause and preserves elapsed progress on release. Timing,
-pause acknowledgments, post-pause clock phase, a short drain on device 4, and
-wrap of the playback controller window still need comparison. The guest checks
-packet order and data, without establishing receiver audio quality or 1:1 parity.
+[stock.rs](stock.rs) follows the pinned ARM capture START trigger at
+`.text+0x2c7c` through its ISC send, cursor resets and receive loop. After
+49 unrelated PREPARE replies, START on attempt 50 reaches timer start
+(`+0x2ed0`). A 50th unrelated reply sets the failure state and returns
+`-EBUSY` (`+0x2ed8..+0x2ef4`). The guest exercises both outcomes and
+compares the full START packet. Capture STOP and SUSPEND only send END
+after an acknowledged START. A repeated stop leaves a single pending END.
+
+The playback trigger stops the timer before PAUSE. At `+0x2bec..+0x2c04`
+the stock code tests bit 2 of the reply classifier. The reference runs
+all four command replies through the classifier and that test. An echoed
+`0xffffdddd` yields 4 and returns `-EINVAL`. PREPARE, END and STOP yield
+16, 2 and 8 and preserve a successful timer stop. Earlier data replies
+still advance the consumption cursor. Linux uses sleepable ALSA callbacks
+and a bounded 250 ms pause wait. On expiry it preserves the successful
+timer stop. On rejection it requests XRUN recovery to avoid leaving ALSA
+running without a timer. Release preserves elapsed progress and starts a
+fresh timer. The precise post-pause clock phase remains unverified.
+
+The driver retains an outstanding STOP or END across DROP, XRUN and the
+next prepare. The device 4 guest test feeds a stale PREPARE after DROP,
+checks the timeout and lack of traffic, then supplies STOP and PREPARE
+to resume negotiation. Physical close tries to collect a pending reply
+and carries a timeout into the next open. VM close resets the pending
+command because its peer can exit with the test. A failed stop submit
+leaves the window blocked. Drain padding cannot cross into outstanding
+controller data.
+
+## Physical binding and limits
+
+The physical path requires an active physical ISC link and a
+`panasonic,gerda-pcm` node with a single exact 4 MiB no-map reservation
+at `0xa5a00000`, outside System RAM. The five stock resource records
+at `.data+0x364` give three 1 MiB playback and two 512 KiB capture
+windows. The VM retains the controller addresses only in its packets
+and uses separate backing. Physical mode never creates the test peer
+devices.
+
+The original polling loops use delay calls and retry counters. Linux
+sleeps between empty reads and bounds the wait. Neither the packet traces
+nor the VM establish physical memory ownership, cache coherency, controller
+latency, real-time scheduling, routing, speaker behavior or audio quality.

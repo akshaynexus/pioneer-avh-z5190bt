@@ -16,6 +16,8 @@ extern int ISC_alloc_mem(struct memory *, u32);
 extern int ISC_free_mem(struct memory *);
 extern void *ISC_attach_mem(struct memory *);
 extern int ISC_detach_mem(struct memory *);
+extern int ioctl(int, u32, ...);
+extern void *mmap(void *, u32, int, int, int, u32);
 extern int fork(void), waitpid(int, int *, int), usleep(u32);
 extern unsigned int alarm(unsigned int);
 extern int open(const char *, int, ...), close(int), read(int, void *, unsigned int);
@@ -189,6 +191,33 @@ static void check_limits(void)
 	CHECK(ISC_free_mem(&extra) == 0);
 }
 
+/* A descriptor must authorize exactly one shared, non-executable mapping.
+ * Exercise the lower-level ABI behind libisc, including an abandoned PRE.
+ */
+static void check_map_guards(void)
+{
+	struct memory m = {0};
+	int fd = open("/dev/isc", 2), other = open("/dev/isc", 2);
+
+	CHECK(fd >= 0 && other >= 0 && ISC_alloc_mem(&m, 8192) == 0);
+	CHECK(ioctl(fd, 0xc0105c13, &m) == 0);
+	CHECK(m.offset == (u32)m.block * 4096);
+	CHECK(ioctl(other, 0xc0105c16, &m) == -1);
+	CHECK(mmap(0, 8192, 3, 1, other, m.offset) == (void *)-1);
+	CHECK(mmap(0, 8192, 3, 1, fd, 0) == (void *)-1);
+	CHECK(mmap(0, 4096, 3, 1, fd, m.offset + 4096) == (void *)-1);
+	CHECK(mmap(0, 4096, 3, 1, fd, m.offset) == (void *)-1);
+	CHECK(mmap(0, 8192, 3, 2, fd, m.offset) == (void *)-1);
+	CHECK(mmap(0, 8192, 7, 1, fd, m.offset) == (void *)-1);
+	CHECK(ioctl(fd, 0xc0105c15, &m) == -1);
+	CHECK(ISC_free_mem(&m) == -3);
+	CHECK(close(fd) == 0 && close(other) == 0);
+	u8 *mapped = ISC_attach_mem(&m);
+	CHECK(mapped && mapped == m.address && (u32)mapped < 0xc0000000U);
+	CHECK(ISC_detach_mem(&m) == 0 && ISC_free_mem(&m) == 0);
+	SAY("AVH-ISC-MAP-GUARD-PASS");
+}
+
 void _start(void)
 {
 	u8 in[129], out[129];
@@ -314,6 +343,7 @@ void _start(void)
 	check_memory();
 	check_attachments();
 	check_limits();
+	check_map_guards();
 	SAY("AVH-ISC-MEMORY-PASS");
 	_exit(0);
 }

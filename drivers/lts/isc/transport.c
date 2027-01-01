@@ -53,13 +53,30 @@ static unsigned int queued(unsigned int head, unsigned int tail, unsigned int si
 	return tail >= head ? tail - head : size - head + tail;
 }
 
+/* The remote CPU is outside Linux's SMP domain. Keep the cursor
+ * barriers even on a uniprocessor build and for unnotified messages.
+ */
+static unsigned int load_cursor(u16 *cursor)
+{
+	unsigned int value = READ_ONCE(*cursor);
+
+	mb();
+	return value;
+}
+
+static void publish_cursor(u16 *cursor, unsigned int value)
+{
+	mb();
+	WRITE_ONCE(*cursor, value);
+}
+
 /* Check free space before changing either FIFO. Never leave tail == head
  * when a record is pending, even for a zero-length payload.
  */
 static int write_position(struct ring *r, unsigned int cap, unsigned int n)
 {
 	/* Reuse space only after the peer has finished reading it. */
-	unsigned int tail = READ_ONCE(r->tail), head = smp_load_acquire(&r->head);
+	unsigned int tail = READ_ONCE(r->tail), head = load_cursor(&r->head);
 
 	if (cap != READ_ONCE(r->capacity) || tail >= cap || head >= cap)
 		return -2;
@@ -77,7 +94,7 @@ static void write_record(struct ring *r, unsigned int cap, unsigned int tail,
 
 	memcpy(r->data + tail, msg, first);
 	memcpy(r->data, (const u8 *)msg + first, n - first);
-	smp_store_release(&r->tail, advance(tail, n, cap));
+	publish_cursor(&r->tail, advance(tail, n, cap));
 }
 
 static void read_record(struct ring *r, unsigned int cap, unsigned int head,
@@ -111,7 +128,7 @@ static int enqueue(struct message *msg)
 	if (peer.loopback) {
 		read_record(peer.tx, peer.tx_bytes, tx, msg, n);
 		/* Release the consumed TX bytes before publishing the reply. */
-		smp_store_release(&peer.tx->head, peer.tx->tail);
+		publish_cursor(&peer.tx->head, peer.tx->tail);
 		write_record(peer.rx, peer.rx_bytes, rx, msg, n);
 	}
 	return msg->length;
@@ -120,7 +137,7 @@ static int enqueue(struct message *msg)
 static int drain(struct ring *r)
 {
 	unsigned int cap = READ_ONCE(r->capacity);
-	unsigned int head = r->head, tail = smp_load_acquire(&r->tail);
+	unsigned int head = READ_ONCE(r->head), tail = load_cursor(&r->tail);
 
 	if (cap != peer.rx_bytes || tail >= cap || head >= cap)
 		return -2;
@@ -143,7 +160,7 @@ static int drain(struct ring *r)
 			return -2;
 		list_move_tail(&p->link, &inbox[channel]);
 		head = advance(head, n, cap);
-		smp_store_release(&r->head, head);
+		publish_cursor(&r->head, head);
 	}
 	return 0;
 }
@@ -276,7 +293,7 @@ static long isc_ioctl(struct file *file, unsigned int cmd, unsigned long addr)
 			return -EFAULT;
 		return user_result(rc);
 	default:
-		return peer.loopback ? isc_memory_ioctl(file, cmd, arg) : -ENODEV;
+		return isc_memory_ioctl(file, cmd, arg);
 	}
 }
 
@@ -324,6 +341,9 @@ static int __init isc_init(void)
 	rc = isc_link_open(&peer, vm);
 	if (rc)
 		return rc;
+	rc = isc_memory_init(&peer);
+	if (rc)
+		goto close_link;
 	major = register_chrdev(0, "isc", &isc_ops);
 	if (major < 0) {
 		rc = major;
@@ -337,7 +357,9 @@ static int __init isc_init(void)
 	dev = device_create_with_groups(isc_class, NULL, MKDEV(major, 0), NULL,
 					peer.loopback ? isc_vm_groups : NULL, "isc");
 	if (!IS_ERR(dev)) {
+		wmb();
 		WRITE_ONCE(peer.rx->state, 3);
+		wmb();
 		return 0;
 	}
 	rc = PTR_ERR(dev);
@@ -345,6 +367,7 @@ static int __init isc_init(void)
 unregister:
 	unregister_chrdev(major, "isc");
 close_link:
+	isc_memory_exit();
 	isc_link_close(&peer);
 	return rc;
 }
@@ -354,8 +377,8 @@ static void __exit isc_exit(void)
 	device_destroy(isc_class, MKDEV(major, 0));
 	class_destroy(isc_class);
 	unregister_chrdev(major, "isc");
-	isc_link_close(&peer);
 	isc_memory_exit();
+	isc_link_close(&peer);
 }
 module_init(isc_init);
 module_exit(isc_exit);
