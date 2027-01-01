@@ -72,6 +72,32 @@ the emulator affect elapsed times. Compare matched pairs with the same worker
 budget. CPU time and peak RSS from guest `wait4` are reported separately for
 the sink and parser, whose memory peaks can occur at different times.
 
+### Compare two ARM sinks with rendering enabled
+
+Set `AVH_VIDEO_BASELINE` to a previous static ARM executable to compare it
+with the current one on the same Linux 6 kernel. For example, with a saved
+baseline and a newly built candidate, run
+
+```sh
+AVH_VIDEO_BASELINE="$tmp/previous/avh-video-sink" AVH_BENCH_CPUS=1 AVH_RUNS=4 \
+    drivers/lts/projection/video/sustained.sh out/lts out/lts "$tmp/bin/avh-video-sink"
+```
+
+In this mode only the second kernel directory is used. Its `lab.cpio.gz` must
+contain the matching `lib/vfb.ko`. Omitting the third argument selects the sink
+from that archive. Each pair boots four fresh 156 MiB VExpress guests, one for
+each executable and input path. All four receive the same clip and initramfs.
+Every guest starts with a blank virtual framebuffer and an empty GStreamer
+registry. The timer includes conversion and rendering to the virtual panel.
+After the decoder exits, the guest compares all 806,400 final RGB565 bytes
+against a host conversion of frame 120. It also requires the first-frame
+notification and the same visible YUV checks as the kernel comparison.
+
+The summary identifies the two executables as `baseline` and `candidate`,
+and records the paired time difference in microseconds. A negative difference
+means the candidate completed sooner. Compare multiple pairs under similar
+host load. QEMU shares the host CPUs with other builds and guests.
+
 ### Guest panel check
 
 On the host, place these three generated files and the ARM tool in a disposable lab initramfs. The host reference uses the installed decoder and a separate Rust conversion so the check does not depend on a particular x264 version.

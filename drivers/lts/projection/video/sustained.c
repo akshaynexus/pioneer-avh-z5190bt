@@ -111,7 +111,11 @@ extern int clock_gettime(int, struct time_pair *);
 extern int memcmp(const void *, const void *, u32);
 static char *env[] = { "LD_LIBRARY_PATH=/lib", 0 };
 static char *parser[] = { "/bin/parser", 0 };
+#ifdef RENDER
+static char *decoder[] = { "/bin/avh-video-sink", "/dev/fb0", 0 };
+#else
 static char *decoder[] = { "/bin/avh-video-sink", "--check", 0 };
+#endif
 
 static u32 now_us(void)
 {
@@ -202,7 +206,9 @@ void _start(void)
 	if (fd >= 0)
 		CHECK(!close(fd));
 	run(fd >= 0);
+#ifndef RENDER
 	run(fd < 0);
+#endif
 	dprintf(1, "AVH-VIDEO-SUSTAINED-PASS\n");
 	_exit(0);
 }
