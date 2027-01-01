@@ -27,7 +27,12 @@ These addresses are ARM virtual addresses in the pinned India build.
 ## Bounds and fallback
 
 The controller consumes a single announcement with a fresh playback
-snapshot. [The bridge](../panel/src/home/art.rs) checks focus, session and
+snapshot. The common status bank from `0x20393328` holds the folder
+and file numbers at offsets `0x2ac` and `0x2ae`. The comparison at
+`0x20369880` ignores the folder when byte `0x2d2` is nonzero. Material
+uses the same identity to reject an announcement deferred across a file or
+session change, even when the displayed tags are identical.
+[The bridge](../panel/src/home/art.rs) checks focus, session and
 track, snapshots the bounded record into its private drawing surface and
 compares it to the slot again before publishing. It repaints that surface
 even on decoder failure. The slot pointer and event data never enter

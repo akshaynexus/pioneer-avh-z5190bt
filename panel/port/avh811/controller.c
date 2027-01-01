@@ -450,7 +450,7 @@ static void deactivate_services(void) {
     state.last_fb_source = 0;
     state.last_fb_state = 0;
     state.last_fb_item = 0;
-    avh_art_request = 0;
+    avh_art_request.code = 0;
     if (state.light.active && owner() && back())
         avh_light_restore_stock(&state.light);
     avh_light_reset(&state.light);
@@ -1038,8 +1038,8 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
         return;
     uint32_t sess = state.session;
     uint32_t src = state.source;
-    if (src != MATERIAL_USB || !sess)
-        avh_art_request = 0;
+    if (src != MATERIAL_USB || !sess || sess != avh_art_request.session)
+        avh_art_request.code = 0;
 #ifdef AVH_VM_DISPLAY
     if (sess && src == MATERIAL_BLUETOOTH && word(VM_MEDIA_BASE)) {
         if (state.vm_session == sess && state.vm_seq == VM_MEDIA->seq)
@@ -1114,7 +1114,7 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
             }
             /* Bind an announcement to one fresh playback snapshot. Never
              * reuse an old slot just because the track or grant changed. */
-            if (avh_art_request) {
+            if (avh_art_request.code) {
                 if (reported_front == AVH_SYS_USB && src == MATERIAL_USB &&
                     stock_usb_media_type() == 1 && !stock_ext_mode() &&
                     stock_front_source() == front && !load(&state.lost) &&
@@ -1123,7 +1123,7 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
                     avh_art_read(&job);
                     issue(ART, now, 0, &job, 0, 0);
                 }
-                avh_art_request = 0;
+                avh_art_request.code = 0;
             }
         }
     }
@@ -2483,10 +2483,11 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
      * Observe artwork announcements and forward them untouched. */
     if (!ctx && msg && msg->kind == 0x15 && !msg->target &&
         (msg->x == AVH_ART_USB_EVENT || msg->x == AVH_ART_IPOD_EVENT) &&
-        reserved() && stock_front_source() == AVH_SYS_USB) {
-        avh_art_event((uint32_t)msg->x, (const void *)(uintptr_t)(uint32_t)msg->y);
-        if (avh_art_request)
-            state.want_query = 1;
+        ready() && !load(&state.bypass) && !load(&state.lost) &&
+        load(&state.visible) && state.source == MATERIAL_USB && state.session &&
+        stock_front_source() == AVH_SYS_USB) {
+        avh_art_event((uint32_t)msg->x, (const void *)(uintptr_t)(uint32_t)msg->y, state.session);
+        state.want_query = 1;
     }
     if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
         ready() && !load(&state.bypass)) {

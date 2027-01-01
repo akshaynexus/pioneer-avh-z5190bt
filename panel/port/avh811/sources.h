@@ -944,6 +944,17 @@ static inline void avh_times(struct material_now *out, int32_t elapsed, int32_t 
         out->position_ms = out->duration_ms;
 }
 
+/* Pioneer's artwork producer at 0x20369880 compares the USB folder
+ * and file numbers in the common status bank. In its alternate mode
+ * (+0x2d2 nonzero), only the file number participates. Two files can
+ * have identical title, artist and duration and still need new artwork. */
+static inline uint32_t avh_usb_file(void) {
+    const volatile uint8_t *bank = stock_bt_control_bank();
+    if (!bank) return 0;
+    uint32_t folder = bank[0x2d2] ? 0 : bank[0x2ac] | (bank[0x2ad] << 8);
+    return (folder << 16) | bank[0x2ae] | (bank[0x2af] << 8);
+}
+
 static inline int avh_source_playback(uint32_t session, uint32_t source,
                                       struct material_now_with_album *report) {
     if (!report || session == 0u || source < MATERIAL_BLUETOOTH || source > MATERIAL_AUX)
@@ -1048,6 +1059,7 @@ static inline int avh_source_playback(uint32_t session, uint32_t source,
         hash = avh_fnv1a_text(hash, out->artist, sizeof out->artist);
         hash = avh_fnv1a_u32(hash, mtype);
         hash = avh_fnv1a_u32(hash, out->duration_ms);
+        if (mtype == 1) hash = avh_fnv1a_u32(hash, avh_usb_file());
         out->item = hash ? hash : 1u;
         return 1;
     }

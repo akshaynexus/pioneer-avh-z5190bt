@@ -1089,6 +1089,7 @@ pub(super) fn usb_art(image: &[u8], state: u32) -> String {
         f.set_stock_av(16, AVAIL_ALL, 2);
         let b = &f.b;
         let d = &b.d;
+        d.write(STSMNG_COMMON + 0x2ac, &[1, 0, 1, 0]);
         d.write(STSMNG_DISP + 3, &[3]);
         d.write(STSMNG_DISP + 0x1f6fc, &[4]);
         d.write(STSMNG_TEXT + 152, b"\x02\x09\x00Track A\0");
@@ -1142,16 +1143,25 @@ pub(super) fn usb_art(image: &[u8], state: u32) -> String {
         announce(1);
         show(3620, &mut site);
         assert!(raw() != plain);
+        // A queued event for file 1 must not put its image on a different
+        // file, even if every displayed metadata field is unchanged.
+        announce(1);
+        d.write(STSMNG_COMMON + 0x2ae, &[2]);
+        show(3660, &mut site);
+        assert!(raw() == plain, "late event reused on a different USB file");
+        announce(1);
+        show(3700, &mut site);
+        assert!(raw() != plain);
         d.write(STSMNG_TEXT + 152, b"\x02\x09\x00Track B\0");
         b.forward_key(5, 9, 0);
-        show(3660, &mut site);
+        show(3740, &mut site);
         let next = raw();
         announce(2);
-        b.tick(3700);
+        b.tick(3780);
         assert!(raw() == next, "a new track inherited the last cover");
         d.put(SLOT + 12, u32::MAX);
         announce(1);
-        b.tick(3740);
+        b.tick(3820);
         assert!(raw() == next, "invalid slot length accepted");
         assert_eq!(d.bytes(SELECTOR, 6), [0x11, 0, 0, 0, 0, 0]);
         b.check_stack();

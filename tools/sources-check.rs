@@ -463,9 +463,9 @@ struct mock_env {
     uint32_t log[16][4];
     uint32_t disc_form, disc_state;
     struct stock_text rows[5];
-    uint8_t radio_pty, pad1, bank[0x269], preset_status, preset_page, torn, bad_preset;
+    uint8_t radio_pty, pad1, bank[0x2d3], preset_status, preset_page, torn, bad_preset;
 };
-_Static_assert(sizeof(struct mock_env) == 1644, "mock offsets");
+_Static_assert(sizeof(struct mock_env) == 1748, "mock offsets");
 
 volatile struct mock_env env;
 const struct stock_text *stock_usb_title(void) { return (const struct stock_text *)&env.rows[2]; }
@@ -700,13 +700,16 @@ SECTIONS {{
     const O_R_PTY: u32 = 1018;
     const O_OPERATION: u32 = 1020 + 0x25f;
     const O_PTY_MODE: u32 = 1020 + 0x268;
-    const O_PRESET_STATUS: u32 = O_PTY_MODE + 1;
-    const O_PRESET_PAGE: u32 = O_PTY_MODE + 2;
-    const O_TORN: u32 = O_PTY_MODE + 3;
-    const O_BAD_PRESET: u32 = O_PTY_MODE + 4;
+    const O_USB_FOLDER: u32 = 1020 + 0x2ac;
+    const O_USB_FILE: u32 = 1020 + 0x2ae;
+    const O_USB_FLAT: u32 = 1020 + 0x2d2;
+    const O_PRESET_STATUS: u32 = O_USB_FLAT + 1;
+    const O_PRESET_PAGE: u32 = O_USB_FLAT + 2;
+    const O_TORN: u32 = O_USB_FLAT + 3;
+    const O_BAD_PRESET: u32 = O_USB_FLAT + 4;
 
     let reset_env = || {
-        cpu.write(env_addr, &[0u8; 1644]);
+        cpu.write(env_addr, &[0u8; 1748]);
         cpu.write(env_addr + O_PRESET_STATUS, &[2]);
         cpu.write(env_addr + O_PRESET_PAGE, &[1]);
         cpu.write_u32(env_addr + O_WINDOW, 43);
@@ -1082,7 +1085,7 @@ SECTIONS {{
         cpu.write(addr, &saved);
     }
     for tear in 1..=5 {
-        let saved = cpu.read_bytes(env_addr, 1644);
+        let saved = cpu.read_bytes(env_addr, 1748);
         for (cmd, arg) in [(14, 1), (15, 0)] {
             cpu.write(env_addr + O_TORN, &[tear]);
             assert_eq!(radio(cmd, arg), 0, "torn read {tear}, command {cmd}");
@@ -1262,6 +1265,15 @@ SECTIONS {{
         let n = playback();
         assert_eq!((n.state, n.caps, n.modes), (2, 27, 24));
         assert_eq!((n.title(), n.artist()), ("Café", "Artist"));
+        if front == 16 {
+            cpu.write(env_addr + O_USB_FILE, &[2, 0]);
+            let second = playback().item;
+            assert_ne!(second, n.item, "equal tags on a different file");
+            cpu.write(env_addr + O_USB_FOLDER, &[3, 0]);
+            assert_ne!(playback().item, second);
+            cpu.write(env_addr + O_USB_FLAT, &[1]);
+            assert_eq!(playback().item, second);
+        }
         cpu.write(env_addr + O_ROWS + 74, &[1]);
         cpu.write(env_addr + O_ROWS + 148, &[0]);
         let fallback = playback();

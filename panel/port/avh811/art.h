@@ -34,28 +34,31 @@ struct avh_art_job {
 };
 
 /* Task 31 owns this one-shot hint. Never keep the event payload pointer. */
-static uint32_t avh_art_request;
+static struct { uint32_t code, session, file; } avh_art_request;
 enum { AVH_ART_CLEAR = 1 };
-static inline void avh_art_event(uint32_t code, const void *data) {
+static inline void avh_art_event(uint32_t code, const void *data, uint32_t session) {
     uintptr_t at = (uintptr_t)data;
-    if (at >= 0xa0000000u && at < 0xa1600000u)
-        avh_art_request = *(const volatile uint8_t *)data == 1 ? code : AVH_ART_CLEAR;
+    avh_art_request.code = AVH_ART_CLEAR;
+    avh_art_request.session = session;
+    avh_art_request.file = avh_usb_file();
+    if (at >= 0xa0000000u && at < 0xa1600000u && *(const volatile uint8_t *)data == 1)
+        avh_art_request.code = code;
 }
 
 /* Sample only the two addresses produced by the stock slot getters. */
 static inline void avh_art_read(struct avh_art_job *job) {
-    if (avh_art_request == AVH_ART_CLEAR)
+    if (avh_art_request.code == AVH_ART_CLEAR || avh_art_request.file != avh_usb_file())
         return;
     const uint8_t *slot = stock_art_pending() ? stock_art_spare() : stock_art_current();
     uintptr_t at = (uintptr_t)slot;
     if (at != AVH_ART_BASE && at != AVH_ART_BASE + AVH_ART_SLOT)
         return;
-    uint32_t header = avh_art_request == AVH_ART_USB_EVENT ? 0x10u : 0x21u;
+    uint32_t header = avh_art_request.code == AVH_ART_USB_EVENT ? 0x10u : 0x21u;
     uint32_t length = ((const volatile uint32_t *)(const void *)slot)[3];
     if (!length || length > AVH_ART_SLOT - header)
         return;
     job->slot = slot;
-    job->event = avh_art_request;
+    job->event = avh_art_request.code;
     job->bytes = header + length;
 }
 #endif
