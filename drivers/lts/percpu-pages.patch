@@ -1,0 +1,6 @@
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -6139,2 +6139,2 @@
+-static int percpu_pagelist_high_fraction;
++static int percpu_pagelist_high_fraction = 384;
+ static int zone_highsize(struct zone *zone, int batch, int cpu_online,

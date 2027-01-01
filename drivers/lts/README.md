@@ -47,6 +47,16 @@ build links PCM and video against the ISC symbols it just built. Each
 module is stripped and checked independently before the sorted inventory
 and guest archives are generated.
 
+On the small Gerda memory map the [page allocator](percpu-pages.patch)
+starts with `vm.percpu_pagelist_high_fraction=384`. This sets the high mark at about
+1/384 of each zone across all per-CPU free lists, subject to the kernel's minimum
+of four allocation batches. On the 256 MiB guest the high mark is about
+82 pages per CPU, close to the 90 on 3.14. The rest stay available to the
+shared allocator. These pages were already reusable, so an increase in
+`MemFree` does not imply the same reduction in working memory. The batch
+size and CMA reservation are unchanged. Writing zero to the sysctl restores
+Linux 6.18's automatic sizing.
+
 The AIC8800D80 test boots a separate guest without any preloaded wireless
 drivers. The same BusyBox watcher and simulated storage, loader, radio,
 disconnect and replug sequence run on 3.14 and 6.18. The latter must load

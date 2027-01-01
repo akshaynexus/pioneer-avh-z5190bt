@@ -11,6 +11,7 @@ busybox uname -a
 busybox grep -q 'avh_lts_vm=1' /proc/cmdline
 busybox grep -q 'arm,vexpress,v2p-ca9' /proc/device-tree/compatible
 [ "$(busybox uname -r)" = "6.18.71-avh-lab" ]
+[ "$(busybox cat /proc/sys/vm/percpu_pagelist_high_fraction)" = 384 ]
 if busybox grep -qw avh_gerda_vm=1 /proc/cmdline; then
     . /bin/check-guest.sh
     echo AVH-GERDA-DRIVERS-PASS

@@ -8,6 +8,11 @@ bash "$here/board/integrate.sh" "$kernel"
 cd "$kernel"
 export ARCH=arm LLVM=1 KBUILD_BUILD_USER=avh KBUILD_BUILD_HOST=lts
 export KBUILD_BUILD_TIMESTAMP="2026-12-23 00:00:00 +0000" KBUILD_BUILD_VERSION=1
+# Limit per-CPU free lists before the initramfs is unpacked. A late sysctl
+# leaves early boot pages on the local lists until the next drain.
+if ! grep -Fxq 'static int percpu_pagelist_high_fraction = 384;' mm/page_alloc.c; then
+    patch -s --fuzz=0 -p1 --no-backup-if-mismatch < "$here/percpu-pages.patch"
+fi
 # Keep -Os for most of the image. The per-object flags follow the global
 # option in Kbuild and cover process launch, page faults, the XZ root and
 # the socket path used by the compositor. Do not change the ARM ABI, PAN,
