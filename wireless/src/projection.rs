@@ -16,6 +16,7 @@ const LAB: &str = "/mnt/livi/avh-projection-lab";
 const APP: &str = "/mnt/livi/avh-receiver";
 const STATUS: &str = "/tmp/projected.status";
 const BOARD: &str = "/tmp/projected.json";
+const INPUT_READY: &str = "/mnt/livi/receiver/input-ready";
 
 pub(super) fn requested() -> Result<bool> {
     Ok(fs::read_to_string("/proc/cmdline")?
@@ -66,7 +67,7 @@ fn exercise_input(touch: &mut fs::File, android: bool) -> Result<Vec<u8>> {
     };
     super::wait_for(
         || {
-            (!android || Path::new("/mnt/livi/receiver/input-ready").exists())
+            (!android || Path::new(INPUT_READY).exists())
                 && PanelControl::Status
                     .request()
                     .is_ok_and(|s| s.contains("display=projection "))
@@ -268,10 +269,28 @@ pub(super) fn exercise(controllers: &radios::Controllers) -> Result<()> {
         &["-t", "configfs", "configfs", "/tmp/avh-usb"],
     )?;
     let mut controller = audio_peer("android-auto")?;
+    let attached = Instant::now();
     let mut cable = Service(
         Command::new(LAB)
             .args(["--lab-usb-material", ROOT])
             .spawn()?,
+    );
+    // Unlike the wireless session there is no LINK report on USB. The
+    // previous phone's marker was removed above. Wait for this peer's
+    // input channel before timing focus and pixels. Its 50 s session
+    // deadline still covers enumeration, negotiation, input and teardown.
+    while !Path::new(INPUT_READY).try_exists()? {
+        if let Some(status) = cable.0.try_wait()? {
+            return Err(format!("USB phone exited before opening input ({status})").into());
+        }
+        if attached.elapsed() >= Duration::from_secs(50) {
+            return Err("USB phone did not open the input channel".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    println!(
+        "USB phone input ready after {} ms",
+        attached.elapsed().as_millis()
     );
     let reference = exercise_input(&mut touch, true)?;
     if !cable.0.wait()?.success() || !controller.0.wait()?.success() {
