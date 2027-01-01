@@ -17,7 +17,7 @@ trees=(docs drivers/lts src controls state radio-check panel prototype audio rec
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
 files=(drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh}
     .gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.sh
-    tools/alignment-check.c tools/pairing-check.c tools/phone-volume-check.c tools/kernel-workload.c tools/stream-sink.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
+    tools/alignment-check.c tools/pairing-check.c tools/phone-volume-check.c tools/prefs-check.c tools/kernel-workload.c tools/stream-sink.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
 for path in "${trees[@]}"; do
     [[ -d $path && ! -L $path ]] || fail "Missing or linked source directory: $path"
 done

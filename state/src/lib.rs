@@ -23,6 +23,7 @@ pub mod connection;
 #[cfg(not(target_os = "none"))]
 pub mod panel_packet;
 mod picture;
+pub mod prefs;
 #[cfg(not(target_os = "none"))]
 pub mod projection_input;
 mod sound;

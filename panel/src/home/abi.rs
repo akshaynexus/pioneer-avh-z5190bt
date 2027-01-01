@@ -20,6 +20,9 @@ use super::{token, SoundIntent};
 #[path = "native_bridge.rs"]
 mod native_bridge;
 #[cfg(any(test, target_os = "none"))]
+#[path = "native_prefs.rs"]
+mod native_prefs;
+#[cfg(any(test, target_os = "none"))]
 #[path = "native_sound.rs"]
 mod native_sound;
 #[cfg(test)]

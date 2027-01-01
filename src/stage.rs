@@ -535,7 +535,7 @@ fn build_dap_binaries(tmp: &str, workers: &str, spp_profiles: u8) -> Result<()> 
             && (entry.file_name() == "Makefile"
                 || matches!(
                     path.extension().and_then(|ext| ext.to_str()),
-                    Some("c" | "h" | "ld" | "S")
+                    Some("c" | "h" | "ld" | "S" | "sh")
                 ))
         {
             fs::copy(path, source.join(entry.file_name()))?;
@@ -563,7 +563,8 @@ fn build_dap_binaries(tmp: &str, workers: &str, spp_profiles: u8) -> Result<()> 
 /// Repack stock `analysis/resources/rootfs.squashfs` (128 KiB XZ) with the
 /// native ARMv7 hard-float real-time stereo ALSA PCM library
 /// (`libavh_dap.so`), `funcmng` ISC bridge (`libavh_isc_bridge.so`), CLI tool
-/// (`avh-dap-ctl`), five same-basename `execve` wrappers (keeping every stock
+/// (`avh-dap-ctl`), the Material preference store (`avh-prefsd` and its
+/// `S71avh-prefs` starter), five same-basename `execve` wrappers (keeping every stock
 /// binary byte-identical under `/usr/lib/avh/real/<name>`), and — when built
 /// via `./drivers/aic8800/build.sh` — the ABI-verified Linux 3.14.19 AIC8800D80
 /// USB Wi-Fi 6 kernel modules, U02 firmware, `aic-modeswitch` helper, and
@@ -581,7 +582,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         "mediaplay",
         "funcmng",
     ];
-    let artifacts: [(&str, &str); 9] = [
+    let artifacts: [(&str, &str); 11] = [
         // AVRCP volume works independently of wireless projection. With a zero
         // SPP profile mask, the adapter leaves stock RFCOMM registrations alone.
         (
@@ -608,6 +609,9 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         ("usr/bin/bluetooth", "linux-dap/build/arm/wrap/bluetooth"),
         ("usr/bin/mediaplay", "linux-dap/build/arm/wrap/mediaplay"),
         ("usr/bin/funcmng", "linux-dap/build/arm/wrap/funcmng"),
+        // Material preferences on /data. The funcmng bridge forwards to it.
+        ("usr/sbin/avh-prefsd", "linux-dap/build/arm/avh-prefsd"),
+        ("etc/init.d/S71avh-prefs", "linux-dap/avh-prefs-init.sh"),
     ];
 
     let wifi_artifacts = [
@@ -866,10 +870,10 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         }
         run(&mut builder)?;
 
-        // Verify exact readback of all relocated stock ELFs, all 8 DAP binaries,
+        // Verify exact readback of all relocated stock ELFs, all added binaries,
         // and all included wireless drivers, helpers and configuration.
         let built = snapshot(&candidate, &format!("{tmp}/built.pf"))?;
-        let extra = 10
+        let extra = 12
             + if include_wifi {
                 wifi_artifacts.len() + 2
             } else {

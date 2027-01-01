@@ -29,11 +29,13 @@
  *   - If ALL checks and bounds pass: writes /run/avh-dap.bin (or $AVH_DAP_CFG_PATH)
  *     via avh_dap_cfg_write() and loops to call real ISC_read() again so funcmng
  *     never sees the private 0xd4 frame.
+ *   - PRF1 preference requests (avh_prefs_protocol.h) are forwarded to
+ *     avh-prefsd and consumed the same way.
  *   - Any non-matching frame, error (real_rc <= 0), or ch != 1 is returned
  *     immediately and verbatim with exact errno and buffer bytes untouched.
  */
 #include "avh_dap_cfg.h"
-#include "avh_volume_socket.h"
+#include "avh_prefs_socket.h"
 
 typedef int (*fn_ISC_read_t)(int ch, void *buf, int len);
 
@@ -190,6 +192,13 @@ AVH_EXPORT int ISC_read(int ch, void *buf, int len) {
             int saved = errno;
             const uint8_t *p = (const uint8_t *)buf + 8;
             if (vol_request(p)) volume_forward(p);
+            errno = saved;
+            continue;
+        }
+
+        if (real_rc <= len && prefs_frame((const uint8_t *)buf, real_rc)) {
+            int saved = errno;
+            prefs_forward((const uint8_t *)buf + 8, real_rc - 8);
             errno = saved;
             continue;
         }

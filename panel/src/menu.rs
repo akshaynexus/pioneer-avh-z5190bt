@@ -854,6 +854,8 @@ fn native_note(id: &str, m: &Panel) -> Option<&'static str> {
         "picture" | "source_picture" => {
             "Picture edits target the current receiver input. Other banks are previews."
         }
+        "theme" if m.prefs_kept => "Theme, accent and Home clock are kept across restarts.",
+        "touch" if m.prefs_kept => "Touch filter and calibration are kept across restarts.",
         "theme" => "Theme, accent and Home clock apply now. Not saved across reboot.",
         "touch" => "Touch filter and calibration apply now. Not saved across reboot.",
         "screen" => "Screen fit applies to the current video input or USB photos.",
@@ -1675,14 +1677,14 @@ impl Panel {
                 "Default".into()
             }
             "fine_cal" if s.touch_grid.is_some() => {
-                if self.factory_home {
+                if self.session_only() {
                     "Active (session)".into()
                 } else {
                     "Saved".into()
                 }
             }
             "calibrate" if s.calibration != [0; 4] => {
-                if self.factory_home {
+                if self.session_only() {
                     "Active (session)".into()
                 } else {
                     "Saved".into()
@@ -2084,7 +2086,7 @@ impl Frame {
         self.p.note(
             Area(116, 428, 696, 39),
             if full && !(m.factory_home && matches!(id, "measure" | "autoeq" | "update")) {
-                if m.factory_home {
+                if m.session_only() {
                     "12 session favorites pinned. Unpin one to add another."
                 } else {
                     "12 favorites saved. Unpin one to add another."
@@ -2596,8 +2598,10 @@ impl Frame {
 
         self.p.note(
             Area(116, 428, 696, 39),
-            if full {
+            if full && m.session_only() {
                 "12 session favorites pinned. Unpin one to add another."
+            } else if full {
+                "12 favorites saved. Unpin one to add another."
             } else {
                 native_note("projection", m).unwrap_or("")
             },
@@ -2657,8 +2661,10 @@ impl Frame {
                 .label(r, label, 16, if shaded { t.on_shade } else { t.key });
             self.add(r, act);
         }
-        let footer = if full {
+        let footer = if full && m.session_only() {
             "12 session favorites pinned. Unpin one to add another.".into()
+        } else if full {
+            "12 favorites saved. Unpin one to add another.".into()
         } else {
             format!(
                 "{total} / {} events buffered  ·  Scroll offset {}",
@@ -2702,7 +2708,7 @@ impl Frame {
                         .label(Area(126, 241, 676, 43), "No favorites yet", 23, t.text);
                     self.p.text(
                         Area(126, 290, 676, 36),
-                        if m.factory_home {
+                        if m.session_only() {
                             "Tap the star on a settings page to pin it for this session."
                         } else {
                             "Tap the star on a settings page to pin it here."
@@ -2773,7 +2779,11 @@ impl Frame {
                     ),
                     (true, _) => (
                         "Reset display and touch?",
-                        "Resets display and touch for this session and may change Pioneer brightness.",
+                        if m.session_only() {
+                            "Resets display and touch for this session and may change Pioneer brightness."
+                        } else {
+                            "Resets display and touch and may change Pioneer brightness."
+                        },
                         "Reset",
                     ),
                     (false, "reset_picture") => (
@@ -2911,7 +2921,11 @@ impl Frame {
                     if m.factory_home {
                         self.p.text(
                             Area(116, 446, 696, 28),
-                            "Tap the center of each target · Active for this session only",
+                            if m.session_only() {
+                                "Tap the center of each target · Active for this session only"
+                            } else {
+                                "Tap the center of each target · Kept across restarts"
+                            },
                             15,
                             t.hint,
                             false,
@@ -2922,7 +2936,7 @@ impl Frame {
                     self.header("Touch calibration", true, m.factory_home);
                     self.p.label(
                         Area(150, 178, 628, 48),
-                        if m.factory_home {
+                        if m.session_only() {
                             "Touch calibration active"
                         } else {
                             "Touch calibration saved"
@@ -2930,7 +2944,7 @@ impl Frame {
                         23,
                         t.text,
                     );
-                    if m.factory_home {
+                    if m.session_only() {
                         self.p.text(
                             Area(150, 224, 628, 32),
                             "Applies for this session only. Resets on return to Pioneer.",

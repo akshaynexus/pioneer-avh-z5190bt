@@ -167,6 +167,9 @@ pub struct Panel {
     pub receiver_build: bool,
     /// A stock window manager is available as a live return destination.
     pub factory_home: bool,
+    /// The optional Linux store confirmed that Material preferences survive a
+    /// restart. Never assumed: stock Linux leaves this false.
+    pub prefs_kept: bool,
     /// Receiver passed placeholder minute 0 instead of a valid board RTC time.
     pub time_unset: bool,
     /// Temporary, never serialized. The owner's measured values are
@@ -236,6 +239,10 @@ impl Panel {
             settings,
             ..Self::default()
         }
+    }
+    /// Stock Linux and an unconfirmed store can only promise the current session.
+    pub fn session_only(&self) -> bool {
+        self.factory_home && !self.prefs_kept
     }
     /// Rear/Subwoofer output switch is safe ONLY in Standard mode with Source OFF and ext_mode == 0.
     pub(crate) fn rear_output_allowed(&self) -> bool {

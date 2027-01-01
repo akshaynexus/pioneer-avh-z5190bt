@@ -6,9 +6,19 @@ Material 07 (native India 8.11 controller link), Material 06 (portable ARM appli
 
 The [receiver audit](MATERIAL-PARITY.md) covers all 65 settings pages. It distinguishes receiver controls, session preferences, and actions that open a Pioneer screen.
 
-**Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Material keeps preferences, up to 12 starred **Favorites** and source tile order in memory for this boot only. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
+**Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
 
 Tap **Pioneer** for the factory interface. Tap **Material UI** on factory Home or the expanded AV grid, or press **Home** to return after priority screens clear. Touching Home during the boot delay is a separate bypass. See [native behavior](NATIVE.md).
+
+### Keeping preferences across restarts
+
+The standard controller package keeps Material preferences in memory for this boot. With the matching **Linux overlay 823 or later**, open **Display & touch → Theme & clock** or **Touch response**. The note changes when the receiver confirms persistent storage. If the note says changes last for this session, you can still use all the controls.
+
+Material saves up to 12 **Favorites**, source tile order, theme, accent, contrast, Day colors, built-in backgrounds, clock display, date order, local time offset, keyboard layout, touch filtering and calibration. It leaves the receiver clock untouched. An active Schedule keeps its current clock offset when a saved profile arrives.
+
+Edits are grouped after two quiet seconds. Consecutive writes wait at least five seconds after the previous confirmation. Power loss before a save completes can discard recent edits. With no writable storage or no service reply, the controller keeps working in memory and retries. A RAM-backed data partition stays session-only.
+
+The [preference service](NATIVE.md#material-preference-service) excludes audio, speaker routing, picture banks, dimmer mode, brightness, Sunlight, PINs and pairing data. The service and controller have been tested separately in emulation. A physical restart remains unverified.
 
 ### Sound and speaker setup
 
@@ -27,7 +37,7 @@ Tap **Pioneer** for the factory interface. Tap **Material UI** on factory Home o
 
 ### Display, dimmer and clock
 
-Material starts in **Dark** with Day at 48/48 and Night at 14/48. **Display & touch → Theme & clock → Appearance** controls the palette independently. The Home sun/moon button overrides **Follow dimmer**.
+The default appearance is **Dark** with Day at 48/48 and Night at 14/48. **Display & touch → Theme & clock → Appearance** controls the palette independently. The Home sun/moon button overrides **Follow dimmer**.
 
 1. Open **Display** on the rail. Select **Day** or **Night** and adjust each level. Either button selects **Manual**. Brightness edits request a new level from Pioneer. **Sunlight** temporarily requests 48 with a light, high-contrast palette. **Exit sunlight** restores your choices. Night mode or a Night illumination report disables Sunlight.
 2. Under **Display & touch → Brightness & dimmer → Dimmer trigger**, choose **Headlights** to follow Pioneer’s reported Day/Night mode or **Schedule** to follow Material time. Give **Night starts** and **Day starts** different times. Selecting either trigger requests the current level. Reselect it after returning from Pioneer to resume automatic requests.

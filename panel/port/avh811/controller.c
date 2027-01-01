@@ -501,6 +501,10 @@ static void abandon(void) {
         invalidate();
 }
 
+/* vol_get() for the shared service 16 frames. */
+#include "../../../linux-dap/avh_phone_volume.h"
+#include "prefs.h"
+
 struct request {
     uint32_t op, ms, value, local;
     const void *payload;
@@ -514,7 +518,7 @@ enum {
     PLAYBACK = 104,
     PROJECTION = 105,
     SEED = 106,
-    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG
+    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG, PREFS
 };
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
@@ -545,6 +549,7 @@ static int32_t application(void *arg) {
                 return clk;
             state.local = r->local;
         }
+        (void)prefs_apply(); /* Resume paints whatever has arrived. */
         flags = material_resume();
         if (flags >= 0 && (state.return_home & RETURN_TO_HOME)) {
             struct material_info tmp;
@@ -556,6 +561,10 @@ static int32_t application(void *arg) {
             flags |= hflags;
         }
         if (flags >= 0) state.return_home = 0;
+    } else if (r->op == PREFS) {
+        flags = prefs_apply();
+        if (!load(&state.focus))
+            return flags; /* Hidden: no frame or grant to publish. */
     } else if (r->op == HIDE) {
         return material_suspend(load(&state.focus));
     } else if (r->op == CLOCK) {
@@ -648,6 +657,8 @@ static int32_t application(void *arg) {
     state.peak = material_heap_peak();
     state.page = s.page;
     state.detail = s.detail;
+    if (s.revision != state.revision || !pf.have)
+        prefs_capture();
     state.revision = s.revision;
     state.sound_revision = s.sound_revision;
     state.brightness = s.brightness;
@@ -2241,6 +2252,15 @@ static void check_hidden_music(uint32_t now) {
     }
 }
 
+/* Loads once Material has started and saves later edits, shown or hidden. */
+static void sync_preferences(uint32_t now) {
+    if (!state.started || load(&state.disabled) || load(&state.bypass))
+        return;
+    prefs_poll(now);
+    if (prefs_unapplied() && !load(&state.pressed) && !state.pending)
+        (void)issue(PREFS, now, 0, 0, 0, 0);
+}
+
 /* Called on task 31 after each ordinary message. The original event drain
  * still handles source, priority, popup, camera and update transitions. */
 uint32_t avh_drain(void) {
@@ -2384,6 +2404,7 @@ uint32_t avh_drain(void) {
         }
     }
     clear_contacts();
+    sync_preferences(now); /* Issue Rust calls while we still hold the lease. */
     dispatch_native_actions(now, root);
     return result;
 }

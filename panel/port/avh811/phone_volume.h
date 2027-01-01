@@ -9,7 +9,11 @@ static struct {
     uint8_t generation;
 } pv;
 
+#ifndef AVH_ISC_OTHER
+#define AVH_ISC_OTHER(msg) ((void)(msg))
+#endif
 static void phone_volume_receive(const uint8_t *msg) {
+    AVH_ISC_OTHER(msg); /* prefs.h shares this slot; magics differ. */
     if (!msg || vol_get(msg) != (0xd40000u | VOL_SERVICE) ||
         msg[4] != VOL_LENGTH || msg[5]) return;
     const uint8_t *p = msg+6;

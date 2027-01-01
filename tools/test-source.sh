@@ -18,9 +18,11 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     panel/src/home/native_tone.rs panel/port/avh811/tone.h
     audio/src/main.rs receiver/platform/profiles.rs wireless/src/boot.rs viewer/src/main.rs
     linux-dap/{Makefile,avh_arm_crt.S,avh_arm_glibc219.ld,avh_dap_alsa.c,avh_audio_status.h}
+    linux-dap/{avh_prefsd.c,avh-prefs-init.sh,avh_prefs_protocol.h,avh_prefs_socket.h,test-prefs.sh,test_prefs.c}
+    state/src/prefs.rs panel/src/home/native_prefs.rs panel/port/avh811/prefs.h tools/{native_prefs.rs,prefs-check.sh}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
-    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,kernel-workload.c,stream-sink.c}
+    tools/{probe.rs,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
     drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
     drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}
     drivers/lts/projection/{Cargo.toml,Cargo.lock,prepare.sh,prepare-cp.sh,src/main.rs,src/cp.rs,src/cp_wired.rs,vexpress.h,video/sink.c,video/reference.rs,audio/avh-phone-audio.c}

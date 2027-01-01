@@ -3383,6 +3383,10 @@ fn main() {
             Box::new(|img, st, _, m| native_services::native_actions(img, st, m.avh_call)),
         ),
         (
+            "preferences",
+            Box::new(|img, st, _, _| native_services::prefs::verify(img, st)),
+        ),
+        (
             "material-files",
             Box::new(|img, st, _, m| native_services::ports::catalog::verify(img, st, m.avh_call)),
         ),

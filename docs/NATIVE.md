@@ -39,10 +39,21 @@ The [Dark and Sunlight comparison](LIGHT.md#dark-and-sunlight-under-the-same-sim
 
 ### Session and hardware limits
 
-* Favorites (up to 12), tile order and local preferences stay in RAM for this boot. Pioneer’s retention of changes across restarts is unverified.
+* Stock Linux 820 keeps Material choices for this boot. The optional overlay can restore [selected preferences](SETTINGS.md#keeping-preferences-across-restarts). Pioneer’s retention of its own settings is unverified.
 * Material handles Bluetooth PIN entry and eligible single calls. Device-bound pairing approval, multiple calls and priority screens retain their receiver handlers. Opening Auto EQ measurement or System Information requires explicit confirmation. Firmware installation stays in the factory updater.
 * [Stock Linux 820](NATIVE-WIRELESS.md) supports wired projection. Wireless adapter detection, radio service, phone authentication and actual projection are separate states. The packaged controller alone cannot establish wireless support.
 * Listening presets request stereo EQ and tone adjustments. Phone audio shows the capabilities of CarPlay, Android Auto and Bluetooth. These stock inputs do not deliver an Atmos stream to Material. See [audio limits](NATIVE-AUDIO.md).
+
+### Material preference service
+
+The optional `native-export-linux-dap` overlay installs `/usr/sbin/avh-prefsd` and `/etc/init.d/S71avh-prefs`. The stock `rcS` runs this starter before `funcmng` starts from `inittab`. The starter honors `/tmp/avh-bypass`. The stock data mounter may still be waiting for flash, so the daemon checks for an ext4 mount at `/data` on each request. It neither mounts nor formats anything.
+
+* The [controller](../panel/port/avh811/prefs.h) requests one load after Material starts on Linux 823–9999. A version number only enables the request. A successful load or save enables the UI’s persistence note. A busy reply slot stays with its current owner. Missed replies trigger progressively slower retries.
+* [PRF1 messages](../linux-dap/avh_prefs_protocol.h) use command `0xd4` on service 0 outbound and service 16 for replies. Each payload is 16 or 104 bytes. The existing `funcmng` bridge passes requests to a nonblocking local socket with peer UID checks. The daemon replies via stock `libisc.so`. No additional reader competes for stock messages.
+* The [96-byte record](../state/src/prefs.rs) uses a version, length and CRC-32. The controller validates fields before applying them. Current non-default choices win over a late load. An absent or damaged record is initialized once from the current session. Newer format versions are left alone.
+* The [daemon](../linux-dap/avh_prefsd.c) replaces `/data/conf/avh-prefs.bin` atomically with permissions 0600. It syncs the temporary file before renaming it and syncs the directory before replying. An identical record needs no rewrite. The controller never stores these preferences in Pioneer’s settings keys or the sub-MCU backup mirror.
+
+Run `make -C linux-dap prefs-test` on the host. For the same store and bridge test on ARM, set `ARM_SYSROOT` to an extracted stock root and run `make -C linux-dap prefs-arm-test`. Both use temporary files, simulated mount information and substituted ISC calls. The native build also runs [the controller protocol test](../tools/prefs-check.c) and [a two-boot ARM scenario](../tools/native_prefs.rs) that compares Home pixels after a tile swap and guards stock hardware writes. Physical ISC traffic, flash durability and startup order on a receiver remain unverified.
 
 ## Controller changes and memory
 
@@ -56,7 +67,7 @@ Peak stock heap use on hardware is unknown. An abnormal restart could retain bot
 
 The [native build](../tools/native.sh) requires strict ARM alignment. It uses `-mno-unaligned-access` and checks the controller, task and compact harness objects and linked controller ELF with `llvm-readelf -A`. The CPU attribute must report unaligned access as **Not Permitted**.
 
-All **19 [ARM controller scenarios](../tools/native-check.rs)** must pass. They cover brightness, clock, sound, sources, settings, touch and navigation, Home bypass, delayed input, interrupted gestures, graphics contention, stale frames, popups and camera priority, compact cropping, timeouts and clock wrap, low memory, guard faults, residual memory and service safety, and invalid display formats.
+All [ARM controller scenarios](../tools/native-check.rs) must pass. They cover brightness, clock, sound, sources, settings, preference restore, touch and navigation, Home bypass, delayed input, interrupted gestures, graphics contention, stale frames, popups and camera priority, compact cropping, timeouts and clock wrap, low memory, guard faults, residual memory and service safety, and invalid display formats.
 
 Use the logs from the package you are inspecting. Paths below are relative to `Builds/native-latest/`.
 

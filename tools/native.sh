@@ -138,10 +138,12 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_native_catalog" { catalog = 1 }
         $1 == "material_native_log" { has_log = 1 }
         $1 == "material_native_action_take" { act = 1 }
+        $1 == "material_native_prefs" { prefs = 1 }
+        $1 == "material_native_prefs_restore" { prefs_restore = 1 }
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover && prefs && prefs_restore) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"
@@ -254,6 +256,7 @@ fi
     clang -std=c11 -Wall -Wextra -Werror -Wno-unused-function -O2 tools/alignment-check.c -o "$scratch/alignment-check"
     "$scratch/alignment-check"
     tools/phone-volume-check.sh
+    tools/prefs-check.sh
     rustc --edition=2021 -O -D warnings -L tools/lib tools/alignment-stock.rs -o "$scratch/alignment-stock"
     LD_LIBRARY_PATH=tools/lib "$scratch/alignment-stock"
 ) | tee "$scratch/logs/controls-check.log"

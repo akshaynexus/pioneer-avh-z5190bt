@@ -406,6 +406,8 @@ const LINUX_VERSION: u32 = 0xa01b_991c;
 
 #[path = "native_ports.rs"]
 pub(super) mod ports;
+#[path = "native_prefs.rs"]
+pub(super) mod prefs;
 
 // Replace an external boundary only in this board's volatile guest image.
 fn return_byte(d: &Cpu, vma: u32, value: u8) {

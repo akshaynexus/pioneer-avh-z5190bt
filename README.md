@@ -35,7 +35,7 @@ All 73 Material images are emulated with demo inputs. Seven images come from the
 
 **Display.** Sunlight temporarily increases contrast and requests Pioneer’s maximum daytime backlight. [Compare Dark and Sunlight](docs/LIGHT.md#dark-and-sunlight-under-the-same-simulated-limit) with the same simulated 60% limit on a 100% request. The reference caps are all 100%. Pioneer controls the actual limit. Physical brightness and refresh rate are unmeasured.
 
-**This boot only.** Material keeps up to 12 Favorites, tile order, clock offsets and local preferences in memory. [The settings guide](docs/SETTINGS.md) explains which controls can send changes to Pioneer.
+**Preferences.** Stock Linux keeps Material choices for this boot. The [optional Linux overlay](docs/SETTINGS.md#keeping-preferences-across-restarts) can save 12 Favorites, tile order, theme, clock and touch preferences on persistent storage. Only the emulated controller and Linux service have been tested.
 
 **Day colors.** Open **Display → Day colors** to adjust midtones, contrast and warmth against a gray ramp. Reset colors restores neutral settings. This affects Material in Day mode only.
 

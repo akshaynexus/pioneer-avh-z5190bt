@@ -440,6 +440,8 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         "material_native_log",
         "material_native_action_take",
         "material_native_catalog",
+        "material_native_prefs",
+        "material_native_prefs_restore",
         "MATERIAL_SOURCE",
         "state",
     ] {
@@ -1190,6 +1192,8 @@ mod tests {
             "material_native_log",
             "material_native_action_take",
             "material_native_catalog",
+            "material_native_prefs",
+            "material_native_prefs_restore",
         ];
         assert!(funcs.len() * 4 <= TEXT_LEN);
         for (i, name) in funcs.into_iter().enumerate() {
@@ -1659,6 +1663,8 @@ mod tests {
             "material_native_log",
             "material_native_action_take",
             "material_native_catalog",
+            "material_native_prefs",
+            "material_native_prefs_restore",
         ] {
             let off = sym_offset(name);
             let mut thumb_export = valid.clone();
