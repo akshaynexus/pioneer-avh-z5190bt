@@ -3248,8 +3248,7 @@ fn worker_limit() -> usize {
             thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-        })
-        .clamp(1, 16);
+        });
     let Some(value) = env::var_os("AVH_NATIVE_JOBS") else {
         return jobs;
     };
