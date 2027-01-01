@@ -4,7 +4,9 @@ The host driver binds an accessory bulk interface with class, subclass and
 protocol `ff/ff/00` on `18d1:2d00`, `2d01`, `2d04` and `2d05`. It does not
 probe arbitrary phones or change their USB mode. A userspace client controls
 the initial mode switch. The ARM guest includes a client and a synthetic
-endpoint for testing that exchange on the virtual USB bus.
+endpoint for testing that exchange on the virtual USB bus. On VExpress the
+driver accepts only `dummy_hcd.0`. Physical binding requires a Gerda machine
+(`panasonic,gerdac-hwe`) and explicit `physical=1`. It defaults off.
 
 [The integrated receiver](../projection/README.md) also drives a complete
 test media session through the accessory character device. The USB status
@@ -32,8 +34,9 @@ Material must resume with the same Home frame and accept input again.
 - Poll reports readable data, free write capacity, asynchronous errors
   and unplug. It uses Linux's conventional normal-read and normal-write
   bits. The stock poll routine at image offset `0x263918` also sets the
-  normal-read bit on an idle writable port. The port omits that extra bit
-  to keep an idle read set asleep. Reset preserves open files and reports
+  normal-read bit on an idle writable port. The default keeps an idle read set
+  asleep. The optional `legacy_poll=1` reproduces masks 0x44 when writable
+  and 0x45 with data ready. Reset preserves open files and reports
   `EPIPE` once before resuming transfers.
 - The ARM32 HID ioctls are `0x40045000` for register, `0x40085001` for
   descriptor and `0x40045002` for unregister. HID writes consume a two-byte
@@ -42,6 +45,14 @@ Material must resume with the same Home frame and accept input again.
   option `legacy_hid_index=1` selects the original 8.11 packet numbers.
   For a 141-byte descriptor and 64-byte endpoint zero the respective
   sequences are `0, 64, 128` and `0, 1, 2`.
+
+- HID report writes submit asynchronous control requests with eight slots.
+  When all are occupied, nonblocking writes return `EAGAIN`. A stalled
+  report produces `EPIPE` on the next write. Other transfer errors produce
+  `EIO`. Reset records independent ACS and HID errors. HID flush drains
+  outstanding reports for up to one second, cancels the remainder and clears
+  its saved error. Unregister consumes the two-byte ID despite the ioctl
+  encoding a four-byte argument.
 
 ## Evidence and replay
 
@@ -53,6 +64,13 @@ size by ten. The branch at `0x2643ec` starts reception on first open.
 The descriptor loop at `0x264eb8` passes the packet index and increments
 it at `0x264ed8`. These checks establish specific observations about the
 old implementation. They do not establish complete binary equivalence.
+
+The stock ARM kernel uses a nonblocking slot check at `0xc026c8f0`,
+error handling at `0xc026c9cc`, a two-byte unregister fetch at `0xc026cd58`
+and eight report slots at `0xc026cf30`. HID flush at `0xc026c838` and reset
+at `0xc026d1a4` manage the independent error state. The guest exercises
+both poll modes, reset with both devices open, a stalled asynchronous
+report and recovery. It does not establish physical host timing.
 
 The existing `/bin/aoa-test` entry point runs after `g_avh_lab` loads.
 That gadget requires a VExpress A9 guest and `dummy_udc`. The test also

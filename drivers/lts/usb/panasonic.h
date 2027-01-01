@@ -24,14 +24,15 @@ enum {
 /* The 8.11 IRQ loop uses tst r3, #255 at .text+0x47cc. */
 #define PAN_EP_IRQS	GENMASK(7, 0)
 
-/* Only the isolated RAM implementation exists. The physical controller,
- * DMA mapping, clocks, PHY and interrupt routing remain board work.
+/* Register callbacks run under the controller lock. An optional kick
+ * schedules service when the FIFO was already ready at queue time.
  */
 struct pan_bus {
 	void *ctx;
 	u32 (*read)(void *ctx, unsigned int reg);
 	void (*write)(void *ctx, unsigned int reg, u32 val);
 	int (*push_aligned)(void *ctx, unsigned int fifo, const u8 *data, unsigned int len);
+	void (*kick)(void *ctx);
 };
 
 struct pan_ep {
@@ -59,6 +60,11 @@ struct pan_dev {
 extern const struct resource pan_resources[2][6];
 
 int pan_init(struct pan_dev *dev, struct pan_bus bus, struct usb_gadget_driver *driver);
+void pan_service_ready(struct pan_dev *dev);
+int pan_start(struct usb_gadget *g, struct usb_gadget_driver *driver);
+int pan_stop(struct usb_gadget *g);
+int pan_lab_init(void);
+void pan_lab_exit(void);
 irqreturn_t pan_irq(int irq, void *data);
 
 #endif

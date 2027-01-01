@@ -9,10 +9,6 @@
 #include <linux/unaligned.h>
 #include "panasonic.h"
 
-static bool vm;
-module_param(vm, bool, 0444);
-MODULE_PARM_DESC(vm, "Enable the VExpress differential tests and RAM bus");
-
 struct layout_case { u32 ep, size, start, fifo, dma; };
 struct resource_case { u32 start, end, flags; };
 struct frame_case { u32 raw, expected; };
@@ -39,7 +35,7 @@ struct fixture {
 	struct pan_dev dev;
 	struct usb_gadget_ops ops;
 	struct mutex host_lock;
-	bool attached;
+	bool attached, cancel_in;
 	u32 regs[64];
 	u32 size[9], start[9];
 	struct usb_endpoint_descriptor desc[9];
@@ -167,6 +163,10 @@ static int aligned(void *ctx, unsigned int fifo, const u8 *data, unsigned int by
 	if (bytes % 8 || fifo < P_FIFO || fifo > P_FIFO + 32 || fifo % 4 ||
 	    bytes > sizeof(f->tx) - f->txpos)
 		return -EINVAL;
+	if (f->cancel_in && fifo != P_FIFO) {
+		f->cancel_in = false;
+		return -ECONNRESET;
+	}
 	memcpy(f->tx + f->txpos, data, bytes);
 	f->txpos += bytes;
 	return bytes;
@@ -241,7 +241,7 @@ static int __init endpoint_checks(struct fixture *f)
 	unsigned int i = 0;
 
 	REG(f, P_INTR) = U32_MAX;
-	CHECK(!pan_init(d, (struct pan_bus){f, bus_read, bus_write, aligned}, &test_driver));
+	CHECK(!pan_init(d, (struct pan_bus){f, bus_read, bus_write, aligned, NULL}, &test_driver));
 	CHECK(REG(f, P_CTRL) == 1 && REG(f, P_INTR) == 0x1001);
 	CHECK(d->gadget.ep0->maxpacket == 64 && d->gadget.ep0->maxpacket_limit == 64);
 	for (i = 0; i < ARRAY_SIZE(resources); ++i) {
@@ -523,24 +523,12 @@ struct host_packet {
 #define PAN_HOST_RESET _IO('P', 2)
 #define PAN_HOST_SUSPEND _IO('P', 3)
 #define PAN_HOST_RESUME _IO('P', 4)
+#define PAN_HOST_CANCEL_IN _IO('P', 5)
 static_assert(sizeof(struct host_packet) == 524);
 static atomic_t host_busy = ATOMIC_INIT(0);
 static int requests_left;
 module_param(requests_left, int, 0444);
 MODULE_PARM_DESC(requests_left, "Allocated requests after host close, -1 while registered");
-
-static int start(struct usb_gadget *g, struct usb_gadget_driver *driver)
-{
-	to_fixture(g)->dev.driver = driver;
-	return 0;
-}
-
-static int stop(struct usb_gadget *g)
-{
-	g->speed = USB_SPEED_UNKNOWN;
-	to_fixture(g)->dev.driver = NULL;
-	return 0;
-}
 
 static int pullup(struct usb_gadget *g, int on)
 {
@@ -649,6 +637,12 @@ static long host_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	bool in;
 	int rc;
 
+	if (cmd == PAN_HOST_CANCEL_IN) {
+		mutex_lock(&f->host_lock);
+		f->cancel_in = true;
+		mutex_unlock(&f->host_lock);
+		return 0;
+	}
 	if (cmd == PAN_HOST_RESET || cmd == PAN_HOST_SUSPEND || cmd == PAN_HOST_RESUME) {
 		u32 status = cmd == PAN_HOST_RESET ? PAN_RESET :
 			     cmd == PAN_HOST_SUSPEND ? PAN_SUSPEND : PAN_RESUME;
@@ -711,15 +705,15 @@ static int host_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	}
 	mutex_init(&f->host_lock);
-	rc = pan_init(&f->dev, (struct pan_bus){f, bus_read, bus_write, aligned}, NULL);
+	rc = pan_init(&f->dev, (struct pan_bus){f, bus_read, bus_write, aligned, NULL}, NULL);
 	if (rc) {
 		kfree(f);
 		atomic_set(&host_busy, 0);
 		return rc;
 	}
 	f->ops = *f->dev.gadget.ops;
-	f->ops.udc_start = start;
-	f->ops.udc_stop = stop;
+	f->ops.udc_start = pan_start;
+	f->ops.udc_stop = pan_stop;
 	f->ops.pullup = pullup;
 	f->dev.gadget.ops = &f->ops;
 	f->dev.gadget.name = host->name;
@@ -760,12 +754,12 @@ static struct miscdevice host = {
 	.fops = &host_ops,
 };
 
-static int __init pan_lab_init(void)
+int __init pan_lab_init(void)
 {
 	struct fixture *f;
 	int rc;
 
-	if (!vm || !of_machine_is_compatible("arm,vexpress,v2p-ca9"))
+	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 		return -ENODEV;
 	f = kzalloc(sizeof(*f), GFP_KERNEL);
 	if (!f)
@@ -796,11 +790,7 @@ static int __init pan_lab_init(void)
 	return misc_register(&host);
 }
 
-static void __exit pan_lab_exit(void)
+void __exit pan_lab_exit(void)
 {
 	misc_deregister(&host);
 }
-module_init(pan_lab_init);
-module_exit(pan_lab_exit);
-MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("AVH 8.11 Panasonic device controller core (VExpress conformance only)");

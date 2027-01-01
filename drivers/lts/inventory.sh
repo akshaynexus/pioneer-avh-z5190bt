@@ -19,7 +19,11 @@ classify() {
         */gpio-gerdac.ko) port=gerda-gpio ;;
         */nor-mn.ko) port=gerda-nor ;;
         */aoa-acs.ko|*/aoa-hid.ko) port=aoa-acs.ko ;;
-        */panasonic_udc.ko) port=panasonic_udc.ko; kind=controller-model ;;
+        */panasonic_udc.ko)
+            port=panasonic_udc.ko
+            # Require the opt-in MMIO backend as well as the test controller.
+            llvm-nm --defined-only "$root/lib/$port" | grep -E ' [tT] pan_probe$' >/dev/null
+            ;;
         */g_carplay.ko|*/g_iap2.ko|*/gerda_pcm.ko|*/iscdrv.ko|*/usb_f_iap2.ko|*/vpu.ko|*/i2c-mn.ko)
             port=$module ;;
         */xfrm[46]_mode_*.ko) flag=XFRM ;;

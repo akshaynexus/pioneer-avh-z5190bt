@@ -38,3 +38,8 @@ if ! grep -Fq 'gerda_console_allowed()' "$tree/drivers/tty/serial/8250/8250_core
     patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/gerda-policy.patch"
 fi
 grep -Fq 'gerda_external_hub_allowed()' "$tree/drivers/usb/core/hub.c"
+# The NCM network device moves off its UDC on unbind. A reference to
+# the old net/ class directory otherwise pins the gadget after close.
+if ! grep -Fq 'cleanup_glue_dir(dev, old_glue_dir)' "$tree/drivers/base/core.c"; then
+    patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/../usb/udc-release.patch"
+fi

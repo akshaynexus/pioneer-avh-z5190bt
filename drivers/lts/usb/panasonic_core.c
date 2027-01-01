@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* AVH 8.11 Panasonic USB device controller. The bus has no hardware backend. */
+/* AVH 8.11 Panasonic USB device controller. */
 #include <linux/unaligned.h>
 #include <linux/slab.h>
 #include "panasonic.h"
@@ -243,8 +243,11 @@ static int queue(struct usb_ep *ep, struct usb_request *req, gfp_t flags)
 		list_add_tail(&r->node, &p->queue);
 		if (!p->id)
 			d->phase = PAN_KICK;
-		else if (!p->halted)
+		else if (!p->halted) {
 			wr(d, P_INTR, rd(d, P_INTR) | BIT(p->id));
+			if (d->bus.kick && list_is_singular(&p->queue))
+				d->bus.kick(d->bus.ctx);
+		}
 	}
 	spin_unlock_irqrestore(&d->lock, irq);
 	return rc;
@@ -448,6 +451,33 @@ out:
 	return rc;
 }
 
+/* The stock queue path can prime an idle FIFO immediately. A Linux 6
+ * giveback must not run on the queue call stack (function locks may be
+ * held). The physical backend schedules this pass for newly nonempty EPs.
+ */
+void pan_service_ready(struct pan_dev *d)
+{
+	unsigned long flags;
+	unsigned int i;
+	u32 index;
+
+	spin_lock_irqsave(&d->lock, flags);
+	index = rd(d, P_INDEX);
+	for (i = 1; i < ARRAY_SIZE(d->eps); i++) {
+		struct pan_ep *p = &d->eps[i];
+
+		if (!d->driver || !d->gadget.speed || d->suspended)
+			break;
+		if (!p->active || p->halted || list_empty(&p->queue))
+			continue;
+		wr(d, P_INDEX, i);
+		if (!!(rd(d, p->csr) & BIT(0)) != p->in)
+			service_locked(p);
+	}
+	wr(d, P_INDEX, index);
+	spin_unlock_irqrestore(&d->lock, flags);
+}
+
 static const struct usb_ep_ops ep_ops = {
 	.enable = enable,
 	.disable = disable,
@@ -599,9 +629,8 @@ static int rearm(struct pan_dev *d)
 	return 0;
 }
 
-static int reset_locked(struct pan_dev *d)
+static void quiesce_locked(struct pan_dev *d)
 {
-	struct usb_gadget_driver *driver = d->gadget.speed ? d->driver : NULL;
 	unsigned int i;
 
 	/* stop_activity at .text+0x369c. Prevent requeue during giveback,
@@ -619,6 +648,39 @@ static int reset_locked(struct pan_dev *d)
 		drain_locked(p);
 		p->halted = p->wedged = false;
 	}
+}
+
+int pan_start(struct usb_gadget *g, struct usb_gadget_driver *driver)
+{
+	struct pan_dev *d = container_of(g, struct pan_dev, gadget);
+	unsigned long flags;
+	int rc;
+
+	spin_lock_irqsave(&d->lock, flags);
+	rc = rearm(d);
+	if (!rc)
+		d->driver = driver;
+	spin_unlock_irqrestore(&d->lock, flags);
+	return rc;
+}
+
+int pan_stop(struct usb_gadget *g)
+{
+	struct pan_dev *d = container_of(g, struct pan_dev, gadget);
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->lock, flags);
+	d->driver = NULL;
+	quiesce_locked(d);
+	spin_unlock_irqrestore(&d->lock, flags);
+	return 0;
+}
+
+static int reset_locked(struct pan_dev *d)
+{
+	struct usb_gadget_driver *driver = d->gadget.speed ? d->driver : NULL;
+
+	quiesce_locked(d);
 	spin_unlock(&d->lock);
 	if (driver && d->gadget.udc && driver->reset)
 		usb_gadget_udc_reset(&d->gadget, driver);
@@ -638,6 +700,8 @@ static void power_locked(struct pan_dev *d, bool suspend)
 	if (g->udc && (suspend || d->suspended))
 		usb_gadget_set_state(g, suspend ? USB_STATE_SUSPENDED : d->resume_state);
 	d->suspended = suspend;
+	if (!suspend && d->bus.kick)
+		d->bus.kick(d->bus.ctx);
 	if (!g->speed || !d->driver)
 		return;
 	notify = suspend ? d->driver->suspend : d->driver->resume;

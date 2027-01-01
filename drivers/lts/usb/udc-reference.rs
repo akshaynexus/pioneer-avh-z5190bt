@@ -3,8 +3,12 @@
 #![allow(dead_code)]
 include!("../../../tools/arm_cpu.rs");
 use std::cell::RefCell;
+#[path = "board-reference.rs"]
+mod board;
 #[path = "irq-reference.rs"]
 mod irq;
+#[path = "ncm-reference.rs"]
+mod ncm;
 #[path = "uac2-reference.rs"]
 mod uac2;
 const BASE: u32 = 0x100000;
@@ -384,6 +388,7 @@ fn main() {
     let c = Cpu::new(false);
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
     uac2::clock_requests(&dir);
+    ncm::requests(&dir);
     for (addr, name) in [(BASE, "text"), (0x110000, "rodata"), (0x120000, "data")] {
         c.load(addr, &std::fs::read(dir.join(name)).unwrap());
     }
@@ -398,6 +403,7 @@ fn main() {
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>(),
     );
+    board::vectors(&c, &dir);
     let b = RefCell::new(Bus::default());
     c.with_code_hook(
         BASE,

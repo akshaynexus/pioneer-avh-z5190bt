@@ -116,10 +116,13 @@ static void completed(struct usb_ep *ep, struct usb_request *req)
 
 	spin_lock_irqsave(&p->lock, flags);
 	if (p->connected) {
-		if (req->status)
-			p->failed = true;
-		else if (ep == p->in)
+		/* 8.11 iap2_in_complete +0x2b0 always returns the IN slot.
+		 * A host cancellation must not strand the legacy packet stream.
+		 */
+		if (ep == p->in && (!req->status || p->legacy_poll))
 			p->writable = true;
+		else if (req->status)
+			p->failed = true;
 		else
 			p->readable = true;
 	}
@@ -173,8 +176,13 @@ static ssize_t transfer(struct file *file, char __user *dst, const char __user *
 		memcpy(packet, req->buf, size);
 	}
 	rc = usb_ep_queue(tx ? p->in : p->out, req, GFP_ATOMIC);
-	if (rc)
-		p->failed = true;
+	if (rc) {
+		/* iap2_write +0x5c4 restores readiness after a failed submit. */
+		if (tx)
+			p->writable = true;
+		else
+			p->failed = true;
+	}
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (rc) {
 		wake_up_interruptible(&p->wait);

@@ -66,6 +66,9 @@ static int avh_add_functions(struct usb_configuration *config)
 		if (rc)
 			return rc;
 	}
+#ifdef COMPANION_BOUND
+	COMPANION_BOUND(functions[1]);
+#endif
 #ifdef COMPANION_DESCRIPTORS
 	COMPANION_DESCRIPTORS(functions[1]->fs_descriptors);
 	COMPANION_DESCRIPTORS(functions[1]->hs_descriptors);

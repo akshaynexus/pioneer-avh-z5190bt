@@ -379,6 +379,8 @@ fn exercise(legacy: bool, max_packet: u16, stale: Option<File>) -> io::Result<Fi
     }
     if legacy {
         ncm_frames()?;
+        #[cfg(panasonic)]
+        uac2::ncm(&host, &fs::read(dev.join("descriptors"))?);
     }
     drop(host);
     if legacy {

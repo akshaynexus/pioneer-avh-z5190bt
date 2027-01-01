@@ -4,6 +4,8 @@ set -euo pipefail
 export LC_ALL=C
 stock=$1/lib/modules/3.14.19/kernel/drivers/usb/gadget
 ports=$2
+echo "9b229a8563331fc6957e31b57d73b804807b6856d2fe8d02d91ca713b0799513  $stock/g_carplay.ko" | sha256sum -c --quiet -
+echo "049708cdb5059257ee8585e1ed3fc9b6fe7dcf1603faf8bc72daf8cd010b3808  $stock/usb_f_iap2.ko" | sha256sum -c --quiet -
 work=$(mktemp -d "${TMPDIR:-/tmp}/avh-usb-abi.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 extract() {
@@ -67,4 +69,17 @@ match 64 07050002000200
 # and the IN-free byte at +40 for POLLIN|POLLRDNORM (0x41).
 llvm-objcopy --dump-section .text="$work/iap" "$stock/usb_f_iap2.ko" "$work/copy.ko"
 match 84 2c0094e52c2084e22830d4e5020050e1410fa0130000a003000053e341008013
-echo 'AVH-USB stock descriptors, poll masks, module parameter types, UAC2 streams and rates PASS'
+# Both IN completion and failed submission restore the free slot.
+match $((0x2b4)) 01c0a0e3
+match $((0x2c4)) 28c0c0e5
+match $((0x5c4)) 0130a0e3
+match $((0x5cc)) 2830c4e5
+section=$work/ncm
+llvm-objcopy --dump-section .data="$section" "$stock/usb_f_ncm.ko" "$work/copy.ko"
+match 0 1c000300000800000400000004000000000c00000400000004000000
+match $((0x70)) 0d240f0000000000ea05000000
+match $((0xa8)) 07058003100020
+match $((0xcc)) 07058003100009
+match $((0x1e0)) 06241a000111
+match $((0x1e8)) 0524001001
+echo 'AVH-USB stock descriptors, poll masks, iAP2 IN recovery, NCM limits, module parameter types, UAC2 streams and rates PASS'

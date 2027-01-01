@@ -238,7 +238,7 @@ fn check_hid(hid: &mut File) -> io::Result<()> {
     let payload: Vec<u8> = (0..141).collect();
     let fields = [17u16, 141];
     let hdr = [17u32 | (141 << 16), payload.as_ptr() as u32];
-    let id = 17u32;
+    let id = 17u16;
     assert_eq!(
         unsafe { ioctl(hid.as_raw_fd(), 0x40045000, fields.as_ptr()) },
         0
@@ -316,6 +316,18 @@ fn standard() -> io::Result<()> {
     check_hid(&mut hid)?;
     println!("AVH-AOA USB major, HID class, shared opens, poll and ten-packet RX PASS");
     reset(&dev, &mut acs)?;
+    // Reset reports EPIPE independently on each stream. The fixture has
+    // already unregistered ID 17, so the next submitted report will stall.
+    assert_eq!(hid.write(&[17, 0, 0]).unwrap_err().raw_os_error(), Some(32));
+    assert_eq!(hid.write(&[17, 0, 0])?, 1);
+    // A synchronous vendor request on the same endpoint acts as a barrier.
+    // It also stalls and must not consume the asynchronous write error.
+    let id = 17u16;
+    assert_eq!(unsafe { ioctl(hid.as_raw_fd(), 0x40045002, &id) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(22));
+    assert_eq!(hid.write(&[17, 0, 0]).unwrap_err().raw_os_error(), Some(32));
+    bulk(&mut acs, 77, 77)?;
+    println!("AVH-AOA independent ACS/HID reset and asynchronous HID stall PASS");
     drop(acs);
     let mut acs = open()?;
     bulk(&mut acs, 513, 600)?;
@@ -385,12 +397,23 @@ fn main() -> io::Result<()> {
         .status()?
         .success());
     for module in ["aoa-acs", "g_avh_lab"] {
-        assert!(Command::new("/bin/busybox")
-            .args(["insmod", &format!("/lib/{module}.ko"), "legacy_hid_index=1"])
-            .status()?
-            .success());
+        let mut cmd = Command::new("/bin/busybox");
+        cmd.args(["insmod", &format!("/lib/{module}.ko"), "legacy_hid_index=1"]);
+        if module == "aoa-acs" {
+            cmd.arg("legacy_poll=1");
+        }
+        assert!(cmd.status()?.success());
     }
     fixture(0x2d00)?;
+    let mut acs = open()?;
+    assert_eq!(events(&acs, 0x145, 0), 0x44);
+    acs.write_all(b"stock")?;
+    assert_eq!(events(&acs, IN, 2000), IN);
+    assert_eq!(events(&acs, 0x145, 0), 0x45);
+    let mut bytes = [0; 5];
+    acs.read_exact(&mut bytes)?;
+    assert_eq!(&bytes, b"stock");
+    drop(acs);
     check_hid(&mut OpenOptions::new().write(true).open("/dev/aoaHID0")?)?;
     remove()?;
     println!("AVH-AOA HID descriptor byte offsets and stock packet numbers PASS");

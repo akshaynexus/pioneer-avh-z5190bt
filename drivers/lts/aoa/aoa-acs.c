@@ -3,7 +3,9 @@
 #include <linux/cdev.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/poll.h>
+#include <linux/semaphore.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
 
@@ -15,6 +17,15 @@
 #define HID_MINORS 128
 #define RX_PACKETS 10
 #define TX_LIMIT 16
+#define HID_TX_LIMIT 8
+
+static bool physical;
+module_param(physical, bool, 0444);
+MODULE_PARM_DESC(physical, "Allow accessory interfaces on Gerda physical hosts");
+
+static bool legacy_poll;
+module_param(legacy_poll, bool, 0444);
+MODULE_PARM_DESC(legacy_poll, "Report the stock ACS POLLRDNORM bit on an idle writable device");
 
 static bool legacy_hid_index;
 module_param(legacy_hid_index, bool, 0444);
@@ -30,7 +41,9 @@ struct avh_phone {
 	struct mutex io;
 	wait_queue_head_t wait;
 	struct urb *rx;
-	struct usb_anchor submitted;
+	struct usb_anchor submitted, reports;
+	struct semaphore report_slots;
+	atomic_t hid_error;
 	atomic_t writes, error;
 	unsigned int tx_pipe, received, used, opens;
 	bool pending, suspended, gone;
@@ -148,11 +161,10 @@ static int release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static void drain(struct avh_phone *p)
+static void drain(struct usb_anchor *anchor)
 {
-	lockdep_assert_held(&p->io);
-	if (!usb_wait_anchor_empty_timeout(&p->submitted, 1000))
-		usb_kill_anchored_urbs(&p->submitted);
+	if (!usb_wait_anchor_empty_timeout(anchor, 1000))
+		usb_kill_anchored_urbs(anchor);
 }
 
 static int acs_flush(struct file *file, fl_owner_t owner)
@@ -162,7 +174,7 @@ static int acs_flush(struct file *file, fl_owner_t owner)
 
 	mutex_lock(&p->io);
 	if (!p->gone)
-		drain(p);
+		drain(&p->submitted);
 	rc = atomic_xchg(&p->error, 0);
 	mutex_unlock(&p->io);
 	return rc;
@@ -201,7 +213,7 @@ static __poll_t acs_poll(struct file *file, poll_table *wait)
 				save_error(p, start_rx(p));
 		}
 		if (atomic_read(&p->writes) < TX_LIMIT)
-			mask |= EPOLLOUT | EPOLLWRNORM;
+			mask |= EPOLLOUT | (legacy_poll ? EPOLLRDNORM : EPOLLWRNORM);
 		if (atomic_read(&p->error))
 			mask |= EPOLLERR;
 	}
@@ -348,27 +360,102 @@ static int hid_send(struct avh_phone *p, u8 request, u16 id, u16 index,
 	return n == size ? 0 : -EINVAL;
 }
 
+/* aoa_hid_write at 0xc026c8a0 submits request 57 asynchronously.
+ * Each report owns its setup packet until the control URB completes.
+ * The USB core frees the report buffer with the last URB reference.
+ */
+static void complete_hid(struct urb *urb)
+{
+	struct avh_phone *p = urb->context;
+
+	if (urb->status)
+		atomic_set(&p->hid_error, urb->status == -EPIPE ? -EPIPE : -EIO);
+	kfree(urb->setup_packet);
+	up(&p->report_slots);
+}
+
+static int hid_flush(struct file *file, fl_owner_t owner)
+{
+	struct avh_phone *p = file->private_data;
+
+	mutex_lock(&p->io);
+	drain(&p->reports);
+	/* Unlike ACS flush, 0xc026c838 clears the saved error unconditionally. */
+	atomic_set(&p->hid_error, 0);
+	mutex_unlock(&p->io);
+	return 0;
+}
+
 static ssize_t hid_write(struct file *file, const char __user *data, size_t size, loff_t *pos)
 {
 	struct avh_phone *p = file->private_data;
+	struct usb_ctrlrequest *setup;
+	struct urb *urb;
 	void *buf;
-	u16 id;
+	__le16 id;
 	int rc;
 
 	if (size <= sizeof(id))
 		return -EIO;
-	if (size - sizeof(id) > U16_MAX)
+	size -= sizeof(id);
+	if (size > U16_MAX)
 		return -EMSGSIZE;
-	if (copy_from_user(&id, data, sizeof(id)))
-		return -EFAULT;
-	buf = memdup_user(data + sizeof(id), size - sizeof(id));
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
+	if (file->f_flags & O_NONBLOCK) {
+		if (down_trylock(&p->report_slots))
+			return -EAGAIN;
+	} else if (down_interruptible(&p->report_slots)) {
+		return -ERESTARTSYS;
+	}
+
+	if (copy_from_user(&id, data, sizeof(id))) {
+		rc = -EFAULT;
+		goto release_slot;
+	}
+	buf = memdup_user(data + sizeof(id), size);
+	if (IS_ERR(buf)) {
+		rc = PTR_ERR(buf);
+		goto release_slot;
+	}
+	urb = usb_alloc_urb(0, GFP_KERNEL);
+	setup = kmalloc(sizeof(*setup), GFP_KERNEL);
+	if (!urb || !setup) {
+		kfree(buf);
+		rc = -ENOMEM;
+		goto free;
+	}
+	*setup = (struct usb_ctrlrequest) {
+		.bRequestType = USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+		.bRequest = 57,
+		.wValue = id,
+		.wLength = cpu_to_le16(size),
+	};
+	usb_fill_control_urb(urb, p->usb, usb_sndctrlpipe(p->usb, 0),
+			     (u8 *)setup, buf, size, complete_hid, p);
+	urb->transfer_flags |= URB_FREE_BUFFER;
 	mutex_lock(&p->io);
-	rc = hid_send(p, 57, id, 0, buf, size - sizeof(id));
+	if (p->gone)
+		rc = -ENODEV;
+	else if (p->suspended)
+		rc = -EHOSTUNREACH;
+	else
+		rc = atomic_xchg(&p->hid_error, 0);
+	if (!rc) {
+		usb_anchor_urb(urb, &p->reports);
+		rc = usb_submit_urb(urb, GFP_KERNEL);
+		if (rc)
+			usb_unanchor_urb(urb);
+	}
 	mutex_unlock(&p->io);
-	kfree(buf);
-	return rc ? rc : size - sizeof(id);
+	if (!rc) {
+		usb_free_urb(urb);
+		return size;
+	}
+free:
+	kfree(setup);
+	usb_free_urb(urb);
+release_slot:
+	up(&p->report_slots);
+	return rc;
 }
 
 static long hid_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -384,7 +471,9 @@ static long hid_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (cmd != HID_REGISTER && cmd != HID_DESCRIPTOR && cmd != HID_UNREGISTER)
 		return -EINVAL;
-	if (copy_from_user(&hdr, (void __user *)arg, _IOC_SIZE(cmd)))
+	/* The encoded size is four, but 0xc026cd58 fetches just the ID. */
+	if (copy_from_user(&hdr, (void __user *)arg,
+			   cmd == HID_UNREGISTER ? sizeof(hdr.id) : _IOC_SIZE(cmd)))
 		return -EINVAL;
 	if (cmd == HID_DESCRIPTOR) {
 		if (!hdr.len)
@@ -426,7 +515,7 @@ static const struct file_operations acs_ops = {
 
 static const struct file_operations hid_ops = {
 	.owner = THIS_MODULE, .open = hid_open, .release = release,
-	.write = hid_write, .unlocked_ioctl = hid_ioctl,
+	.write = hid_write, .unlocked_ioctl = hid_ioctl, .flush = hid_flush,
 };
 
 static struct usb_class_driver acs_class = {
@@ -440,6 +529,7 @@ static void unplug(struct usb_interface *intf, struct avh_phone *p)
 	 */
 	mutex_lock(&p->io);
 	WRITE_ONCE(p->gone, true);
+	usb_kill_anchored_urbs(&p->reports);
 	usb_kill_urb(p->rx);
 	usb_kill_anchored_urbs(&p->submitted);
 	mutex_unlock(&p->io);
@@ -453,8 +543,16 @@ static int attach(struct usb_interface *intf, const struct usb_device_id *id)
 {
 	struct usb_endpoint_descriptor *in, *out;
 	struct avh_phone *p;
+	struct usb_device *usb = interface_to_usbdev(intf);
 	int rc, size, index;
 	void *buf;
+
+	if (of_machine_is_compatible("arm,vexpress,v2p-ca9")) {
+		if (strcmp(dev_name(usb->bus->controller), "dummy_hcd.0"))
+			return -ENODEV;
+	} else if (!physical || !of_machine_is_compatible("panasonic,gerdac-hwe")) {
+		return -ENODEV;
+	}
 
 	rc = usb_find_common_endpoints(intf->cur_altsetting, &in, &out, NULL, NULL);
 	if (rc)
@@ -472,7 +570,9 @@ static int attach(struct usb_interface *intf, const struct usb_device_id *id)
 	mutex_init(&p->io);
 	init_waitqueue_head(&p->wait);
 	init_usb_anchor(&p->submitted);
-	p->usb = usb_get_dev(interface_to_usbdev(intf));
+	init_usb_anchor(&p->reports);
+	sema_init(&p->report_slots, HID_TX_LIMIT);
+	p->usb = usb_get_dev(usb);
 	p->tx_pipe = usb_sndbulkpipe(p->usb, out->bEndpointAddress);
 	p->rx = usb_alloc_urb(0, GFP_KERNEL);
 	rc = -ENOMEM;
@@ -524,7 +624,8 @@ static int pause_io(struct usb_interface *intf)
 
 	mutex_lock(&p->io);
 	WRITE_ONCE(p->suspended, true);
-	drain(p);
+	drain(&p->submitted);
+	drain(&p->reports);
 	usb_kill_urb(p->rx);
 	mutex_unlock(&p->io);
 	wake_up_interruptible(&p->wait);
@@ -543,6 +644,8 @@ static int restart_io(struct usb_interface *intf, bool reset)
 
 	mutex_lock(&p->io);
 	WRITE_ONCE(p->suspended, false);
+	if (reset)
+		atomic_set(&p->hid_error, -EPIPE);
 	if (p->opens) {
 		if (reset)
 			atomic_set(&p->error, -EPIPE);

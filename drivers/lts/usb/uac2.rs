@@ -27,6 +27,12 @@ impl Host {
     }
 
     fn xfer(&self, ep: u8, setup: [u16; 4], data: &[u8]) -> io::Result<Vec<u8>> {
+        let bytes = self.transfer(ep, setup, data)?;
+        assert_eq!(bytes.len(), data.len(), "endpoint {ep:x}, setup {setup:x?}");
+        Ok(bytes)
+    }
+
+    fn transfer(&self, ep: u8, setup: [u16; 4], data: &[u8]) -> io::Result<Vec<u8>> {
         let mut packet = Packet {
             ep,
             speed: self.speed,
@@ -40,8 +46,8 @@ impl Host {
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        assert_eq!(n as usize, data.len(), "endpoint {ep:x}, setup {setup:x?}");
-        Ok(packet.data[..data.len()].to_vec())
+        assert!(n as usize <= data.len());
+        Ok(packet.data[..n as usize].to_vec())
     }
 
     fn control(&self, request: u16, value: u16, index: u16, data: &[u8]) -> Vec<u8> {
@@ -286,10 +292,136 @@ fn bus_recovery(host: &Host, eps: (u8, u8, u8), port: &mut File) -> io::Result<(
     Ok(())
 }
 
+fn cancel_iap(host: &Host, port: &mut File, input: u8, output: u8) -> io::Result<()> {
+    port.write_all(&[0x33; 17])?;
+    checked(unsafe { ioctl(host.file.as_raw_fd(), 0x5005, 0) });
+    assert_eq!(
+        host.xfer(input, [0; 4], &[0; 17])
+            .unwrap_err()
+            .raw_os_error(),
+        Some(104)
+    );
+    ready(port, 0x041, "iAP2 IN reusable after host cancellation");
+    port.write_all(&[0x44; 17])?;
+    assert_eq!(host.xfer(input, [0; 4], &[0; 17])?, [0x44; 17]);
+    host.xfer(output, [0; 4], &[0x55; 19])?;
+    let mut reply = [0; 19];
+    port.read_exact(&mut reply)?;
+    assert_eq!(reply, [0x55; 19]);
+    Ok(())
+}
+
+pub(super) fn ncm(host: &File, config: &[u8]) {
+    let mut matched = 0;
+    for d in descriptors(config) {
+        match (d[1], d[2]) {
+            (0x24, 0) => {
+                assert_eq!(d, [5, 0x24, 0, 0x10, 1]);
+                matched |= 1;
+            }
+            (0x24, 0x0f) => {
+                assert_eq!(d[8..10], 1514u16.to_le_bytes());
+                matched |= 2;
+            }
+            (0x24, 0x1a) => {
+                assert_eq!(d, [6, 0x24, 0x1a, 0, 1, 0x11]);
+                matched |= 4;
+            }
+            (5, _) if d[3] == 3 => {
+                assert_eq!(d[4..7], [16, 0, 9]);
+                matched |= 8;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(matched, 15);
+    // The virtual CDC host already exchanged Ethernet frames. Claim its
+    // control interface now so usbfs can exercise the same class requests.
+    let mut claim = [0u32; 66];
+    claim[0] = 1;
+    checked(unsafe { ioctl(host.as_raw_fd(), 0x8108551b, claim.as_mut_ptr()) });
+    #[repr(C)]
+    struct Control {
+        setup: [u16; 4],
+        timeout: u32,
+        bytes: *mut u8,
+    }
+    const CASES: &[(u16, u16, &[u8])] = include!(env!("AVH_NCM_REQUESTS"));
+    assert_eq!(CASES.len(), 9);
+    for &(request, len, data) in CASES {
+        let mut bytes = vec![0; len as usize];
+        if request & 0x80 == 0 {
+            bytes.copy_from_slice(data);
+        }
+        let mut ctrl = Control {
+            setup: [request, 0, 1, len],
+            timeout: 2000,
+            bytes: bytes.as_mut_ptr(),
+        };
+        let n = checked(unsafe { ioctl(host.as_raw_fd(), 0xc0105500, &mut ctrl) });
+        assert_eq!(&bytes[..n as usize], data);
+    }
+    println!("AVH-USB g_carplay descriptors and 9 ARM NCM requests PASS");
+}
+
+fn check_release() {
+    let remaining = wait_for("Panasonic UDC release", || {
+        let n = fs::read_to_string("/sys/module/panasonic_udc/parameters/requests_left")
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        (n != -1).then_some(n)
+    });
+    assert_eq!(remaining, 0, "unreleased USB requests");
+}
+
+// Moving the NCM netdev back to the virtual bus must release its old
+// parent, including the sysfs class directory. Exercise both lifetimes
+// and require the next open to acquire the same exclusive RAM controller.
+fn ncm_reconnect() -> io::Result<()> {
+    for unbind_first in [true, false] {
+        let host = Host {
+            file: File::open("/dev/avh-pan-host")?,
+            speed: 3,
+        };
+        module(&[
+            "insmod",
+            "/lib/g_carplay.ko",
+            "dev_addr=02:90:00:00:00:01",
+            "host_addr=02:90:00:00:00:02",
+        ])?;
+        let device = host.control(0x0680, 0x0100, 0, &[0; 18]);
+        assert_eq!(&device[8..12], &[0x25, 5, 0xa1, 0xa4]);
+        host.control(0x0500, 4, 0, &[]);
+        let header = host.control(0x0680, 0x0200, 0, &[0; 9]);
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        let config = host.control(0x0680, 0x0200, 0, &vec![0; len]);
+        verify_descriptors(&config, "ncm", 512);
+        host.control(0x0900, 1, 0, &[]);
+        let ntb = host.control(0x80a1, 0, 1, &[0; 28]);
+        assert_eq!(&ntb[4..8], &2048u32.to_le_bytes());
+        assert_eq!(&ntb[16..20], &3072u32.to_le_bytes());
+        if unbind_first {
+            module(&["rmmod", "g_carplay"])?;
+        }
+        drop(host);
+        if !unbind_first {
+            module(&["rmmod", "g_carplay"])?;
+        }
+        check_release();
+        assert_eq!(irq_count()?, None);
+        assert_eq!(fs::read_dir("/sys/class/udc")?.count(), 0);
+    }
+    println!("AVH-UDC-NCM-RELEASE-PASS");
+    Ok(())
+}
+
 pub(super) fn exercise() -> io::Result<()> {
     // The legacy composite binds the first UDC, so leave exactly one
     // registered. Restore dummy_hcd for the following AOA guest tests.
     module(&["rmmod", "dummy_hcd"])?;
+    ncm_reconnect()?;
     for speed in [2, 3] {
         assert_eq!(fs::read_dir("/sys/class/udc")?.count(), 0);
         assert_eq!(irq_count()?, None);
@@ -311,6 +443,7 @@ pub(super) fn exercise() -> io::Result<()> {
             .write(true)
             .custom_flags(0x800)
             .open("/dev/iap2")?;
+        cancel_iap(&host, &mut port, eps.0, eps.1)?;
         stream(&host, 44100, eps, &mut port)?;
         bus_recovery(&host, eps, &mut port)?;
         stream(&host, 48000, eps, &mut port)?;
@@ -329,15 +462,7 @@ pub(super) fn exercise() -> io::Result<()> {
         ready(&port, 16, "disconnected UAC2+iAP2");
         assert_eq!(port.write(&[1]).unwrap_err().raw_os_error(), Some(19));
         module(&["rmmod", "g_iap2"])?;
-        let remaining = wait_for("Panasonic UDC release", || {
-            let n = fs::read_to_string("/sys/module/panasonic_udc/parameters/requests_left")
-                .unwrap()
-                .trim()
-                .parse::<i32>()
-                .unwrap();
-            (n != -1).then_some(n)
-        });
-        assert_eq!(remaining, 0, "unreleased USB requests");
+        check_release();
         let mbps = if speed == 2 { 12 } else { 480 };
         println!(
             "AVH-USB Panasonic RAM g_iap2 {mbps} Mbps, {irqs} IRQs, 17 ARM clock cases, \

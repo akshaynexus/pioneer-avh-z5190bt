@@ -11,8 +11,8 @@ does not establish a phone session, wireless projection or a physical USB connec
 
 The parent `stage.sh` invokes `build.sh GUEST-ROOT KERNEL-TREE STOCK-ROOT`.
 The third argument enables binary comparisons against the extracted
-8.11 modules and builds the Panasonic controller lab. Omitting it builds only
-the gadget functions. The script uses an external Kbuild directory and checks
+8.11 modules and builds the Panasonic controller lab. Omitting it builds the gadget functions and the
+physical controller without the RAM backend. The script uses an external Kbuild directory and checks
 strict ARM alignment on every kernel object and module. The separate static
 Rust ARMv7 lab executable uses the target's standard Linux musl runtime.
 All module loading happens in the VExpress guest.
@@ -118,7 +118,10 @@ wait on the underlying transfer state in both profiles.
 | Host OUT packet ready to read | `0x104` | `0x041` |
 
 `check-stock.sh` verifies the original poll instructions. The guest checks
-the masks and actual transfer directions while connected. On unbind the
+the masks and actual transfer directions while connected. Legacy IN completion
+restores writability even on cancellation (8.11 `.text+0x2b0`), as does a
+queue failure at `+0x5c4`. The RAM guest cancels a pending request and tests
+the next write at both speeds. On unbind the
 new driver reports hangup and stale reads and writes return `ENODEV`.
 Physical queue timing and compatibility with the complete vendor application
 remain unverified.
@@ -126,7 +129,7 @@ remain unverified.
 ## Panasonic controller tests
 
 `panasonic_core.c` implements Linux 6.18 gadget and endpoint operations.
-`panasonic_lab.c` supplies the only bus implementation, backed by RAM. In the
+`panasonic_lab.c` supplies the RAM bus. In the
 guest, loading `panasonic_udc.ko` requires both `vm=1` and the VExpress A9
 device-tree compatible string. Without them, loading fails with `ENODEV`.
 The module runs its checks during initialization and fails on a mismatch. It
@@ -213,7 +216,45 @@ and `panasonic_udc_ep0.c` found no matching source archive.
 is a lead for requesting the corresponding GPL sources for this exact model
 and firmware. Availability for this build remains unconfirmed.
 
-A board port still needs the physical bus backend, PHY and board reset sequence,
-external DMA programming and completion handling including `panasonic_sdmac_start`
-and `panasonic_irq_dma`, and mapping of legacy interrupts to the new kernel.
-The table records observations only. No guest code programs these addresses.
+[The platform driver](panasonic_hw.c) requires `physical=1`, a
+`panasonic,gerdac-hwe` machine and an enabled `panasonic,gerda-udc` node.
+Both nodes in [the board description](../board/gerda-linux6.dtsi) default to
+disabled. The driver claims the port's UDC and PHY ranges followed by
+`9c010000/100`, `9c011010/20` and `9c000000/20` (hex base/size), exclusively.
+The shared ranges preclude concurrent ownership by the other port or another
+driver. Only the main level-high GIC interrupt is used, SPI 128 or 133
+(hardware ID 160 or 165). EP0 and EP1–7 use programmed I/O. The driver
+extends the stock PIO tail operation to aligned data. Timing, register
+ownership, power sequencing and actual transfers need board validation.
+
+[The ARM reference](board-reference.rs) compares 192 cases and 991 ordered
+register writes with [the C replay](board-test.c). The board paths cover
+deactivation at `.text+0xeec`, activation at `+0x1b3c` and both pull-up paths
+at `+0x1738` and `+0x17a8`. Delays are outside the write comparison.
+[The SDMAC model](panasonic_sdmac.h) runs in RAM only. It covers setup,
+first EP4 submission on channels 6–9, cancellation and selected empty-queue
+interrupts. The bank formula for channels 8 and 9 exceeds the declared
+0x300-byte aperture. Physical SDMAC, the shared copy engine, payload
+completion interrupts and concurrent channel arbitration remain unverified
+and disabled.
+
+## Legacy CarPlay transport
+
+The legacy NCM profile uses the 8.11 class descriptors and 16-byte
+notification endpoint. The NTB limits are 2048 bytes IN and 3072 OUT,
+with four-byte alignment. Linux supplies framing and the configfs defaults.
+[The reference](ncm-reference.rs) executes `usb_f_ncm.ko` setup at
+`.text+0x8a8` and completion at `+0x74c`. It checks five invalid requests
+in Unicorn. After exchanging Ethernet frames on `dummy_hcd`, the guest
+claims the control interface and replays nine valid cases including short
+parameter reads and setting and reading back the only accepted input size.
+
+The Panasonic RAM bus also enumerates `g_carplay` and reads its transfer
+limits. On unbind the NCM network device moves to the virtual bus.
+The pinned kernel retained the original `net/` class directory after
+this move, keeping the gadget busy indefinitely. The [driver core
+fix](udc-release.patch) drops that reference after a successful move.
+`AVH-UDC-NCM-RELEASE-PASS` requires zero requests after both unload
+orders, removal of the IRQ and controller, and a successful reopen.
+The next test binds `g_iap2` to the same controller. Neither suite
+exercises physical hardware, a phone or authentication.

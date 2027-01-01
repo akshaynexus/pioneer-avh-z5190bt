@@ -1,0 +1,17 @@
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -4673 +4673 @@ int device_move(struct device *dev, struct device *new_parent,
+-	struct kobject *new_parent_kobj;
++	struct kobject *new_parent_kobj, *old_glue_dir;
+@@ -4690 +4690,6 @@ int device_move(struct device *dev, struct device *new_parent,
+-	error = kobject_move(&dev->kobj, new_parent_kobj);
++	/* Keep the class directory reference acquired by get_device_parent()
++	 * until the device and its class links have moved successfully. */
++	old_glue_dir = dev->kobj.parent;
++	if (!live_in_glue_dir(old_glue_dir, dev))
++		old_glue_dir = NULL;
++	error = kobject_move(&dev->kobj, new_parent_kobj);
+@@ -4743 +4748,2 @@ int device_move(struct device *dev, struct device *new_parent,
+-	put_device(old_parent);
++	cleanup_glue_dir(dev, old_glue_dir);
++	put_device(old_parent);

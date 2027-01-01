@@ -25,6 +25,27 @@ fn main() {
         (0x468bdc, 0xc026bc4c), // release
         (0x468c98, 0xc026c8a0),
         (0x468cac, 0xc026cbbc),
+        (0x468cb8, 0xc026c760), // HID open
+        (0x468cbc, 0xc026c838), // HID flush
+        (0x468cc0, 0xc026c6f8), // HID release
+        (0x263984, 0x13a06045), // ACS poll, RX ready
+        (0x263988, 0x03a06044), // ACS poll, idle
+        (0x2639b8, 0x1381604c), // ACS poll, saved error
+        (0x264868, 0xe5843038), // HID flush clears error
+        (0x2648f0, 0xebf78cb7), // down_trylock
+        (0x2648f8, 0x13e0000a), // -EAGAIN
+        (0x26494c, 0xe2455002), // report bytes exclude ID
+        (0x2649cc, 0xe3760020), // preserve -EPIPE
+        (0x264ae8, 0xebffcaf3), // usb_anchor_urb
+        (0x264af4, 0xebffcb85), // usb_submit_urb
+        (0x264b44, 0xe1a00005), // return report length
+        (0x264b84, 0xe5853038), // completion saves error
+        (0x264bb8, 0xeaf78c64), // completion releases slot
+        (0x264d58, 0xebfda7ce), // unregister uses __get_user_2
+        (0x264f30, 0xe3a0c008), // eight report slots
+        (0x264f50, 0xe584c00c),
+        (0x2651a4, 0xe3e0301f), // post-reset sets -EPIPE
+        (0x2651a8, 0xe5803038),
         (0x5dad18, 0xc026bb78), // suspend
         (0x5dad1c, 0xc026c324), // resume
         (0x5dad24, 0xc026ba44), // pre-reset
