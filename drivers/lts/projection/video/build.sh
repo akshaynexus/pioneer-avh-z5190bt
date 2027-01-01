@@ -70,18 +70,21 @@ exec clang --target=armv7-unknown-linux-musleabihf --sysroot=../sys -fuse-ld=lld
 LINK
 chmod +x arm-ld
 cd ffmpeg-9.1
+# Retain FFmpeg's normal H.264 fast paths. Thumb-2 and Clang's size
+# optimization keep the single-CPU binary small without disabling them.
 ./configure --disable-all --disable-autodetect --disable-network --disable-debug --disable-doc \
     --disable-shared --enable-static --disable-gpl --disable-nonfree --disable-version3 \
     --enable-avcodec --enable-decoder=h264 --enable-parser=h264 \
     --enable-cross-compile --arch=arm --cpu=cortex-a9 --target-os=linux \
     --cc="$cc --sysroot=../sys" --ld=../arm-ld --host-cc=clang \
     --ar=llvm-ar --ranlib=llvm-ranlib --nm=llvm-nm --strip=llvm-strip \
-    --extra-cflags="$flags" --disable-fast-unaligned --enable-small \
+    --extra-cflags="$flags" --disable-fast-unaligned --disable-small --enable-thumb --optflags=-Oz \
     --disable-runtime-cpudetect --disable-pthreads >../configure.log 2>&1 \
     || { tail -50 ../configure.log >&2; exit 1; }
 grep -Fxq '#define FFMPEG_LICENSE "LGPL version 2.1 or later"' config.h
 grep -Fxq '#define HAVE_FAST_UNALIGNED 0' config.h
 grep -Fxq '#define HAVE_NEON 1' config.h
+grep -Fxq '#define CONFIG_THUMB 1' config.h
 avh_make -s libavcodec/libavcodec.a libavutil/libavutil.a >../ffmpeg.log 2>&1 \
     || { tail -50 ../ffmpeg.log >&2; exit 1; }
 

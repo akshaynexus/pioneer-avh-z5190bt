@@ -7,7 +7,9 @@
 
 Use 8-bit planar 4:2:0 with square pixels. The renderer supports limited and full range, BT.709 when signalled, and BT.601 otherwise. It centers an aspect-preserving nearest-neighbor fit. 800×480 lands at x = 20 through 819 with 20 black pixels on each side. Ignore touches in the bars and subtract 20 from panel x. For other sizes, compute the largest fitting rectangle by flooring the scaled dimension, center with integer division, then floor each source coordinate after scaling. A new SPS can resize the picture.
 
-The decoder is single-threaded. Limits are 8 MiB per access unit, 2,359,296 coded pixels and 2048 visible pixels along either axis. Empty streams, reported decode errors and unsupported pixel formats fail with nonzero status. This is software decoding in an emulator. No real-time throughput or physical display support has been established.
+The decoder uses one CPU and retains the original display order without a frame-thread queue. FFmpeg uses Thumb-2 and its normal H.264 fast paths. The sink computes the visible-sample checksum in 16-byte NEON groups, then processes any tail one byte at a time. For unscaled images with even dimensions, the renderer reuses each chroma calculation across a 2×2 block. Scaled or odd-sized images use the same coefficients with the nearest-neighbor lookup. Both paths saturate directly to the target 5/6/5 bits.
+
+Limits are 8 MiB per access unit, 2,359,296 coded pixels and 2048 visible pixels along either axis. Empty streams, reported decode errors and unsupported pixel formats fail with nonzero status. This is software decoding in an emulator. No real-time throughput or physical display support has been established.
 
 ## Build and test
 
@@ -24,6 +26,8 @@ cmp "$tmp/bin/avh-video-sink" "$tmp/bin-offline/avh-video-sink"
 ```
 
 The cache defaults to `WORK_DIR/cache`. Each build verifies all three source digests before use and prints the path of a fresh work tree under `WORK_DIR`. Keep that tree for relinking. With `AVH_STRICT_OFFLINE=1`, any missing or invalid archive stops the build. The host tests generate Constrained Baseline and High fixtures, compare decoded samples with host FFmpeg, split start codes over pipe writes, switch resolution and exercise error paths. Only fixture generation invokes libx264.
+
+The standalone ARM pixel test compares the vector checksum with a scalar reference for every row width from 1 through 2048, including unaligned starts. For every even width up to 840 it also checks both RGB565 channel orders, all four color matrices and guard pixels at both row edges. This test runs under `qemu-arm` and adds no guest files.
 
 ### Opt-in sustained AVC comparison
 

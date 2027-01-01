@@ -20,6 +20,7 @@
 #include <libavutil/adler32.h>
 #include <libavutil/error.h>
 #include "../vexpress.h"
+#include "pixels.h"
 
 enum {
 	WIDTH = 840, HEIGHT = 480,
@@ -32,7 +33,7 @@ _Static_assert(sizeof(struct fb_fix_screeninfo) == 68, "ARM fbdev fixed info ABI
 
 struct sink {
 	uint8_t *pixels;
-	unsigned int pitch, red_shift, blue_shift;
+	unsigned int pitch, red_shift;
 	int width, height, material;
 	uint64_t frames;
 	AVAdler checksum;
@@ -94,7 +95,6 @@ static int open_vfb(struct sink *s)
 		goto done;
 	s->pitch = fix.line_length;
 	s->red_shift = var.red.offset;
-	s->blue_shift = var.blue.offset;
 	s->pixels = mmap(NULL, s->pitch * HEIGHT, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (s->pixels == MAP_FAILED) {
 		s->pixels = NULL;
@@ -168,7 +168,6 @@ static int open_material(struct sink *s)
 	    st.st_size != WIDTH * HEIGHT * 2 || fcntl(fd, F_GET_SEALS) != seals)
 		goto done;
 	s->red_shift = tag == 1 ? 11 : 0;
-	s->blue_shift = 11 - s->red_shift;
 	s->pitch = WIDTH * 2;
 	s->pixels = mmap(NULL, s->pitch * HEIGHT, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (s->pixels == MAP_FAILED) {
@@ -182,22 +181,13 @@ done:
 	return ret;
 }
 
-static unsigned int clip(int value)
-{
-	value = (value + 128) >> 8;
-	return value < 0 ? 0 : value > 255 ? 255 : value;
-}
-
 // Scale square-pixel projection video to fit, leaving black bars. Linux vfb
 // puts red in the low five bits. Read the channel offsets from fbdev.
 static void draw(const struct sink *s, const AVFrame *f)
 {
 	const int hd = f->colorspace == AVCOL_SPC_BT709;
 	const int full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
-	const int rv = full ? (hd ? 403 : 359) : (hd ? 459 : 409);
-	const int gu = full ? (hd ? 48 : 88) : (hd ? 55 : 100);
-	const int gv = full ? (hd ? 120 : 183) : (hd ? 136 : 208);
-	const int bu = full ? (hd ? 475 : 454) : (hd ? 541 : 516);
+	const struct yuv_matrix m = matrix_for(hd, full, s->red_shift == 11);
 	int w = WIDTH, h = HEIGHT;
 	int columns[WIDTH];
 
@@ -207,6 +197,18 @@ static void draw(const struct sink *s, const AVFrame *f)
 		w = FFMAX(1, f->width * h / f->height);
 	if (s->width != f->width || s->height != f->height)
 		memset(s->pixels, 0, s->pitch * HEIGHT);
+	if (w == f->width && h == f->height && !((w | h) & 1)) {
+		for (int y = 0; y < h; y += 2) {
+			const uint8_t *yp = f->data[0] + y * f->linesize[0];
+			const uint8_t *up = f->data[1] + (y / 2) * f->linesize[1];
+			const uint8_t *vp = f->data[2] + (y / 2) * f->linesize[2];
+			uint8_t *row = s->pixels + (y + (HEIGHT - h) / 2) * s->pitch;
+			int left = (WIDTH - w) / 2;
+			draw_pair((uint16_t *)row + left, (uint16_t *)(row + s->pitch) + left,
+			          yp, yp + f->linesize[0], up, vp, w, m);
+		}
+		return;
+	}
 	for (int x = 0; x < w; x++)
 		columns[x] = x * f->width / w;
 	for (int y = 0; y < h; y++) {
@@ -218,13 +220,8 @@ static void draw(const struct sink *s, const AVFrame *f)
 		dst += (WIDTH - w) / 2;
 		for (int x = 0; x < w; x++) {
 			int col = columns[x];
-			int luma = full ? 256 * yp[col] : 298 * (yp[col] - 16);
-			int u = up[col / 2] - 128, v = vp[col / 2] - 128;
-			unsigned int r = clip(luma + rv * v);
-			unsigned int g = clip(luma - gu * u - gv * v);
-			unsigned int b = clip(luma + bu * u);
-			dst[x] = ((r >> 3) << s->red_shift) | ((g >> 2) << 5) |
-			         ((b >> 3) << s->blue_shift);
+			struct rgb_terms c = chroma(m, up[col / 2], vp[col / 2]);
+			dst[x] = rgb565(m.scale * yp[col], c);
 		}
 	}
 }
@@ -232,7 +229,7 @@ static void draw(const struct sink *s, const AVFrame *f)
 static int output(struct sink *s, const AVFrame *f)
 {
 	if ((f->flags & AV_FRAME_FLAG_CORRUPT) || f->decode_error_flags ||
-	    f->width <= 0 || f->height <= 0 || f->width > 2048 || f->height > 2048)
+	    f->width <= 0 || f->height <= 0 || f->width > MAX_ROW_BYTES || f->height > 2048)
 		return AVERROR_INVALIDDATA;
 	if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
 		return AVERROR(ENOTSUP);
@@ -242,7 +239,7 @@ static int output(struct sink *s, const AVFrame *f)
 		int width = plane ? (f->width + 1) / 2 : f->width;
 		int height = plane ? (f->height + 1) / 2 : f->height;
 		for (int row = 0; row < height; row++)
-			s->checksum = av_adler32_update(s->checksum,
+			s->checksum = adler_row(s->checksum,
 				f->data[plane] + row * f->linesize[plane], width);
 	}
 	if (s->pixels) {

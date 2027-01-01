@@ -7,6 +7,13 @@ sink=$(realpath "$1")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/avh-video-test.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
+# Cross-check every row width and all color transforms in the actual ARM
+# instructions. The freestanding test needs no sysroot or packaged programs.
+clang --target=armv7-linux-gnueabihf -mcpu=cortex-a9 -mno-unaligned-access \
+    -mfpu=neon -mfloat-abi=hard -nostdlib -ffreestanding -fno-stack-protector \
+    -static -fuse-ld=lld -O2 -Wall -Wextra -Werror "$here/pixels-test.c" -o pixels-test
+timeout 30 "${QEMU_ARM:-qemu-arm}" -cpu cortex-a9 ./pixels-test
+echo AVH-VIDEO-PIXELS-PASS
 rustc --edition=2021 -O "$here/reference.rs" -o reference
 arm=(timeout 30 "${QEMU_ARM:-qemu-arm}" -cpu cortex-a9 "$sink")
 llvm-readelf -A "$sink" | grep -A1 CPU_unaligned_access | grep 'Not Permitted' >/dev/null
