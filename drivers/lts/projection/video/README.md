@@ -25,6 +25,49 @@ cmp "$tmp/bin/avh-video-sink" "$tmp/bin-offline/avh-video-sink"
 
 The cache defaults to `WORK_DIR/cache`. Each build verifies all three source digests before use and prints the path of a fresh work tree under `WORK_DIR`. Keep that tree for relinking. With `AVH_STRICT_OFFLINE=1`, any missing or invalid archive stops the build. The host tests generate Constrained Baseline and High fixtures, compare decoded samples with host FFmpeg, split start codes over pipe writes, switch resolution and exercise error paths. Only fixture generation invokes libx264.
 
+### Opt-in sustained AVC comparison
+
+With both VExpress kernels built, run the following from the repository root.
+The test also needs the pinned 8.11 `firmware/CVJ2791-G.avh`, Python 3,
+cpio, unsquashfs, QEMU system ARM and the host video tools above.
+
+```sh
+AVH_RUNS=4 drivers/lts/projection/video/sustained.sh out/vm out/lts
+```
+
+The default sink comes from `out/lts/lab.cpio.gz`. Pass a third argument to
+measure a specific static ARM executable. Both kernels boot the same temporary
+initramfs. The test adds nothing to either installed image. The shared benchmark
+worker pool schedules one guest per kernel per pair, using two virtual CPUs
+apiece by default. `JOBS` sets the host thread budget and `AVH_BENCH_WORKERS`
+caps concurrent guests. `AVH_BENCH_CPUS=1` brings up a single guest CPU for
+a separate control run. Each guest runs both paths, alternating their order
+between pairs. Even run counts balance which path runs first.
+
+The two-second 840×480 fixture has 120 distinct High profile pictures at
+60/1, with two I pictures and 118 P pictures. One fixed encoder thread makes
+the input repeatable with a given x264 build. The host checks the packet
+boundaries, decodes the clip independently and computes the cumulative visible
+YUV checksum. The ARM sink must match the dimensions, picture count and
+checksum on both paths. The direct path reads the Annex B file. The other
+feeds the same access units through the stock 8.11 GStreamer 0.10
+`appsrc ! queue ! h264parse ! capsfilter ! appsink` pipeline. The guest checks
+the negotiated parsed caps, all 120 presentation timestamps and end of stream
+before accepting the run.
+
+The script prints a fresh results directory under `out/` or
+`$AVH_VIDEO_RESULTS`. It contains input hashes, fixture metadata, per-guest
+logs, `runs.csv` and `summary.json`. The guest monotonic clock measures from
+just before launching the decoder through process exit, including checksum
+work and any stock parsing. A deadline hit means the **whole clip** finished
+in at most 2,000,000 µs. Missing it is recorded as a result. The reported
+throughput divides 120 by elapsed seconds. No pacing, framebuffer rendering,
+physical VPU or touch handling is involved. This test cannot establish
+individual frame latency or playback speed on the board. Host contention and
+the emulator affect elapsed times. Compare matched pairs with the same worker
+budget. CPU time and peak RSS from guest `wait4` are reported separately for
+the sink and parser, whose memory peaks can occur at different times.
+
 ### Guest panel check
 
 On the host, place these three generated files and the ARM tool in a disposable lab initramfs. The host reference uses the installed decoder and a separate Rust conversion so the check does not depend on a particular x264 version.
