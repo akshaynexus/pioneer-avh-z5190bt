@@ -5,6 +5,13 @@ const NO_RD_ACK: u16 = 0x0800;
 const IGNORE_NAK: u16 = 0x1000;
 const REV_DIR_ADDR: u16 = 0x2000;
 const NOSTART: u16 = 0x4000;
+// Isolated controller stimuli. These addresses never reach a board.
+const SETTLE: u16 = 0x32;
+const SPURIOUS: u16 = 0x33;
+const RX_RELEASE: u16 = 0x34;
+const LATE_NACK: u16 = 0x35;
+const NO_BUSY: u16 = 0x36;
+const PROGRESS: u16 = 0x37;
 struct Message {
     addr: u16,
     flags: u16,
@@ -49,6 +56,14 @@ fn cases() -> Vec<Vec<Message>> {
     v.push(vec![msg(0x55, IGNORE_NAK, 1)]);
     v.push(vec![msg(0x55, RD | IGNORE_NAK, 1)]);
     v.push(vec![msg(0x31, 0, 2), msg(0x31, RD | NO_RD_ACK, 4)]);
+    v.push(vec![msg(SETTLE, 0, 9), msg(0x31, RD, 2)]);
+    v.push(vec![msg(SPURIOUS, 0, 1)]);
+    v.push(vec![msg(SPURIOUS, RD, 3)]);
+    v.push(vec![msg(RX_RELEASE, RD, 2)]);
+    v.push(vec![msg(LATE_NACK, 0, 17)]);
+    v.push(vec![msg(NO_BUSY, RD, 1)]);
+    v.push(vec![msg(NO_BUSY, RD | IGNORE_NAK, 1)]);
+    v.push(vec![msg(PROGRESS, RD, 3)]);
     v
 }
 

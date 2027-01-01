@@ -2,7 +2,14 @@
 // ARM guest only. Check both the device tree and the VM backend before use.
 include!("cases.rs");
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+
+const I2C_RETRIES: u32 = 0x701;
+const I2C_TIMEOUT: u32 = 0x702;
+const I2C_SLAVE: u32 = 0x703;
+const STUCK: u16 = 0x38;
+const STALL: u16 = 0x39;
 
 #[repr(C)]
 struct I2cMsg {
@@ -43,6 +50,20 @@ fn irq_count() -> u32 {
     count
 }
 
+fn read_once(fd: i32, addr: u16, bytes: &mut [u8]) -> i32 {
+    let mut msg = I2cMsg {
+        addr,
+        flags: RD,
+        len: bytes.len().try_into().unwrap(),
+        buf: bytes.as_mut_ptr(),
+    };
+    let tx = Transfer {
+        msgs: &mut msg,
+        nmsgs: 1,
+    };
+    unsafe { ioctl(fd, 0x707, &tx) }
+}
+
 fn recover(fd: i32, trace: &std::path::Path) {
     // The injected lost interrupt must be consumed exactly once.
     assert_eq!(
@@ -52,31 +73,67 @@ fn recover(fd: i32, trace: &std::path::Path) {
         "Y"
     );
     let mut bytes = [0u8; 257];
-    let mut msg = I2cMsg {
-        addr: 0x31,
-        flags: RD,
-        len: bytes.len() as u16,
-        buf: bytes.as_mut_ptr(),
-    };
-    let tx = Transfer {
-        msgs: &mut msg,
-        nmsgs: 1,
-    };
     let before = irq_count();
-    assert_eq!(unsafe { ioctl(fd, 0x707, &tx) }, -1);
+    assert_eq!(read_once(fd, 0x31, &mut bytes), -1);
     assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(110));
     assert_eq!(irq_count(), before);
-    let trace = fs::read_to_string(trace).unwrap();
+    let log = fs::read_to_string(trace).unwrap();
     assert!(
-        trace.contains("80240000\n802803ff\n"),
+        log.contains("80240000\n802803ff\n"),
         "interrupts still enabled after timeout"
     );
-    assert_eq!(unsafe { ioctl(fd, 0x707, &tx) }, 1);
+    assert_eq!(read_once(fd, 0x31, &mut bytes), 1);
     assert_eq!(irq_count() - before, bytes.len() as u32);
     for (i, &byte) in bytes.iter().enumerate() {
         assert_eq!(byte, 0xa0u8.wrapping_add(i as u8));
     }
+    // One byte arrives and renews the timer. Without more progress the
+    // next expiration must end the transfer without copying partial data.
+    let before = irq_count();
+    bytes.fill(0x77);
+    assert_eq!(read_once(fd, STALL, &mut bytes[..3]), -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(110));
+    assert_eq!(irq_count() - before, 1);
+    assert_eq!(bytes, [0x77; 257]);
+    let log = fs::read_to_string(trace).unwrap();
+    assert!(log.contains("000400a0\n") && log.contains("80240000\n802803ff\n"));
+    assert_eq!(read_once(fd, PROGRESS, &mut bytes[..3]), 1);
+    assert_eq!(irq_count() - before, 4);
+    assert_eq!(&bytes[..4], &[0xa0, 0xa1, 0xa2, 0x77]);
+    println!("AVH-I2C-TIMER-PASS");
     println!("AVH-I2C-RECOVERY-PASS");
+}
+
+// Plain i2c-dev file operations exercise the single-message path used by
+// clients that select a slave once, then read and write on the same fd.
+fn file_io(mut adapter: &fs::File, trace: &std::path::Path) {
+    let fd = adapter.as_raw_fd();
+    let select = |addr: u16| assert_eq!(unsafe { ioctl(fd, I2C_SLAVE, u32::from(addr)) }, 0);
+    let before = irq_count();
+    let mut bytes = [0x77; 9];
+    assert_eq!(unsafe { ioctl(fd, I2C_RETRIES, 0u32) }, 0);
+    select(STUCK);
+    assert_eq!(
+        adapter.read(&mut bytes).unwrap_err().raw_os_error(),
+        Some(11)
+    );
+    assert_eq!(irq_count(), before);
+    let log = fs::read_to_string(trace).unwrap();
+    assert_eq!(log.lines().count(), 384); // capped trace, no START
+    assert!(log.lines().all(|s| s == "002c1001"));
+    assert_eq!(unsafe { ioctl(fd, I2C_RETRIES, 3u32) }, 0);
+    select(0x55);
+    assert_eq!(
+        adapter.read(&mut bytes).unwrap_err().raw_os_error(),
+        Some(121)
+    );
+    assert_eq!(bytes, [0x77; 9]);
+    select(0x31);
+    assert_eq!(adapter.write(&[0x47; 17]).unwrap(), 17);
+    assert_eq!(adapter.read(&mut bytes).unwrap(), bytes.len());
+    assert_eq!(bytes, std::array::from_fn(|i| 0xa0 + i as u8));
+    assert_eq!(irq_count() - before, 1 + 4 + 9);
+    println!("AVH-I2C-IO-PASS");
 }
 
 fn check_trace(input: &mut &[u8], path: &std::path::Path, case: usize) -> Vec<u32> {
@@ -158,8 +215,12 @@ fn main() {
     let mut funcs = 0u32;
     assert_eq!(unsafe { ioctl(fd, 0x705, &mut funcs) }, 0);
     assert_eq!(funcs, 1);
+    // Use a 100 ms inactivity interval on the fixture. This also keeps
+    // deliberate lost-interrupt and renewed-timer checks fast.
+    assert_eq!(unsafe { ioctl(fd, I2C_TIMEOUT, 10u32) }, 0);
     if std::env::args().nth(1).as_deref() == Some("--recover") {
         recover(fd, &path.join("mn_trace"));
+        assert_eq!(unsafe { ioctl(fd, I2C_TIMEOUT, 100u32) }, 0);
         return;
     }
     let reference = fs::read("/i2c.ref").unwrap();
@@ -211,5 +272,7 @@ fn main() {
     assert_eq!(irq_count() - before, irqs);
     println!("Gerda I2C: {irqs} Linux IRQs matched the original IFCT reads");
     println!("AVH-I2C-IRQ-PASS");
+    file_io(&adapter, &path.join("mn_trace"));
+    assert_eq!(unsafe { ioctl(fd, I2C_TIMEOUT, 100u32) }, 0);
     println!("AVH-I2C-PASS");
 }

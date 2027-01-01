@@ -36,6 +36,18 @@
 #define BUSY       BIT(8)
 #define LAST       BIT(0)
 
+/* Synthetic slaves on the isolated register fixture only. */
+#define VM_SETTLE       0x32
+#define VM_SPURIOUS     0x33
+#define VM_RX_RELEASE   0x34
+#define VM_LATE_NACK    0x35
+#define VM_NO_BUSY      0x36
+#define VM_PROGRESS     0x37
+#define VM_STUCK        0x38
+#define VM_STALL        0x39
+
+static const u16 vm_settling[] = { 0x1001, 1, 0x101, 1, 5, 5, 1 };
+
 static bool vm;
 module_param(vm, bool, 0400);
 
@@ -60,9 +72,9 @@ struct mn_bus {
 	u16 pos;
 	bool lose_irq, cancel;
 	u32 regs[20], log[384];
-	unsigned int count, rate;
+	unsigned int count, rate, events;
 	bool busy, reverse_address;
-	u8 next;
+	u8 next, fixture, poll;
 };
 
 /* Isolated fixture for the FIFO controller, with no physical mapping.
@@ -82,6 +94,20 @@ static u32 mn_read(struct mn_bus *b, u32 reg)
 		break;
 	case STATUS:
 		val = b->busy ? 0x103 : 1;
+		if (b->fixture == VM_SETTLE && b->poll < ARRAY_SIZE(vm_settling))
+			val = vm_settling[b->poll++];
+		else if (b->fixture == VM_STUCK)
+			val = 0x1001;
+		else if (b->fixture == VM_NO_BUSY ||
+			 (b->fixture == VM_RX_RELEASE && b->events > 1))
+			val = 1;
+		break;
+	case IFCT:
+		if (b->fixture == VM_SPURIOUS && !b->events)
+			val = 0;
+		else if (b->fixture == VM_LATE_NACK && b->events)
+			val = 0x402;
+		b->events++;
 		break;
 	case DATA:
 		val = 0xa0 + b->next++;
@@ -103,7 +129,9 @@ static void mn_write(struct mn_bus *b, u32 reg, u32 val)
 	b->regs[reg / 4] = val;
 	if (reg == DATA && (val & ADDR)) {
 		b->busy = true;
-		if (((val & 0xff) >> 1) == 0x55) {
+		b->fixture = (val & 0xff) >> 1;
+		b->events = 0;
+		if (b->fixture == 0x55) {
 			b->regs[IFCT / 4] = 0x402;
 		} else {
 			/* A simulated reversed-address slave still transfers the
@@ -170,15 +198,21 @@ static int mn_service(struct mn_bus *b, struct i2c_msg *m, u16 *pos)
 {
 	u32 flags = mn_read(b, IFCT);
 	u32 status = mn_read(b, STATUS);
+	bool check_busy = !(m->flags & I2C_M_RD) || !*pos;
 	u16 end;
 	int done = 0;
 
+	/* At +0x270de0 an IRQ with no event leaves both the transfer and
+	 * the timeout armed. It does not acknowledge or consume a byte.
+	 */
 	if (!(flags & 0xc00))
-		return -ETIMEDOUT;
+		return 0;
 	/* IGNORE_NAK skips the address status check only. The 8.11 IRQ path
 	 * still rejects a latched error (including the fixture's 0x402).
+	 * After the first RX byte +0x270f60 checks IFCT alone. BUSY may
+	 * already be low when the last byte becomes available.
 	 */
-	if ((!(m->flags & I2C_M_IGNORE_NAK) && (status & 0xb00) != BUSY) ||
+	if ((check_busy && !(m->flags & I2C_M_IGNORE_NAK) && (status & 0xb00) != BUSY) ||
 	    (flags & 0xe)) {
 		done = -EREMOTEIO;
 	} else if (m->flags & I2C_M_RD) {
@@ -222,10 +256,13 @@ static int mn_service(struct mn_bus *b, struct i2c_msg *m, u16 *pos)
 static irqreturn_t mn_irq(int irq, void *cookie)
 {
 	struct mn_bus *b = cookie;
+	u16 pos;
 
 	if (!b->msg || b->result)
 		return IRQ_NONE;
-	b->result = mn_service(b, b->msg, &b->pos);
+	pos = b->pos;
+	b->result = mn_service(b, b->msg, &pos);
+	WRITE_ONCE(b->pos, pos);
 	if (b->result) {
 		/* Stop a level interrupt at its source before waking the task. */
 		mn_write(b, IE, 0);
@@ -234,31 +271,39 @@ static irqreturn_t mn_irq(int irq, void *cookie)
 	return IRQ_HANDLED;
 }
 
+static bool mn_vm_event(struct mn_bus *b)
+{
+	int ret = generic_handle_irq_safe(b->irq);
+
+	if (ret) {
+		b->result = ret;
+		complete(&b->done);
+	}
+	return b->result != 0;
+}
+
 static void mn_transfer_work(struct work_struct *work)
 {
 	struct mn_bus *b = container_of(work, struct mn_bus, transfer);
-	unsigned int limit = b->msg->len + 1;
+	/* Allow an address completion and one spurious event. */
+	unsigned int limit = b->msg->len + 2;
 
 	if (b->lose_irq) {
 		b->lose_irq = false;
 		return;
 	}
 	while (limit-- && !READ_ONCE(b->cancel)) {
-		int ret = generic_handle_irq_safe(b->irq);
-
-		if (ret || b->result) {
-			if (ret) {
-				b->result = ret;
-				complete(&b->done);
-			}
+		if (mn_vm_event(b))
 			return;
-		}
 		cond_resched();
 	}
 }
 
 static int mn_wait(struct mn_bus *b, struct i2c_msg *m, u16 pos)
 {
+	unsigned long timeout = READ_ONCE(b->adap.timeout);
+	bool gap = !b->base && !b->lose_irq &&
+		   (b->fixture == VM_PROGRESS || b->fixture == VM_STALL);
 	unsigned long left;
 
 	b->msg = m;
@@ -269,9 +314,28 @@ static int mn_wait(struct mn_bus *b, struct i2c_msg *m, u16 pos)
 	/* Publish the complete buffer state before unmasking the level IRQ.
 	 * Only VExpress supplies events from a software worker. */
 	enable_irq(b->irq);
-	if (!b->base)
+	if (gap)
+		mn_vm_event(b); /* Deliver one event before the first timer expires. */
+	else if (!b->base)
 		schedule_work(&b->transfer);
-	left = wait_for_completion_timeout(&b->done, b->adap.timeout);
+	/* The stock timer at +0x271960 compares the current FIFO position
+	 * with its previous sample. Only progress earns another interval.
+	 */
+	for (;;) {
+		u16 current_pos;
+
+		left = wait_for_completion_timeout(&b->done, timeout);
+		if (left)
+			break;
+		current_pos = READ_ONCE(b->pos);
+		if (current_pos == pos)
+			break;
+		pos = current_pos;
+		if (gap && b->fixture == VM_PROGRESS) {
+			gap = false;
+			schedule_work(&b->transfer);
+		}
+	}
 	WRITE_ONCE(b->cancel, true);
 	/* complete() can wake this CPU before the last IRQ has unwound.
 	 * Fence both paths before returning the original client buffer.
@@ -321,6 +385,21 @@ static int mn_message(struct mn_bus *b, struct i2c_msg *m)
 	return ret > 0 ? 0 : ret ?: -ETIMEDOUT;
 }
 
+/* +0x27166c..+0x27170c gives each readiness condition its own bounded
+ * poll budget, with a scheduling point after every unsuccessful read.
+ */
+static bool mn_ready(struct mn_bus *b, u32 mask, u32 expected)
+{
+	unsigned int i;
+
+	for (i = 0; i < 65536; i++) {
+		if ((mn_read(b, STATUS) & mask) == expected)
+			return true;
+		cond_resched();
+	}
+	return false;
+}
+
 static int mn_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
 	struct mn_bus *b = i2c_get_adapdata(adap);
@@ -346,13 +425,16 @@ static int mn_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 		b->count = 0;
 		b->busy = false;
 		b->next = 0;
+		b->fixture = num > 0 ? msgs[0].addr : 0;
+		b->poll = 0;
+		b->events = 0;
 		b->regs[CTRL / 4] = 0;
 	}
-	if ((mn_read(b, STATUS) & BIT(12)) || (mn_read(b, STATUS) & BUSY))
+	if (!mn_ready(b, BIT(12), 0) || !mn_ready(b, BUSY, 0))
 		return -EAGAIN;
 	if ((mn_read(b, STATUS) & 5) != 1) {
 		mn_write(b, RESET_FIFO, 6);
-		if ((mn_read(b, STATUS) & 5) != 1)
+		if (!mn_ready(b, 5, 1))
 			return -EAGAIN;
 	}
 	for (i = 0; i < num; i++) {

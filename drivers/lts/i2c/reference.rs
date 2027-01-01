@@ -15,18 +15,36 @@ const IRQ: u32 = 0x270dac;
 const CONTROL: u32 = 0x270b50;
 const RATE: u32 = 0x270954;
 const XFER: u32 = 0x271648;
+const TIMER: u32 = 0x271960;
 
 #[derive(Default)]
 struct Bus {
     regs: [u32; 20],
     busy: bool,
     next: u8,
+    fixture: u16,
+    poll: usize,
+    events: usize,
     log: Vec<u32>,
 }
 impl Bus {
     fn read(&mut self, off: u32) -> u32 {
+        const SETTLING: [u32; 7] = [0x1001, 1, 0x101, 1, 5, 5, 1];
         let value = match off {
             0x38 => 5, // both FIFOs ready for clock programming
+            0x2c if self.fixture == SETTLE && self.poll < SETTLING.len() => {
+                self.poll += 1;
+                SETTLING[self.poll - 1]
+            }
+            0x2c if self.fixture == NO_BUSY || (self.fixture == RX_RELEASE && self.events > 1) => 1,
+            0x20 => {
+                self.events += 1;
+                match self.fixture {
+                    SPURIOUS if self.events == 1 => 0,
+                    LATE_NACK if self.events > 1 => 0x402,
+                    _ => self.regs[8],
+                }
+            }
             0x2c => {
                 if self.busy {
                     0x103
@@ -36,7 +54,7 @@ impl Bus {
             }
             0x04 => {
                 let n = self.next;
-                self.next += 1;
+                self.next = self.next.wrapping_add(1);
                 0xa0 + n as u32
             }
             _ => self.regs[(off / 4) as usize],
@@ -49,6 +67,8 @@ impl Bus {
         self.regs[(off / 4) as usize] = val;
         if off == 4 && val & 256 != 0 {
             self.busy = true;
+            self.fixture = ((val & 255) >> 1) as u16;
+            self.events = 0;
             // Model a slave with an inverted address bit on REV_DIR_ADDR
             // transfers. The recorded bus value remains the actual ARM write.
             let reverse = (cpu.get(STATE + 44) >> 16) & u32::from(REV_DIR_ADDR) != 0;
@@ -75,6 +95,15 @@ impl Bus {
             assert_eq!(cpu.reg(R0), 1);
             if cpu.get(STATE + 12) == 1 {
                 break;
+            }
+            if self.fixture == PROGRESS && self.events == 1 {
+                // The first byte reached the buffer before timeout. Run
+                // the actual 8.11 callback and require timer renewal.
+                assert_eq!(cpu.get(STATE + 60), 1 << 16);
+                cpu.set(R0, STATE);
+                self.run(cpu, TIMER);
+                assert_eq!(cpu.get(STATE + 60), 1 << 16 | 1);
+                assert_eq!(cpu.get(STATE + 12), 0);
             }
         }
         assert_eq!(cpu.get(STATE + 12), 1);
@@ -115,6 +144,10 @@ impl Bus {
                     cpu.set(R0, 0);
                 }
                 0x271448 => self.complete(cpu),
+                // Timer tail calls to add_timer and wake_up. The decision
+                // to renew or time out runs entirely in the stock callback.
+                0x2719c8 | 0x271a08 => return,
+                0x271674 | 0x27169c | 0x2716ec | 0x2719dc | 0x2719f0 => cpu.set(R0, 0),
                 // Delay, local IRQ mask, locking, timer and wake-up helpers.
                 0x270a78 | 0x271558 | 0x271564 | 0x271598 | 0x2715c4 | 0x2713b8 | 0x2713c0
                 | 0x2713ec | 0x2713fc | 0x27160c | 0x2714d8 | 0x270ef4 | 0x270f04 | 0x270f18 => {
@@ -133,7 +166,7 @@ impl Bus {
                         return;
                     }
                     pc = cpu.reg(PC) - BASE;
-                    assert!((0x2707cc..0x271960).contains(&pc), "external helper {pc:x}");
+                    assert!((0x2707cc..0x271a0c).contains(&pc), "external helper {pc:x}");
                     continue;
                 }
             }
@@ -141,6 +174,22 @@ impl Bus {
         }
         panic!("execution bound at {pc:x}");
     }
+}
+
+fn stalled_timer(cpu: &Cpu) {
+    let mut bus = Bus::default();
+    cpu.write(STATE, &[0; 128]);
+    cpu.write(STATE + 54, &1u16.to_le_bytes()); // one received byte
+    cpu.write(STATE + 62, &1u16.to_le_bytes()); // armed
+    for expected in [0, -110i32] {
+        cpu.set(SP, OUT + 3072);
+        cpu.set(R0, STATE);
+        bus.run(cpu, TIMER);
+        assert_eq!(cpu.get(STATE + 56) as i32, expected);
+        assert_eq!(cpu.get(STATE + 12), u32::from(expected != 0));
+        assert_eq!(cpu.get(STATE + 60) & 0xffff, 1);
+    }
+    assert_eq!(cpu.get(STATE + 60) >> 16, 0);
 }
 
 fn main() {
@@ -166,7 +215,10 @@ fn main() {
         ] {
             cpu.write(ptr, &v.to_le_bytes());
         }
-        let mut bus = Bus::default();
+        let mut bus = Bus {
+            fixture: msgs.first().map_or(0, |m| m.addr),
+            ..Bus::default()
+        };
         cpu.set(SP, OUT + 4080);
         if msgs.is_empty() {
             cpu.set(R0, STATE);
@@ -190,7 +242,11 @@ fn main() {
         let rc = cpu.reg(R0) as i32;
         assert_eq!(
             rc,
-            if msgs.iter().any(|m| m.addr == 0x55 && !m.data.is_empty()) {
+            if msgs.iter().any(|m| {
+                !m.data.is_empty()
+                    && (matches!(m.addr, 0x55 | LATE_NACK)
+                        || (m.addr == NO_BUSY && m.flags & IGNORE_NAK == 0))
+            }) {
                 -121
             } else {
                 msgs.len() as i32
@@ -223,5 +279,6 @@ fn main() {
             out.extend_from_slice(&val.to_le_bytes());
         }
     }
+    stalled_timer(&cpu);
     std::fs::write(&args[2], out).unwrap();
 }

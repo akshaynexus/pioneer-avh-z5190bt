@@ -29,16 +29,17 @@ these stock ARM image paths in Unicorn.
 | `0x271648` | Master transaction including address and stop handling |
 | `0x271308` | FIFO setup, control and completion |
 | `0x270dac` | Interrupt handler for receive, transmit and errors |
+| `0x271960` | Inactivity timer callback and progress check |
 
 The reference substitutes register read and write helpers, division, locking,
-timers, interrupt masks and wakeups. Direct register stores are also recorded.
+timer scheduling, interrupt masks and wakeups. Direct register stores are also recorded.
 The IRQ routine executes on a separate emulated stack at each simulated wait.
 Both ends get a ready FIFO, deterministic incoming bytes, and a synthetic
 negative acknowledgment at address `0x55`. No external bus is contacted.
 
 `AVH-I2C-PASS` requires matching transfer results, payloads, and ordered
-register accesses. The independent Cortex-A9 guest run matched **1,799
-accesses** for clock setup and **36 transactions**. Reads and writes of 1,
+register accesses. The independent Cortex-A9 guest run matched **2,053
+accesses** for clock setup and **44 transactions**. Reads and writes of 1,
 2, 7, 8, 9, 16, 17 and 32 bytes cover FIFO boundaries. The other tests cover
 write then read, consecutive writes, a write continuation without START,
 empty messages, repeated one-byte reads and failures in a later message.
@@ -51,6 +52,27 @@ inverted direction bit and still exchanges the requested payload. Both sides
 record the address actually written. The stock handler still rejects a
 latched error flag of `0x402` even with `I2C_M_IGNORE_NAK`. The adapter
 continues to advertise the stock `I2C_FUNC_I2C` capability mask.
+
+### Readiness and interrupt recovery
+
+At `0x27166c..0x27170c` the stock master waits for status bit 12 to
+clear, waits for the bus to become idle and, if needed, resets the FIFO
+with value 6 and waits for the ready bits. Each stage has a 65,536-read
+limit with a scheduling point after each unsuccessful read. The Linux
+driver uses the same bounds and returns `-EAGAIN` on exhaustion.
+
+At `0x270de0` an interrupt without an IFCT event leaves the transfer
+pending. At `0x270f60` the receive continuation uses the event bits
+even if BUSY has dropped since the address phase. Tests include both
+conditions, a late write NACK and an address status failure with and
+without `I2C_M_IGNORE_NAK`. Only the VM register fixture assigns these
+conditions to synthetic addresses `0x32` through `0x39`.
+
+The 8.11 timer compares the FIFO position against the previous sample.
+The ARM reference executes the callback after one byte and again without
+progress. The first expiration rearms the timer and the second reports
+`-ETIMEDOUT`. Linux samples the IRQ's published position at each
+expiration. A spurious IRQ alone cannot extend the wait.
 
 ## Channel controls
 
@@ -77,9 +99,18 @@ the source on completion. Timeout and teardown synchronize the handler before
 the client can free its buffer. The VM supplies a synthetic IRQ and register
 bank. Hardware register access is never allowed on VExpress.
 
-Each complete pass checks 183 interrupts in `/proc/interrupts` alongside
+Each complete pass checks 204 interrupts in `/proc/interrupts` alongside
 the stock register trace. The second load discards one interrupt and requires
 a timeout, interrupt masking, cleared status and a successful 257-byte retry.
+The guest uses the standard `I2C_TIMEOUT` ioctl to select 100 ms during
+the fixture checks and restores the one-second default afterwards.
+`AVH-I2C-TIMER-PASS` checks a stall after one byte, an unchanged user
+buffer on error and a successful transfer across a timer renewal.
+`AVH-I2C-IO-PASS` additionally selects slaves with `I2C_SLAVE` and uses
+ordinary `read` and `write` calls. A permanently busy bus issues no START,
+a rejected address returns `-EREMOTEIO`, and a subsequent write and
+read on the same file deliver the expected byte and IRQ counts.
+
 The third load checks the adapter's suspended gate, rejects a transfer with
 the driver asleep, and restores the clock setup before repeating the stock
 trace. Unbinding the platform driver must remove the adapter and IRQ. A fresh
