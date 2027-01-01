@@ -209,6 +209,22 @@ static void check_restart(void)
 	SAY("AVH-VPU-RESTART-PASS");
 }
 
+/* Isolate the OMX component's workspace adapter from ordinary VDI calls. */
+static void check_omx(void)
+{
+	extern int execve(const char *, char *const *, char *const *);
+	char *args[] = { "/vpu-omx/test", 0 };
+	char *env[] = { "LD_LIBRARY_PATH=/vpu-omx:/lib", 0 };
+	int child = fork(), status;
+
+	CHECK(child >= 0);
+	if (!child) {
+		execve(args[0], args, env);
+		_exit(1);
+	}
+	CHECK(waitpid(child, &status, 0) == child && !status);
+}
+
 void _start(void)
 {
 	struct buffer a = { .size = 8193 }, b = { .size = 4096 }, common = {0};
@@ -319,6 +335,7 @@ void _start(void)
 	CHECK(close(param) == 0);
 	check_decoder();
 	check_restart();
+	check_omx();
 	SAY("AVH-VPU-PASS");
 	_exit(0);
 }

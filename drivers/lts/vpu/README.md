@@ -58,15 +58,44 @@ command paths. It supplies no evidence of pixel decoding or hardware speed.
 | `0x5b50`, `0x5e64`, `0x6560`, `0x7650` | Sequence issue and completion use the same pending slot. Frame descriptors are 48 bytes. AVC registration also needs a 0x17e800-byte slice workspace. |
 | `0x7d04`, `0x86ac`, `0x4da4` | Submit a picture command, read back its status and close the sequence. The client releases its attached slice, motion-vector and parameter-set buffers. |
 
-The stock OMX component `libomxvpu.so.0.0.0` (SHA-256
-`521e69a1acab69ddf817f5fb4e794aad8ea37b80752446f7e98523e9082bdd0b`)
-normally maps 56 MiB through `/dev/mem` at `0xa2800000` in its constructor
-at `0x26ac`. The probe does not load that component or access physical
-memory. It partitions the VDI common buffer into code, work and parameters,
+The direct VDI probe partitions the common buffer into code, work and parameters,
 obtains private VDI buffers for the other slots and attaches anonymous RAM
 for the additional slice workspace. Its VM token is outside the video
 pool and grants no driver mapping or release rights. The probe verifies
 that close unmaps it and that the private allocation budget is reusable.
+
+## Stock OpenMAX AVC component
+
+The [OpenMAX probe](omx-test.c) runs in a separate guest process. The
+8.11 `libgstomx.so` factory record at `.data+4` names `omx_h264dec`,
+`libomxil-bellagio.so.0` and `OMX.vpu.video_decoder.avc`. The build checks
+the pointers and strings in that binary. The guest uses the stock ARM
+loader, Bellagio and the VPU portion of the stock registry. It enumerates
+20 component names and checks the `video_decoder.avc` role before asking
+Bellagio to load the unmodified `libomxvpu.so.0.0.0`.
+
+The component constructor at `+0x26ac` expects a 56 MiB board window at
+`0xa2800000`. After checking the VM-only IRQ fixture, this test process
+handles that one request with guarded anonymous RAM. It never opens
+`/dev/mem`. VDI uses the real Linux 6 driver. A peer acknowledges
+the boot request in the register shadow. The test checks the component's
+code, work and parameter addresses and final workspace unmap.
+
+Bellagio expects a 112-byte port definition and an 88-byte buffer header.
+The guest checks rejection of a 96-byte definition and port 2. It negotiates
+64 × 64 video with four 16 KiB AVC inputs and six 6144-byte outputs.
+The default 1920 × 1088 buffers exceed the remaining VDI allocation budget.
+The same handle runs two Loaded → Idle → Executing → Pause → Executing →
+Idle → Loaded cycles. The first uses `AllocateBuffer` and ten VDI mappings.
+The second uses `UseBuffer`. The component calls `g_free` on supplied
+input storage at `+0x989c`. Output payload storage stays with the caller.
+
+While paused, each port is queued and flushed separately. The test requires
+each original header back once, intact AVC input, empty output, an idle
+command register and all 36 spare VDI units reusable after each cycle.
+`AVH-VPU-OMX-PASS` covers the component lifecycle and queue behavior on
+VExpress and Gerda before and after reloading the driver. Pixel decoding
+and hardware timing remain unverified.
 
 ## Video memory
 
