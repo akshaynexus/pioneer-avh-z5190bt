@@ -747,39 +747,41 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
     return 1u;
 }
 
-/* Keep the write-only loop independent of the full copy's live hashes
- * and saved pixels, and unroll 4 pixels/iter for burst ARM throughput. */
-__attribute__((noinline))
-static uint32_t present_write_tile(volatile uint32_t *out, const uint32_t *src,
-                                   unsigned tw, uint32_t th) {
-    uint32_t first = colors(src[0]), diff = 0;
+/* The grid has only three widths. Let the compiler generate a short,
+ * fixed sequence of aligned word transfers for each row. Keep every
+ * store and the exact per-pixel FNV order used by the handback checks. */
+static inline __attribute__((always_inline))
+uint32_t present_write_fixed(volatile uint32_t *out, const uint32_t *src,
+                             unsigned tw, uint32_t th) {
+    uint32_t first = src[0], diff = 0;
     for (unsigned dy = 0; dy < PT_TH; ++dy) {
         volatile uint32_t *o = out + dy * WIDTH;
         const uint32_t *s = src + dy * WIDTH;
-        unsigned dx = 0;
-        for (; dx + 4u <= tw; dx += 4u) {
-            uint32_t b0 = colors(s[dx]);
-            uint32_t b1 = colors(s[dx + 1u]);
-            uint32_t b2 = colors(s[dx + 2u]);
-            uint32_t b3 = colors(s[dx + 3u]);
-            o[dx] = b0;
-            o[dx + 1u] = b1;
-            o[dx + 2u] = b2;
-            o[dx + 3u] = b3;
-            diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first);
-            th = (th ^ b0) * PT_FNV_PRIME;
-            th = (th ^ b1) * PT_FNV_PRIME;
-            th = (th ^ b2) * PT_FNV_PRIME;
-            th = (th ^ b3) * PT_FNV_PRIME;
-        }
-        for (; dx < tw; ++dx) {
-            uint32_t bgra = colors(s[dx]);
+#pragma clang loop unroll(full)
+        for (unsigned dx = 0; dx < tw; ++dx) {
+            /* Keep only the rolling hash and difference live between
+             * pixels. Without the compiler barrier Clang hoists the
+             * whole row, spilling pixels into the stock task stack.
+             * No extra CPU fence or display access is emitted. */
+            __asm__ volatile("" : "+r"(diff), "+r"(th) :: "memory");
+            uint32_t rgba = s[dx];
+            uint32_t bgra = colors(rgba);
+            diff |= rgba ^ first;
             o[dx] = bgra;
-            diff |= bgra ^ first;
             th = (th ^ bgra) * PT_FNV_PRIME;
         }
     }
     return pt_mix21(th) | ((uint32_t)(diff != 0) << 21);
+}
+
+__attribute__((noinline))
+static uint32_t present_write_tile(volatile uint32_t *out, const uint32_t *src,
+                                   unsigned tw, uint32_t th) {
+    if (tw == 15u)
+        return present_write_fixed(out, src, 15u, th);
+    if (tw == 14u)
+        return present_write_fixed(out, src, 14u, th);
+    return present_write_fixed(out, src, 20u, th);
 }
 
 /* A single matching mixed visible tile disqualifies the whole slot as a
