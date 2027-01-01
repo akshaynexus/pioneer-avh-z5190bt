@@ -43,6 +43,36 @@ division while holding the queue lock. `AVH-ISC-MESSAGES-PASS` also checks
 blocking reads, out-of-order channel selection and progress after all
 128 pending message slots fill.
 
+Each stock library call opens and closes its own file. Message closes now
+skip the memory mutex and the 128-descriptor scan. A write copies from
+userspace directly into the bounded transmit record. A final FIFO record
+for the requested channel can use a free slot as scratch when there is no
+older message for that channel. The header is checked against the snapshot
+before the head moves, including on this path.
+
+### Application exchange and timings
+
+In the 8.11 `/usr/bin/funcmng` image, Thumb code at `0xd6c6` reads up to
+128 bytes on channel 1 and compares the result with a halfword at byte 6.
+At `0xd492` it copies 40 bytes starting at byte 8, then calls attach at
+`0xd4dc`, detach at `0xd55c` and free at `0xd566`. The send at `0xda5c`
+uses destination 0, channel 0 and the same length field. The allocation at
+`0x13dac` rounds up to a whole page. The stock `mediaplay` allocation at
+`0xfecc` also rounds a payload plus eight bytes up to a whole page.
+
+`AVH-ISC-HANDOFF-PASS` exercises all six exported `libisc.so` functions
+across two guest processes. A 48-byte test message carries the block ID
+and 4,104-byte payload length without a virtual address. The receiver
+checks the data across the page boundary, detaches, frees the Linux-owned
+allocation and replies on channel 0. This models the observed envelope
+with synthetic contents. It does not run the application or controller OS.
+
+`AVH-ISC-TIMING` reports guest monotonic microseconds for the 2,064 stock
+message pairs including payload checks, and separately for 388 allocator
+calls in the descriptor-limit test, including its expected errors. These
+timings are diagnostic. Compare repeated runs with the same guest,
+library and emulator settings. Host load can affect emulated wall time.
+
 ## Notifications
 
 `isc_system_init` at `0x68c` requests five interrupts. The ARM store at
@@ -101,6 +131,14 @@ before modifying it. A cycle, out-of-range link, inconsistent allocation bit
 or attachment on a free page rejects the operation. No userspace access,
 allocation or sleeping wait occurs under the shared lock.
 
+Validation and marking operate on 32-bit bitmap words with masks at both
+run boundaries. PRE publishes one CPU 1 pending word. POST publishes the
+corresponding attached and pending words. Only allocation and free publish
+the full set of links and bitmaps. The stock comparison checks both the
+private snapshot and the published metadata after all 241 transitions.
+Additional host tests flip each of the six bits for each page in 4,096
+run layouts and check the exact PRE and POST write sets across a word boundary.
+
 | Stock ISC module offset | Interpretation |
 | --- | --- |
 | `+0xdb4..+0xdc4`, `+0x1844` | Control word 4 gives the byte length of the metadata prefix at `0xa2000000`. Header halfwords 0 and 2 give the page shift and count. The first usable page is prefix length shifted right by the page shift. |
@@ -117,6 +155,17 @@ pages and exercises the final bitmap word. Success prints `AVH-ISC-TABLE-PASS`.
 The ARM guest's `AVH-ISC-MAP-GUARD-PASS` additionally checks the wrong fd,
 page zero, interior pages, wrong sizes, private and executable mappings,
 a POST without a mapping and rollback on close.
+
+The driver tracks unfinished PREs on the file that issued them.
+`AVH-ISC-ROLLBACK-PASS` checks an out-of-order POST and abandoned attach
+and detach operations on two files. If a process exits after attaching,
+the last VMA close performs a validated detach pair under the peer lock.
+It leaves the allocation and controller bits alone. A pending explicit
+detach keeps its usual POST responsibility. `AVH-ISC-EXIT-PASS` checks
+partial unmap, exit and reattachment by a second process. To keep the
+lock order safe, allocation and attach resolve user write faults before
+taking the local memory mutex and perform a no-fault copy under it.
+`AVH-ISC-COPYOUT-PASS` covers a descriptor crossing into a read-only page.
 
 ## Physical binding and limits
 

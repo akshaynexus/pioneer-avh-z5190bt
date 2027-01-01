@@ -93,7 +93,8 @@ static void write_record(struct ring *r, unsigned int cap, unsigned int tail,
 	unsigned int first = min(n, cap - tail);
 
 	memcpy(r->data + tail, msg, first);
-	memcpy(r->data, (const u8 *)msg + first, n - first);
+	if (first < n)
+		memcpy(r->data, (const u8 *)msg + first, n - first);
 	publish_cursor(&r->tail, advance(tail, n, cap));
 }
 
@@ -103,7 +104,8 @@ static void read_record(struct ring *r, unsigned int cap, unsigned int head,
 	unsigned int first = min(n, cap - head);
 
 	memcpy(msg, r->data + head, first);
-	memcpy((u8 *)msg + first, r->data, n - first);
+	if (first < n)
+		memcpy((u8 *)msg + first, r->data, n - first);
 }
 
 /* The VM peer consumes exactly one complete TX record and returns it through
@@ -134,8 +136,13 @@ static int enqueue(struct message *msg)
 	return msg->length;
 }
 
-static int drain(struct ring *r)
+static int receive_one(unsigned int wanted, void *buf, unsigned int limit)
 {
+	struct pending *p;
+	struct ring *r = peer.rx;
+	unsigned int result;
+
+	guard(spinlock_irqsave)(&queue_lock);
 	unsigned int cap = READ_ONCE(r->capacity);
 	unsigned int head = READ_ONCE(r->head), tail = load_cursor(&r->tail);
 
@@ -143,14 +150,13 @@ static int drain(struct ring *r)
 		return -2;
 	while (head != tail && !list_empty(&available)) {
 		unsigned int bytes = queued(head, tail, cap);
-		struct pending *p;
 		unsigned int length, n;
 		u8 channel;
 
 		if (bytes < 2)
 			return -2;
-		channel = r->data[head];
-		length = r->data[advance(head, 1, cap)];
+		channel = READ_ONCE(r->data[head]);
+		length = READ_ONCE(r->data[advance(head, 1, cap)]);
 		n = 2 + length;
 		if (channel >= CHANNELS || length > MAX_DATA || n > bytes)
 			return -2;
@@ -158,17 +164,48 @@ static int drain(struct ring *r)
 		read_record(r, cap, head, &p->msg, n);
 		if (p->msg.channel != channel || p->msg.length != length)
 			return -2;
-		list_move_tail(&p->link, &inbox[channel]);
 		head = advance(head, n, cap);
 		publish_cursor(&r->head, head);
+		/* For a final matching record the free slot already holds our
+		 * validated snapshot. Skip two list moves, but never overtake an
+		 * older message or consume past the stock 128-slot limit.
+		 */
+		if (head == tail && channel == wanted && list_empty(&inbox[wanted]))
+			goto deliver;
+		list_move_tail(&p->link, &inbox[channel]);
 	}
-	return 0;
+	if (list_empty(&inbox[wanted]))
+		return -5;
+	p = list_first_entry(&inbox[wanted], struct pending, link);
+	list_move_tail(&p->link, &available);
+deliver:
+	result = min_t(unsigned int, limit, p->msg.length);
+	if (result)
+		memcpy(buf, p->msg.payload, result);
+	return result;
 }
 
-static bool valid(unsigned int route, const void *buf, unsigned int n)
+static bool valid(unsigned int route, unsigned int n)
 {
 	return (route >> 28) <= ISC_BELLS && (route & 0xfffffff) < CHANNELS &&
-	       n <= MAX_DATA && (!n || buf);
+	       n <= MAX_DATA;
+}
+
+static int transmit(struct message *msg, unsigned int route, unsigned int length)
+{
+	unsigned long flags;
+	int result;
+
+	msg->channel = route & 31;
+	msg->length = length;
+	spin_lock_irqsave(&queue_lock, flags);
+	result = isc_tx_lock(&peer);
+	if (!result) {
+		result = enqueue(msg);
+		isc_tx_finish(&peer, result < 0 ? 0 : route >> 28);
+	}
+	spin_unlock_irqrestore(&queue_lock, flags);
+	return result;
 }
 
 /* Kernel callers use ISC results, not Linux errno. Linux is CPU 1 on Gerda.
@@ -177,23 +214,12 @@ static bool valid(unsigned int route, const void *buf, unsigned int n)
 int isc_send(unsigned int dest, unsigned int route, const void *buf, unsigned int length)
 {
 	struct message msg;
-	unsigned long flags;
-	int result;
 
-	if (dest != 0 || !valid(route, buf, length))
+	if (dest != 0 || !valid(route, length) || (length && !buf))
 		return -1;
-	msg.channel = route & 31;
-	msg.length = length;
 	if (length)
 		memcpy(msg.payload, buf, length);
-	spin_lock_irqsave(&queue_lock, flags);
-	result = isc_tx_lock(&peer);
-	if (!result) {
-		result = enqueue(&msg);
-		isc_tx_finish(&peer, result < 0 ? 0 : route >> 28);
-	}
-	spin_unlock_irqrestore(&queue_lock, flags);
-	return result;
+	return transmit(&msg, route, length);
 }
 EXPORT_SYMBOL(isc_send);
 
@@ -206,34 +232,11 @@ bool isc_is_loopback(void)
 }
 EXPORT_SYMBOL_GPL(isc_is_loopback);
 
-static int receive_one(unsigned int channel, void *buf, unsigned int length)
-{
-	struct pending *p;
-	unsigned long flags;
-	int result;
-
-	spin_lock_irqsave(&queue_lock, flags);
-	result = drain(peer.rx);
-	if (result < 0)
-		goto out;
-	result = -5;
-	if (list_empty(&inbox[channel]))
-		goto out;
-	p = list_first_entry(&inbox[channel], struct pending, link);
-	result = min_t(unsigned int, length, p->msg.length);
-	if (result)
-		memcpy(buf, p->msg.payload, result);
-	list_move_tail(&p->link, &available);
-out:
-	spin_unlock_irqrestore(&queue_lock, flags);
-	return result;
-}
-
 int isc_receive(unsigned int route, void *buf, unsigned int length)
 {
 	struct isc_notice *notice;
 
-	if (!valid(route, buf, length))
+	if (!valid(route, length) || (length && !buf))
 		return -1;
 	if (!(route >> 28))
 		return receive_one(route, buf, length);
@@ -273,23 +276,24 @@ static long isc_ioctl(struct file *file, unsigned int cmd, unsigned long addr)
 	void __user *arg = (void __user *)addr;
 	struct isc_tx tx;
 	struct isc_rx rx;
-	u8 payload[MAX_DATA];
+	struct message msg;
 	int rc;
 
 	switch (cmd) {
 	case ISC_WRITE:
 		if (copy_from_user(&tx, arg, sizeof(tx)))
 			return -EFAULT;
-		if (tx.length > sizeof(payload))
+		if (tx.destination || !valid(tx.route, tx.length))
 			return -EINVAL;
-		if (tx.length && copy_from_user(payload, u64_to_user_ptr((u64)tx.address), tx.length))
+		if (tx.length && copy_from_user(msg.payload, u64_to_user_ptr((u64)tx.address),
+						tx.length))
 			return -EFAULT;
-		return user_result(isc_send(tx.destination, tx.route, payload, tx.length));
+		return user_result(transmit(&msg, tx.route, tx.length));
 	case ISC_READ:
 		if (copy_from_user(&rx, arg, sizeof(rx)))
 			return -EFAULT;
-		rc = isc_receive(rx.route, payload, rx.capacity);
-		if (rc > 0 && copy_to_user(u64_to_user_ptr((u64)rx.address), payload, rc))
+		rc = isc_receive(rx.route, msg.payload, rx.capacity);
+		if (rc > 0 && copy_to_user(u64_to_user_ptr((u64)rx.address), msg.payload, rc))
 			return -EFAULT;
 		return user_result(rc);
 	default:

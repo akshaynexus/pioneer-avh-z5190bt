@@ -4,6 +4,7 @@
 #include <linux/capability.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/pagemap.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include "gerda-memory.h"
@@ -15,13 +16,17 @@
 #define MAX_BLOCKS 128
 #define ISC_POOL_BASE 0xa2000000U
 
+/* Internal table operations. Neither is accepted as a user ioctl. */
+enum { TABLE_CHECK, TABLE_LAST_UNMAP };
+
 struct block {
 	void *data;
 	u32 bytes;
 	u16 page;
+	bool attached, imported;
 	atomic_t maps;
 	struct file *transaction;
-	bool attached, imported;
+	struct block *next;
 };
 
 static DEFINE_MUTEX(block_lock);
@@ -86,7 +91,7 @@ static int update_table(struct block *b, unsigned int cmd)
 	rc = isc_table_check(&table);
 	if (rc)
 		goto unlock;
-	if (!cmd) {
+	if (cmd == TABLE_CHECK) {
 		/* A physical mmap must still have the pending attach that
 		 * authorized it. An initial validation has no local block.
 		 */
@@ -101,11 +106,19 @@ static int update_table(struct block *b, unsigned int cmd)
 		b->page = isc_table_alloc(&table, b->bytes >> PAGE_SHIFT);
 		if (!b->page)
 			rc = -ENOMEM;
+	} else if (cmd == TABLE_LAST_UNMAP) {
+		/* An exiting process cannot issue the detach pair. Validate
+		 * both steps in one snapshot under the same peer lock.
+		 */
+		rc = isc_table_op(&table, ISC_DETACH, b->page, b->bytes >> PAGE_SHIFT);
+		cmd = ISC_DETACH_POST;
+		if (!rc)
+			rc = isc_table_op(&table, cmd, b->page, b->bytes >> PAGE_SHIFT);
 	} else {
 		rc = isc_table_op(&table, cmd, b->page, b->bytes >> PAGE_SHIFT);
 	}
 	if (!rc && shared)
-		memcpy(shared + 8, snapshot + 8, bytes - 8);
+		isc_table_publish(&table, shared, cmd, b->page);
 unlock:
 	isc_shared_unlock(lock, BIT(0));
 	return rc;
@@ -137,7 +150,7 @@ int isc_memory_init(struct isc_link *l)
 	isc_table_bind(&table, snapshot, table.heads, pages, first);
 	if (l->loopback)
 		isc_mark_run(&table, first, pages - first, false);
-	return update_table(NULL, 0);
+	return update_table(NULL, TABLE_CHECK);
 }
 
 static struct block *find_block(unsigned long page)
@@ -177,12 +190,40 @@ static int allocate(struct isc_memory *m, void __user *arg)
 		return rc;
 	}
 	m->block = b->page;
-	if (copy_to_user(arg, m, sizeof(*m))) {
+	if (copy_to_user_nofault(arg, m, sizeof(*m))) {
 		if (!update_table(b, ISC_FREE))
 			discard(b);
 		return -EFAULT;
 	}
 	return 0;
+}
+
+/* libisc opens /dev/isc even for each short message. Track only unfinished
+ * PREs on the file, so a message close never waits behind a map or scans
+ * other clients' allocations. block_lock protects the file's chain.
+ */
+static void track(struct block *b, struct file *file)
+{
+	b->transaction = file;
+	b->next = file->private_data;
+	file->private_data = b;
+}
+
+static void untrack(struct block *b)
+{
+	struct file *file = b->transaction;
+	struct block *head = file->private_data;
+
+	if (head == b) {
+		file->private_data = b->next;
+	} else {
+		/* A direct ioctl client can POST several PREs out of order. */
+		while (head->next != b)
+			head = head->next;
+		head->next = b->next;
+	}
+	b->transaction = NULL;
+	b->next = NULL;
 }
 
 static int finish(struct block *b, unsigned int cmd)
@@ -191,7 +232,7 @@ static int finish(struct block *b, unsigned int cmd)
 
 	if (!rc) {
 		b->attached = cmd == ISC_ATTACH_POST;
-		b->transaction = NULL;
+		untrack(b);
 		if (b->imported && !b->attached)
 			discard(b);
 	}
@@ -242,9 +283,9 @@ static int memory_op(struct file *file, unsigned int cmd,
 				discard(b);
 			return rc;
 		}
-		b->transaction = file;
+		track(b, file);
 		m->offset = (shared ? ISC_POOL_BASE : 0) + ((u32)b->page << PAGE_SHIFT);
-		if (copy_to_user(arg, m, sizeof(*m))) {
+		if (copy_to_user_nofault(arg, m, sizeof(*m))) {
 			finish(b, ISC_DETACH_POST);
 			return -EFAULT;
 		}
@@ -254,7 +295,7 @@ static int memory_op(struct file *file, unsigned int cmd,
 			return -EINVAL;
 		rc = update_table(b, cmd);
 		if (!rc)
-			b->transaction = file;
+			track(b, file);
 		return rc;
 	case ISC_ATTACH_POST:
 	case ISC_DETACH_POST:
@@ -281,6 +322,13 @@ long isc_memory_ioctl(struct file *file, unsigned int cmd, void __user *arg)
 		return -ENOTTY;
 	if (copy_from_user(&m, arg, sizeof(m)))
 		return -EFAULT;
+	/* mmap and VMA teardown take block_lock with mmap_lock held. Resolve
+	 * any write faults (including fork COW) before taking block_lock,
+	 * then use nofault copies with rollback if the mapping changes.
+	 */
+	if ((cmd == ISC_ALLOC || cmd == ISC_ATTACH) &&
+	    fault_in_safe_writeable(arg, sizeof(m)))
+		return -EFAULT;
 	guard(mutex)(&block_lock);
 	return memory_op(file, cmd, &m, arg);
 }
@@ -296,7 +344,18 @@ static void map_close(struct vm_area_struct *vma)
 {
 	struct block *b = vma->vm_private_data;
 
-	atomic_dec(&b->maps);
+	guard(mutex)(&block_lock);
+	if (!atomic_dec_and_test(&b->maps) || b->transaction || !b->attached)
+		return;
+	/* A normal libisc detach already has a PRE on a different fd.
+	 * Recover only a lost mapping after a committed attach. Never free
+	 * the allocation or clear a peer bit on process exit.
+	 */
+	if (!update_table(b, TABLE_LAST_UNMAP)) {
+		b->attached = false;
+		if (b->imported)
+			discard(b);
+	}
 }
 
 static const struct vm_operations_struct map_ops = {
@@ -324,7 +383,7 @@ int isc_map(struct file *file, struct vm_area_struct *vma)
 	vm_flags_clear(vma, VM_MAYEXEC);
 	vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND);
 	if (shared) {
-		rc = update_table(b, 0);
+		rc = update_table(b, TABLE_CHECK);
 		if (rc)
 			return rc;
 		vm_flags_set(vma, VM_IO);
@@ -344,17 +403,19 @@ int isc_map(struct file *file, struct vm_area_struct *vma)
 
 int isc_close(struct inode *inode, struct file *file)
 {
-	unsigned int i;
+	/* Last file reference. No ioctl can add another transaction. */
+	if (!file->private_data)
+		return 0;
 
 	guard(mutex)(&block_lock);
-	for (i = 0; i < MAX_BLOCKS; i++) {
-		struct block *b = &blocks[i];
+	while (file->private_data) {
+		struct block *b = file->private_data;
 
-		if (b->transaction == file) {
-			/* On peer failure leave the shared busy bit intact. */
-			b->transaction = NULL;
-			finish(b, atomic_read(&b->maps) ? ISC_ATTACH_POST : ISC_DETACH_POST);
-		}
+		/* Leave the shared busy bit intact on peer failure, but drop
+		 * the local reference to the closing file even on error.
+		 */
+		if (finish(b, atomic_read(&b->maps) ? ISC_ATTACH_POST : ISC_DETACH_POST))
+			untrack(b);
 	}
 	return 0;
 }

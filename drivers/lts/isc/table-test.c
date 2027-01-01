@@ -13,6 +13,72 @@ typedef uint32_t u32;
 enum { ISC_ALLOC = 1, ISC_FREE, ISC_ATTACH, ISC_DETACH, ISC_ATTACH_POST, ISC_DETACH_POST };
 #include "table.h"
 
+/* Check all first/last bit positions, including runs with a full middle
+ * word. Poison padding on both sides and flip each live bit in isolation.
+ */
+static void check_run(unsigned int first, unsigned int count, bool used)
+{
+	unsigned int end = first + count, bits = (end + 31U) & ~31U;
+	u32 buf[128] = {0};
+	u8 heads[96];
+	struct isc_table t;
+
+	assert(end <= sizeof(heads) && isc_table_bytes(end) <= sizeof(buf));
+	isc_table_bind(&t, buf, heads, end, first);
+	u32 *maps[] = { t.used, t.single, t.attached[0], t.attached[1],
+			t.pending[0], t.pending[1] };
+	for (unsigned int i = 0; i < bits; i++) {
+		bool padding = i < first || i >= end;
+
+		isc_bit_set(t.used, i, padding || !used);
+		isc_bit_set(t.single, i, padding || count != 1);
+		for (unsigned int j = 2; j < 6; j++)
+			isc_bit_set(maps[j], i, padding);
+	}
+	isc_mark_run(&t, first, count, used);
+	assert(!isc_table_check(&t));
+	for (unsigned int i = 0; i < bits; i++) {
+		bool padding = i < first || i >= end;
+
+		assert(isc_bit(t.used, i) == (padding || used));
+		assert(isc_bit(t.single, i) == (padding || count == 1));
+		if (padding)
+			continue;
+		for (unsigned int j = 0; j < 6; j++) {
+			bool bit = isc_bit(maps[j], i);
+			bool allowed = j >= 2 && used && i == first;
+
+			isc_bit_set(maps[j], i, !bit);
+			assert(isc_table_check(&t) == (allowed ? 0 : -EINVAL));
+			isc_bit_set(maps[j], i, bit);
+		}
+	}
+}
+
+/* Distinct contents expose accidental copies of the metadata header, CPU 0
+ * flags, adjacent bitmap words or free list during an attachment operation.
+ */
+static void check_publish(void)
+{
+	enum { PAGES = 33, BITMAPS = 2 + PAGES, WORDS = BITMAPS + 6 * 2 };
+	u32 src[WORDS], dst[WORDS], expected[WORDS];
+	struct isc_table t;
+
+	memset(src, 0xff, sizeof(src));
+	isc_table_bind(&t, src, NULL, PAGES, 1);
+	for (unsigned int p = 31; p <= 32; p++) {
+		for (unsigned int cmd = ISC_ATTACH; cmd <= ISC_DETACH_POST; cmd++) {
+			memset(dst, 0, sizeof(dst));
+			memset(expected, 0, sizeof(expected));
+			expected[BITMAPS + 5 * 2 + p / 32] = ~0U;
+			if (cmd == ISC_ATTACH_POST || cmd == ISC_DETACH_POST)
+				expected[BITMAPS + 3 * 2 + p / 32] = ~0U;
+			isc_table_publish(&t, dst, cmd, p);
+			assert(!memcmp(dst, expected, sizeof(dst)));
+		}
+	}
+}
+
 /* Exercise the port guard independently of the 256-page stock trace.
  * The last page occupies a new bitmap word. Prefix pages are never data.
  */
@@ -49,8 +115,9 @@ static void check_prefix(void)
 
 int main(int argc, char **argv)
 {
-	struct isc_table table;
+	struct isc_table table, peer;
 	u32 buf[1024] = { 12 | (256U << 16) }, expected[1024], op[4];
+	u32 published[1024];
 	u8 heads[256];
 	unsigned int steps = 0;
 	FILE *f;
@@ -60,6 +127,8 @@ int main(int argc, char **argv)
 	assert(f);
 	isc_table_bind(&table, buf, heads, 256, 1);
 	isc_mark_run(&table, 1, 255, false);
+	memcpy(published, buf, sizeof(buf));
+	isc_table_bind(&peer, published, NULL, 256, 1);
 	while (fread(op, sizeof(op), 1, f)) {
 		unsigned int cmd = op[0], p = op[1], pages = op[2];
 		int rc = 0;
@@ -75,9 +144,13 @@ int main(int argc, char **argv)
 		} else {
 			assert(cmd == 7 || cmd == 8);
 			isc_bit_set(cmd == 7 ? table.attached[0] : table.pending[0], p, pages);
+			isc_bit_set(cmd == 7 ? peer.attached[0] : peer.pending[0], p, pages);
 		}
+		if (!rc && cmd <= ISC_DETACH_POST)
+			isc_table_publish(&table, published, cmd, p);
 		assert(rc == (int)op[3]);
 		assert(!memcmp(buf, expected, isc_table_bytes(256)));
+		assert(!memcmp(published, expected, isc_table_bytes(256)));
 		steps++;
 	}
 	assert(feof(f) && !ferror(f) && steps == 241);
@@ -97,5 +170,11 @@ int main(int argc, char **argv)
 	isc_bit_set(table.pending[0], 255, true);
 	assert(isc_table_check(&table) == -EINVAL);
 	check_prefix();
+	check_publish();
+	for (unsigned int first = 1; first <= 32; first++)
+		for (unsigned int n = 1; n <= 64; n++) {
+			check_run(first, n, false);
+			check_run(first, n, true);
+		}
 	printf("AVH-ISC-TABLE-PASS (%u stock transitions)\n", steps);
 }

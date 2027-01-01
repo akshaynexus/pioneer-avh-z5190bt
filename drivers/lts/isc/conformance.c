@@ -18,17 +18,33 @@ extern void *ISC_attach_mem(struct memory *);
 extern int ISC_detach_mem(struct memory *);
 extern int ioctl(int, u32, ...);
 extern void *mmap(void *, u32, int, int, int, u32);
+extern int munmap(void *, u32);
+extern int mprotect(void *, u32, int);
 extern int fork(void), waitpid(int, int *, int), usleep(u32);
 extern unsigned int alarm(unsigned int);
 extern int open(const char *, int, ...), close(int), read(int, void *, unsigned int);
 extern int sscanf(const char *, const char *, ...);
 extern int write(int, const void *, unsigned int);
+extern int dprintf(int, const char *, ...);
+struct timespec32 { u32 sec, nsec; };
+extern int clock_gettime(int, struct timespec32 *);
 extern void _exit(int) __attribute__((noreturn));
 
 #define STR1(x) #x
 #define STR(x) STR1(x)
 #define SAY(s) write(1, s "\n", sizeof(s))
 #define CHECK(c) do { if (!(c)) { SAY("ISC FAIL line " STR(__LINE__) " " #c); _exit(1); } } while (0)
+
+/* Guest wall time is diagnostic only. Unsigned elapsed times tolerate
+ * a wrapping microsecond counter during a run.
+ */
+static u32 now_us(void)
+{
+	struct timespec32 t;
+
+	CHECK(clock_gettime(1, &t) == 0); /* CLOCK_MONOTONIC */
+	return t.sec * 1000000U + t.nsec / 1000;
+}
 
 struct vector { u32 route, length, capacity; int tx, rx; };
 struct mem_step { u32 index, pages, block; };
@@ -167,6 +183,61 @@ static void check_attachments(void)
 	SAY("Gerda ISC: 12 stock attachment lengths matched");
 }
 
+/* funcmng reads up to 128 bytes on channel 1. It checks the halfword at
+ * +6 and copies a 40 byte body starting with an ISC descriptor at +8.
+ * Recreate that exchange with two processes and a VM-owned allocation.
+ */
+static void check_handoff(void)
+{
+	struct packet {
+		u8 header[6];
+		unsigned short length;
+		struct memory mem;
+		u8 body[24];
+	} tx = { .length = sizeof(tx) };
+	union {
+		struct packet packet;
+		u8 bytes[128];
+	} rx;
+	int status;
+
+	_Static_assert(sizeof(tx) == 48 && __builtin_offsetof(struct packet, mem) == 8,
+		       "funcmng descriptor layout");
+	CHECK(ISC_alloc_mem(&tx.mem, 8192) == 0);
+	u8 *p = ISC_attach_mem(&tx.mem);
+	CHECK(p && p == tx.mem.address && (u32)p < 0xc0000000U);
+	p[0] = 0x71;
+	p[4095] = 0x34;
+	p[4103] = 0x56;
+	CHECK(ISC_detach_mem(&tx.mem) == 0);
+	/* Transfer only the block ID and payload length across processes. */
+	tx.mem = (struct memory){ .block = tx.mem.block, .bytes = 4104 };
+	tx.body[23] = 0xab;
+	CHECK(ISC_write(0, 1, &tx, tx.length) == tx.length);
+	int child = fork();
+	CHECK(child >= 0);
+	if (!child) {
+		struct memory *m = &rx.packet.mem;
+		int n = ISC_read(1, rx.bytes, sizeof(rx.bytes));
+
+		CHECK(n == sizeof(tx) && rx.packet.length == n && rx.packet.body[23] == 0xab);
+		CHECK(m->block == tx.mem.block && m->bytes == 4104 && !m->offset && !m->address);
+		p = ISC_attach_mem(m);
+		CHECK(p && p == m->address && (u32)p < 0xc0000000U);
+		CHECK(p[0] == 0x71 && p[4095] == 0x34 && p[4103] == 0x56);
+		CHECK(ISC_detach_mem(m) == 0 && ISC_free_mem(m) == 0);
+		rx.packet.length = 8;
+		rx.packet.header[0] = 0xb7;
+		CHECK(ISC_write(0, 0, rx.bytes, rx.packet.length) == 8);
+		_exit(0);
+	}
+	CHECK(waitpid(child, &status, 0) == child && !status);
+	CHECK(ISC_read(0, rx.bytes, sizeof(rx.bytes)) == 8);
+	CHECK(rx.packet.length == 8 && rx.packet.header[0] == 0xb7);
+	CHECK(ISC_free_mem(&tx.mem) == -1);
+	SAY("AVH-ISC-HANDOFF-PASS");
+}
+
 /* Stress the VM descriptor limit separately from the ARM reference runs. */
 static void check_limits(void)
 {
@@ -218,6 +289,90 @@ static void check_map_guards(void)
 	SAY("AVH-ISC-MAP-GUARD-PASS");
 }
 
+/* Leave multiple attach PREs and a detach PRE unfinished on one file.
+ * A different file's PRE must survive close and a middle POST must
+ * unlink only its own transaction.
+ */
+static void check_rollback(void)
+{
+	struct memory m[5] = {0};
+	int fd = open("/dev/isc", 2), other = open("/dev/isc", 2);
+
+	CHECK(fd >= 0 && other >= 0);
+	for (u32 i = 0; i < 5; i++)
+		CHECK(ISC_alloc_mem(&m[i], 4096) == 0);
+	u8 *p = ISC_attach_mem(&m[3]);
+	CHECK(p && p == m[3].address && (u32)p < 0xc0000000U);
+	p[0] = 0xfe;
+	for (u32 i = 0; i < 3; i++)
+		CHECK(ioctl(fd, 0xc0105c13, &m[i]) == 0);
+	CHECK(ioctl(fd, 0xc0105c14, &m[3]) == 0);
+	CHECK(ioctl(other, 0xc0105c13, &m[4]) == 0);
+	CHECK(ioctl(fd, 0xc0105c16, &m[1]) == 0);
+	CHECK(ISC_free_mem(&m[1]) == 0);
+	CHECK(close(fd) == 0);
+	CHECK(ISC_free_mem(&m[0]) == 0 && ISC_free_mem(&m[2]) == 0);
+	CHECK(ISC_free_mem(&m[3]) == -3 && p[0] == 0xfe);
+	CHECK(ISC_detach_mem(&m[3]) == 0 && ISC_free_mem(&m[3]) == 0);
+	CHECK(ISC_free_mem(&m[4]) == -3);
+	CHECK(close(other) == 0 && ISC_free_mem(&m[4]) == 0);
+	SAY("AVH-ISC-ROLLBACK-PASS");
+}
+
+/* An exiting client can lose all mappings before calling ISC_detach_mem.
+ * A partial unmap must keep the remaining page busy until the last VMA
+ * disappears. Ownership of the allocation stays with the Linux clients.
+ */
+static void check_exit(void)
+{
+	struct memory m = {0};
+	int status;
+
+	CHECK(ISC_alloc_mem(&m, 8192) == 0);
+	int child = fork();
+	CHECK(child >= 0);
+	if (!child) {
+		u8 *p = ISC_attach_mem(&m);
+
+		CHECK(p && p == m.address && (u32)p < 0xc0000000U);
+		CHECK(munmap(p, 4096) == 0);
+		CHECK(ISC_free_mem(&m) == -3);
+		p[4096] = 0xbc;
+		_exit(0);
+	}
+	CHECK(waitpid(child, &status, 0) == child && !status);
+	u8 *p = ISC_attach_mem(&m);
+	CHECK(p && p == m.address && (u32)p < 0xc0000000U);
+	CHECK(p[4096] == 0xbc);
+	CHECK(ISC_detach_mem(&m) == 0 && ISC_free_mem(&m) == 0);
+	SAY("AVH-ISC-EXIT-PASS");
+}
+
+/* A split descriptor has a writable ID and length but a read-only result
+ * page. Reject it without allocating a block or leaving a PRE behind.
+ */
+static void check_copyout(void)
+{
+	u8 *pages = mmap(0, 8192, 3, 0x22, -1, 0); /* private, anonymous */
+	int fd = open("/dev/isc", 2);
+	struct memory good = {0};
+
+	CHECK(pages != (void *)-1 && fd >= 0);
+	struct memory *m = (struct memory *)(pages + 4096 - 8);
+	m->bytes = 4096;
+	CHECK(mprotect(pages + 4096, 4096, 1) == 0);
+	CHECK(ioctl(fd, 0xc0105c11, m) == -1 && !m->block);
+	CHECK(ISC_alloc_mem(&good, 4096) == 0 && good.block == 1);
+	m->block = good.block;
+	CHECK(ioctl(fd, 0xc0105c13, m) == -1);
+	CHECK(mprotect(pages + 4096, 4096, 3) == 0);
+	u8 *p = ISC_attach_mem(m);
+	CHECK(p && p == m->address && (u32)p < 0xc0000000U);
+	CHECK(ISC_detach_mem(m) == 0 && ISC_free_mem(m) == 0);
+	CHECK(close(fd) == 0 && munmap(pages, 8192) == 0);
+	SAY("AVH-ISC-COPYOUT-PASS");
+}
+
 void _start(void)
 {
 	u8 in[129], out[129];
@@ -235,6 +390,7 @@ void _start(void)
 
 	// Every channel, all sizes and notification classes, many ring wraps.
 	_Static_assert(sizeof(vectors) / sizeof(vectors[0]) == 2064, "reference count");
+	u32 started = now_us();
 	for (u32 i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
 		const struct vector *v = &vectors[i];
 
@@ -246,6 +402,7 @@ void _start(void)
 		for (int j = 0; j < v->rx; j++)
 			CHECK(in[j] == out[j]);
 	}
+	u32 messages_us = now_us() - started;
 	SAY("AVH-ISC 2064 stock vectors matched");
 	struct vm_state sent = snapshot();
 	CHECK(sent.tx_tail == 1056 && sent.rx_head == 1056);
@@ -342,8 +499,16 @@ void _start(void)
 	CHECK(ISC_free_mem(&n) == 0);
 	check_memory();
 	check_attachments();
+	check_handoff();
+	started = now_us();
 	check_limits();
+	u32 memory_us = now_us() - started;
 	check_map_guards();
+	check_rollback();
+	check_exit();
+	check_copyout();
+	dprintf(1, "AVH-ISC-TIMING pairs=2064 messages_us=%u memory_ops=388 memory_us=%u\n",
+		messages_us, memory_us);
 	SAY("AVH-ISC-MEMORY-PASS");
 	_exit(0);
 }

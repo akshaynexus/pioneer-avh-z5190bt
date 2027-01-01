@@ -66,6 +66,17 @@ static inline bool isc_busy(const struct isc_table *t, unsigned int p)
 	       isc_bit(t->pending[0], p) || isc_bit(t->pending[1], p);
 }
 
+/* Bits of [page, end) in the word containing page. Preserve unrelated
+ * runs and the unused bits in the first and last bitmap words.
+ */
+static inline u32 isc_run_mask(unsigned int page, unsigned int end)
+{
+	unsigned int bits = end - (page & ~31U);
+	u32 mask = ~0U << (page & 31);
+
+	return bits >= 32 ? mask : mask & ((1U << bits) - 1);
+}
+
 /* Validate every run and the complete free list before following links
  * for mutation. Reject interior IDs, cycles, stale attach bits on free
  * pages and runs crossing the end of the reservation.
@@ -84,10 +95,20 @@ static inline int isc_table_check(struct isc_table *t)
 		n = isc_span(t, p);
 		if (!single && (n < 2 || n > t->pages - p || t->link[p + n - 1].prev != n))
 			return -EINVAL;
-		for (i = p; i < p + n; i++)
-			if (isc_bit(t->used, i) != used || isc_bit(t->single, i) != single ||
-			    ((!used || i != p) && isc_busy(t, i)))
+		for (i = p; i < p + n; i = (i | 31U) + 1) {
+			unsigned int w = i / 32;
+			u32 mask = isc_run_mask(i, p + n);
+
+			if ((t->used[w] & mask) != (used ? mask : 0) ||
+			    (t->single[w] & mask) != (single ? mask : 0))
 				return -EINVAL;
+			/* Only an allocated run's first page can be busy. */
+			if (used && i == p)
+				mask &= ~(1U << (p & 31));
+			if ((t->attached[0][w] | t->attached[1][w] |
+			     t->pending[0][w] | t->pending[1][w]) & mask)
+				return -EINVAL;
+		}
 		t->heads[p] = 1;
 		if (!used)
 			free_count++;
@@ -131,9 +152,18 @@ static inline void isc_mark_run(struct isc_table *t, unsigned int p,
 		t->link[p + 1].prev = count;
 		t->link[p + count - 1].prev = count;
 	}
-	for (i = p; i < p + count; i++) {
-		isc_bit_set(t->single, i, count == 1);
-		isc_bit_set(t->used, i, used);
+	for (i = p; i < p + count; i = (i | 31U) + 1) {
+		unsigned int w = i / 32;
+		u32 mask = isc_run_mask(i, p + count);
+
+		if (count == 1)
+			t->single[w] |= mask;
+		else
+			t->single[w] &= ~mask;
+		if (used)
+			t->used[w] |= mask;
+		else
+			t->used[w] &= ~mask;
 	}
 	if (!used) {
 		unsigned int next = isc_best_fit(t, count);
@@ -201,6 +231,26 @@ static inline int isc_table_op(struct isc_table *t, unsigned int cmd,
 	default:
 		return -ENOTTY;
 	}
+}
+
+/* Publish a successful mutation while the peer lock is still held.
+ * Only allocation and free change the run layout. For PRE and POST
+ * only the affected CPU 1 bitmap words need to cross the shared bus.
+ */
+static inline void isc_table_publish(const struct isc_table *t, void *shared,
+				     unsigned int cmd, unsigned int p)
+{
+	struct isc_table peer;
+	unsigned int w = p / 32;
+
+	isc_table_bind(&peer, shared, NULL, t->pages, t->first);
+	if (cmd == ISC_ALLOC || cmd == ISC_FREE) {
+		memcpy(peer.link, t->link, isc_table_bytes(t->pages) - 8);
+		return;
+	}
+	if (cmd == ISC_ATTACH_POST || cmd == ISC_DETACH_POST)
+		peer.attached[1][w] = t->attached[1][w];
+	peer.pending[1][w] = t->pending[1][w];
 }
 
 #endif
