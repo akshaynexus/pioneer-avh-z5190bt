@@ -11,8 +11,14 @@ export PATH="$repo/tools/bin:$PATH"
 [[ $(cat "$kernel/include/config/kernel.release") == 6.18.71-avh-lab ]]
 echo "f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269  $avh" | sha256sum --quiet -c -
 unsquashfs -no-progress -processors 2 -o $((0x225f400)) -d "$stock" "$avh" \
-    bin/busybox lib/{ld,libc,librt,libm,libpthread,libdl}-2.19-2014.04.so \
+    bin/busybox usr/bin/funcmng lib/{ld,libc,librt,libm,libpthread,libdl}-2.19-2014.04.so \
     usr/lib/{libisc.so,libasound.so.2.0.0,libvpu.so.0.0.0,libomxil-bellagio.so.0.0.0} \
+    .omxregister lib/libgcc_s.so.1 \
+    usr/lib/{libomxvpu.so.0.0.0,libScreenStream.so,libcom.so,libglib-2.0.so.0.4200.0,gstreamer-0.10/libgstomx.so} \
+    usr/lib/gstreamer-0.10/libgst{app,coreelements,coreindexers,videoparsersbad}.so \
+    usr/lib/lib{gmodule,gobject,gthread}-2.0.so.0.4200.0 usr/lib/libffi.so.6.0.2 \
+    usr/lib/libgst{app,pbutils,video}-0.10.so.0.25.0 usr/lib/lib{gstbase,gstreamer}-0.10.so.0.30.0 \
+    usr/lib/libgstcodecparsers-0.10.so.23.0.0 \
     lib/modules/3.14.19 >/dev/null
 cp "$stock/bin/busybox" "$root/bin/"
 ln -s busybox "$root/bin/sh"
