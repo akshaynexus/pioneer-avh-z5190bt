@@ -150,7 +150,7 @@ virtual IRQ numbers separately.
 | MN-SIOEXT RX | `0 103 4` | 135 | Level high |
 
 [gerda-linux6.dtsi](gerda-linux6.dtsi) amends the verified 8.11 tree.
-The 2,558-byte derived FDT retains the boot arguments, the sole `cpu@1`,
+The 2,985-byte derived FDT retains the boot arguments, the sole `cpu@1`,
 both stock clock rates, the GIC and all device resources. Its boot CPU
 field is 1, matching that node. It drops the empty memory placeholder and
 duplicate legacy phandle properties, normalizes the RAM node name, sets
@@ -234,9 +234,11 @@ There is no GPIO node in the device tree. The stock output-direction routine
 ignores the requested initial level. The Linux wrapper first runs the stock
 output-latch sequence to honor that value, then runs the stock direction
 sequence. These two sequences are tested individually. The wrapper's extra
-preload has not been tested electrically. The legacy backup-off and board
-pin sequences are deliberately outside this GPIO driver. The VM assigns
-the chip a dynamic Linux base to coexist with the VExpress chips.
+preload has not been tested electrically. The board file's pin writes run
+at probe. The chip takes base 0 as in 8.11. A disabled
+`panasonic,gerdac-gpio` node also carries interrupt ID 122; the driver
+releases GPIO 150 from that backup-off interrupt and on restart, like
+`backupoff_irq_handler` and `gerdac_restart`. See [the gap list](../GAPS.md).
 
 The temporary DT disables the VExpress PSRAM device and leaves the
 `0x48000000` page to QEMU's parked-core code. Separate SRAM pages at

@@ -46,3 +46,22 @@ by register. The port bounds every wait; stock loops forever.
 Open: the policies behind the two flags live in the stock 8250 and USB core and
 are not reproduced. Unverifiable without the board: controller reply timing,
 what the chip answers, erase duration, and aperture coherency after program.
+
+## gpio-gerdac (`board/gerda-gpio.c`)
+
+Stock: `gerdac_gpio_*`, the pin setup in `gerdac_init_machine`,
+`backupoff_init`, `backupoff_irq_handler` and `gerdac_restart`.
+
+| Gap | State |
+| --- | --- |
+| Lines numbered 0 to 194 (`gpio_chip.base = 0`) | added |
+| Binding to the physical bank and select word | added, DT node disabled |
+| Backup-off interrupt: release GPIO 150 and stay there | added, optional DT interrupt |
+| Restart releases GPIO 150 | added |
+| Suspend, resume, shutdown, pin mux callbacks | none in stock |
+
+No stock program or library refers to `/sys/class/gpio`, so the legacy sysfs
+interface stays off. The board check compares the handler's writes with the
+stock loop; restart uses the output write already compared for all 195 lines.
+Unverifiable without the board: what each pin drives, whether releasing the
+latch removes power and the backup-off signal's electrical timing.

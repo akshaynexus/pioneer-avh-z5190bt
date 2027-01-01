@@ -101,6 +101,37 @@ fn run_bounded(
     (cpu.reg(R0), trace)
 }
 
+// Run a routine which loops forever and return what it touched.
+fn spin(cpu: &Cpu, entry: u32, args: &[u32], limit: usize) -> Trace {
+    let mut trace = Trace::default();
+    let mut hook = 0;
+    cpu.set(SP, STACK);
+    for (n, &arg) in args.iter().enumerate() {
+        cpu.set(R0 + n as i32, arg);
+    }
+    // SAFETY: as in run_bounded.
+    unsafe {
+        assert_eq!(
+            uc_hook_add(
+                cpu.0,
+                &mut hook,
+                (1 << 10) | (1 << 11),
+                mmio as *mut c_void,
+                (&mut trace as *mut Trace).cast(),
+                u64::from(IO),
+                u64::from(IO + 4095)
+            ),
+            0
+        );
+        cpu.flush_tb();
+        let rc = uc_emu_start(cpu.0, entry.into(), STOP.into(), 300000, limit);
+        assert_eq!(uc_hook_del(cpu.0, hook), 0);
+        assert_eq!(rc, 0, "ARM loop {entry:#x}, PC {:#x}", cpu.reg(PC));
+    }
+    assert_ne!(cpu.reg(PC), STOP, "routine returned");
+    trace
+}
+
 fn emulated(image: &[u8], timer: u32) -> Cpu {
     let cpu = Cpu::new(false);
     cpu.load(BASE, image);
@@ -611,6 +642,15 @@ fn boot_pins(old: &Cpu, new: &Cpu, sym: &impl Fn(&str) -> u32) {
             assert_eq!(new.get(IO + off), expected);
         }
     }
+    // The backup-off handler never returns. Compare a bounded prefix.
+    for cpu in [old, new] {
+        cpu.write(IO + 0x70, &u32::MAX.to_le_bytes());
+    }
+    let stock = spin(old, BASE + 0x12f68, &[122, IO + 0x70], 400);
+    let port = spin(new, sym("gerda_backup_irq"), &[122, IO], 400);
+    let n = stock.accesses.len().min(port.accesses.len());
+    assert!(n > 8, "backup-off loop did not repeat: {n}");
+    assert_eq!(stock.accesses[..n], port.accesses[..n]);
     println!("AVH-GERDA-BOOT-PINS-PASS");
 }
 

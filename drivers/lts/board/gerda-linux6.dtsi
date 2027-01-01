@@ -25,6 +25,19 @@
 		status = "disabled";
 	};
 
+	/* GPIO and power latch from the 3.14 board file. Enable only after
+	 * the pin effects have been checked on the board. Interrupt ID 122 is
+	 * the backup-off signal; see ../GAPS.md for the numbering.
+	 */
+	gpio@9c016000 {
+		compatible = "panasonic,gerdac-gpio";
+		reg = <0x9c016000 0xa0>, <0x9c016108 4>;
+		interrupts = <0 90 1>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		status = "disabled";
+	};
+
 	/* The controller packet ranges alone do not prove CPU ownership.
 	 * The board integrator must supply an exclusive no-map reservation.
 	 */

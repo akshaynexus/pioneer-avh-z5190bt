@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Gerda-C's non-DT GPIO controller. The 3.14 machine file provides the
- * resource at 0x9c016000. Only attach to the explicit VExpress SRAM
- * fixture. The machine's setup sequence is exercised on scratch SRAM
- * only. The physical pin owners and backup interrupt routing are unknown.
+ * resource at 0x9c016000, sets up board pins, holds the power latch and
+ * releases it from the backup-off interrupt and from restart. Attach to
+ * exactly that layout, or to the VExpress SRAM fixture. The physical
+ * node ships disabled: the electrical effect of each pin is unknown.
  */
 #include <linux/gpio/driver.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/spinlock.h>
 
 #define GERDA_GPIO_COUNT	195
@@ -52,17 +55,42 @@ static noinline void gerda_backup_off(void __iomem *base)
 	writel(readl_relaxed(data) & ~BIT(22), data);
 }
 
-/* Exercise one bounded latch clear on VM teardown. The 3.14 power-loss
- * handler repeats this write forever. Never install that interrupt here.
+/* Exercise one bounded latch clear on VM teardown. Stock has no platform
+ * shutdown hook, so the physical device must keep its latch here.
  */
 static void gerda_gpio_vm_shutdown(struct platform_device *pdev)
 {
 	struct gerda_gpio *gpio = platform_get_drvdata(pdev);
 	unsigned long flags;
 
+	if (!of_device_is_compatible(pdev->dev.of_node, "pioneer,gerda-gpio-vm"))
+		return;
 	raw_spin_lock_irqsave(&gpio->lock, flags);
 	gerda_backup_off(gpio->base);
 	raw_spin_unlock_irqrestore(&gpio->lock, flags);
+}
+
+/*
+ * 8.11 backupoff_irq_handler: supply is going away. It drops the latch and
+ * never returns, repeating the write until power is gone.
+ */
+static noinline __used irqreturn_t gerda_backup_irq(int irq, void *base)
+{
+	void __iomem *data = (void __iomem *)base + GERDA_OUTPUT_VALUE + 0x10;
+	u32 word = readl_relaxed(data) & ~BIT(22);
+
+	for (;;)
+		writel(word, data);
+	return IRQ_HANDLED;
+}
+
+/* 8.11 gerdac_restart is gpio_set_value(150, 0): release the latch. */
+static int gerda_gpio_restart(struct sys_off_data *data)
+{
+	struct gerda_gpio *gpio = data->cb_data;
+
+	gerda_backup_off(gpio->base);
+	return NOTIFY_DONE;
 }
 
 static void __iomem *gerda_bank(void __iomem *base, unsigned int pin)
@@ -164,17 +192,21 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	struct gerda_gpio *gpio;
 	struct resource *res, *mux;
 	void __iomem *select;
+	int irq, ret;
+	bool vm;
 
-	if (!of_machine_is_compatible("arm,vexpress,v2p-ca9") ||
-	    !of_machine_is_compatible("panasonic,gerdac-hwe") ||
-	    !of_device_is_compatible(dev->of_node, "pioneer,gerda-gpio-vm"))
+	if (!of_machine_is_compatible("panasonic,gerdac-hwe"))
+		return -ENODEV;
+	vm = of_device_is_compatible(dev->of_node, "pioneer,gerda-gpio-vm");
+	if (vm != of_machine_is_compatible("arm,vexpress,v2p-ca9"))
 		return -ENODEV;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	mux = platform_get_resource(pdev, IORESOURCE_MEM, 1);
-	/* Skip the VExpress boot monitor and the two serial fixture pages. */
-	if (!res || res->start != 0x48003000 ||
+	/* The VM skips the boot monitor and the two serial fixture pages. */
+	if (!res || res->start != (vm ? 0x48003000 : gerda_gpio_resource.start) ||
 	    resource_size(res) != resource_size(&gerda_gpio_resource) ||
-	    !mux || mux->start != 0x48003108 || resource_size(mux) != 4 ||
+	    !mux || mux->start != (vm ? 0x48003108 : 0x9c016108) ||
+	    resource_size(mux) != 4 ||
 	    platform_get_resource(pdev, IORESOURCE_MEM, 2))
 		return -EINVAL;
 
@@ -195,7 +227,7 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	gpio->chip = (struct gpio_chip) {
 		.label = "gerdac-gpio",
 		.parent = dev,
-		.base = -1, /* Let gpiolib coexist with the VExpress chips. */
+		.base = 0, /* 8.11 numbers these lines 0 to 194. */
 		.ngpio = GERDA_GPIO_COUNT,
 		.get = gerda_gpio_get,
 		.set = gerda_gpio_set,
@@ -203,10 +235,27 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 		.direction_input = gerda_gpio_input,
 		.direction_output = gerda_gpio_output,
 	};
-	return devm_gpiochip_add_data(dev, &gpio->chip, gpio);
+	ret = devm_gpiochip_add_data(dev, &gpio->chip, gpio);
+	if (ret)
+		return ret;
+	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_RESTART,
+					    SYS_OFF_PRIO_HIGH, gerda_gpio_restart,
+					    gpio);
+	if (ret)
+		return ret;
+	/* Optional in DT: 8.11 uses interrupt ID 122, rising edge. */
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq == -ENXIO)
+		return 0;
+	if (irq < 0)
+		return irq;
+	return devm_request_irq(dev, irq, gerda_backup_irq,
+				IRQF_TRIGGER_RISING | IRQF_NO_THREAD,
+				"gerdac_backupoff", (void __force *)gpio->base);
 }
 
 static const struct of_device_id gerda_gpio_match[] = {
+	{ .compatible = "panasonic,gerdac-gpio" },
 	{ .compatible = "pioneer,gerda-gpio-vm" },
 	{}
 };

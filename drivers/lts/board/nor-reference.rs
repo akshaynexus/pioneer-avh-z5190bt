@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Run the 8.11 mn-nor probe, write and erase against the port's ARM object
 // on one register model. No flash, controller or host device is touched.
+#![allow(dead_code, private_interfaces)] // shared lab helpers
 include!("../../../tools/arm_cpu.rs");
 include!("../difflab.rs");
 #[path = "../stock_image.rs"]
@@ -93,7 +94,7 @@ fn stock(image: &[u8], steer: &Rc<Steer>, debug: bool, hub: bool) -> Stock {
         lab.ignore(&[name]);
         lab.intercept(symbols.at(name), name);
     }
-    let mut at = |lab: &mut Lab, name: &str, f: Box<dyn FnMut(&mut Ctx) -> u32>| {
+    let at = |lab: &mut Lab, name: &str, f: Box<dyn FnMut(&mut Ctx) -> u32>| {
         lab.hook(name, f);
         lab.intercept(symbols.at(name), name);
     };
@@ -272,7 +273,7 @@ fn main() {
             // Every length at every offset, with a changing source alignment.
             let skew = ((n + m) % 4) as u32;
             let to = 0x201_0000 + offset;
-            let mut run = |lab: &mut Lab, call: &dyn Fn(&mut Lab, u32, u32) -> u32| {
+            let run = |lab: &mut Lab, call: &dyn Fn(&mut Lab, u32, u32) -> u32| {
                 let buffer = lab.alloc(len + 16) + skew;
                 lab.write(buffer, &data[..len as usize]);
                 let retlen = lab.alloc(4);
