@@ -277,7 +277,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 269, "stock ABI changed");
+    assert_eq!(expected.len(), 270, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -398,6 +398,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("autoeq_mic", 0x2038_43e4),
         ("autoeq_measured", 0x2038_43fc),
         ("autoeq_status", 0x2038_4414),
+        ("gfx_flush", 0x2032_7b7c),
     ] {
         assert_eq!(bindings[name], vma, "incorrect stock_{name} binding");
     }
@@ -3302,6 +3303,122 @@ impl Drop for Progress {
     }
 }
 
+/// Once Material holds both slots, a drain flips its own frame through stock's
+/// flush instead of requesting a stock repaint. The base fixture leaves the
+/// graphics layer uninitialized, so every other scenario takes the repaint.
+fn direct_flip(image: &[u8], state: u32) -> String {
+    const GFX: u32 = 0xa031_5920;
+    const INVALIDATE: u32 = 0x1d1b88;
+    let b = Board::init(image, state);
+    b.start();
+    b.present(0, true);
+    b.present(1, true);
+    // Stock's graphics layer is up, with its own static semaphore.
+    b.d.put(GFX + 0xf4, 2);
+    b.d.put(GFX + 0xf8, 1);
+    b.d.put(STOCK_GFX_SEM, 1);
+
+    // The Rust rail enables press feedback after six real-time intervals.
+    for i in 1..=10 {
+        b.tick(3000 + i * 17);
+        if b.s(DIRTY) != 0 {
+            b.present(0, true);
+        }
+    }
+    // Send one touch sample and report whether the drain flipped a frame and
+    // how many stock repaints it asked for.
+    let sample = |ms, kind, x, y| {
+        let slot = b.d.get(BACK_SLOT);
+        let front = b.d.bytes(FRAMES[1 - slot as usize], PIXELS);
+        let back = b.d.bytes(FRAMES[slot as usize], PIXELS);
+        let mut repaints = 0;
+        b.d.with_code_hook(
+            B + INVALIDATE,
+            B + INVALIDATE,
+            |_| repaints += 1,
+            || b.touch(ms, kind, x, y),
+        );
+        assert!(
+            b.d.bytes(FRAMES[1 - slot as usize], PIXELS) == front,
+            "wrote into the displayed buffer"
+        );
+        assert_eq!(b.s(BUSY), 0);
+        let flipped = b.d.get(FRONT_SLOT) == slot;
+        if flipped {
+            assert_eq!(b.d.get(BACK_SLOT), 1 - slot);
+            assert_eq!(b.d.get(PENDING), 0);
+            let mut screen = b.d.bytes(FRAMES[slot as usize], PIXELS);
+            assert!(screen != front, "flip without a visible change at {ms}");
+            for p in screen.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            assert!(
+                screen == b.d.bytes(b.s(SURFACE), PIXELS),
+                "flipped scanout differs from Rust pixels"
+            );
+            assert_eq!((b.s(DIRTY), b.s(VISIBLE)), (0, 1));
+        } else {
+            assert!(
+                b.d.bytes(FRAMES[slot as usize], PIXELS) == back,
+                "wrote a slot without flipping it"
+            );
+        }
+        (flipped, repaints)
+    };
+
+    // A press highlight and the page it opens both reach the screen in the
+    // drain that received them, with no stock repaint.
+    assert_eq!(sample(3200, 0, 44, 144), (true, 0));
+    assert_eq!(sample(3217, 1, 44, 144), (true, 0));
+    assert_eq!(b.s(PAGE), 1);
+    b.tick(3500); // Finish the slide before editing EQ.
+    assert_eq!(sample(3517, 0, 128, 141), (true, 0));
+    assert_eq!(sample(3534, 0, 128, 109), (true, 0));
+    assert_eq!(sample(3550, 1, 128, 109), (true, 0));
+
+    // A pending stock draw and a busy accelerator require the normal repaint.
+    b.d.put(PENDING, 1);
+    assert_eq!(sample(3600, 0, 182, 141), (false, 1));
+    assert_eq!((b.s(DIRTY), b.d.get(PENDING)), (1, 1));
+    b.present(0, true);
+    assert_eq!(sample(3617, 1, 182, 141), (true, 0));
+    b.d.put(IDLE, 0);
+    assert_eq!(sample(3650, 0, 128, 141), (false, 1));
+    b.d.put(IDLE, 0x505);
+    b.present(0, true);
+    assert_eq!(sample(3667, 1, 128, 141), (true, 0));
+
+    // A clean new back buffer has no surviving mixed Material tile. Refuse
+    // the direct copy even if the old per-slot flags and Home still match.
+    let back = FRAMES[b.d.get(BACK_SLOT) as usize];
+    b.d.write(back, &stock_pattern(0xd1ec_7000));
+    assert_eq!(sample(3700, 0, 182, 141), (false, 1));
+    b.present(0, true);
+    assert_eq!(sample(3717, 1, 182, 141), (true, 0));
+
+    // Camera priority can arrive while waiting for the graphics semaphore.
+    // Intercept the stock call site after lock acquisition, before avh_present.
+    let mut callbacks = 0;
+    let site = B + PRESENT[0];
+    let result = b.d.with_code_hook(
+        site,
+        site,
+        |_| {
+            callbacks += 1;
+            b.d.write(0xa040_3ade, &[1]);
+        },
+        || sample(3750, 0, 128, 141),
+    );
+    assert_eq!(callbacks, 1);
+    assert_eq!(result, (false, 1));
+    assert_eq!(b.d.get(PENDING), 0);
+    assert_eq!((b.s(VISIBLE), b.s(LOST)), (0, 1));
+    b.d.write(0xa040_3ade, &[0]);
+    b.touch(3767, 1, 128, 141);
+    assert_eq!(b.s(FOCUS), 0);
+    "Rail press, release and EQ moves flipped through stock in the same drain. Pending draws, busy graphics, missing Material pixels and camera takeover respected.".into()
+}
+
 fn main() {
     let mut args = env::args_os().skip(1);
     let path = args.next().expect("usage: native-check <image> <capture-dir> <state-decimal>");
@@ -3353,6 +3470,7 @@ fn main() {
             "residual-slot-and-service-safety",
             Box::new(|img, st, _, _| residual_slot_and_service_safety(img, st)),
         ),
+        ("direct-flip", Box::new(|img, st, _, _| direct_flip(img, st))),
         (
             "delayed-contact-queue",
             Box::new(|img, st, _, _| delayed_contact_release_and_queue_contention(img, st)),

@@ -76,19 +76,6 @@ static inline uint32_t colors(uint32_t p) {
     return (v >> 8) | (v << 24);
 }
 
-/* A surviving Material tile establishes ownership, but stock can have
- * changed a different part of this slot since its last flip. Never skip
- * a tile on damage bounds alone. */
-static int present_tile_unchanged(const volatile uint32_t *out, const uint32_t *src, unsigned width) {
-    for (unsigned y = 0; y < PT_TH; ++y)
-        for (unsigned x = 0; x < width; ++x) {
-            unsigned pos = y * WIDTH + x;
-            if (out[pos] != colors(src[pos]))
-                return 0;
-        }
-    return 1;
-}
-
 static int idle(void) {
     return (word(0x9c100008u) & 0x505u) == 0x505u && (word(0x9c110008u) & 0x8080u) == 0x8080u;
 }
@@ -867,6 +854,21 @@ static void present_restore_canvas(uint32_t *src, const volatile uint32_t *out,
     }
 }
 
+/* Called under the canvas lease, before and after taking the stock graphics
+ * lock. These flags describe the last copy. The witness check below still
+ * has to find Material pixels before we can use the write-only path. */
+static uintptr_t present_flush_target(void) {
+    uint32_t root = load(&state.root);
+    if (!state.pending || !state.pixels || !grant_live(root) || load(&state.repaint) ||
+        load(&state.tainted) || present_need_redraw || word(STOCK_DRAW_PENDING) ||
+        owner() != root || !idle())
+        return 0;
+    uintptr_t dst = back();
+    if (!dst || present_slots[dst == present_slot_addr(1u)].flags != PT_SLOT_ANY_MAT)
+        return 0;
+    return dst;
+}
+
 /* The only writes to display memory are to the validated inactive slot.
  * The original presenter remains the only flipper. */
 uint32_t avh_present(const void *rect) {
@@ -877,73 +879,99 @@ uint32_t avh_present(const void *rect) {
 #endif
     if (!reserved())
         return stock_present(rect);
-    if (!word(0xa00096e4u))
-        return stock_present(rect);
+    /* The stock draw wrappers raise this flag, and stock_present only flips
+     * while it is set. Material's own flush leaves it clear until a complete
+     * frame passes the checks below, so a rejected frame never flips. */
+    uint32_t task = load(&state.flush_task);
+    int requested = task && task == word(CURRENT_TASK);
+    if (requested)
+        store(&state.flush_task, 0u);
+    int direct = !word(STOCK_DRAW_PENDING);
+    uintptr_t dst;
+    uint32_t root;
+    if (direct) {
+        if (!requested)
+            return stock_present(rect);
+        if (!enter())
+            return 1u;
+        dst = present_flush_target();
+        if (!dst || dst != state.flush_dst) {
+            /* A priority window can disappear again before the next UP.
+             * Retire this grant even if Home is back by the next drain. */
+            if (back() != state.flush_dst || owner_continuity(0) != load(&state.root)) {
+                store(&state.visible, 0u);
+                store(&state.lost, 1u);
+            }
+            leave();
+            return 1u;
+        }
+        root = load(&state.root);
+    } else {
+        uint32_t cur_slot = word(0xa031de14u);
 
-    uint32_t cur_slot = word(0xa031de14u);
+        /* Reconcile unobserved rotations away from any previously saved slot. */
+        if ((present_slots[0].flags & PT_SLOT_SAVED) || (present_slots[1].flags & PT_SLOT_SAVED))
+            present_sync_tainted();
 
-    /* Reconcile unobserved rotations away from any previously saved slot. */
-    if ((present_slots[0].flags & PT_SLOT_SAVED) || (present_slots[1].flags & PT_SLOT_SAVED))
-        present_sync_tainted();
+        /* If BACK_SLOT requires settlement for the active scanout/format and either
+         * has a saved arena, an unresolved redraw request, or Material is not
+         * eligible to present, settle it first (incl. disabled/bypass/lost/!focus). */
+        if (present_slot_needs_settle(cur_slot) &&
+            ((present_slots[cur_slot].flags & PT_SLOT_SAVED) || present_need_redraw || !ready() ||
+             load(&state.bypass) || load(&state.lost) || !load(&state.focus))) {
+            return present_settle_slot(cur_slot, rect, 0, 0);
+        }
 
-    /* If BACK_SLOT requires settlement for the active scanout/format and either
-     * has a saved arena, an unresolved redraw request, or Material is not
-     * eligible to present, settle it first (incl. disabled/bypass/lost/!focus). */
-    if (present_slot_needs_settle(cur_slot) &&
-        ((present_slots[cur_slot].flags & PT_SLOT_SAVED) || present_need_redraw || !ready() ||
-         load(&state.bypass) || load(&state.lost) || !load(&state.focus))) {
-        return present_settle_slot(cur_slot, rect, 0, 0);
-    }
+        if (!ready() || load(&state.bypass))
+            return stock_present(rect);
 
-    if (!ready() || load(&state.bypass))
-        return stock_present(rect);
+        if (!enter()) {
+            store(&state.visible, 0u);
+            uint32_t r = owner_continuity(0);
+            uint32_t f = load(&state.focus);
+            int keep = 0;
+            if (f && r && r == load(&state.root) && back()) {
+                if (load(&state.pressed))
+                    store(&state.cancel, 1u);
+                store(&state.repaint, 1u);
+                keep = 1;
+            } else if (f) {
+                store(&state.lost, 1u);
+            }
+            cur_slot = word(0xa031de14u);
+            if (present_slot_needs_settle(cur_slot))
+                return present_settle_slot(cur_slot, rect, 0, keep);
+            return stock_present(rect);
+        }
 
-    if (!enter()) {
-        store(&state.visible, 0u);
-        uint32_t r = owner_continuity(0);
-        uint32_t f = load(&state.focus);
-        int keep = 0;
-        if (f && r && r == load(&state.root) && back()) {
+        dst = back();
+        root = owner_continuity(0);
+        uint32_t focus = load(&state.focus);
+        if (load(&state.disabled) || load(&state.bypass) || load(&state.lost) || !dst || !root ||
+            root != load(&state.root) || !focus || !state.pixels) {
+            if (focus)
+                store(&state.lost, 1u);
+            store(&state.visible, 0u);
+            cur_slot = word(0xa031de14u);
+            if (present_slot_needs_settle(cur_slot))
+                return present_settle_slot(cur_slot, rect, 1, 0);
+            present_sync_tainted();
+            present_draw_pioneer_return_button(dst);
+            leave();
+            return stock_present(rect);
+        }
+
+        if (!idle()) {
             if (load(&state.pressed))
                 store(&state.cancel, 1u);
             store(&state.repaint, 1u);
-            keep = 1;
-        } else if (f) {
-            store(&state.lost, 1u);
+            store(&state.visible, 0u);
+            cur_slot = word(0xa031de14u);
+            if (present_slot_needs_settle(cur_slot))
+                return present_settle_slot(cur_slot, rect, 1, 1);
+            leave();
+            return stock_present(rect);
         }
-        cur_slot = word(0xa031de14u);
-        if (present_slot_needs_settle(cur_slot))
-            return present_settle_slot(cur_slot, rect, 0, keep);
-        return stock_present(rect);
-    }
-
-    uintptr_t dst = back();
-    uint32_t root = owner_continuity(0);
-    uint32_t focus = load(&state.focus);
-    if (load(&state.disabled) || load(&state.bypass) || load(&state.lost) || !dst || !root ||
-        root != load(&state.root) || !focus || !state.pixels) {
-        if (focus)
-            store(&state.lost, 1u);
-        store(&state.visible, 0u);
-        cur_slot = word(0xa031de14u);
-        if (present_slot_needs_settle(cur_slot))
-            return present_settle_slot(cur_slot, rect, 1, 0);
-        present_sync_tainted();
-        present_draw_pioneer_return_button(dst);
-        leave();
-        return stock_present(rect);
-    }
-
-    if (!idle()) {
-        if (load(&state.pressed))
-            store(&state.cancel, 1u);
-        store(&state.repaint, 1u);
-        store(&state.visible, 0u);
-        cur_slot = word(0xa031de14u);
-        if (present_slot_needs_settle(cur_slot))
-            return present_settle_slot(cur_slot, rect, 1, 1);
-        leave();
-        return stock_present(rect);
     }
 
     /* Save the previous BACK_SLOT in the leased canvas only if it might
@@ -958,9 +986,14 @@ uint32_t avh_present(const void *rect) {
     int write_only = (prior_flags & PT_SLOT_MAT_ALL) && present_has_witness(s, prior_flags, out);
     /* A descriptor switch or accelerator restart during the probes must
      * leave both the old metadata and the new owner's pixels untouched. */
-    if ((prior_flags & PT_SLOT_MAT_ALL) && (back() != dst || !idle())) {
+    if ((prior_flags & PT_SLOT_MAT_ALL) && (back() != dst || !idle() ||
+        (direct && (owner() != root || word(STOCK_DRAW_PENDING))))) {
         store(&state.lost, 1u);
         store(&state.visible, 0u);
+        leave();
+        return 1u;
+    }
+    if (direct && !write_only) {
         leave();
         return 1u;
     }
@@ -968,17 +1001,7 @@ uint32_t avh_present(const void *rect) {
     int prev_clean_gut_lo = 1;
     int prev_clean_gut_hi = 1;
     uint32_t h1 = PT_FNV_OFFSET, h2 = PT_SEED;
-    int partial = write_only && prior_flags == PT_SLOT_ANY_MAT &&
-                  state.dirty[slot][0] < state.dirty[slot][2] &&
-                  state.dirty[slot][1] < state.dirty[slot][3] &&
-                  (state.dirty[slot][0] > 0u || state.dirty[slot][1] > 0u ||
-                   state.dirty[slot][2] < WIDTH || state.dirty[slot][3] < HEIGHT);
-    uint16_t nonu_lo = partial ? s->nonu_lo : 0u;
-    uint16_t nonu_hi = partial ? s->nonu_hi : 0u;
-    unsigned dx0 = partial ? state.dirty[slot][0] : 0u;
-    unsigned dy0 = partial ? state.dirty[slot][1] : 0u;
-    unsigned dx1 = partial ? state.dirty[slot][2] : WIDTH;
-    unsigned dy1 = partial ? state.dirty[slot][3] : HEIGHT;
+    uint16_t nonu_lo = 0u, nonu_hi = 0u;
 
     /* Clear any stale SAVED flag on the other slot since state.arena is reused. */
     present_slots[1u - slot].flags &= ~PT_SLOT_SAVED;
@@ -994,29 +1017,11 @@ uint32_t avh_present(const void *rect) {
             int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
             uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
             unsigned tile_base = ty * PT_TH * WIDTH + x0;
-            if (partial && (x0 + tw <= dx0 || x0 >= dx1 ||
-                            (ty + 1u) * PT_TH <= dy0 || ty * PT_TH >= dy1) &&
-                present_tile_unchanged(out + tile_base, src + tile_base, tw))
-                continue;
             uint32_t val;
+            /* Write every tile. Reading the slot back to skip unchanged ones
+             * costs more than writing them on the uncached window. */
             if (write_only) {
-                uint32_t old_nonu = partial ? ((pt_get(s->tiles, t) >> 21) & 1u) : 0u;
                 val = present_write_tile(out + tile_base, src + tile_base, tw, th);
-                pt_set(s->tiles, t, val);
-                if (!is_gutter) {
-                    uint32_t new_nonu = (val >> 21) & 1u;
-                    if (partial) {
-                        if (new_nonu && !old_nonu) {
-                            if (in_lo) ++nonu_lo; else ++nonu_hi;
-                        } else if (!new_nonu && old_nonu) {
-                            if (in_lo && nonu_lo) --nonu_lo;
-                            else if (!in_lo && nonu_hi) --nonu_hi;
-                        }
-                    } else if (new_nonu) {
-                        if (in_lo) ++nonu_lo; else ++nonu_hi;
-                    }
-                }
-                continue;
             } else {
                 uint32_t first = colors(src[tile_base]);
                 uint32_t nonu = 0u;
@@ -1098,7 +1103,8 @@ uint32_t avh_present(const void *rect) {
     s->flags = PT_SLOT_ANY_MAT;
     __asm__ volatile("dsb sy" ::: "memory");
 
-    if (owner_continuity(0) != root || back() != dst || load(&state.lost) || load(&state.bypass) ||
+    if ((direct ? owner() : owner_continuity(0)) != root || back() != dst ||
+        (direct && word(STOCK_DRAW_PENDING)) || load(&state.lost) || load(&state.bypass) ||
         load(&state.disabled) || !idle()) {
         store(&state.lost, 1u);
         store(&state.visible, 0u);
@@ -1160,6 +1166,8 @@ uint32_t avh_present(const void *rect) {
         return restore ? stock_present(rect) : 1u;
     }
 
+    if (direct)
+        *(volatile uint32_t *)STOCK_DRAW_PENDING = 1u;
     uint32_t result = stock_present(rect);
     uintptr_t next = back();
     int flipped = (result == 1u && next && next != dst);
@@ -1173,17 +1181,14 @@ uint32_t avh_present(const void *rect) {
     }
     if (shown) {
         state.pending = 0u;
-        state.dirty[slot][0] = WIDTH;
-        state.dirty[slot][1] = HEIGHT;
-        state.dirty[slot][2] = 0u;
-        state.dirty[slot][3] = 0u;
+        if (requested)
+            state.flush_dst = 0u;
         store(&state.repaint, 0u);
         store(&state.initial_grant_shown, 1u);
         store(&state.ever_visible, 1u);
         store(&state.visible, 1u);
         present_need_redraw = 0u;
     } else {
-        mark_dirty_all();
         store(&state.visible, 0u);
         store(&state.lost, 1u);
         if (!write_only)

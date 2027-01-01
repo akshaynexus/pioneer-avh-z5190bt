@@ -53,6 +53,10 @@ CPU-reproduced defects identified in earlier controller/UI revisions prior to th
 
 ## Current touch handling
 
+When Material already owns the screen, Task 31 can show a press, drag or animation frame during the UI pass that drew it. After processing contacts and stock commands, it drops the canvas lease and calls Pioneer's graphics flush at `0x20327b7c` once. This avoids scheduling a repaint of the underlying factory Home for every change.
+
+The synchronous presenter checks the calling task, Home grant, idle graphics engines, inactive format-9 slot and pending stock work again under the graphics lock. It requires a surviving nonuniform Material tile before writing the entire frame. A tile match cannot establish that all other pixels are unchanged. Only after the copy and a final ownership check does Material set the stock draw flag at `0xa00096e4`. The original presenter still performs the flip. A skipped or unsuccessful flush requests the normal repaint when redraw is allowed. First presentation, stock draws and handback keep the existing stock path.
+
 * **Cached release.** On both widths, a normal `UP` (`0x362004` → `0x325af0`) reuses the last down/repeat coordinates at `0xa0519600`. Travel after the final 125 ms sample can be lost. No faster stock getter has been established.
 * **Brightness and EQ.** In `panel/src/screen.rs`, a deliberate lateral Brightness drag widens vertical drift tolerance to `(tolerance + 12).min(48)`, or 44 px at the default 32 px. This requires `dx >= 48` and either `dy <= tolerance` or `dx >= 2 * dy`. EQ gives an immediate press preview (`Contact::preview()`). Tapping selects a band. Drag vertically or use the nudge controls to edit its gain.
 * **Anomalous zero-coordinate release rejection:** Anomalous `kind == 1` with `(20, 0)` (compact) or `(0, 0)` (wide) cancels any active press cleanly without firing any target, and never promotes hidden or invalid input into a command.
@@ -62,6 +66,6 @@ CPU-reproduced defects identified in earlier controller/UI revisions prior to th
 
 ## Package checks and hardware limits
 
-The `touch` scenario in `tools/native-check.rs` runs `tools/native_touch.rs` against the assembled candidate under Unicorn. It exercises both width straps, stock release caching and 125 ms repeats, zero-coordinate releases, sentinel and out-of-bounds input, deferred source feedback, live eligibility and taps during different kinds of repaint. The `delayed-contact-queue` and `compact-priority-crop` scenarios cover queue contention and compact display ownership.
+The `touch` scenario in `tools/native-check.rs` runs `tools/native_touch.rs` against the assembled candidate under Unicorn. It exercises both width straps, stock release caching and 125 ms repeats, zero-coordinate releases, sentinel and out-of-bounds input, deferred source feedback, live eligibility and taps during different kinds of repaint. The `delayed-contact-queue` and `compact-priority-crop` scenarios cover queue contention and compact display ownership. The `direct-flip` scenario compares the displayed pixels with the Rust canvas on a short press and EQ drag. It checks that a pending stock draw, a busy accelerator, a replaced back buffer or camera priority during the flush prevents direct presentation.
 
 See `logs/native-check.log` for the scenario results and [NATIVE.md](NATIVE.md) for the exact run. The [emulated captures](native/README.md) show layout. Real calibration, slider feel, LCD refresh, presentation timing and camera or call preemption remain unverified on hardware.

@@ -59,7 +59,10 @@ enum {
     EXPORT_COOLDOWN_MS = 10000,
     TELEMETRY_POLL_MS = 1000,
     ANIM_POLL_MS = 16,
-    IDLE_SPINS = 64
+    IDLE_SPINS = 64,
+    CURRENT_TASK = 0xa0d91140u,
+    STOCK_DRAW_PENDING = 0xa00096e4u,
+    REDRAW_INHIBIT = 0xa018b194u
 };
 /* Touchscreen Material UI return pill on Pioneer Factory Home & AV Grid.
  * Sits in the empty right sidebar between Settings gear and Phone icon. */
@@ -150,6 +153,8 @@ extern uint32_t stock_tick(void);
 extern uint32_t stock_window(void);
 extern void stock_invalidate(uint16_t *);
 extern uint32_t stock_present(const void *);
+/* 0x20327b7c: lock the graphics layer, compose, present and unlock. */
+extern uint32_t stock_gfx_flush(void);
 extern uint32_t __data_start[], __data_end[], __data_load[], __zero_start[], __zero_end[];
 extern volatile uint32_t __stack_floor[];
 extern uint32_t __stack_top[];
@@ -158,7 +163,6 @@ extern int32_t material_native_start(uint8_t *, size_t, uint32_t);
 extern uint8_t *material_native_pixels(uint32_t, uint32_t);
 extern int32_t material_native_display_report(uint32_t focus, uint32_t backlight, uint32_t limit);
 extern int32_t material_native_anim(uint32_t focus, uint32_t ms);
-extern int32_t material_native_dirty(uint32_t focus, uint32_t frame, uint16_t out[4]);
 
 static inline uint32_t word(uintptr_t a) { return *(volatile const uint32_t *)a; }
 static inline uint8_t byte(uintptr_t a) { return *(volatile const uint8_t *)a; }
@@ -221,7 +225,6 @@ static struct {
     uint32_t pioneer_pill_ms;
     uint32_t anim_ms;
     uint32_t last_drain_ms;
-    uint16_t dirty[2][4]; /* Per-slot accumulated dirty pixel bbox [x0, y0, x1, y1]. */
 #ifdef AVH_VM_DISPLAY
     uint32_t vm_seq, vm_session, vm_item, vm_art;
 #endif
@@ -242,6 +245,11 @@ static struct {
     uint16_t mix_pending, mix_edited;
     uint32_t mix_sent;
     uint32_t usb_level_contact;
+    /* Only the synchronous callback on the requesting task can consume
+     * flush_dst. An ordinary presenter on another task must ignore it. */
+    uint32_t flush_task;
+    uintptr_t flush_dst;
+    uint8_t drawn;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -313,7 +321,7 @@ static int camera_priority(void) {
  * top-level window must say Home. Service mode, inhibited redraw, a different
  * root or any popup/sub-window yields. */
 static uint32_t owner(void) {
-    if (stock_window() != HOME_ID || word(0xa018b194) || camera_priority())
+    if (stock_window() != HOME_ID || word(REDRAW_INHIBIT) || camera_priority())
         return 0;
     for (int cat = 21; cat >= 0; --cat) {
         uint8_t n = byte(0xa0515910 + (uintptr_t)cat);
@@ -349,7 +357,7 @@ static uint32_t owner_continuity(uint32_t *osd_out) {
     if (root) return root;
     root = load(&state.root);
     if (!load(&state.focus) || !load(&state.ever_visible) || !root ||
-        word(0xa018b194) || word(0xa0530834) != root)
+        word(REDRAW_INHIBIT) || word(0xa0530834) != root)
         return 0;
     uint32_t osd = avh_vol_osd_flags();
     if (!osd || camera_priority()) return 0;
@@ -442,32 +450,6 @@ static void deactivate_services(void) {
         avh_light_restore_stock(&state.light);
     avh_light_reset(&state.light);
 }
-static void mark_dirty_rect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
-    if (x0 >= x1 || y0 >= y1)
-        return;
-    for (unsigned s = 0; s < 2u; ++s) {
-        if (state.dirty[s][0] >= state.dirty[s][2]) {
-            state.dirty[s][0] = x0;
-            state.dirty[s][1] = y0;
-            state.dirty[s][2] = x1;
-            state.dirty[s][3] = y1;
-        } else {
-            if (x0 < state.dirty[s][0]) state.dirty[s][0] = x0;
-            if (y0 < state.dirty[s][1]) state.dirty[s][1] = y0;
-            if (x1 > state.dirty[s][2]) state.dirty[s][2] = x1;
-            if (y1 > state.dirty[s][3]) state.dirty[s][3] = y1;
-        }
-    }
-}
-static void mark_dirty_all(void) {
-    for (unsigned s = 0; s < 2u; ++s) {
-        state.dirty[s][0] = 0u;
-        state.dirty[s][1] = 0u;
-        state.dirty[s][2] = WIDTH;
-        state.dirty[s][3] = HEIGHT;
-    }
-}
-
 /* A contact can encode a keypad digit. Wipe both consumed and discarded
  * events while Task 31 still owns the queue. */
 static void clear_contacts(void) {
@@ -483,7 +465,7 @@ static void clear_contacts(void) {
 
 static void abandon(void) {
     clear_contacts();
-    uint32_t defer_inval = load(&state.tainted) && word(0xa018b194);
+    uint32_t defer_inval = load(&state.tainted) && word(REDRAW_INHIBIT);
     store(&state.disabled, 1);
     store(&state.visible, 0);
     store(&state.ever_visible, 0);
@@ -503,7 +485,7 @@ static void abandon(void) {
     state.realtime_frames = 0;
     state.last_drain_ms = 0;
     deactivate_services();
-    if (!word(0xa018b194))
+    if (!word(REDRAW_INHIBIT))
         invalidate();
 }
 
@@ -702,13 +684,6 @@ static int32_t application(void *arg) {
     if (avh_sound_capture(s.revision, s.sound_revision) < 0)
         avh_sound_cancel();
     state.pixels = material_native_pixels(s.focus, s.frame);
-    if (flags & MATERIAL_FRAME) {
-        uint16_t rect[4] = {0u, 0u, WIDTH, HEIGHT};
-        if (material_native_dirty(s.focus, s.frame, rect) == 0)
-            mark_dirty_rect(rect[0], rect[1], rect[2], rect[3]);
-        else
-            mark_dirty_all();
-    }
     return state.pixels == state.arena ? flags : MATERIAL_STATE;
 }
 static void enter_pioneer_mode(uint32_t now);
@@ -735,7 +710,7 @@ static int32_t run_request(const struct request *r) {
         }
         state.pending = 1;
 #ifndef AVH_VM_DISPLAY
-        invalidate();
+        state.drawn = 1;
 #endif
     }
     return result;
@@ -800,7 +775,6 @@ static void release(void) {
     state.anim_armed = 0;
     state.realtime_frames = 0;
     state.last_drain_ms = 0;
-    mark_dirty_all();
     state.pixels = 0;
 }
 
@@ -2300,13 +2274,42 @@ static void sync_preferences(uint32_t now) {
         (void)issue(PREFS, now, 0, 0, 0, 0);
 }
 
+static uintptr_t present_flush_target(void);
+
+/* Coalesce this drain's draws into one presentation after native actions.
+ * Avoid waiting for a stock Home repaint while we own the inactive slot.
+ * Never hold the canvas lease while waiting for the graphics semaphore. */
+static void show_frame(void) {
+    if (!state.drawn)
+        return;
+    state.drawn = 0;
+    if (!ready())
+        return;
+    if (enter()) {
+        int pending = state.pending;
+        state.flush_dst = present_flush_target();
+        leave();
+        if (!pending)
+            return;
+        if (state.flush_dst) {
+            store(&state.flush_task, word(CURRENT_TASK));
+            (void)stock_gfx_flush();
+            store(&state.flush_task, 0u);
+            if (!state.flush_dst)
+                return; /* The presenter confirmed the flip. */
+        }
+    }
+    if (!word(REDRAW_INHIBIT))
+        invalidate();
+}
+
 /* Called on task 31 after each ordinary message. The original event drain
  * still handles source, priority, popup, camera and update transitions. */
 uint32_t avh_drain(void) {
     uint32_t result = stock_drain();
     if (!ready()) {
         if (reserved() && load(&state.tainted) && load(&state.lost) &&
-            !word(0xa018b194) && back()) {
+            !word(REDRAW_INHIBIT) && back()) {
             store(&state.lost, 0);
             invalidate();
         }
@@ -2331,7 +2334,7 @@ uint32_t avh_drain(void) {
     } else if (load(&state.lost) || !root || !back() || (focus && load(&state.root) != root)) {
         uint32_t tainted = load(&state.tainted);
         uint32_t was_lost = load(&state.lost);
-        uint32_t inhibited = word(0xa018b194);
+        uint32_t inhibited = word(REDRAW_INHIBIT);
         if (focus) {
             if (!inhibited) {
                 store(&state.lost, 0);
@@ -2364,7 +2367,7 @@ uint32_t avh_drain(void) {
              * one full stock invalidation (honoring redraw inhibit) without
              * looping. */
             state.tracking = 0;
-            if (!state.taint_inval && !word(0xa018b194)) {
+            if (!state.taint_inval && !word(REDRAW_INHIBIT)) {
                 state.taint_inval = 1u;
                 invalidate();
             }
@@ -2445,6 +2448,7 @@ uint32_t avh_drain(void) {
     clear_contacts();
     sync_preferences(now); /* Issue Rust calls while we still hold the lease. */
     dispatch_native_actions(now, root);
+    show_frame();
     return result;
 }
 

@@ -123,6 +123,8 @@ static void transfer(unsigned char v) {
   flash.address = (flash.address + 1) & 0xffffff;
 }
 
+#include "vm-profile.h"
+
 // GERDA indexed tile path observed during boot. The ARM code decompresses
 // the source into RAM and selects the palette and destination via MMIO.
 static void draw(unsigned command) {
@@ -133,6 +135,8 @@ static void draw(unsigned command) {
   if (command == 0xd8000101 && word(GPU + 0x2c) == 0xf00348 &&
       !word(GPU + 0x44) && !word(GPU + 0x58)) {
     memset(pixels, 0, WIDTH * HEIGHT * 4);
+    if (profiling)
+      profile_gpu_pixels += WIDTH * HEIGHT;
     return;
   }
   bool fill = (command & ~0x1000u) == 0xca000001;
@@ -147,6 +151,8 @@ static void draw(unsigned command) {
   unsigned w = (dims & 0x7fff) + 1, h = ((dims >> 16) & 0x7fff) + 1;
   if (x >= end || end > WIDTH || y >= bottom || bottom > HEIGHT)
     return;
+  if (profiling)
+    profile_gpu_pixels += (end - x) * (bottom - y);
   unsigned colors[256];
   unsigned solid = word(GPU + 0xd0), opacity = word(GPU + 0x60) >> 16 & 255;
   solid = (solid & 0xffffff) | (((solid >> 24) * opacity / 255) << 24);
@@ -484,6 +490,8 @@ static void init(const char *image) {
   CHECK(uc_context_alloc(cpu, &idle_context));
   CHECK(
       uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, 0x2063436c, 0x2063436c));
+  profile_init(cpu);
+  profile_timeline(cpu, &ticks);
 }
 // A nonzero Unicorn timeout creates and joins a thread for each SPI byte
 // and each timer interrupt. Keep the three-second per-run limit with a

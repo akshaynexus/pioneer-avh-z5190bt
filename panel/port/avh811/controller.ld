@@ -18,6 +18,7 @@ stock_drain = 0x202d00dc;
 stock_window = 0x204243c8;
 stock_invalidate = 0x202d0188;
 stock_present = 0x2032ad84;
+stock_gfx_flush = 0x20327b7c;
 stock_picture_adjust = 0x2031823c;
 stock_backlight_duty = 0x20383444;
 stock_dimmer_mode = 0x2037266c;

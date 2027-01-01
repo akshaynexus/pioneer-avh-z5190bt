@@ -39,7 +39,7 @@ const CALLS: [(usize, usize, &str); 4] = [
     (0x231080, 0x22c784, "avh_present"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 262] = [
+const SERVICES: [(&str, usize); 263] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -48,6 +48,7 @@ const SERVICES: [(&str, usize); 262] = [
     ("stock_window", 0x325dc8),
     ("stock_invalidate", 0x1d1b88),
     ("stock_present", 0x22c784),
+    ("stock_gfx_flush", 0x22957c),
     ("stock_picture_adjust", 0x219c3c),
     ("stock_backlight_duty", 0x284e44),
     ("stock_dimmer_mode", 0x27406c),
@@ -1348,7 +1349,7 @@ mod tests {
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
         assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 262);
+        assert_eq!(SERVICES.len(), 263);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -1356,6 +1357,7 @@ mod tests {
         assert_eq!(STOCK_HEAP_END - RESERVED_END, 2_552_064);
         assert!(!app.symbols.contains_key("stock_malloc"));
         assert_eq!(app.symbols["stock_morecore"], 0x2015_d174);
+        assert_eq!(app.symbols["stock_gfx_flush"], 0x2032_7b7c);
         assert_eq!(app.symbols["avh_construct"], XIP);
         assert_eq!(app.symbols["state"], LOCAL + 16);
         assert_eq!(app.symbols["MATERIAL_SOURCE"], XIP + 128);

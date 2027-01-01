@@ -110,11 +110,12 @@ stock touch producer as the interactive VM. The script taps all five rail
 destinations three times, then reports 15 press and release results and
 three 96-move EQ drags. It also opens Sound and the first detail page,
 returns through both menus and toggles High contrast twice. A press
-waits two refreshes before release. A changed
-frame must differ from the previous 800 × 480 SDL image. A page transition
-also requires changed pixels beyond the rail and the requested page ID.
-The navigation test includes settled frames. Use the continuously moving EQ
-for the visible frame rate, calculated from changed frames and wall time.
+waits two refreshes before release. Feedback must change pixels in the
+pressed rail button before release. A page transition requires changed
+pixels beyond the rail and the requested page ID. An EQ move must change
+the active band in the cropped 800 × 480 SDL image. The navigation test
+includes settled frames. Use the continuously moving EQ for the visible
+frame rate, calculated from changed frames and wall time.
 The gap count flags intervals over 25 ms (1.5 refresh periods) between
 distinct EQ images within each drag. This catches uneven pacing even
 when the average reaches 60 fps.
@@ -125,6 +126,23 @@ Frame times include a late poll, guest input and drawing, pixel conversion
 and the SDL surface update. Press and release times start at actual input
 injection. The dummy SDL driver excludes the host compositor, physical
 touch sensor, monitor scanout and backlight. Timings depend on host load.
+
+The separate `Guest time` line uses the controller VM clock. It reports
+visible EQ changes over 4,800 guest milliseconds and the longest gap
+within each drag. Press latency covers only the presses that showed a
+highlight before release. Read the count alongside the mean. These inputs
+enter at the stock UI producer, downstream of the 125 ms hardware repeat
+timer. Guest timing measures scheduling at the simulated display cadence.
+It excludes the host's emulation cost and cannot predict LCD latency.
+
+For an optional breakdown of guest work, generate a symbol map with
+`llvm-nm -n --defined-only Builds/native-latest/controller.elf > out/symbols.txt`.
+Set `AVH_VM_PROFILE=out/symbols.txt` when running `tools/firmware-vm.sh`
+with that package's candidate, state address and `--bench`. Add
+`AVH_VM_TIMELINE=1` to log selected calls during the drags. The block
+counts estimate ARM instructions and the memory hooks count framebuffer
+traffic. They do not model cycles, caches or bus timing. Profiling slows
+the host, so `tools/compare-controller.sh` disables both options.
 
 The desktop board runs the ARM scheduler, hit testing, settings, motion and
 layout. Its virtual raster device runs the same Rust drawing operations on

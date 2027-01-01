@@ -98,7 +98,7 @@ Install the Linux host tools listed in [NATIVE.md](NATIVE.md) and add the Rust t
 (cd Builds/native-latest && sha256sum --quiet --check SHA256SUMS)
 ```
 
-On a busy host, `JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native` gives GNU Make 32 jobs and caps the concurrent Unicorn scenario workers in `native-check` at four. Normally the worker count follows `JOBS` (default `nproc`) up to 16. The cap changes concurrency only. The current suite exercises 29 ARM scenarios.
+On a busy host, `JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native` gives GNU Make 32 jobs and caps the concurrent Unicorn scenario workers in `native-check` at four. Normally the worker count follows `JOBS` (default `nproc`) up to 16. The cap changes concurrency only. The current suite exercises 30 ARM scenarios.
 
 For live scenario timings, run `AVH_NATIVE_PROGRESS=out/native/progress-j32-01.log JOBS=32 AVH_NATIVE_JOBS=4 ./build.sh receiver-native`. In another terminal at the same project root, run `tail -n +1 -F out/native/progress-j32-01.log`. The file appears when `native-check` starts. Choose a fresh filename each run. Existing files and symlinks are refused. The final `PASS native-check` covers all scenarios and seven frame checks. Packaging follows. The build never reuses or packages this log.
 

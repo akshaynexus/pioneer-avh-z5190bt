@@ -3,6 +3,9 @@
 # Use only verified Material 07 packages with the original 8.11 Linux payload.
 set -euo pipefail
 export LC_ALL=C SDL_AUDIODRIVER=dummy
+# Optional instruction and memory hooks distort the wall-clock samples and
+# require each package's own symbol map. Run those separately.
+unset AVH_VM_PROFILE AVH_VM_TIMELINE
 if (( $# < 2 || $# > 8 )); then
     echo "Usage: $0 NATIVE_DIR NATIVE_DIR [NATIVE_DIR ...]" >&2
     exit 2
@@ -22,7 +25,7 @@ echo "f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269  $stock" 
     printf 'packages=%s rounds=%s\n' "$#" "$rounds"
     grep -m1 '^model name' /proc/cpuinfo || true
     grep '^Cpus_allowed_list:' /proc/self/status || true
-    sha256sum tools/{firmware-vm.c,firmware-vm.sh,vm-bench.h,compare-controller.sh}
+    sha256sum tools/{firmware-vm.c,firmware-vm.sh,vm-bench.h,vm-profile.h,compare-controller.sh}
 } > "$result/inputs.txt"
 states=()
 hashes=()
@@ -55,6 +58,7 @@ for ((r=0; r<rounds; r++)); do
         grep -Fq "Three EQ edits and 15 page transitions" "$log"
         grep -Fq "Every destination moved beyond its first visible frame" "$log"
         grep -Fq "EQ unique frames " "$log"
+        grep -Fq "Guest time: EQ " "$log"
         current=$(sha256sum < out/stock/firmware-vm | cut -d' ' -f1)
         if [[ -z ${runner:-} ]]; then
             runner=$current

@@ -67,7 +67,7 @@ Peak stock heap use on hardware is unknown. An abnormal restart could retain bot
 
 The [native build](../tools/native.sh) requires strict ARM alignment. It uses `-mno-unaligned-access` and checks the controller, task and compact harness objects and linked controller ELF with `llvm-readelf -A`. The CPU attribute must report unaligned access as **Not Permitted**.
 
-All [ARM controller scenarios](../tools/native-check.rs) must pass. They cover brightness, clock, sound, sources, [USB artwork](NATIVE-ART.md), settings, preference restore, touch and navigation, Home bypass, delayed input, interrupted gestures, graphics contention, stale frames, popups and camera priority, compact cropping, timeouts and clock wrap, low memory, guard faults, residual memory and service safety, and invalid display formats.
+All [ARM controller scenarios](../tools/native-check.rs) must pass. They cover brightness, clock, sound, sources, [USB artwork](NATIVE-ART.md), settings, preference restore, diagnostic replies, touch and navigation, Home bypass, delayed input, interrupted gestures, same-drain presentation, graphics contention, stale frames, popups and camera priority, compact cropping, timeouts and clock wrap, low memory, guard faults, residual memory and service safety, and invalid display formats.
 
 Use the logs from the package you are inspecting. Paths below are relative to `Builds/native-latest/`.
 
