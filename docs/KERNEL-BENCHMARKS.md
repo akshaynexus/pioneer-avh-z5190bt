@@ -54,6 +54,12 @@ of concurrent trials, including across the combined run. Optional
 has a private disk or initramfs, log, output and frame hashes. The parent
 checks audio, screen and touch results before reporting success.
 
+`vm-wireless-compare` uses the same worker limits. It stages one read-only
+filesystem for the Linux 3 and Linux 6 transport checks and the separate
+Linux 6 projection session. Each runs on an isolated virtual network.
+The three serial logs are `out/vm/boot.log`, `out/vm/boot-lts.log` and
+`out/vm/projection-lts.log`. Gerda runs use the `-gerda.log` suffix.
+
 Concurrent measurements include host contention. Compare engines at the
 same concurrency. For a latency study on an isolated host, set
 `AVH_BENCH_WORKERS=1` and choose a CPU mask. The measurements below used

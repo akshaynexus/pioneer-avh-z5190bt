@@ -23,7 +23,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md build.
     state/src/prefs.rs panel/src/home/native_prefs.rs panel/port/avh811/prefs.h tools/{native_prefs.rs,prefs-check.sh}
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
-    tools/{bench-jobs.sh,test-bench-jobs.sh,compare-kernels.sh,compare-panels.sh,compare-controller.sh,compare-all.sh}
+    tools/{bench-jobs.sh,test-bench-jobs.sh,compare-kernels.sh,compare-panels.sh,compare-controller.sh,compare-wireless.sh,compare-all.sh}
     tools/{probe.rs,vm-profile.h,vm-bench.h,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
     drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
     drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}

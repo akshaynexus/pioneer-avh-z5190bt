@@ -32,20 +32,12 @@ impl Guest {
             .count()
             == usize::from(self == Self::Gerda)
     }
-    fn boot(self, projection: bool) -> Command {
-        let mut cmd = Command::new("bash");
-        cmd.arg("tools/boot-vm.sh");
-        if self != Self::Legacy {
-            cmd.arg(if projection {
-                "--wireless-projection-lts"
-            } else {
-                "--wireless-lts"
-            });
+    fn board(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Lts => "lts",
+            Self::Gerda => "gerda",
         }
-        if self == Self::Gerda {
-            cmd.arg("--gerda");
-        }
-        cmd
     }
     fn report(self) -> &'static str {
         match self {
@@ -221,7 +213,11 @@ fn artifacts(guest: Guest) -> Result<Value> {
             "tools/boot-vm.sh",
         ],
     };
-    for &path in inputs {
+    for &path in inputs.iter().chain(&[
+        "tools/compare-wireless.sh",
+        "tools/bench-jobs.sh",
+        "drivers/lts/jobs.sh",
+    ]) {
         let file = if let (Some(dir), Some(name)) = (
             std::env::var_os("AVH_LTS_DIR"),
             path.strip_prefix("out/lts/"),
@@ -329,19 +325,21 @@ pub fn boot_guests(guests: &[Guest]) -> Result<()> {
     }
     stage::stage()?;
     let image = sha(&fs::read(IMAGE)?);
-    let total: usize = guests
-        .iter()
-        .map(|g| if *g == Guest::Legacy { 1 } else { 2 })
-        .sum();
-    let mut step = 0;
+    let mut snapshots = Vec::new();
     for &guest in guests {
         let inputs = artifacts(guest)?;
         check(inputs[IMAGE] == image, "Guest image changed between runs")?;
-        step += 1;
-        println!("AVH-STEP {step}/{total} {} boot", guest.release());
-        if !guest.boot(false).status()?.success() {
-            return Err(format!("Guest integration failed, see {}", guest.log()).into());
-        }
+        snapshots.push((guest, inputs));
+    }
+    // Run the transport and projection sessions on independent virtual networks.
+    // Recheck the full input set before publishing any guest's report.
+    let status = Command::new("bash")
+        .arg("tools/compare-wireless.sh")
+        .args(guests.iter().map(|g| g.board()))
+        .status()?;
+    check(status.success(), "Wireless integration failed. See out/vm/")?;
+    let mut reports = Vec::new();
+    for (guest, inputs) in snapshots {
         let media = if guest != Guest::Legacy {
             // Separate boot so the legacy virtual USB handoff and the local
             // Android Auto session can both start with a fresh network.
@@ -350,14 +348,6 @@ pub fn boot_guests(guests: &[Guest]) -> Result<()> {
             } else {
                 "out/vm/projection-lts.log"
             };
-            step += 1;
-            println!(
-                "AVH-STEP {step}/{total} {} wireless projection",
-                guest.release()
-            );
-            if !guest.boot(true).status()?.success() {
-                return Err(format!("Wireless projection failed, see {media_log}").into());
-            }
             let text = fs::read_to_string(media_log)?;
             check(guest.matches_board(&text), "Wrong projection board")?;
             check(
@@ -413,10 +403,10 @@ pub fn boot_guests(guests: &[Guest]) -> Result<()> {
         report["inputs_sha256"] = inputs;
         report["stock_avh_sha256"] = crate::SHA.into();
         report["boot_log_sha256"] = sha(log.as_bytes()).into();
-        fs::write(
-            guest.report(),
-            serde_json::to_string_pretty(&report)? + "\n",
-        )?;
+        reports.push((guest, serde_json::to_string_pretty(&report)? + "\n"));
+    }
+    for (guest, report) in reports {
+        fs::write(guest.report(), report)?;
         println!(
             "Saved {}. Virtual transport checks passed. Real phone projection remains unverified.",
             guest.report()

@@ -55,4 +55,26 @@ grep -q 'expected failure' "$work/c/worker-0.log"
 [[ ! -e $work/unreachable ]]
 read -t 2 -r -N 2 -u "$AVH_BENCH_FD" slots
 [[ $slots == .. ]]
+# The radio and projection boots must never take ownership of a sibling's
+# serial log. Substitute a local argument recorder for the emulator.
+unset AVH_BENCH_FD
+mkdir -p "$work"/{tools,drivers/lts}
+cp tools/{bench-jobs,compare-wireless}.sh "$work/tools/"
+cp drivers/lts/jobs.sh "$work/drivers/lts/"
+cat >"$work/tools/boot-vm.sh" <<'BOOT'
+echo "boot $*" >> calls
+if [[ ${FAIL_MEDIA:-0} == 1 && $* == *projection* ]]; then exit 1; fi
+BOOT
+(
+    cd "$work"
+    bash tools/compare-wireless.sh legacy lts gerda >log
+    grep -q '^AVH-STEP 5/5 Wireless' log
+    printf 'boot %s\n' '' --wireless-lts '--wireless-lts --gerda' \
+        --wireless-projection-lts '--wireless-projection-lts --gerda' | sort | cmp - <(sort calls)
+    rm calls
+    if bash tools/compare-wireless.sh lts lts 2>/dev/null; then exit 1; fi
+    [[ ! -e calls ]]
+    if FAIL_MEDIA=1 bash tools/compare-wireless.sh lts >log 2>&1; then exit 1; fi
+    grep -q 'Wireless guest lts-media failed' log
+)
 echo 'Benchmark worker budget, shared slots, progress and failure handling passed.'
