@@ -93,6 +93,33 @@ calls in the descriptor-limit test, including its expected errors. These
 timings are diagnostic. Compare repeated runs with the same guest,
 library and emulator settings. Host load can affect emulated wall time.
 
+### Original libcom service
+
+[The ARM service test](com-test.c) uses the original 8.11 `libcom.so`,
+`libisc.so`, GLib and pthreads. The guest loads the same private copies
+as the OMX test via `LD_LIBRARY_PATH=/vpu-omx:/lib`. No service function
+is replaced. In this library the constructor at `0x1334` stores its last
+pointer at offset `0x210b4`. Initialization at `0x1544` creates the queue
+and both worker threads. Deletion at `0x146c` disables the queue, joins
+both threads and clears the service for reuse.
+
+`AVH-ISC-COM-PASS` requires 11 init/delete cycles on one object and 44
+exchanges. The service writes 27-byte records on channels 2, 4, 6, 8 and
+10 and 41-byte records on channel 12. The test peer reads each message
+through ISC and sends an eight-byte release on the next odd channel.
+The first five streams also run in the other mode with 27-byte replies.
+Each receives one malformed format value, reports error 2 through the
+original callback, then successfully decodes a corrected reply. The
+test also checks outgoing format rejection, timestamps, final records
+and the service's one-retry response to a full FIFO (`0x40`) followed by
+a successful send after draining it.
+
+`AVH-ISC-COM-TIMING` measures enqueue through callback receipt for the
+39 ordinary exchanges. It excludes the five malformed-and-retry pairs.
+The times include the stock polling sleeps and the synthetic peer.
+These tests use control records without mapping media buffers. They
+do not run the companion OS or measure hardware delivery.
+
 ## Notifications
 
 `isc_system_init` at `0x68c` requests five interrupts. The ARM store at
