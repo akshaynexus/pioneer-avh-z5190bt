@@ -83,6 +83,6 @@ for ((pair=1; pair<=pairs; pair++)); do
     done
 done
 sha256sum --quiet --check "$dest/images.sha256"
-python3 tools/benchmark-report.py "$dest" --pairs "$pairs" --moves "$AVH_PANEL_MOVES" --paced "$@"
+python3 tools/benchmark-report.py "$dest" --pairs "$pairs" --moves "$AVH_PANEL_MOVES" --paced --paint "$@"
 cat "$dest/times.csv"
 echo "Matched kernel, 24 evdev and 62 viewer taps, $AVH_PANEL_MOVES unpaced and 240 paced framebuffer moves, 72 viewer moves and 14 captured screens per run."

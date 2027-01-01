@@ -5,7 +5,7 @@ use super::phone::Frames;
 use super::{open, refresh, reply, Event, Page, Result, Session};
 use crate::screen::{Display, Touch};
 use avh_state::{
-    boot::{Command as Request, DIR, SETTINGS, SOCKET},
+    boot::{monotonic_ns, Command as Request, DIR, SETTINGS, SOCKET},
     connection::local,
     uyvy,
 };
@@ -154,11 +154,18 @@ struct Desktop {
     mapped: Option<Channel>,
     projection: Option<Projection>,
     profile: Option<[u64; 5]>,
+    trace_touch: bool,
+    paint_times: Option<[u64; 3]>,
 }
 impl Desktop {
     fn new(ui: Session, virtual_board: bool) -> Self {
         let mut ui = ui;
         ui.active = true;
+        let args = virtual_board.then(|| fs::read_to_string("/proc/cmdline").unwrap_or_default());
+        let enabled = |name: &str| {
+            args.as_ref()
+                .is_some_and(|s| s.split_ascii_whitespace().any(|k| k == name))
+        };
         Self {
             ui,
             route: if virtual_board {
@@ -173,12 +180,9 @@ impl Desktop {
             yuv: Vec::new(),
             mapped: None,
             projection: None,
-            profile: (virtual_board
-                && fs::read_to_string("/proc/cmdline").is_ok_and(|v| {
-                    v.split_ascii_whitespace()
-                        .any(|s| s == "avh_panel_profile=1")
-                }))
-            .then_some([0; 5]),
+            profile: enabled("avh_panel_profile=1").then_some([0; 5]),
+            trace_touch: enabled("avh_panel_pace=1"),
+            paint_times: None,
         }
     }
     fn state(&self) -> String {
@@ -196,8 +200,8 @@ impl Desktop {
                 _ => "awaiting-owner",
             }
         };
-        format!(
-            "material pid={} display={} page={:?} paints={} theme={} level={} request={}\n",
+        let mut status = format!(
+            "material pid={} display={} page={:?} paints={} theme={} level={} request={}",
             process::id(),
             output,
             self.ui.panel.page,
@@ -209,14 +213,28 @@ impl Desktop {
             },
             self.ui.panel.settings.step(),
             self.ui.panel.settings.request(),
-        )
+        );
+        if let Some([dispatch, drawn, written]) = self.paint_times {
+            use std::fmt::Write as _;
+            let _ = write!(status, " paint_ns={dispatch},{drawn},{written}");
+        }
+        status.push('\n');
+        status
     }
     fn present(&mut self) -> Result<()> {
+        self.present_input(None)
+    }
+    fn present_input(&mut self, dispatch: Option<u64>) -> Result<()> {
+        self.paint_times = None;
         if self.projection.is_some() {
             return Ok(());
         }
         if let Some(screen) = &self.display {
+            let drawn = dispatch.map(|_| monotonic_ns()).transpose()?;
             screen.fb.show_regions(self.ui.frame(), self.ui.regions)?;
+            if let (Some(start), Some(drawn)) = (dispatch, drawn) {
+                self.paint_times = Some([start, drawn, monotonic_ns()?]);
+            }
             self.paints += 1;
         }
         Ok(())
@@ -581,6 +599,7 @@ impl Desktop {
         let previous = screen.touch.input.preview();
         let action =
             Touch::wait_with_control(Some(&mut screen.touch), listener, self.ui.frame(), timeout)?;
+        let dispatch = self.trace_touch.then(monotonic_ns).transpose()?;
         if let Some((a, x)) = action {
             let m = &mut self.ui.panel;
             let old = m.settings.clone();
@@ -595,7 +614,7 @@ impl Desktop {
         let press = screen.touch.input.pressed_control(self.ui.frame());
         if self.ui.update(previous, preview, press, action.is_some()) {
             self.changed = true;
-            self.present()?;
+            self.present_input(dispatch)?;
         }
         Ok(())
     }

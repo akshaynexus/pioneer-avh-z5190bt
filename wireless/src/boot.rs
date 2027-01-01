@@ -2,7 +2,7 @@
 //! must discover and start Material without any help from this program.
 use crate::{paneltest, run, wait_for, Result};
 use avh_state::{
-    boot::{Command as Request, INIT, SETTINGS, SOCKET},
+    boot::{monotonic_ns, Command as Request, INIT, SETTINGS, SOCKET},
     surface::{self, Event, FRAME},
     Settings,
 };
@@ -518,6 +518,30 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
             .ok_or("Missing paint count")?
             .parse()?)
     }
+    fn paint_ns(status: &str, issued: u64, complete: u64) -> Result<[u64; 3]> {
+        let mut stamps = status
+            .split_ascii_whitespace()
+            .find_map(|s| s.strip_prefix("paint_ns="))
+            .ok_or("No framebuffer timing in virtual service response")?
+            .split(',');
+        let mut times = [0; 3];
+        let mut last = issued;
+        for t in &mut times {
+            *t = stamps.next().ok_or("Incomplete paint timing")?.parse()?;
+            if *t < last || *t > complete {
+                return Err("Framebuffer timing outside the observed input interval".into());
+            }
+            last = *t;
+        }
+        if stamps.next().is_some() {
+            return Err("Unexpected framebuffer timestamp".into());
+        }
+        Ok(times)
+    }
+    let args = fs::read_to_string("/proc/cmdline")?;
+    let trace = args
+        .split_ascii_whitespace()
+        .any(|x| x == "avh_panel_pace=1");
     // SAFETY: private nonblocking event descriptor and a static C path.
     // The caller already verified that fb0 is the virtual test display.
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
@@ -536,7 +560,7 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
         revents: 0,
     };
     let mut previous = paints(&Request::Status.request()?)?;
-    let mut ack = |start: Instant, page: &str| -> Result<u128> {
+    let mut ack = |start: Instant, page: &str| -> Result<(u128, String)> {
         loop {
             // SAFETY: poll points to a single initialized descriptor.
             let result = unsafe { libc::poll(&mut poll, 1, 3000) };
@@ -566,13 +590,14 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
             let us = start.elapsed().as_micros();
             // All writes belonging to this frame preceded the acknowledgment.
             drain(&mut watch)?;
-            return Ok(us);
+            return Ok((us, status));
         }
     };
     let eq = framebuffer()?;
     let mut sub: Option<Vec<u8>> = None;
     let fb = File::open("/dev/fb0")?;
     let mut stages = [(0u128, 0u128); 24];
+    let mut writes = [(0u64, 0u64); 24];
     let mut timings = [0u128; 24];
     for (i, time) in timings.iter_mut().enumerate() {
         let (y, page) = if i % 2 == 0 {
@@ -586,8 +611,9 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
             (" page=Sub ", sub.as_ref().ok_or("No subwoofer frame")?)
         };
         let start = Instant::now();
+        let issued = trace.then(monotonic_ns).transpose()?;
         paneltest::emit(input, &[(3, 0, 44), (3, 1, y), (1, 330, 1), (0, 0, 0)])?;
-        let down = ack(start, source)?;
+        let (down, down_status) = ack(start, source)?;
         // Verify that feedback reached the navigation rail while the
         // finger is still down. No action may commit before release.
         let mut rail = [0u8; 88 * 2];
@@ -597,10 +623,16 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
             return Err(format!("No visible press at tap {i}").into());
         }
         let release = Instant::now();
+        let lifted = trace.then(monotonic_ns).transpose()?;
         paneltest::emit(input, &[(1, 330, 0), (0, 0, 0)])?;
-        let up = ack(release, page)?;
+        let (up, up_status) = ack(release, page)?;
         *time = start.elapsed().as_micros();
         stages[i] = (down, up);
+        if let (Some(a), Some(b)) = (issued, lifted) {
+            let press = paint_ns(&down_status, a, b)?[2] - a;
+            let change = paint_ns(&up_status, b, monotonic_ns()?)?[2] - b;
+            writes[i] = (press, change);
+        }
         // Outside the interval, require that *every* completed paint is
         // pixel-identical to its first appearance and distinct from its peer.
         let pixels = framebuffer()?;
@@ -620,6 +652,10 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
         println!("AVH-EVDEV {i} {t}");
         let (down, up) = stages[i];
         println!("AVH-EVDEV-PRESS {i} {down} {up}");
+        if trace {
+            let (press, release) = writes[i];
+            println!("AVH-PAINT-TAP {i} {press} {release}");
+        }
     }
     timings.sort_unstable();
     println!(
@@ -676,7 +712,6 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
         let stamp = unsafe { stamp.assume_init() };
         Ok(Duration::new(stamp.tv_sec.try_into()?, stamp.tv_nsec.try_into()?).as_micros())
     };
-    let args = fs::read_to_string("/proc/cmdline")?;
     let long = args
         .split_ascii_whitespace()
         .any(|x| x == "avh_panel_endurance=1");
@@ -701,10 +736,7 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
     // Run a separate fixed-rate sweep. Both lengths above end at step zero.
     // Every position has a deadline relative to the same clock origin, so
     // one slow frame cannot move later deadlines or silently drop inputs.
-    let paced = if args
-        .split_ascii_whitespace()
-        .any(|x| x == "avh_panel_pace=1")
-    {
+    let paced = if trace {
         let mut resolution = std::mem::MaybeUninit::<libc::timespec>::uninit();
         // SAFETY: clock_getres writes the complete timespec on success.
         if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC, resolution.as_mut_ptr()) } != 0 {
@@ -712,29 +744,28 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
         }
         let res = unsafe { resolution.assume_init() };
         let tick = Duration::new(res.tv_sec.try_into()?, res.tv_nsec.try_into()?).as_nanos();
-        let mut samples = vec![(0u64, 0u64); 240];
+        let mut samples = vec![(0u64, 0u64, [0u64; 3]); 240];
         let mut missed = 0;
         let begin = cpu_us()?;
-        let epoch = Instant::now();
+        let epoch = monotonic_ns()?;
         for (i, pair) in samples.iter_mut().enumerate() {
-            let due = epoch + Duration::from_nanos(i as u64 * 1_000_000_000 / 60);
-            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
+            let due = epoch + i as u64 * 1_000_000_000 / 60;
+            if let Some(wait) = due.checked_sub(monotonic_ns()?) {
+                std::thread::sleep(Duration::from_nanos(wait));
             }
             let step = 12 - ((i + 1) % 24).abs_diff(12);
-            let issued = Instant::now();
+            let start = Instant::now();
+            let issued = monotonic_ns()?;
             preview(step, false)?;
-            ack(issued, " page=Eq ")?;
+            let (_, status) = ack(start, " page=Eq ")?;
             fb.read_exact_at(&mut scanline, 265 * 1680)?;
-            let completed = epoch.elapsed().as_nanos();
+            let completed = monotonic_ns()?;
             if scanline != levels[step] {
                 return Err(format!("Incorrect paced framebuffer position {i}").into());
             }
-            *pair = (
-                issued.duration_since(epoch).as_nanos().try_into()?,
-                completed.try_into()?,
-            );
-            missed += usize::from(completed * 60 > (i as u128 + 1) * 1_000_000_000);
+            let times = paint_ns(&status, issued, completed)?;
+            *pair = (issued - epoch, completed - epoch, times.map(|t| t - epoch));
+            missed += usize::from((completed - epoch) * 60 > (i as u64 + 1) * 1_000_000_000);
         }
         let cpu = cpu_us()?
             .checked_sub(begin)
@@ -764,8 +795,9 @@ fn evdev_frames(input: &mut File, pid: u32) -> Result<()> {
     }
     println!("AVH-EVDEV-CPU {service}");
     if let Some((tick, samples, missed, cpu)) = paced {
-        for (i, (issue, finish)) in samples.iter().enumerate() {
+        for (i, (issue, finish, [dispatch, drawn, written])) in samples.iter().enumerate() {
             println!("AVH-PACED-MOVE {i} {issue} {finish}");
+            println!("AVH-PACED-PAINT {i} {dispatch} {drawn} {written}");
         }
         println!("AVH-PACED-60 {} {tick} {missed} {cpu}", samples.len());
     }

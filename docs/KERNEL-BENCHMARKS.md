@@ -71,9 +71,13 @@ must match its reference scanline. A late start consumes the current
 frame's budget. The observer keeps the original schedule after a miss,
 checks every position and never discards a slow sample. On-time FPS is
 the number of positions completed within their own slots divided by four.
-The report also gives the input scheduling delay, the latency after input
-and the longest run of missed deadlines. These are tests of the virtual
-framebuffer. They cannot measure physical LCD scanout or touch scanning.
+The virtual panel records the input dispatch, the end of drawing and
+the return from the last framebuffer write. The observer checks those
+timestamps against its own input and readback on the same monotonic clock.
+The report counts late writes and late verifications separately, even on
+frames where only the status reply or readback exceeded the budget.
+The normal panel runs with this instrumentation disabled. The test cannot
+measure physical LCD scanout or touch scanning.
 
 **Viewer.** The original ARM media stack and the host viewer exchange
 62 taps and 72 EQ moves. Each move must reproduce the warmup pixels at
@@ -85,7 +89,10 @@ SDL presentation. Total tap time includes any settings save. Viewer boots
 retain the periodic clock configuration used in earlier comparisons.
 
 Each comparison produces `performance.html`, `metrics.json`, `times.csv`,
-`evdev.csv`, `paced.csv`, `touches.csv`, `moves.csv`, hashes and logs.
+`evdev.csv`, `paced.csv`, `paint.csv`, `tap-writes.csv`, `touches.csv`,
+`moves.csv`, hashes and logs. The paint trace uses nanoseconds from the
+start of the four-second schedule. Tap writes use nanoseconds from
+injection to the end of each press or release paint.
 The report uses Python 3.9 or newer with the standard library. Percentiles
 within each trial use nearest rank. The report takes the median across
 trials and pools deadline counts. Compare the same number of workers at

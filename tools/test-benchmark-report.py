@@ -121,6 +121,30 @@ class CheckTrace(unittest.TestCase):
         self.assertEqual(len((self.directory / "paced.csv").read_text().splitlines()), 241)
         bench["report"](self.directory, [("gerda", "Gerda", "Single CPU", rows)])
         self.assertIn("237 of 240", (self.directory / "performance.html").read_text())
+        paint = "".join(f"AVH-PAINT-TAP {i} 1500000 13123000\n" for i in range(24))
+        for i, record in enumerate(raw):
+            start = int(record.split()[2])
+            paint += f"AVH-PACED-PAINT {i} {start + 1000000} {start + 2000000} {start + 4000000}\n"
+        complete = self.src + "".join(raw) + totals + paint
+        self.log.write_text(complete)
+        rows = bench["panel"](self.directory, 1, gerda=True, paced=True, paint=True)
+        self.assertEqual(rows[0]["paint_misses"], 0)
+        self.assertEqual(rows[0]["paint_ontime_fps"], 60)
+        self.assertEqual(rows[0]["input_write_p95_ns"], 4000000)
+        self.assertEqual(rows[0]["release_write_p50_ns"], 13123000)
+        self.assertEqual(len((self.directory / "paint.csv").read_text().splitlines()), 241)
+        bench["report"](self.directory, [("gerda", "Gerda", "Single CPU", rows)])
+        for bad in (
+            complete.replace("AVH-PAINT-TAP 0 ", "AVH-PAINT-TAP 2 "),
+            complete.replace("1500000 13123000", "3000000 13123000"),
+            complete.replace("1000000 2000000 4000000", "1000000 2000000 7000000"),
+            complete.replace("1000000 2000000 4000000", "3000000 2000000 4000000"),
+            complete.replace("AVH-PACED-PAINT 0", "INVALID 0"),
+        ):
+            self.assertNotEqual(complete, bad)
+            self.log.write_text(bad)
+            with self.assertRaises(ValueError):
+                bench["panel"](self.directory, 1, gerda=True, paced=True, paint=True)
         for bad in (
             raw[:-1] + [totals],
             raw + [totals.replace(" 3 ", " 0 ")],

@@ -10,6 +10,24 @@ pub const DIR: &str = "/var/run/avh-material";
 pub const SOCKET: &str = "/var/run/avh-material/panel.sock";
 pub const SETTINGS: &str = "/var/run/avh-material/settings.json";
 pub const INIT: &str = "/etc/init.d/S60material";
+
+/// Guest-wide clock for comparing a test observer's issued input with the
+/// running service's completed framebuffer write. Both processes use the
+/// same monotonic epoch, independent of adjustments to the receiver clock.
+pub fn monotonic_ns() -> Result<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: successful clock_gettime initializes both fields.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let time = unsafe { time.assume_init() };
+    Ok(
+        Duration::new(time.tv_sec.try_into()?, time.tv_nsec.try_into()?)
+            .as_nanos()
+            .try_into()?,
+    )
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Command {
     Status,

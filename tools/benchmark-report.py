@@ -21,7 +21,7 @@ def quantile(values, q):
     return sorted(values)[math.ceil(len(values) * q / 100) - 1]
 
 
-def trial(log, pair, version, moves=72, paced=False):
+def trial(log, pair, version, moves=72, paced=False, paint=False):
     """Recompute the viewer totals from the raw event stream, fail closed."""
     lines = log.read_text().splitlines()
 
@@ -104,7 +104,7 @@ def trial(log, pair, version, moves=72, paced=False):
                evdev_drag_max_us=worst, evdev_over_60hz=over, panel_rss_kib=rss,
                evdev_drag_p99_us=quantile(timings, 99), evdev_cpu_us=cpu_us / count,
                slowest_60_us=slowest)
-    cadence = []
+    cadence, paint_times, tap_writes = [], [], []
     if paced:
         cadence = records("PACED-MOVE", 3, 240)
         slots, tick, missed, cpu = records("PACED-60", 4)[0]
@@ -131,7 +131,31 @@ def trial(log, pair, version, moves=72, paced=False):
                    paced_issue_p95_ns=quantile(delay, 95), paced_service_p95_ns=quantile(service, 95),
                    paced_p50_ns=quantile(elapsed, 50), paced_p95_ns=quantile(elapsed, 95),
                    paced_p99_ns=quantile(elapsed, 99), paced_max_ns=max(elapsed))
-    return row, signatures[0], taps, drag, samples, device_moves, presses, cadence
+    if paint:
+        require(paced, "Paint tracing requires a paced run")
+        tap_writes = records("PAINT-TAP", 3, 24)
+        for (i, down, up), (j, down_ns, up_ns) in zip(presses, tap_writes):
+            require(i == j and 0 < down_ns < (down + 1) * 1000 and 0 < up_ns < (up + 1) * 1000,
+                    f"{log} paint outside acknowledged tap {i}")
+        paint_times = records("PACED-PAINT", 4, 240)
+        misses = 0
+        segments = []
+        for (i, issued, done), (j, dispatch, drawn, written) in zip(cadence, paint_times):
+            due = i * 1_000_000_000 // 60
+            require(i == j and issued <= dispatch <= drawn <= written <= done,
+                    f"{log} paint outside acknowledged move {i}")
+            misses += written * 60 > (i + 1) * 1_000_000_000
+            segments.append((dispatch - issued, drawn - dispatch, written - drawn,
+                             done - written, written - issued, written - due))
+        row.update(paint_misses=misses, paint_ontime_fps=60 * (slots - misses) / slots)
+        for key, readings in zip(("dispatch", "draw", "write", "check", "input_write", "due_write"),
+                                 zip(*segments)):
+            for q in (50, 95, 99):
+                row[f"{key}_p{q}_ns"] = quantile(readings, q)
+        for key, readings in zip(("press_write", "release_write"), list(zip(*tap_writes))[1:]):
+            for q in (50, 95):
+                row[f"{key}_p{q}_ns"] = quantile(readings, q)
+    return row, signatures[0], taps, drag, samples, device_moves, presses, cadence, paint_times, tap_writes
 
 
 def write_csv(path, fields, rows):
@@ -141,14 +165,14 @@ def write_csv(path, fields, rows):
         writer.writerows(rows)
 
 
-def panel(directory, pairs, gerda=False, frame_count=72, paced=False):
+def panel(directory, pairs, gerda=False, frame_count=72, paced=False, paint=False):
     rows, taps, moves, scanout, signatures, paths = [], [], [], [], set(), set()
-    schedule = []
+    schedule, paints, writes = [], [], []
     for pair in range(1, pairs + 1):
         versions = (3, 6) if pair % 2 else (6, 3)
         for v in ((6,) if gerda else versions):
-            row, digest, touches, drag, samples, device_moves, presses, cadence = trial(
-                directory / f"{pair}-{v}.log", pair, v, frame_count, paced)
+            row, digest, touches, drag, samples, device_moves, presses, cadence, stages, taps_ns = trial(
+                directory / f"{pair}-{v}.log", pair, v, frame_count, paced, paint)
             paths.add(tuple((t[1], t[2]) for t in touches))
             signatures.add(digest)
             rows.append(row)
@@ -161,6 +185,10 @@ def panel(directory, pairs, gerda=False, frame_count=72, paced=False):
                              (i + 1) * 1_000_000_000 // 60, int(finished * 60 > (i + 1) * 1_000_000_000)]
                             for i, issued, finished in cadence)
             moves.extend([pair, KERNELS[v], *m] for m in drag)
+            writes.extend([pair, KERNELS[v], *t] for t in taps_ns)
+            paints.extend([pair, KERNELS[v], i, i * 1_000_000_000 // 60, issued, *s[1:], end,
+                           (i + 1) * 1_000_000_000 // 60, int(s[-1] * 60 > (i + 1) * 1_000_000_000)]
+                          for (i, issued, end), s in zip(cadence, stages))
     require(len(paths) == len(signatures) == 1, "Touch paths or sweep pixels disagree")
     (directory / "sweep.sha256").write_text(signatures.pop() + "\n")
     write_csv(directory / "times.csv", rows[0].keys(), [row.values() for row in rows])
@@ -172,6 +200,10 @@ def panel(directory, pairs, gerda=False, frame_count=72, paced=False):
     if paced:
         write_csv(directory / "paced.csv", ["pair", "kernel", "index", "due_ns", "issued_ns",
                                            "complete_ns", "deadline_ns", "late"], schedule)
+    if paint:
+        write_csv(directory / "paint.csv", ["pair", "kernel", "index", "due_ns", "issued_ns", "dispatch_ns",
+                  "drawn_ns", "written_ns", "verified_ns", "deadline_ns", "late_write"], paints)
+        write_csv(directory / "tap-writes.csv", ["pair", "kernel", "index", "press_ns", "release_ns"], writes)
     return rows
 
 
@@ -207,8 +239,8 @@ UI = [
     ("drag_bytes", "Sweep video traffic", "MiB", 1_048_576, False),
 ]
 PACED = [
-    ("paced_ontime_fps", "On time at 60 Hz", "fps", 1, True),
-    ("paced_misses", "Missed 60 Hz deadlines", "%", 1, False),
+    ("paced_ontime_fps", "Verified at 60 Hz", "fps", 1, True),
+    ("paced_misses", "Late verifications", "%", 1, False),
     ("paced_p95_ns", "Scheduled to verified · p95", "ms", 1_000_000, False),
     ("paced_service_p95_ns", "Issued to verified · p95", "ms", 1_000_000, False),
     ("paced_issue_p95_ns", "Input scheduling delay · p95", "ms", 1_000_000, False),
@@ -218,6 +250,21 @@ PACED = [
     ("paced_max_ns", "Worst scheduled frame per run", "ms", 1_000_000, False),
     ("paced_cpu_us", "Panel CPU time at 60 Hz", "ms", 1000, False),
     ("paced_clock_ns", "Guest timer resolution", "ns", 1, False),
+]
+PAINT = [
+    ("paint_ontime_fps", "Written at 60 Hz", "fps", 1, True),
+    ("paint_misses", "Late framebuffer writes", "%", 1, False),
+    ("input_write_p95_ns", "Motion to write · p95", "ms", 1_000_000, False),
+    ("press_write_p50_ns", "Press to write", "ms", 1_000_000, False),
+    ("release_write_p50_ns", "Release to write", "ms", 1_000_000, False),
+    ("press_write_p95_ns", "Press to write · p95", "ms", 1_000_000, False),
+    ("release_write_p95_ns", "Release to write · p95", "ms", 1_000_000, False),
+    ("due_write_p95_ns", "Scheduled to write · p95", "ms", 1_000_000, False),
+    ("due_write_p99_ns", "Scheduled to write · p99", "ms", 1_000_000, False),
+    ("dispatch_p95_ns", "Input delivery · p95", "ms", 1_000_000, False),
+    ("draw_p95_ns", "Draw · p95", "ms", 1_000_000, False),
+    ("write_p95_ns", "Pack and write · p95", "ms", 1_000_000, False),
+    ("check_p95_ns", "Observer after write · p95", "ms", 1_000_000, False),
 ]
 SYSTEM = [
     ("boot_ms", "Kernel to workload", "s", 1000, False),
@@ -243,9 +290,9 @@ def summarize(rows, metrics, gerda=False):
         for key, _, _, scale, _ in metrics:
             readings = [float(row[key]) for row in series]
             require(all(math.isfinite(v) and v >= 0 for v in readings), f"Bad {key}")
-            if key in ("evdev_over_60hz", "over_60hz", "over_30hz", "late_blocks", "paced_misses"):
+            if key in ("evdev_over_60hz", "over_60hz", "over_30hz", "late_blocks", "paced_misses", "paint_misses"):
                 counter = {"late_blocks": "blocks", "evdev_over_60hz": "evdev_frames",
-                           "paced_misses": "paced_slots"}.get(key, "frames")
+                           "paced_misses": "paced_slots", "paint_misses": "paced_slots"}.get(key, "frames")
                 total = sum(int(row[counter]) for row in series)
                 require(total > 0 and all(v.is_integer() and v <= int(r[counter]) for v, r in zip(readings, series)),
                         f"Invalid count for {key}")
@@ -258,6 +305,8 @@ def summarize(rows, metrics, gerda=False):
             # Use the same pooled denominator as the missed-deadline count.
             # A median of perfect runs can otherwise hide an entire stall.
             group["paced_ontime_fps"] = 60 * (group["paced_slots"] - group["paced_misses_count"]) / group["paced_slots"]
+        if "paint_misses" in group:
+            group["paint_ontime_fps"] = 60 * (group["paced_slots"] - group["paint_misses_count"]) / group["paced_slots"]
         values[version] = group
     return values
 
@@ -322,7 +371,7 @@ def chart(values, metrics):
             output.append('<details><summary>More measurements</summary>')
         a, b = (values[v][key] / divisor for v in (3, 6))
         scale = max(a, b, 0.000001)
-        digits = 3 if key == "late_blocks" else (1 if max(a, b) >= 10 else 2)
+        digits = 3 if key == "late_blocks" else (1 if max(a, b) >= 10 and not key.endswith("ontime_fps") else 2)
         output.append(f'<div class="row"><span>{html.escape(name)}</span>')
         for n in (a, b):
             output.append(f'<div class="val"><i style="width:{100*n/scale:.2f}%"></i>'
@@ -365,6 +414,8 @@ def report(out, sections):
         metrics = SYSTEM if name == "kernel" or name.startswith("kernel-") else UI
         if "paced_slots" in rows[0]:
             metrics = PACED[:3] + UI + PACED[3:]
+        if "paint_misses" in rows[0]:
+            metrics = PAINT[:5] + metrics + PAINT[5:]
         data = summarize(rows, metrics, name == "gerda")
         info[name] = {"summary": data, "context": context}
         if name == "gerda":
@@ -389,6 +440,7 @@ def report(out, sections):
         parts.append('<small>ARM Cortex-A9 in QEMU. '
                  'Each panel run covers 24 Linux input taps, 62 viewer taps, a framebuffer sweep, 72 viewer moves and 14 matched screens. '
                  'The paced test checks 240 deadlines from one clock origin. On-time FPS counts positions delivered within their own slots per second of schedule. '
+                 'Written ends at the last framebuffer write. Verified adds the observer’s status reply and pixel readback. '
                  'The slowest 60 moves sum measured latencies. Framebuffer FPS includes uinput, completed writes, status and thumb readback. Viewer FPS includes pixel checks and SDL dummy presentation. Viewer latency ends '
                  'at the viewer decoder. Commit time includes settings persistence. '
                  'Bars share a scale within each row. Change is relative to Linux 3.14. '
@@ -422,6 +474,7 @@ def main():
     ap.add_argument("--moves", type=int, choices=(72, 720), default=72)
     ap.add_argument("--gerda", action="store_true")
     ap.add_argument("--paced", action="store_true", help="require the separate 240-position 60 Hz trace")
+    ap.add_argument("--paint", action="store_true", help="require in-service dispatch, draw and framebuffer timestamps")
     args = ap.parse_args()
     out = args.directory
     if args.kernels:
@@ -430,7 +483,7 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
     elif args.pairs is not None:
         require(1 <= args.pairs <= 99, "Expected 1 to 99 pairs")
-        sections = [material(out, panel(out, args.pairs, args.gerda, args.moves, args.paced))]
+        sections = [material(out, panel(out, args.pairs, args.gerda, args.moves, args.paced, args.paint))]
     else:
         paths = dict(line.split(maxsplit=1) for line in (out / "results.txt").read_text().splitlines())
         native, stock, kernel = (Path(paths[key + ".log"]) for key in ("panel-native", "panel-stock", "kernel"))
