@@ -36,8 +36,21 @@ pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
         d.write(OUT + 0x500, &msg);
         d.run(d.get(SLOT) - B, 0, &[OUT + 0x500]);
     };
+    // These ticks can jump several seconds to expire network reports. Let
+    // the stock presenter consume each repaint before advancing the clock.
+    let present = || {
+        if b.s(DIRTY) != 0 {
+            b.present(0, true);
+        }
+        assert_eq!(b.s(DISABLED), 0);
+    };
+    let tick = |ms| {
+        b.tick(ms);
+        present();
+    };
     let sample = |ms| {
         let t = b.sample_payload(avh_call, 108, super::super::TELEMETRY_BYTES, ms);
+        present();
         [t[126], t[127], t[145], t[146]]
     };
     d.with_code_hook(
@@ -56,15 +69,15 @@ pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
         || {
             b.start();
             b.present(0, true);
-            b.tick(3100);
+            tick(3100);
             assert!(sent.borrow().is_empty(), "traffic on an older overlay");
             d.put(SLOT, 0x11223344);
             d.put(LINUX_VERSION, 823);
-            b.tick(3200);
+            tick(3200);
             assert_eq!(d.get(SLOT), 0x11223344);
             assert!(sent.borrow().is_empty(), "claimed an occupied service");
             d.put(SLOT, 0);
-            b.tick(5300);
+            tick(5300);
             assert!((super::super::XIP_START..super::super::XIP_END).contains(&d.get(SLOT)));
             let seq = {
                 let frames = sent.borrow();
@@ -79,7 +92,7 @@ pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
             reply(seq, 3, false);
             reply(seq, 4, false); // cannot replace the first accepted reply
             reply(0x8002_0303, 4, false); // a report is never a pending query
-            b.tick(6600);
+            tick(6600);
             assert_eq!(sample(7600), [3, 3, 2, 0]);
             assert_eq!(sample(14000), [0; 4], "lost bridge left live Wi-Fi");
             reply(seq, 3, false);
@@ -91,7 +104,7 @@ pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
             };
             let ours = d.get(SLOT);
             d.put(SLOT, 0x11223344);
-            b.tick(16200); // expired query, service now owned by another task
+            tick(16200); // expired query, service now owned by another task
             assert_eq!(d.get(SLOT), 0x11223344);
             d.put(SLOT, ours);
             reply(last_seq, 3, false);

@@ -417,13 +417,37 @@ fn setup(image: &[u8], state: u32, avh: u32, port: u32) {
     });
 }
 
+// Each group owns its emulated board. Keep stateful sequences together
+// while giving independent groups to the common worker pool.
+pub(crate) fn settings(image: &[u8], state: u32, avh: u32) -> String {
+    setup(image, state, avh, 82);
+    "Verified input and system settings and their interlocks.".into()
+}
+
+pub(crate) fn mixtrax(image: &[u8], state: u32, avh: u32) -> String {
+    setup(image, state, avh, 95);
+    "Verified MIXTRAX and button illumination packets.".into()
+}
+
+pub(crate) fn guidance_volume(image: &[u8], state: u32, avh: u32) -> String {
+    guidance::verify(image, state, avh);
+    "Verified CarPlay, Android Auto and AppRadio guidance volume and mute, Android Auto music level and USB isolation.".into()
+}
+
+pub(crate) fn video_settings(image: &[u8], state: u32, avh: u32) -> String {
+    video::verify(image, state, avh);
+    "Verified video settings against stock menu handlers.".into()
+}
+
+pub(crate) fn steering(image: &[u8], state: u32, avh: u32) -> String {
+    wheel::verify(image, state, avh);
+    "Verified steering assignments and the stock mapping callback.".into()
+}
+
 pub(crate) fn verify(image: &[u8], state: u32, avh: u32) -> String {
-    for port in [18, 33, 56, 62, 82, 95] {
+    for port in [18, 33, 56, 62] {
         setup(image, state, avh, port);
     }
-    guidance::verify(image, state, avh);
-    video::verify(image, state, avh);
-    wheel::verify(image, state, avh);
     calls(image, state);
     let b = board(image, state);
     for (index, signal) in [0xa040_3ade, 0xa040_3adf, 0xa051_5ef6]
@@ -442,7 +466,7 @@ pub(crate) fn verify(image: &[u8], state: u32, avh: u32) -> String {
         b.tick(ms + 2200);
         b.present(0, true);
     }
-    "Verified PIN guard, single-call controls, CarPlay, Android Auto and AppRadio guidance volume and mute, Android Auto music level and USB isolation, TA echoes, input and system settings, steering assignments, MIXTRAX and button illumination packets, camera commands, Auto EQ setup and System Information without entering an update.".into()
+    "Verified PIN guard, single-call controls, TA echoes, camera commands, Auto EQ setup and System Information without entering an update.".into()
 }
 
 fn calls(image: &[u8], state: u32) {

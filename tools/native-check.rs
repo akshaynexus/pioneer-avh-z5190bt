@@ -3447,8 +3447,14 @@ fn main() {
     }
     fs::create_dir(&dir).expect("capture directory must not already exist");
 
+    use native_services::ports;
     type CaseFn = Box<dyn FnOnce(&[u8], u32, &Path, PackagedMeta) -> String + Send>;
     let cases: Vec<(&'static str, CaseFn)> = vec![
+        ("system-settings", Box::new(|img, st, _, m| ports::settings(img, st, m.avh_call))),
+        ("mixtrax", Box::new(|img, st, _, m| ports::mixtrax(img, st, m.avh_call))),
+        ("guidance", Box::new(|img, st, _, m| ports::guidance_volume(img, st, m.avh_call))),
+        ("video-settings", Box::new(|img, st, _, m| ports::video_settings(img, st, m.avh_call))),
+        ("steering", Box::new(|img, st, _, m| ports::steering(img, st, m.avh_call))),
         ("interactions", Box::new(|img, st, d, _| interactions(img, st, d))),
         ("settings", Box::new(|img, st, d, _| settings(img, st, d))),
         ("early-stock-touch", Box::new(|img, st, _, _| early_stock_touch(img, st))),
