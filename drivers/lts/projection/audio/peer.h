@@ -3,6 +3,7 @@
 extern long pread(int, void *, size_t, long);
 extern int ISC_write(unsigned, unsigned, const void *, unsigned);
 extern int ISC_read(unsigned, void *, unsigned);
+#define STOP 0xffffccccU
 
 static bool starts_with(const char *path, const char *value, size_t n)
 {
@@ -49,7 +50,7 @@ static void reply(unsigned addr, unsigned length)
 static void packet(const uint32_t *actual, uint32_t addr, unsigned route)
 {
     const uint32_t expected[] = {
-        addr, (addr == PREPARE || addr == END) ? 0 : SLOT, 0, 0,
+        addr, (addr == PREPARE || addr == STOP || addr == END) ? 0 : SLOT, 0, 0,
         0x04020c00U | (addr == END), ((WINDOW / SLOT) << 16) | (route << 8) | 1U, 0
     };
     if (memcmp(actual, expected, sizeof(expected)))
@@ -115,19 +116,69 @@ static void receive(uint32_t *words, unsigned polls)
     fail("timed out waiting for ALSA", 0);
 }
 
+static void check_slot(int peer, const uint32_t *words, unsigned offset, const uint8_t *expected)
+{
+    uint8_t actual[SLOT];
+    packet(words, BASE + offset, 0);
+    if (pread(peer, actual, SLOT, offset) != SLOT || memcmp(actual, expected, SLOT))
+        fail("controller PCM mismatch", offset);
+}
+
+// Feed the real player up to its start threshold, then withhold input
+// until the driver underruns. The same ALSA open must recover on the next
+// write, without a second PREPARE or a stale slot from the first stream.
+static void starve_player(int peer, unsigned device)
+{
+    uint32_t words[7];
+    uint8_t old[SLOT], next[SLOT + FRAME];
+    memset(old, 0xa5, sizeof(old));
+    if (pread(0, next, sizeof(next), 0) != sizeof(next))
+        fail("missing recovery fixture", 0);
+    for (unsigned i = 0; i < PERIODS - 1; i++) {
+        if (write(1, old, SLOT) != SLOT)
+            fail("feeding player", errno);
+        if (!i) {
+            receive(words, 1000);
+            packet(words, PREPARE, device);
+            reply(PREPARE, 0);
+        }
+    }
+    for (unsigned i = 0; i < PERIODS - 2; i++) {
+        receive(words, 1000);
+        check_slot(peer, words, i * SLOT, old);
+        reply(words[0], SLOT);
+    }
+    receive(words, 1000);
+    packet(words, STOP, 0);
+    reply(STOP, 0);
+    if (write(1, next, sizeof(next)) != sizeof(next) || close(1))
+        fail("feeding recovery fixture", errno);
+}
+
 // Compare bytes through the controller's window, including the zero-padded
 // final slot. A PREPARE for the other projection app is a test failure.
-static void controller(unsigned device)
+static void controller(unsigned device, bool xrun)
 {
     int peer = open("/dev/gerda-peer0", O_RDONLY | O_CLOEXEC);
     if (peer < 0)
         fail("missing RAM peer", errno);
+    // A seekable fixture tells us exactly which slots the writer must
+    // reuse. Return only those slots after checking them, leaving no
+    // trailing replies for the next owner. Pipes can fill one window.
+    long length = lseek(0, 0, SEEK_END);
+    if (length >= 0 && lseek(0, 0, 0) != 0)
+        fail("rewinding controller fixture", errno);
+    unsigned reuse = length > WINDOW ? ((unsigned)length - WINDOW + SLOT - 1) / SLOT : 0;
     uint32_t words[7];
-    // Pairing and TLS run before the first frame. Poll at a low rate there.
-    receive(words, 12000);
-    packet(words, PREPARE, device);
-    reply(PREPARE, 0);
-    uint8_t expected[SLOT], actual[SLOT];
+    if (xrun) {
+        starve_player(peer, device);
+    } else {
+        // Pairing and TLS run before the first frame. Poll at a low rate there.
+        receive(words, 12000);
+        packet(words, PREPARE, device);
+        reply(PREPARE, 0);
+    }
+    uint8_t expected[SLOT];
     unsigned slots = 0;
     for (;;) {
         unsigned used = 0;
@@ -144,20 +195,21 @@ static void controller(unsigned device)
         }
         if (!used)
             break;
-        if (used % FRAME || slots >= WINDOW / SLOT)
+        if (used % FRAME || slots >= WINDOW / SLOT + reuse)
             fail("invalid peer fixture", used);
         receive(words, 1000);
-        unsigned offset = SLOT * slots++;
-        packet(words, BASE + offset, 0);
-        if (pread(peer, actual, SLOT, offset) != SLOT || memcmp(actual, expected, SLOT))
-            fail("controller PCM mismatch", offset);
-        // The short fixture drains before it can wrap the controller's
-        // window. END needs no new slots, so leave RX empty for the next app.
+        check_slot(peer, words, SLOT * (slots % (WINDOW / SLOT)), expected);
+        if (slots < reuse)
+            reply(words[0], SLOT);
+        slots++;
     }
     if (!slots)
         fail("empty peer fixture", 0);
     receive(words, 1000);
     packet(words, END, 0);
+    if (ISC_read(TX, words, sizeof(words)) != -5)
+        fail("traffic after END", 0);
     close(peer);
-    printf("AVH-PCM-PEER %s slots=%u\n", device ? "android-auto" : "carplay", slots);
+    if (!xrun)
+        printf("AVH-PCM-PEER %s slots=%u\n", device ? "android-auto" : "carplay", slots);
 }

@@ -29,11 +29,12 @@ extern int snd_pcm_sw_params_current(void *, void *);
 extern int snd_pcm_sw_params_set_start_threshold(void *, void *, unsigned long);
 extern int snd_pcm_sw_params(void *, void *);
 extern long snd_pcm_writei(void *, const void *, unsigned long);
+extern int snd_pcm_state(void *);
 extern int snd_pcm_drain(void *);
 extern int snd_pcm_close(void *);
 
 enum {
-    RATE = 48000, PERIOD = 512, PERIODS = 4, S16_LE = 2, RW_INTERLEAVED = 3,
+    RATE = 48000, PERIOD = 512, PERIODS = 4, S16_LE = 2, RW_INTERLEAVED = 3, XRUN = 4,
     FRAME = 4, SLOT = PERIOD * FRAME, WINDOW = 1 << 20,
     TX = 2, RX = 3, // gerda0 ISC channels
 };
@@ -138,6 +139,7 @@ static void submit(struct sink *s, const uint8_t *buf, unsigned size)
 #ifndef AVH_VM_PEER
         if (rc == -EPIPE && !recovered) {
             recovered = true;
+            fprintf(stderr, "avh-phone-audio: playback underrun, recovering\n");
             ALSA(snd_pcm_recover(s->pcm, (int)rc, 1));
             continue;
         }
@@ -170,8 +172,8 @@ int main(int argc, char **argv)
 #ifdef AVH_VM_PEER
     if (!check && !lab_vm())
         fail("controller tests require the isolated ARM lab", 0);
-    if (route && !strcmp(argv[1], "--peer")) {
-        controller(!strcmp(argv[2], "android-auto") ? 2 : 0);
+    if (route && (!strcmp(argv[1], "--peer") || !strcmp(argv[1], "--peer-xrun"))) {
+        controller(!strcmp(argv[2], "android-auto") ? 2 : 0, !strcmp(argv[1], "--peer-xrun"));
         return 0;
     }
 #endif
@@ -213,6 +215,10 @@ int main(int argc, char **argv)
     if (!s.bytes)
         fail("empty PCM stream", 0);
     if (s.pcm) {
+        // A drain issued after an underrun can move XRUN directly to SETUP
+        // without playing the missing frames. No new input remains to recover.
+        if (snd_pcm_state(s.pcm) == XRUN)
+            fail("underrun at end of input", -EPIPE);
         ALSA(snd_pcm_drain(s.pcm));
 #ifdef AVH_VM_PEER
         service(&s, true);

@@ -337,8 +337,40 @@ fn capture(cpu: &Cpu, data: &[u8], wrap: bool) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq)]
 enum Playback {
     Timed,
+    Drain { device: u32, frames: u32 },
     Prefetch,
     Wrap,
+}
+
+// Execute gerda_hrtimer_pointer, substituting just the current ktime,
+// ns_to_timeval and ARM's 64-bit division helper. The module truncates to
+// microseconds, rounds UP to frames, then returns a ring-relative position.
+fn playback_clock(cpu: &Cpu, elapsed_ns: u64) -> u32 {
+    let start = 4_294_960_000u64; // exercise carry across the low word
+    cpu.write(RUNTIME + 0xcc, &TIMER.to_le_bytes());
+    cpu.write(TIMER, &start.to_le_bytes());
+    cpu.write(TIMER + 0x3c, &OPS.to_le_bytes());
+    cpu.set(R0, OUT);
+    cpu.set(SP, OUT + 4080);
+    cpu.set(LR, STOP);
+    run(cpu, 0x90c, 0x934);
+    cpu.write(cpu.reg(R0), &(start + elapsed_ns).to_le_bytes());
+    run(cpu, 0x938, 0x954);
+    let delta = (u64::from(cpu.reg(R0 + 3)) << 32) | u64::from(cpu.reg(R0 + 2));
+    assert_eq!(delta, elapsed_ns);
+    cpu.write(cpu.reg(R0), &((delta / 1_000_000_000) as u32).to_le_bytes());
+    cpu.write(
+        cpu.reg(R0) + 4,
+        &((delta / 1000 % 1_000_000) as u32).to_le_bytes(),
+    );
+    run(cpu, 0x958, 0x9c0);
+    let frames = (u64::from(cpu.reg(R0 + 1)) << 32) | u64::from(cpu.reg(R0));
+    assert_eq!(frames, ((elapsed_ns / 1000) * 48000).div_ceil(1_000_000));
+    let size = cpu.reg(R0 + 4);
+    assert_eq!(size, 2048);
+    cpu.set(R0 + 1, (frames % u64::from(size)) as u32);
+    run(cpu, 0x9c4, STOP - TEXT);
+    cpu.reg(R0)
 }
 
 // Feed deterministic elapsed frames into the stock timer callback. Run the
@@ -348,20 +380,17 @@ fn playback(cpu: &Cpu, data: &[u8], case: Playback) -> Vec<u8> {
     const COPY: u32 = 0x1fdc;
     const POINTER: u32 = 0x2498;
     const TRIGGER: u32 = 0x2aec;
-    let special = case != Playback::Timed;
+    let special = matches!(case, Playback::Prefetch | Playback::Wrap);
     let wrap = case == Playback::Wrap;
     let id = u32::from(special);
     let period = if wrap { 24577 } else { 512 + id };
     let stride = period * 4 & !63;
-    prepare(
-        cpu,
-        data,
-        id,
-        4 * id,
-        if special { 48000 } else { 8000 },
-        2,
-        2,
-    );
+    let device = match case {
+        Playback::Drain { device, .. } => device,
+        _ => 4 * id,
+    };
+    let rate = if case == Playback::Timed { 8000 } else { 48000 };
+    prepare(cpu, data, id, device, rate, 2, 2);
     let base = cpu.get(RAM);
     for (ptr, val) in [
         (CHIP + 32, OPS),
@@ -379,7 +408,28 @@ fn playback(cpu: &Cpu, data: &[u8], case: Playback) -> Vec<u8> {
     }
     // (entry, bytes / elapsed frames / trigger command, ALSA state, sends)
     let mut ring = Vec::new();
-    let events: &[(u32, u32, u32, usize)] = if wrap {
+    let events: &[(u32, u32, u32, usize)] = if let Playback::Drain { frames, .. } = case {
+        ring.push((COPY, frames * 4, 2, 0));
+        // The one-frame tail crosses a period by less than 21 us. Include
+        // a delayed first poll and a complete ALSA ring returning to zero.
+        let (elapsed, sends) = match frames {
+            1 => {
+                assert_eq!(playback_clock(cpu, 10_666_666), 512);
+                assert_eq!(playback_clock(cpu, 10_667_000), 513);
+                assert_eq!(playback_clock(cpu, 1_042_666_667), 896);
+                (20_834, 2)
+            }
+            512 => (10_666_667, 2),
+            513 => (19_000_000, 3),
+            2048 => {
+                ring.push((POINTER, playback_clock(cpu, 21_333_334), 5, 2));
+                (42_666_667, 3)
+            }
+            _ => unreachable!(),
+        };
+        ring.push((POINTER, playback_clock(cpu, elapsed), 5, sends));
+        &ring
+    } else if wrap {
         // Ten 96 KiB slots. Leave one pending between writes, then
         // cross the 64 KiB of unusable space in a single user copy.
         ring.extend([(COPY, 2 * stride, 2, 2), (POINTER, 0, 3, 0)]);
@@ -450,11 +500,15 @@ fn playback(cpu: &Cpu, data: &[u8], case: Playback) -> Vec<u8> {
                 0x2288 | 0x1eb4 | 0x2adc => {
                     let n = cpu.reg(R0 + 1);
                     if pc == 0x2288 && !special {
-                        assert_eq!((cpu.reg(R0), n), (base + 6656, 1536));
+                        assert_eq!((cpu.reg(R0), n), (base + arg, stride - arg % stride));
                         primed = true;
                     }
                     if pc == 0x2adc {
-                        assert_eq!((cpu.reg(R0), n), (base + 6656, 1536));
+                        let bytes = match case {
+                            Playback::Drain { frames, .. } => frames * 4,
+                            _ => 6656,
+                        };
+                        assert_eq!((cpu.reg(R0), n), (base + bytes, stride - bytes % stride));
                         padded = true;
                     }
                     if wrap && pc == 0x2288 && arg == 2 * stride + 512 {
@@ -487,13 +541,23 @@ fn playback(cpu: &Cpu, data: &[u8], case: Playback) -> Vec<u8> {
             pc += 4;
         }
         assert!(cpu.reg(PC) == STOP || matches!(pc, 0x2bec | 0x2b6c | 0x2650));
+        if let Playback::Drain { frames, .. } = case {
+            if entry == POINTER && cpu.reg(PC) == STOP {
+                assert_eq!(cpu.reg(R0), frames % (4 * period));
+                assert_eq!(cpu.get(STREAM + 0x40) >> 24, 2);
+            }
+        }
         assert_eq!(
             records.len() - previous,
             sends * 28,
             "entry {entry:x}, arg {arg}"
         );
     }
-    assert_eq!(padded, !special || wrap);
+    let tail = match case {
+        Playback::Drain { frames, .. } => frames % period != 0,
+        _ => !special || wrap,
+    };
+    assert_eq!(padded, tail);
     assert_eq!(primed, !special);
     records
 }
@@ -653,6 +717,12 @@ fn main() {
     cpu.map(0x200000, 0x100000, 3);
     for case in [Playback::Timed, Playback::Prefetch, Playback::Wrap] {
         records.extend(playback(&cpu, &data, case));
+    }
+    for (device, frames) in [(2, 1), (0, 512), (2, 513), (0, 2048)] {
+        let packets = playback(&cpu, &data, Playback::Drain { device, frames });
+        records.extend(device.to_le_bytes());
+        records.extend(frames.to_le_bytes());
+        records.extend(packets);
     }
     records.extend(mono_replies(&cpu, &data));
     records.extend(capture(&cpu, &data, false));

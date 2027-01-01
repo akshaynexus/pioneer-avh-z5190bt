@@ -46,6 +46,14 @@ normal ALSA ioctls to generate the same packets.
   compares the 98,304-byte slots, the short tail, zero padding and the
   skipped remainder of the ring. It checks that a short drain does not
   invent an END packet and that a drop emits one STOP.
+* **Twelve timed drain packets matched** across the Android Auto and CarPlay
+  devices. The 8.11 ARM timer at `.text+0x90c` truncates to microseconds,
+  rounds up to frames and returns the ALSA ring position. The harness supplies
+  the clock, timeval conversion and integer division. It checks the transition
+  from 512 to 513 frames at 10,667 µs, a late poll at 19 ms, and wrap back to
+  position zero. The guest uses blocking ALSA drains of 1, 512, 513 and 2,048
+  stereo frames at 48 kHz. On return the guest checks every slot, END, all
+  sample bytes and any padding, without waiting for more packets.
 * A separate device 4 test checks the ARM reply loop at `.text+0x29c`.
   Four mono S16_LE replies of 2, 510, 514 and 1022 bytes advance ALSA by
   510 words. The controller discards each partial word independently.
@@ -55,6 +63,25 @@ normal ALSA ioctls to generate the same packets.
 Run the LTS lab and look for `AVH-PCM-PASS`. The guest test uses
 `/dev/gerda-peer0` through `/dev/gerda-peer4` for RAM access. The lab's ALSA
 card numbers may differ from the receiver because VExpress has its own PL041.
+
+## Playback deadlines
+
+Period work runs on the kernel's high-priority workqueue because the ALSA
+stream lock can sleep. During a timed drain, the timer also wakes at the
+last queued frame. This saves up to one period on a short clip. Linux 6.18
+issues START alone when draining a prepared stream, so a partial initial
+buffer needs one check under the stream lock after ALSA commits its state.
+An explicit START still gets the ordinary first tick. Device 4 continues to
+advance only on replies. The timer controls wakeups and the elapsed clock
+still controls delivery. The ARM comparison covers packet contents and
+position calculations. The earlier final wakeup is a Linux 6 scheduling
+change.
+
+The 48 kHz phone stream retains ALSA's 100 ms blocking drain timeout.
+If the host deschedules the VM past that deadline, ALSA can return
+`-EIO`. The peer may see STOP before the first slot, or it may receive
+both slots and a late END. A late END never overrides an ALSA error.
+Keep CPU capacity available for the VM during timing measurements.
 
 ## Stream recovery
 

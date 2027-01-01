@@ -200,6 +200,40 @@ fn playback(isc: &File, reference: &[u8]) {
     println!("Gerda PCM: 10 stock playback packets matched, pause, restart, padded drain and device 4 prefetch");
 }
 
+// Keep the drain blocking so ALSA enforces its normal timeout. By the
+// time it returns every slot and END must be available without polling.
+fn phone_drains(isc: &File, reference: &mut &[u8]) {
+    for (device, frames) in [(2, 1), (0, 512), (2, 513), (0, 2048)] {
+        assert_eq!(word(reference), device);
+        assert_eq!(word(reference), frames);
+        let mut play = pcm_flags(0, device, 0).unwrap();
+        params(&play, 48000, 2, 2).unwrap();
+        manual_start(&play, 512);
+        ack(isc, 0, 0xffffbbbb, 0);
+        command(&play, 0x4140).unwrap();
+        assert_eq!(packet(isc, 0)[..4], 0xffffbbbbu32.to_le_bytes());
+        let data: Vec<u8> = (0..frames * 4).map(|n| (n % 249 + 1) as u8).collect();
+        play.write_all(&data).unwrap();
+        empty(isc, 0);
+        command(&play, 0x4144).unwrap();
+        let slots = frames.div_ceil(512) as usize;
+        for _ in 0..=slots {
+            let (expected, rest) = reference.split_at(28);
+            *reference = rest;
+            assert_eq!(packet(isc, 0), expected);
+        }
+        empty(isc, 0);
+        let mut actual = vec![0xff; slots * 2048];
+        File::open("/dev/gerda-peer0")
+            .unwrap()
+            .read_exact(&mut actual)
+            .unwrap();
+        assert_eq!(&actual[..data.len()], data);
+        assert!(actual[data.len()..].iter().all(|&b| b == 0));
+    }
+    println!("Gerda PCM: 12 stock drain packets matched across one frame, a period, a tail and a full ring");
+}
+
 // Compare all sends plus the two pieces of a write that straddles the
 // controller's last usable slot. The ALSA ring has a different boundary.
 fn playback_wrap(isc: &File, reference: &[u8]) {
@@ -490,6 +524,10 @@ fn number(id: u32) -> usize {
 }
 
 fn pcm(id: u32, dev: u32) -> io::Result<File> {
+    pcm_flags(id, dev, 0x800) // O_NONBLOCK
+}
+
+fn pcm_flags(id: u32, dev: u32, flags: i32) -> io::Result<File> {
     let path = format!(
         "/dev/snd/pcmC{}D{dev}{}",
         number(id),
@@ -498,7 +536,7 @@ fn pcm(id: u32, dev: u32) -> io::Result<File> {
     OpenOptions::new()
         .read(id >= 3)
         .write(id < 3)
-        .custom_flags(0x800)
+        .custom_flags(flags)
         .open(path)
 }
 
@@ -551,6 +589,7 @@ fn main() {
     let mut copy = vec![0u8; 2048];
     playback(&isc, played);
     playback_wrap(&isc, wrapped);
+    phone_drains(&isc, &mut remaining);
     mono_replies(&isc, &mut remaining);
 
     let mut cap = pcm(3, 0).unwrap();

@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -67,7 +68,8 @@ static const struct snd_pcm_hw_constraint_list allowed[] = {
 #define FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
 static const struct snd_pcm_hardware gerda_hw[] = {
 	[SNDRV_PCM_STREAM_PLAYBACK] = {
-		.info = INFO | SNDRV_PCM_INFO_PAUSE, .formats = FORMATS,
+		.info = INFO | SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_DRAIN_TRIGGER,
+		.formats = FORMATS,
 		.rates = SNDRV_PCM_RATE_KNOT | 0x1efe,
 		.rate_min = 8000, .rate_max = 192000,
 		.channels_min = 1, .channels_max = 2,
@@ -106,16 +108,17 @@ struct gerda {
 	struct snd_pcm_substream *sub;
 	struct hrtimer timer;
 	struct work_struct poll;
-	ktime_t interval;
+	ktime_t interval, drain_at;
 	atomic_t running;
 	/* ALSA ring, controller producer, and completed transfer cursors differ. */
 	spinlock_t cursor_lock;
 	unsigned int pos, peer_pos, slot, partial, stride, limit;
+	u16 slots;
 	bool transfer_failed;
 	/* Absolute playback byte counts, independent of both ring sizes. */
 	u64 written, sent, acked, played, clock_base;
 	ktime_t started;
-	bool ended, capture_active;
+	bool ended, capture_active, check_start;
 	u32 pending_stop;
 	unsigned int prefetched;
 	u8 rate;
@@ -174,26 +177,28 @@ static int gerda_send(struct gerda *g, u32 addr, u32 len)
 {
 	struct snd_pcm_runtime *rt = g->sub->runtime;
 	bool capture = g->sub->stream == SNDRV_PCM_STREAM_CAPTURE;
-	u32 stride = g->stride;
 	struct gerda_packet packet = {
 		.data = { cpu_to_le32(addr), cpu_to_le32(len) },
 		.last = addr == END_STREAM,
 		.width = 12, .channels = rt->channels, .rate = g->rate,
 		.format = rt->format == SNDRV_PCM_FORMAT_S16_LE ? 1 : 2,
+		.slots = cpu_to_le16(g->slots),
 	};
 	int ret;
 
 	/* Capture prepare negotiates 10 ms slots, then START uses ALSA periods. */
-	if (capture && addr == PREPARE_STREAM)
-		stride = ALIGN(rt->rate * rt->frame_bits / 800, 64);
-	packet.slots = cpu_to_le16(g->size / stride);
+	if (capture && addr == PREPARE_STREAM) {
+		u32 stride = ALIGN(rt->rate * rt->frame_bits / 800, 64);
+
+		packet.slots = cpu_to_le16(g->size / stride);
+	}
 	if (!capture && addr == PREPARE_STREAM) {
 		u8 dev = g->sub->pcm->device;
 
 		packet.route = !g->id && dev == 3 ? 2 : dev;
 	}
 	if (capture && addr != PREPARE_STREAM)
-		packet.stride = cpu_to_le32(stride);
+		packet.stride = cpu_to_le32(g->stride);
 	/* Finish all sample accesses before handing a slot to the peer. */
 	if (g->io)
 		mb();
@@ -271,6 +276,27 @@ static int last_wait(struct gerda *g)
 	return rc;
 }
 
+/* The stream lock is held. A timed drain can wake at the final sample
+ * instead of waiting another entire period. Cancel before publishing
+ * the 64-bit deadline to the timer on ARM32. Only .pointer may submit
+ * data and END, and ALSA still owns the drain timeout.
+ */
+static void playback_drain(struct gerda *g)
+{
+	struct snd_pcm_runtime *rt = g->sub->runtime;
+	u64 bytes, seconds;
+	u32 rem;
+
+	hrtimer_cancel(&g->timer);
+	scoped_guard(spinlock_irqsave, &g->cursor_lock)
+		bytes = g->written - g->clock_base;
+	seconds = div_u64_rem(div_u64(bytes, rt->frame_bits / 8), rt->rate, &rem);
+	g->drain_at = ktime_add(g->started, ktime_set(seconds,
+			DIV_ROUND_UP_ULL((u64)rem * NSEC_PER_SEC, rt->rate)));
+	hrtimer_start(&g->timer, min(g->drain_at, hrtimer_get_expires(&g->timer)),
+		      HRTIMER_MODE_ABS_SOFT);
+}
+
 /* Stock playback schedules from .pointer on timer notifications. Capture
  * advances only when the peer has actually filled the next block. */
 static void gerda_poll(struct work_struct *work)
@@ -283,7 +309,21 @@ static void gerda_poll(struct work_struct *work)
 	if (!atomic_read(&g->running))
 		return;
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		snd_pcm_period_elapsed(sub);
+		guard(pcm_stream_lock_irq)(sub);
+		if (!atomic_read(&g->running))
+			return;
+		if (g->check_start) {
+			g->check_start = false;
+			if (sub->runtime->state == SNDRV_PCM_STATE_DRAINING)
+				playback_drain(g);
+			/* A manual START on a partial period must still wait
+			 * for its ordinary first tick. Account for a timer
+			 * that coalesced with this work while the lock was held.
+			 */
+			if (ktime_get() < ktime_add(g->started, g->interval))
+				return;
+		}
+		snd_pcm_period_elapsed_under_stream_lock(sub);
 		return;
 	}
 	/* Serialize the capture dequeue with .trigger so an in-flight tick
@@ -318,11 +358,18 @@ static void gerda_poll(struct work_struct *work)
 static enum hrtimer_restart gerda_tick(struct hrtimer *timer)
 {
 	struct gerda *g = container_of(timer, struct gerda, timer);
+	ktime_t now;
 
 	if (!atomic_read(&g->running))
 		return HRTIMER_NORESTART;
-	schedule_work(&g->poll);
-	hrtimer_forward_now(timer, g->interval);
+	/* The stream lock can sleep. Keep the IRQ short, but don't queue
+	 * a real-time period behind unrelated normal-priority system work.
+	 */
+	now = hrtimer_cb_get_time(timer);
+	hrtimer_forward(timer, now, g->interval);
+	if (g->drain_at > now && g->drain_at < hrtimer_get_expires(timer))
+		hrtimer_set_expires(timer, g->drain_at);
+	queue_work(system_highpri_wq, &g->poll);
 	return HRTIMER_RESTART;
 }
 
@@ -401,7 +448,9 @@ static int gerda_prepare(struct snd_pcm_substream *sub)
 		ALIGN(period, 64) : round_down(period, 64);
 	if (!g->stride)
 		return -EINVAL;
-	g->limit = g->size - g->size % g->stride;
+	g->slots = g->size / g->stride;
+	g->limit = g->slots * g->stride;
+	g->drain_at = 0;
 	g->pos = g->peer_pos = g->slot = g->partial = 0;
 	g->transfer_failed = false;
 	g->written = g->sent = g->acked = g->played = 0;
@@ -482,6 +531,7 @@ static int pause_playback(struct gerda *g)
 static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
 {
 	struct gerda *g = snd_pcm_substream_chip(sub);
+	struct snd_pcm_runtime *rt = sub->runtime;
 	bool capture = sub->stream == SNDRV_PCM_STREAM_CAPTURE;
 	int ret;
 
@@ -506,13 +556,30 @@ static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
 		} else {
 			g->clock_base = g->played;
 			g->started = ktime_get();
+			/* Linux 6.18 clears trigger_master in post_start, so
+			 * draining a PREPARED clip gets START alone. Inspect
+			 * the committed state once if it has a short tail.
+			 */
+			g->check_start = cmd == SNDRV_PCM_TRIGGER_START &&
+				sub->pcm->device != 4 &&
+				snd_pcm_playback_hw_avail(rt) % rt->period_size;
 		}
 		atomic_set(&g->running, 1);
 		hrtimer_start(&g->timer, g->interval, HRTIMER_MODE_REL_SOFT);
+		if (!capture && g->check_start)
+			queue_work(system_highpri_wq, &g->poll);
+		return 0;
+	case SNDRV_PCM_TRIGGER_DRAIN:
+		/* Device 4 can only advance on a controller reply. */
+		if (!capture && sub->pcm->device != 4) {
+			g->check_start = false;
+			playback_drain(g);
+		}
 		return 0;
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		if (capture)
 			return 0;
+		g->check_start = false;
 		atomic_set(&g->running, 0);
 		hrtimer_cancel(&g->timer);
 		ret = pause_playback(g);
@@ -523,7 +590,7 @@ static int gerda_trigger(struct snd_pcm_substream *sub, int cmd)
 			scoped_guard(spinlock_irqsave, &g->cursor_lock)
 				g->transfer_failed = true;
 			atomic_set(&g->running, 1);
-			schedule_work(&g->poll);
+			queue_work(system_highpri_wq, &g->poll);
 		}
 		return ret;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
