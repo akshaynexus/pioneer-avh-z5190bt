@@ -6,7 +6,9 @@ mkdir -p "$guest/bin" "$guest/lib"
 echo "68c4bc08b99b777f4cb1425627dd0105602618608c24284ad141ce52921ffa25  $stock/lib/modules/3.14.19/extra/vpu.ko" | sha256sum -c -
 echo "fec06d697a3e640ec190f6ca0b8a26a40a5d5c274deddb30801ffd80163c8b6a  $stock/usr/lib/libvpu.so.0.0.0" | sha256sum -c -
 gst=$stock/usr/lib/gstreamer-0.10/libgstomx.so
+screen=$stock/usr/lib/libScreenStream.so
 sha256sum --quiet -c - <<EOF
+987d7f5832c86d6a902f69cf6cef51638d755cf425406d8ef01def4aa91c791a  $screen
 b87756490ede81b869b42a60e34a00a6cf7a52c18aebb9fb93ad0f325556d2be  $gst
 521e69a1acab69ddf817f5fb4e794aad8ea37b80752446f7e98523e9082bdd0b  $stock/usr/lib/libomxvpu.so.0.0.0
 7624c7630f0a0cef2e22213c411f0a1421c3b1eea92b83c48de0bf9aa02a367a  $stock/usr/lib/libomxil-bellagio.so.0.0.0
@@ -20,6 +22,14 @@ printf '\x00\x18\x01\x00\x0c\x18\x01\x00\x24\x18\x01\x00' |
     cmp - <(dd if="$gst" bs=1 skip=$((0x14db0)) count=12 status=none)
 printf 'omx_h264dec\0libomxil-bellagio.so.0\0\0OMX.vpu.video_decoder.avc\0' |
     cmp - <(dd if="$gst" bs=1 skip=$((0x11800)) count=62 status=none)
+# ScreenStreamStart selects reordering off and 60/1 at the parser link.
+# ScreenStreamProcessData packs width << 16 | height for resolution_size.
+printf 'appsrc\0queue\0h264parse\0omx_h264dec\0decoder\0omx_videosink\0reorder_disable\0video/x-h264\0framerate\0' |
+    cmp - <(dd if="$screen" bs=1 skip=$((0x16d7)) count=96 status=none)
+printf '\x01\x22' | cmp - <(dd if="$screen" bs=1 skip=$((0x1324)) count=2 status=none)
+printf '\x3c\x23' | cmp - <(dd if="$screen" bs=1 skip=$((0x1372)) count=2 status=none)
+printf '\x42\xea\x03\x42' | cmp - <(dd if="$screen" bs=1 skip=$((0x14b6)) count=4 status=none)
+printf 'resolution_size\0' | cmp - <(dd if="$screen" bs=1 skip=$((0x178e)) count=16 status=none)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 lib=$here/../../../tools/lib
@@ -71,7 +81,7 @@ build_omx_probe() {
 }
 build_omx_probe omx-test.c test "$guest/lib/libomxil-bellagio.so.0" &
 component=$!
-build_omx_probe gst-test.c gst-test "$omx"/lib{gstapp-0.10,gstreamer-0.10}.so.0 &
+build_omx_probe gst-test.c gst-test "$omx"/lib{gstapp-0.10,gstreamer-0.10,gobject-2.0}.so.0 &
 parser=$!
 rc=0
 wait "$component" || rc=1

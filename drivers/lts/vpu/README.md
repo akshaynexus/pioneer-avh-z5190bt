@@ -98,18 +98,25 @@ VExpress and Gerda before and after reloading the driver.
 
 ## Stock GStreamer input and software pixels
 
-The [GStreamer probe](gst-test.c) runs a separate ARM process against the
-five 8.11 plug-ins for `appsrc ! h264parse ! omx_h264dec ! appsink`. They
-include `libgstcoreindexers.so`, required by the parser. The
-[build](build-test.sh) checks the private library and plug-in digests.
-The original ARM loader initialized every staged dependency in the Gerda
-guest with `LD_DEBUG=libs`.
+The [GStreamer probe](gst-test.c) follows the 8.11 screen-stream caller.
+In `libScreenStream.so`, `ScreenStreamStart` at `+0x1294` creates
+`appsrc ! queue ! h264parse ! omx_h264dec ! omx_videosink`. It disables
+reordering at `+0x1324` and sets a 60/1 filter after the parser at
+`+0x1372`. `ScreenStreamProcessData` packs width and height into
+`resolution_size` at `+0x14b6`. The [build](build-test.sh) checks those
+instructions, factory strings and the original library digest. The caller
+stays outside the guest. A private `appsink` terminates the test graph
+without opening a display device.
 
-The pipeline reaches PLAYING at 840 × 480, 30 fps. A probe on the real
-decoder's sink pad copies the parser's output and forwards the original
-buffer. It checks the timestamp, duration, byte-stream format, access-unit
-alignment and parsed caps. The component and the direct OMX probe share
-the same [RAM workspace adapter](omx-vm.c).
+The guest loads five original plug-ins including `libgstcoreindexers.so`,
+required by the parser. The stock ARM loader initialized every staged
+dependency in a Gerda run with `LD_DEBUG=libs`. Fresh processes negotiate
+840 × 480 at 30/1 and 60/1 and reach PLAYING. Both read back the packed
+resolution and disabled reordering. The decoder's sink pad probe copies
+the parser's output and forwards the original buffer. It checks the
+timestamp, 33333333 or 16666666 ns duration, byte-stream format,
+access-unit alignment and parsed caps. The component and the direct OMX
+probe share the [RAM workspace adapter](omx-vm.c).
 
 The component requests a firmware version and starts sequence
 initialization. The guest leaves the version unavailable. It checks that
@@ -127,11 +134,13 @@ For `AVH-VPU-SOFTWARE-PASS`, the captured parser bytes go to the
 The stock WebLink wrapper `libFrameDecoderOpenH264.so` imports
 `WelsCreateDecoder` and `WelsDestroyDecoder`. The extracted 8.11
 libraries did not supply these functions. The software sink decodes
-one [two-color frame](avc-panel.h) and computes Adler-32 over 604800
-visible Y, U and V bytes in order. The source planes give `519c4570`.
-Both markers passed on VExpress and Gerda before and after reloading
-the driver. Hardware pixel decoding, physical timing and panel output
-remain unverified.
+one [two-color frame](avc-panel.h) per profile and computes Adler-32 over
+604800 visible Y, U and V bytes in order. Independently encoding both
+rates gave identical pictures and a single SPS timing-byte difference
+at offset 24. The source planes give `519c4570` for both. The two
+profiles passed on VExpress and Gerda before and after reloading the
+driver. These are negotiated frame rates. Sustained playback throughput,
+hardware pixel decoding, physical timing and panel output remain unverified.
 
 ## Video memory
 
