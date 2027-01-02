@@ -898,10 +898,10 @@ impl Board {
 
     /// Standard presentation on synchronous UI Task 31 stack (0x6004 B).
     fn present_pioneer_home(&self, site: usize) -> Vec<u8> {
-        const PILL_X: usize = 706;
-        const PILL_Y: usize = 190;
-        const PILL_W: usize = 106;
-        const PILL_H: usize = 84;
+        const PILL_X: usize = 462;
+        const PILL_Y: usize = 368;
+        const PILL_W: usize = 114;
+        const PILL_H: usize = 88;
         let d = &self.d;
         let slot = d.get(BACK_SLOT);
         let old = FRAMES[1 - slot as usize];
@@ -1146,8 +1146,11 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     assert_eq!(b.s(PAGE), 0);
 
     // Pioneer mode persists across idle drains and ordinary hardware keys,
-    // renders only the right-sidebar Material UI return pill on Factory Home,
-    // hides it on Camera, and supports both touchscreen pill and physical HOME return.
+    // stays clean on collapsed Factory Home, renders the Material UI return
+    // button only inside the expanded AV menu, hides it on Camera, and supports
+    // both touchscreen AV-menu button and long-press physical HOME return.
+    const AV_MENU_OPEN: u32 = 0xa058_5d5c;
+    const AV_MENU_ALPHA: u32 = 0xa053_26e0;
     let old_focus = b.s(FOCUS);
     b.touch(6300, 0, 545, 42);
     b.touch(6380, 1, 545, 42);
@@ -1155,6 +1158,16 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
         (b.s(DISABLED), b.s(FOCUS), b.s(VISIBLE), b.s(SURFACE)),
         (0, 0, 0, 0)
     );
+    // Collapsed Factory Home: no pill drawn, and AV-menu coordinates pass through.
+    b.d.put(AV_MENU_OPEN, 0);
+    b.d.put(AV_MENU_ALPHA, 0);
+    b.present(0, false);
+    b.write_msg(0, 0, 519, 412);
+    b.forward(0);
+    assert_eq!(b.s(FOCUS), 0);
+    // Expanded Factory AV menu: Material UI button renders inside the AV grid.
+    b.d.put(AV_MENU_OPEN, 1);
+    b.d.put(AV_MENU_ALPHA, 0xff);
     b.present_pioneer_home(0);
     b.tick(20000);
     b.present_pioneer_home(1);
@@ -1186,7 +1199,7 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     b.present(0, false);
     b.write_msg(5, 0, 14, 0);
     b.forward(5);
-    b.write_msg(0, 0, 759, 232);
+    b.write_msg(0, 0, 519, 412);
     b.forward(0);
     b.tick(20040);
     assert_eq!(b.s(FOCUS), 0);
@@ -1203,24 +1216,24 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     ] {
         b.d.write(address, &[blocked]);
         b.forward_key(5, 14, 0);
-        b.write_msg(0, 0, 759, 232);
+        b.write_msg(0, 0, 519, 412);
         b.forward(0);
         b.tick(20061);
         assert_eq!(b.s(FOCUS), 0);
         b.d.write(address, &[0]);
     }
     // A transient overlay between a pill DOWN and UP cancels the gesture.
-    b.dispatch_swallowed(20062, 0, 759, 232);
+    b.dispatch_swallowed(20062, 0, 519, 412);
     b.d.put(TOP, 17);
     b.tick(20063);
     b.d.put(TOP, 43);
-    b.dispatch_swallowed(20064, 1, 759, 232);
+    b.dispatch_swallowed(20064, 1, 519, 412);
     b.tick(20064);
     assert_eq!(b.s(FOCUS), 0);
     b.d.write(STSMNG_DISP_SEL, &[0]);
-    // Tapping the touchscreen Material UI pill on Pioneer Home returns immediately.
-    b.dispatch_swallowed(20070, 0, 759, 232);
-    b.dispatch_swallowed(20075, 1, 759, 232);
+    // Tapping the touchscreen Material UI button inside the expanded AV menu returns immediately.
+    b.dispatch_swallowed(20070, 0, 519, 412);
+    b.dispatch_swallowed(20075, 1, 519, 412);
     b.tick(20075);
     assert_ne!(b.s(FOCUS), 0);
     assert_ne!(b.s(FOCUS), old_focus);
@@ -1228,12 +1241,14 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     b.present(1, true);
     // Enter Pioneer mode a second time: short HOME passes through to Pioneer
     // so navigating Pioneer Home/AV does not bounce back; long-press HOME (>=1s)
-    // returns cleanly to Material.
+    // returns cleanly to Material even with the AV menu collapsed.
     let mid_focus = b.s(FOCUS);
     b.touch(20076, 0, 545, 42);
     b.touch(20078, 1, 545, 42);
     assert_eq!(b.s(FOCUS), 0);
-    b.present_pioneer_home(0);
+    b.d.put(AV_MENU_OPEN, 0);
+    b.d.put(AV_MENU_ALPHA, 0);
+    b.present(0, false);
     b.forward_key(5, 14, 0);
     b.tick(20079);
     assert_eq!(b.s(FOCUS), 0);

@@ -64,15 +64,21 @@ enum {
     PILL_WAIT_MS = 30,
     CURRENT_TASK = 0xa0d91140u,
     STOCK_DRAW_PENDING = 0xa00096e4u,
-    REDRAW_INHIBIT = 0xa018b194u
+    REDRAW_INHIBIT = 0xa018b194u,
+    /* Verified stock 8.11 Home expanded AV source menu flags:
+     * 0xa0585d5c flips 1 on AV open and 0 on AV close; 0xa05326e0 is the
+     * expanded AV grid widget alpha (0x00 hidden, 0xff visible — stays 0xff
+     * even after visiting Settings and returning to Home). */
+    STOCK_AV_MENU_OPEN = 0xa0585d5cu,
+    STOCK_AV_MENU_ALPHA = 0xa05326e0u
 };
-/* Touchscreen Material UI return pill on Pioneer Factory Home & AV Grid.
- * Sits in the empty right sidebar between Settings gear and Phone icon. */
+/* Touchscreen Material UI return button inside Pioneer's expanded AV menu,
+ * bottom row directly left of Pioneer's AV collapse button (589..697). */
 enum {
-    PILL_X = 706,
-    PILL_Y = 190,
-    PILL_W = 106,
-    PILL_H = 84,
+    PILL_X = 462,
+    PILL_Y = 368,
+    PILL_W = 114,
+    PILL_H = 88,
     PILL_R = 18
 };
 _Static_assert(ARENA == 0x1c0000u && ARENA >= PIXELS * 4u, "arena must hold 840x480 RGBA surface");
@@ -836,13 +842,21 @@ static void release(void) {
     state.pixels = 0;
 }
 
+static int pioneer_av_menu_open(void) {
+    return word(STOCK_AV_MENU_OPEN) == 1u && word(STOCK_AV_MENU_ALPHA) == 0xffu;
+}
+
 static int pioneer_return_eligible(void) {
     return state.pioneer_mode && !load(&state.disabled) && !load(&state.bypass) &&
            !load(&state.tainted) && !load(&state.focus) && owner() != 0;
 }
 
+static int pioneer_pill_eligible(void) {
+    return pioneer_return_eligible() && pioneer_av_menu_open();
+}
+
 /* Only Task 31 may consult the source/call guards. The drawing path uses
- * pioneer_return_eligible alone and never calls the status manager. */
+ * pioneer_pill_eligible alone and never calls the status manager. */
 static int phone_busy(void) {
     return stock_bt_hfp_state() >= 2 || stock_aap_call_active() != 0;
 }
@@ -852,6 +866,10 @@ static uint32_t pioneer_return_root(void) {
         avh_source_interrupt_blocked(stock_front_source()))
         return 0;
     return owner();
+}
+
+static uint32_t pioneer_pill_root(void) {
+    return pioneer_av_menu_open() ? pioneer_return_root() : 0;
 }
 
 static void return_from_pioneer(uint32_t now, uint32_t home, uint8_t touch) {
@@ -2420,10 +2438,14 @@ static void note_diagnostics(uint32_t now) {
         log_event(now, AVH_LOG_BUTTON, state.button_result, (uint8_t)(tainted | home << 1),
                   state.button_tries);
     }
-    /* A still Home screen may not redraw again. Ask for a few more frames
-     * until the return button has reached one. */
-    if (state.button_result != 1u && state.button_tries < 10u &&
-        now - state.button_retry_ms >= 500u && pioneer_return_eligible()) {
+    /* A still expanded AV menu may not redraw again once 0xa048ab84 rises.
+     * Ask for a few more frames until the return button has reached one. */
+    if (!pioneer_pill_eligible()) {
+        state.button_tries = 0;
+        if (state.button_result == 1u)
+            state.button_result = 2u;
+    } else if (state.button_result != 1u && state.button_tries < 10u &&
+               now - state.button_retry_ms >= 200u) {
         state.button_retry_ms = now;
         ++state.button_tries;
         invalidate();
@@ -2514,7 +2536,7 @@ uint32_t avh_drain(void) {
         abandon();
     } else if (state.pioneer_mode) {
         if (!root) state.pioneer_left_home = 1;
-        if (state.pioneer_pill_down && (!root || !pioneer_return_root()))
+        if (state.pioneer_pill_down && (!root || !pioneer_pill_root()))
             state.pioneer_pill_cancel = 1;
     } else if (load(&state.lost) || !root || !back() || (focus && load(&state.root) != root)) {
         uint32_t tainted = load(&state.tainted);
@@ -2730,19 +2752,19 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         state.pioneer_pill_down = 0;
     if (state.pioneer_pill_down) {
         if (kind == 1) {
-            uint32_t home = state.pioneer_pill_cancel ? 0 : pioneer_return_root();
+            uint32_t home = state.pioneer_pill_cancel ? 0 : pioneer_pill_root();
             state.pioneer_pill_down = 0;
-            if (home && msg->x >= PILL_X - 12 && msg->x < PILL_X + PILL_W + 12 &&
-                msg->y >= PILL_Y - 12 && msg->y < PILL_Y + PILL_H + 12) {
+            if (home && msg->x >= PILL_X - 10 && msg->x < PILL_X + PILL_W + 10 &&
+                msg->y >= PILL_Y - 10 && msg->y < PILL_Y + PILL_H + 10) {
                 return_from_pioneer(now, home, 1);
             }
         } else {
-            if (!pioneer_return_root()) state.pioneer_pill_cancel = 1;
+            if (!pioneer_pill_root()) state.pioneer_pill_cancel = 1;
             state.pioneer_pill_ms = now;
         }
         return 0;
     }
-    if (kind == 0 && pioneer_return_root() &&
+    if (kind == 0 && pioneer_pill_root() &&
         msg->x >= PILL_X - 6 && msg->x < PILL_X + PILL_W + 6 &&
         msg->y >= PILL_Y - 6 && msg->y < PILL_Y + PILL_H + 6) {
         state.pioneer_pill_down = 1;

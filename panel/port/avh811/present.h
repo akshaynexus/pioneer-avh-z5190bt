@@ -435,7 +435,7 @@ static void present_draw_pioneer_return_button(uintptr_t dst) {
     };
     static const uint8_t word_material[8] = {0, 1, 2, 3, 4, 5, 1, 6};
     static const uint8_t word_ui[2] = {7, 5};
-    if (!pioneer_return_eligible() || !dst || back() != dst) {
+    if (!pioneer_pill_eligible() || !dst || back() != dst) {
         if (state.pioneer_mode)
             state.button_result = 2;
         return;
@@ -471,8 +471,8 @@ static void present_draw_pioneer_return_button(uintptr_t dst) {
     /* 2x2 Material grid icon centered above text. */
     for (int row = 0; row < 2; ++row) {
         for (int col = 0; col < 2; ++col) {
-            int bx = PILL_X + 42 + col * 13;
-            int by = PILL_Y + 12 + row * 13;
+            int bx = PILL_X + 46 + col * 13;
+            int by = PILL_Y + 13 + row * 13;
             for (int dy = 0; dy < 9; ++dy) {
                 for (int dx = 0; dx < 9; ++dx) {
                     if ((dx == 0 || dx == 8) && (dy == 0 || dy == 8))
@@ -484,10 +484,10 @@ static void present_draw_pioneer_return_button(uintptr_t dst) {
     }
     /* "MATERIAL" (8 chars * 11 - 1 = 87 px) and "UI" (24 px) centered. */
     for (unsigned i = 0; i < 8u; ++i)
-        present_draw_glyph2x(out, PILL_X + 9 + (int)(i * 11u), PILL_Y + 42,
+        present_draw_glyph2x(out, PILL_X + 13 + (int)(i * 11u), PILL_Y + 44,
                              glyphs[word_material[i]], fg);
-    present_draw_glyph2x(out, PILL_X + 41, PILL_Y + 62, glyphs[word_ui[0]], fg);
-    present_draw_glyph2x(out, PILL_X + 55, PILL_Y + 62, glyphs[word_ui[1]], fg);
+    present_draw_glyph2x(out, PILL_X + 45, PILL_Y + 64, glyphs[word_ui[0]], fg);
+    present_draw_glyph2x(out, PILL_X + 59, PILL_Y + 64, glyphs[word_ui[1]], fg);
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

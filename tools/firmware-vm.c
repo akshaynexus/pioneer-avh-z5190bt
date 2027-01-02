@@ -1066,19 +1066,26 @@ static void exercise(void) {
   verify(home(), "Settings closed to Home");
   if (state) {
     // Expand Pioneer's Factory AV source grid and return via the Material UI
-    // pill.
+    // button placed inside the expanded AV menu.
     tap(646, 414);
     verify(home() && !material() && text_pixels(200) > 100,
            "Factory AV source grid in Pioneer mode");
-    tap(759, 232);
+    tap(519, 412);
     verify(home() && material(),
-           "Material UI pill returned from Factory AV grid");
-    // Second round-trip verifies physical HOME key return as well.
+           "Material UI button returned from Factory AV grid");
+    // Second round-trip verifies short HOME stays in Pioneer mode and long
+    // HOME press (>=1s) returns to Material.
     tap(544, 43);
     verify(home() && !material(), "Pioneer UI handback (second)");
     home_key();
+    advance(400);
+    verify(home() && !material(), "Short Home key stays in Pioneer mode");
+    input(0x20423fd8, 1, 0, 14);
+    advance(100);
+    input(0x20423fd8, 1, 1000, 14);
+    input(0x20423fd8, 0, 1000, 14);
     advance(800);
-    verify(home() && material(), "Home key returned to Material");
+    verify(home() && material(), "Long Home key returned to Material");
     // Controller state layout shared with native-check.rs (PAGE and SOUND).
     tap(44, 144);
     verify(material() && word(state + 80) == 1, "Material equalizer");
