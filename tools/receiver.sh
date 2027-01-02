@@ -22,7 +22,7 @@ kit="$scratch/kit"
 mkdir -p "$kit"/{application,verification}
 lib=target/armv7a-none-eabi/receiver/libavh_panel.a
 obj="$kit/application/material-home.o"
-roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,cover,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run}
+roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,cover,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run,bt_art}
        material_native_{start,cover,pixels,dirty,anim,sound,seed,stage,stage_seed,tone,tone_seed,display_report,volume,telemetry,log,action_take,dial_take,catalog,prefs,prefs_restore}
        MATERIAL_SOURCE)
 printf '%s\n' "${roots[@]}" | sort > "$scratch/exports"

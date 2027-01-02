@@ -83,7 +83,7 @@ scan() {
     for dev in /sys/bus/usb/devices/*; do
         [ -r "$dev/idVendor" ] || continue
         read -r vid < "$dev/idVendor" || continue
-        case "$vid" in 1111|a69c) ;; *) continue ;; esac
+        case "$vid" in 1111|a69c|368b) ;; *) continue ;; esac
         read -r pid < "$dev/idProduct" || continue
         case "$vid:$pid" in
             1111:1111)
@@ -91,7 +91,12 @@ scan() {
                 read -r model < "$dev/product" || continue
                 [ "$maker:$model" = AIC:88M80 ] || continue ;;
             a69c:8d80|a69c:8d81) ;;
-            *) continue ;;
+            *)
+                case " $noted " in
+                    *" $vid:$pid "*) ;;
+                    *) echo "Unrecognized USB $vid:$pid"; noted="$noted $vid:$pid" ;;
+                esac
+                continue ;;
         esac
         read -r bus < "$dev/busnum" || continue
         read -r num < "$dev/devnum" || continue
@@ -107,8 +112,11 @@ scan() {
                 if /usr/sbin/aic-modeswitch "$node"; then
                     echo "Sent f3 then f2. Waiting for a69c:8d80 or 8d81."
                 else
-                    echo "Mode switch failed ($?). Replug to retry."
+                    echo "Mode switch failed ($?)."
                     startup_status DriverUnavailable
+                    # A busy or slow adapter gets three attempts per plug-in.
+                    tries=$((tries + 1))
+                    [ "$tries" -ge 3 ] || return
                 fi
             else
                 echo "$key detected $vid:$pid"
@@ -129,7 +137,8 @@ scan() {
             retry=0
         fi
         if [ "$pid" = 8d81 ]; then
-            for net in "$dev":*/net/wlan*; do
+            # This driver parents wlan0 to the USB device, not its interface.
+            for net in "$dev"/net/wlan* "$dev":*/net/wlan*; do
                 [ -d "$net" ] || continue
                 iface=${net##*/}
                 if [ "$reported" != "$iface" ]; then
@@ -145,12 +154,16 @@ scan() {
         # A USB device alone cannot host the phone's Wi-Fi network. Allow
         # ten seconds for firmware re-enumeration and delayed netdev creation.
         pending=$((pending + 1))
-        if [ "$pending" -eq 6 ]; then startup_status DriverUnavailable; fi
+        if [ "$pending" -eq 6 ]; then
+            echo "No WLAN interface from $vid:$pid"
+            startup_status DriverUnavailable
+        fi
         return
     done
     if [ -n "$last" ]; then
         echo "$last disconnected"
     fi
+    tries=0
     last=
     startup_status NoWifiDetected
 }
@@ -167,6 +180,8 @@ scan() {
     startup=
     receiver_pid=
     retry=0
+    tries=0
+    noted=
     while [ ! -e "$bypass" ]; do
         scan
         sleep 2 || exit 0

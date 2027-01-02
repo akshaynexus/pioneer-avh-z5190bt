@@ -19,18 +19,18 @@ subprocess.run([*qemu, stock / "bin/busybox", "sh", "-n", script], check=True)
 if subprocess.run([*qemu, helper]).returncode != 2:
     sys.exit("Expected usage error")
 cbw = bytes.fromhex("555342438765432100000000000010fd0000000000000000000000000000")
-for i, code in enumerate([0, 4, 4, 4, 4, 5, 6], 1):
+for i, code in enumerate([0, 4, 4, 4, 7, 5, 6], 1):
     # LD_PRELOAD splits on spaces, including the one in "Pioneer firmware".
     result = subprocess.run([*qemu, "-E", f"LD_PRELOAD=./{mock.name}", helper,
                              f"/dev/bus/usb/00{i}/002"], cwd=mock.parent, stdout=subprocess.PIPE)
     expected = {1: cbw + b"\xf3" + cbw + b"\xf2restored", 7: b"restored"}.get(i, b"")
     if result.returncode != code or result.stdout != expected:
         sys.exit(f"Unexpected usbfs case {i}: {result}")
-print("ARMv7 stock glibc: usage, exact CBWs, wrong VID, malformed descriptor, "
+print("ARMv7 stock glibc: usage, exact CBWs, over-long name strings, wrong VID, malformed descriptor, "
       "wrong class/product/driver and short transfer passed")
 
 
-def test_watcher(base):
+def test_watcher(base, parent):
     # Redirect only the test copy. Keep the production script's paths fixed.
     source = script.read_text()
     modular_cfg = "modules=/lib\n" in source
@@ -55,7 +55,7 @@ pidof() { return 1; }
 sleep() { echo scanned >> scans; /usr/bin/sleep 0.05; }
 """))
     dev = base / "sys/bus/usb/devices/1-1"
-    net = dev.with_name("1-1:1.0") / "net"
+    net = dev.with_name(parent) / "net"
     modules = base / ("lib" if modular_cfg else "lib/modules/3.14.19/extra")
     for directory in (dev, net / "eth0", dev.with_name("1-2:1.0") / "net/wlan1", modules,
                       base / "sys/module", base / "var/run", base / "run",
@@ -131,7 +131,9 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
                                     "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n") * 2
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    test_watcher(Path(tmp))
+# The AIC driver parents wlan0 to the USB device. Others use its interface.
+for parent in ("1-1", "1-1:1.0"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test_watcher(Path(tmp), parent)
 print("Stock BusyBox watcher: bypass, delayed WLAN, module order, private directory, "
-      "receiver arguments, helpers, retry and single live process across replug passed")
+      "receiver arguments, both netdev parents, helpers, retry and single live process across replug passed")

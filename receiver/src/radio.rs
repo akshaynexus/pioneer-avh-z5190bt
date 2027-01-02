@@ -119,10 +119,15 @@ impl RadioBackend {
             require(bus == "usb", "Expected USB Wi-Fi")?;
         }
         if transport == RadioTransport::Aic8800D80 {
-            // The netdev's device is a USB interface. Only the parent USB
-            // device has the VID/PID, and only 8d81 is the running radio.
+            // The AIC driver parents its netdev to the USB device. Most others
+            // use a USB interface, whose parent holds the VID/PID. Only 8d81
+            // is the running radio.
             let device = fs::canonicalize(node.join("device"))?;
-            let parent = device.parent().ok_or("Missing USB device")?;
+            let parent = if device.join("idVendor").exists() {
+                device.as_path()
+            } else {
+                device.parent().ok_or("Missing USB device")?
+            };
             require(
                 fs::read_to_string(parent.join("idVendor"))?.trim() == "a69c"
                     && fs::read_to_string(parent.join("idProduct"))?.trim() == "8d81",
@@ -384,6 +389,15 @@ mod tests {
         fs::write(adapter.join("idProduct"), "8d81\n").unwrap();
         let selected = pick.find(&f.0, &mut status, false, &available).unwrap();
         assert_eq!(selected.interface, "wlan1");
+        // The AIC driver links its netdev to the USB device itself.
+        for name in ["idVendor", "idProduct"] {
+            fs::rename(adapter.join(name), adapter.join("device").join(name)).unwrap();
+        }
+        let selected = pick.find(&f.0, &mut status, false, &available).unwrap();
+        assert_eq!(selected.interface, "wlan1");
+        fs::write(adapter.join("device/idProduct"), "8d80\n").unwrap();
+        assert!(pick.find(&f.0, &mut status, false, &available).is_err());
+        fs::write(adapter.join("device/idProduct"), "8d81\n").unwrap();
         fs::remove_dir_all(adapter).unwrap();
         assert!(pick.find(&f.0, &mut status, false, &available).is_err());
     }

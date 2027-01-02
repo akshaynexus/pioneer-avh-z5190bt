@@ -1,0 +1,21 @@
+--- a/arch/arm/include/asm/cache.h
++++ b/arch/arm/include/asm/cache.h
+@@ -14,7 +14,7 @@
+  * cache before the transfer is done, causing old data to be seen by
+  * the CPU.
+  */
+-#define ARCH_DMA_MINALIGN	L1_CACHE_BYTES
++#define ARCH_DMA_MINALIGN	128	/* unit kernel: kmalloc minimum is 128 */
+ 
+ /*
+  * With EABI on ARMv5 and above we must have 64-bit aligned slab pointers.
+--- a/include/linux/usb.h
++++ b/include/linux/usb.h
+@@ -524,6 +524,7 @@
+ 	struct usb_host_endpoint ep0;
+ 
+ 	struct device dev;
++	u32 avh811_reserved;	/* unit kernel has 4 extra bytes here */
+ 
+ 	struct usb_device_descriptor descriptor;
+ 	struct usb_host_bos *bos;

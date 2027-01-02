@@ -22,7 +22,6 @@ firmware=$root/lib/firmware/aic8800D80
 mkdir -p "$modules" "$firmware" "$root/usr/sbin"
 
 (cd "$src" && sha256sum --check ../SHA256SUMS)
-(cd "$drivers/reference" && echo '32404bd4dd9f0e41d4d4fcd6c22e11279968aef908fc961bcbaaa7992a571591  multi_v7.config' | sha256sum -c -)
 cd "$work"
 # Extract the actual reference module, userspace loader and libc from Part 1.
 unsquashfs -no-progress -o $((0x225f400)) -d "$stock" "$repo/firmware/CVJ2791-G.avh" \
@@ -55,10 +54,28 @@ kernel_make() {
     avh_make -s srctree=. HOSTCFLAGS="-O2 -fcommon -std=gnu89 -Wno-error" \
         CROSS_COMPILE="$CROSS_COMPILE" "$@"
 }
-cp "$drivers/reference/multi_v7.config" .config
+# Recovered by comparing stock kernel code with this tree. The layout check
+# below fails the build if the config, the patch or the headers drift.
+patch -p1 --fuzz=0 < "$here/unit-abi.patch"
+cp "$here/unit-abi.config" .config
 kernel_make olddefconfig
-cmp .config "$drivers/reference/multi_v7.config"
+cmp .config "$here/unit-abi.config"
 kernel_make modules_prepare
+mkdir unit-abi
+cp "$here/unit_abi.c" unit-abi/
+echo 'obj-m := unit_abi.o' > unit-abi/Makefile
+kernel_make M=unit-abi modules
+echo 'Receiver kernel layout matches'
+# Guest kernel with the same layout, for the insertion test. Cached by input.
+unit_vm="$repo/out/vm-unit"
+unit_key=$(cat "$here/unit-abi.config" "$here/unit-abi.patch" "$drivers/SHA256SUMS" | sha256sum)
+if [[ ! -f $unit_vm/zImage || $(cat "$unit_vm/key" 2>/dev/null) != "$unit_key" ]]; then
+    kernel_make zImage vexpress-v2p-ca9.dtb
+    mkdir -p "$unit_vm"
+    rm -f "$unit_vm/key"
+    cp arch/arm/boot/{zImage,dts/vexpress-v2p-ca9.dtb} "$unit_vm/"
+    echo "$unit_key" > "$unit_vm/key"
+fi
 kernel_make headers_install
 # Relative M keeps random temporary paths out of __FILE__ strings. The upstream
 # Ubuntu selector enables /lib/firmware/aic8800D80 in the firmware_class path.
@@ -70,6 +87,11 @@ kernel_make M=aic8800 KDIR="$PWD" CONFIG_PLATFORM_UBUNTU=y CONFIG_USE_5G=y \
     KCFLAGS=-mno-unaligned-access modules
 for name in aic_load_fw aic8800_fdrv; do
     "${CROSS_COMPILE}strip" --strip-debug -o "$modules/$name.ko" "$driver/$name/$name.ko"
+    chmod 644 "$modules/$name.ko"
+done
+kernel_make M=drivers/staging/usbip modules
+for name in usbip-core vhci-hcd; do
+    "${CROSS_COMPILE}strip" --strip-debug -o "$modules/$name.ko" "drivers/staging/usbip/$name.ko"
     chmod 644 "$modules/$name.ko"
 done
 
@@ -88,10 +110,10 @@ cd "$output"
     echo "shenmintao/aic8800d80 $revision"
     python3 "$here/verify.py" "$stock/lib/modules/3.14.19/extra/vpu.ko" "$modules" symbols.csv
     python3 "$here/test-runtime.py" "$stock" "$root" "$work/mock.so"
-    if [[ -f "$repo/out/vm/zImage" && -f "$repo/out/vm/vexpress-v2p-ca9.dtb" ]] && command -v qemu-system-arm >/dev/null; then
-        "$here/vexpress.sh" "$stock" "$root"
+    if command -v qemu-system-arm >/dev/null; then
+        AVH_UNIT_VM="$unit_vm" "$here/vexpress.sh" "$stock" "$root"
     else
-        echo 'VExpress skipped (missing kernel, DTB or qemu-system-arm)'
+        echo 'VExpress skipped (missing qemu-system-arm)'
     fi
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C rootfs -cf - . | xz -T1 -6 > aic8800.tar.xz
     xz -t aic8800.tar.xz

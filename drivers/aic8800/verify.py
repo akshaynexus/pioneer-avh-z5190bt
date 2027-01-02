@@ -119,6 +119,21 @@ def audit(vpu, modules, report):
             loader = set(re.findall(r"^\w+ [Rr] __ksymtab_(\w+)$",
                                     output("nm", "--defined-only", path), re.M))
             check(loader and not loader.intersection(exports), "Missing or duplicate loader exports")
+    # Virtual USB host for wireless projection, built from the same tree.
+    core = set()
+    for module in ("usbip-core", "vhci-hcd"):
+        path = modules / (module + ".ko")
+        descriptor(path)
+        undefined = {line.split()[1] for line in output("nm", "-u", path).splitlines()}
+        other = undefined - exports.keys()
+        absent = other - core
+        print(f"{module}: {len(undefined)} imports, {len(absent)} missing", *sorted(absent))
+        missing |= absent
+        imports |= undefined
+        for name in sorted(undefined):
+            source = "kernel" if name in exports else "usbip-core" if name in core else "missing"
+            report.writerow([module, name, source, f"{exports[name]:#010x}" if name in exports else ""])
+        core |= set(re.findall(r"^\w+ [Rr] __ksymtab_(\w+)$", output("nm", "--defined-only", path), re.M))
     check(not missing, "Unresolved names")
     print(f"{len(imports)} unique imports resolved, 0 missing")
 

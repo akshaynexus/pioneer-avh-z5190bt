@@ -3,7 +3,8 @@
 # the current watcher against fixture IDs. Module insertion and /sys/module are real.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-vm=$(cd "${3:-$here/../../out/vm}" && pwd)
+# The 3.14 guest must share the receiver's structure layout, see unit_abi.c.
+vm=$(cd "${3:-${AVH_UNIT_VM:?unit-layout guest kernel directory}}" && pwd)
 stock=$1 overlay=$2
 work=$(mktemp -d "${TMPDIR:-/tmp}/avh-aic-vm-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -85,6 +86,19 @@ sleep 3
 cat /run/avh-wifi.log
 [ ! -d /run/avh-wifi.lock ]
 [ "$(grep -c 'Watching' /run/avh-wifi.log)" = 1 ]
+extra=/lib/modules/3.14.19/extra
+if [ -e "$extra/vhci-hcd.ko" ]; then
+    insmod "$extra/usbip-core.ko"
+    insmod "$extra/vhci-hcd.ko"
+    # Registering the host allocates a root hub through the USB core.
+    hub=
+    for dev in /sys/bus/usb/devices/usb*; do
+        case "$(cat "$dev/serial" 2>/dev/null)" in vhci_hcd*) hub=$dev ;; esac
+    done
+    [ -n "$hub" ]
+    [ "$(cat "$hub/idVendor")" = 1d6b ]
+    echo VHCI-HUB-PASS
+fi
 cat /proc/modules
 echo AIC-INSERT-PASS
 /bin/busybox poweroff -f
@@ -102,4 +116,5 @@ tr -d '\000\r' < ../serial > ../console
 grep -Fxq "$release" ../console
 awk -v release="$release" '$0==release {found=1} found' ../console
 grep -Fxq AIC-INSERT-PASS ../console
+[[ ! -e $overlay/lib/modules/3.14.19/extra/vhci-hcd.ko ]] || grep -Fxq VHCI-HUB-PASS ../console
 if grep -Eq 'Oops:|Kernel panic|BUG:|Unknown symbol|Failed to insert|failed to load regulatory.db' ../console; then exit 1; fi

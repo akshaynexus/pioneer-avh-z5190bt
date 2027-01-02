@@ -25,7 +25,8 @@ static int usb_string(int fd, unsigned id, unsigned lang, unsigned char *s)
         lang, 128, 800, s
     };
     int n = ioctl(fd, USBDEVFS_CONTROL, &ctrl);
-    return n >= 4 && s[0] == n && s[1] == USB_DT_STRING ? n : 0;
+    // AIC 88M80 returns bytes past bLength. Like the kernel, stop at bLength.
+    return n >= 4 && s[0] >= 4 && s[0] <= n && s[1] == USB_DT_STRING ? s[0] : 0;
 }
 
 static int matches(int fd, unsigned id, unsigned lang, const char *name)
@@ -73,11 +74,13 @@ static int identify(int fd, unsigned *in, unsigned *out)
             *dir = ep->bEndpointAddress;
         }
     }
-    if (!*in || !*out || !usb_string(fd, 0, 0, lang))
+    if (!*in || !*out)
         return -1;
+    if (!usb_string(fd, 0, 0, lang))
+        return -2;
     language = lang[2] | (lang[3] << 8);
     return matches(fd, dev->iManufacturer, language, "AIC") &&
-           matches(fd, dev->iProduct, language, "88M80") ? intf : -1;
+           matches(fd, dev->iProduct, language, "88M80") ? intf : -2;
 }
 
 int main(int argc, char **argv)
@@ -104,7 +107,7 @@ int main(int argc, char **argv)
         return 3;
     int intf = identify(fd, &in, &out);
     if (intf < 0)
-        return 4;
+        return intf == -2 ? 7 : 4; // 4 descriptors, 7 name strings
     old.interface = claim.interface = intf;
     int bound = ioctl(fd, USBDEVFS_GETDRIVER, &old) == 0;
     if ((bound && strcmp(old.driver, "usb-storage")) ||

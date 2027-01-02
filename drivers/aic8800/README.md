@@ -9,8 +9,8 @@ For the complete controller and Linux build, see the [unit checklist](../../docs
 ## Build and verify
 
 Run `./drivers/aic8800/build.sh` from the repository root on x86-64 Linux.
-It uses the three archives checked by `drivers/SHA256SUMS`, the pinned
-`drivers/reference/multi_v7.config`, and the original AVH. Host tools include
+It uses the three archives checked by `drivers/SHA256SUMS`, the recovered
+`unit-abi.config` and `unit-abi.patch`, and the original AVH. Host tools include
 GNU make, gcc, GMP development files, git, Python 3, liblzo2, GNU binutils,
 tar, xz, unsquashfs and qemu-arm. Put these on PATH. Optional mksquashfs
 measures the standalone overlay. With cpio, gzip, qemu-system-arm and the
@@ -33,6 +33,13 @@ and supply corresponding GPL source before distributing a firmware build.
 * `out/symbols.csv` identifies each import and its provider. For kernel exports
   it includes the address read from the AVH. Run
   `(cd drivers/aic8800/out && sha256sum -c SHA256SUMS)` to recheck the package.
+
+The stock kernel has neither IKCONFIG nor modversions, so `insmod` accepts a
+module whose structure offsets are wrong. `unit-abi.config` and
+`unit-abi.patch` reproduce the receiver's layouts. `unit_abi.c` checks them
+against offsets read from stock kernel code and stops the build on any
+difference. `drivers/reference/` modules use another layout and are only for
+the lab guest. Never stage them on the receiver.
 
 ## Integration
 
@@ -84,8 +91,8 @@ The standalone driver build does not package the receiver or its settings.
 | `out/avh-wired-mfi-armv7` | `/usr/sbin/avh-wired-mfi` | 0700 |
 | `linux-dap/build/arm/libavh_accessory.so` | `/usr/lib/avh/libavh_accessory.so` | 0755 |
 | `linux-dap/build/arm/wrap/AVModule_iAP` | `/usr/bin/AVModule_iAP` | 0755 |
-| `drivers/reference/usbip-core.ko` | `/lib/modules/3.14.19/extra/usbip-core.ko` | 0644 |
-| `drivers/reference/vhci-hcd.ko` | `/lib/modules/3.14.19/extra/vhci-hcd.ko` | 0644 |
+| `out/rootfs/lib/modules/3.14.19/extra/usbip-core.ko` | `/lib/modules/3.14.19/extra/usbip-core.ko` | 0644 |
+| `out/rootfs/lib/modules/3.14.19/extra/vhci-hcd.ko` | `/lib/modules/3.14.19/extra/vhci-hcd.ko` | 0644 |
 | `drivers/aic8800/avh-wireless.json` | `/etc/avh-wireless.json` | 0644 |
 
 The Linux packager derives the SPP profile mask from the validated settings.

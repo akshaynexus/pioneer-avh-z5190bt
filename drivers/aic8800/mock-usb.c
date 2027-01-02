@@ -52,7 +52,10 @@ int ioctl(int fd, unsigned long req, void *ptr)
         b[0] = i;
         b[1] = 3;
         phase++;
-        return i;
+        // The real adapter returns bytes past bLength for its name strings.
+        if (phase == 1) return i;
+        for (int pad = i; pad < 36; ++pad) b[pad] = 0;
+        return 36;
     }
     if (req == USBDEVFS_GETDRIVER) {
         struct usbdevfs_getdriver *d = ptr;

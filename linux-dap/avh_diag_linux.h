@@ -39,9 +39,13 @@ static void diag_append(const char *line, size_t n) {
 static void diag_record(const uint8_t *p) {
     /* Same allow-list as linux_link_note. No generic action arguments. */
     static const char *const tags[] = {
+        [2] = "material_open", [3] = "material_release",
+        [4] = "pioneer_enter", [5] = "pioneer_return",
         [6] = "source_select", [7] = "source_reject",
         [9] = "volume_osd", [10] = "volume_cmd", [11] = "light",
-        [14] = "bt_event", [15] = "log_export", [17] = "light_error"
+        [14] = "bt_event", [15] = "log_export", [17] = "light_error",
+        [18] = "key", [19] = "steering", [20] = "window", [21] = "button",
+        [22] = "frames"
     };
     struct timespec now = {0, 0};
     (void)clock_gettime(CLOCK_MONOTONIC, &now);
