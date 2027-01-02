@@ -1,5 +1,6 @@
 """Exercise the packaged ARM helper and watcher with fake USB devices."""
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,7 @@ def test_watcher(base, parent):
         source = source.replace(path, f"{base}{path}")
     fixture = base / "watch.sh"
     fixture.write_text(source.replace("export PATH", """export PATH
+sync() { echo sync >> modules; }
 insmod() {
     echo "${1##*/}" >> modules
     name=${1##*/}
@@ -105,6 +107,21 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
         wait_for(lambda: (base / "scans").exists())
         assert json.loads(status.read_text())["state"] == "NoWifiDetected"
         assert status.stat().st_mode & 0o777 == 0o600
+        # An unrelated stick is reported once per plug-in, not on every scan.
+        stick = dev.with_name("1-3")
+
+        def scan_more():
+            scans = len((base / "scans").read_text().splitlines())
+            wait_for(lambda: len((base / "scans").read_text().splitlines()) >= scans + 3)
+
+        for plugged in (1, 2):
+            stick.mkdir()
+            (stick / "idProduct").write_text("5581\n")
+            (stick / "idVendor").write_text("0781\n")
+            scan_more()
+            assert log.read_text().count("USB seen 0781:5581") == plugged
+            shutil.rmtree(stick)
+            scan_more()
         (dev / "idVendor").write_text("a69c\n")
         wait_for(lambda: json.loads(status.read_text())["state"] == "RadioDetected")
         wait_for(lambda: json.loads(status.read_text())["state"] == "DriverUnavailable")
@@ -126,7 +143,9 @@ while [ ! -e tmp/avh-bypass ]; do /usr/bin/sleep 0.04; done
     if modular_cfg:
         expected.append("cfg80211.ko")
     expected.extend(["aic8800_fdrv.ko", "usbip-core.ko", "vhci-hcd.ko"])
-    assert (base / "modules").read_text().splitlines() == expected
+    # The mark must be on flash before each module gets control.
+    assert (base / "modules").read_text().splitlines() == [
+        line for name in expected for line in ("sync", name)]
     assert wireless.read_text() == (f"pioneer {config} /usr/sbin/wpa_supplicant "
                                     "/usr/sbin/wpa_cli /usr/sbin/udhcpd\n") * 2
 

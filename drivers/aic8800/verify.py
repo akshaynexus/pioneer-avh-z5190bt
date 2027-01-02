@@ -54,8 +54,13 @@ def stock_exports():
         check(re.fullmatch(r"[!-~]+", name) and addr and name not in exports, "Bad export")
         exports[name] = addr
     check(len(exports) == 5562, "Unexpected export count")
-    print(f"Stock kernel {len(kernel)} bytes, {len(exports)} exports")
-    return exports
+    # usb_queue_reset_device() is schedule_work() and nothing else, so its
+    # "mov r0, #N" is the receiver's WORK_CPU_UNBOUND (NR_CPUS).
+    code = struct.unpack_from("<8I", kernel, exports["usb_queue_reset_device"] - 0xc0008000)
+    unbound = [word & 0xff for word in code if word & 0xffffff00 == 0xe3a00000]
+    check(len(unbound) == 1, "Cannot read the stock WORK_CPU_UNBOUND")
+    print(f"Stock kernel {len(kernel)} bytes, {len(exports)} exports, WORK_CPU_UNBOUND={unbound[0]}")
+    return exports, unbound[0]
 
 
 def output(*args):
@@ -77,8 +82,30 @@ def descriptor(path):
     print(f"{path.name} vermagic={MAGIC.decode()!r} size/init/exit={layout}")
 
 
+def queue_cpus(path, unbound):
+    """Every inlined schedule_work() must pass the CPU number the stock kernel tests for."""
+    elf = path.read_bytes()
+    sections = re.findall(r"^  \[ *\d+\] (\S+)\s+PROGBITS\s+\w+ (\w+) ", output("readelf", "-SW", path), re.M)
+    start = {name: int(off, 16) for name, off in sections}
+    calls = 0
+    for part in output("readelf", "-rW", path).split("Relocation section '.rel")[1:]:
+        section = part.split("'")[0]
+        for off, kind in re.findall(
+                r"^(\w+)\s+\w+\s+(R_ARM_\w+)\s+\w+\s+(?:queue_work_on|queue_delayed_work_on|mod_delayed_work_on)$",
+                part, re.M):
+            check(kind in ("R_ARM_CALL", "R_ARM_JUMP24"), f"{path.name}: {kind} to a workqueue call")
+            at = int(off, 16)
+            code = struct.unpack_from(f"<{min(at // 4, 24)}I", elf, start[section] + at - min(at // 4, 24) * 4)
+            cpu = next((word & 0xfff for word in reversed(code) if word & 0xfffff000 == 0xe3a00000), None)
+            check(cpu == unbound, f"{path.name}: {section}+{at:#x} queues work on CPU {cpu}, "
+                                  f"the receiver expects {unbound}")
+            calls += 1
+    return calls
+
+
 def audit(vpu, modules, report):
-    exports = stock_exports()
+    exports, unbound = stock_exports()
+    calls = 0
     descriptor(vpu)
     report.writerow(["module", "symbol", "source", "kernel_address"])
     firmware = modules.parents[2] / "firmware/aic8800D80"
@@ -95,6 +122,7 @@ def audit(vpu, modules, report):
     for module, pid in [("aic_load_fw", "8D80"), ("aic8800_fdrv", "8D81")]:
         path = modules / (module + ".ko")
         descriptor(path)
+        calls += queue_cpus(path, unbound)
         info = path.read_bytes().split(b"\0")
         check([s for s in info if s.startswith(b"alias=")] ==
               [f"alias=usb:vA69Cp{pid}d*dc*dsc*dp*icFFiscFFipFFin*".encode()], "Wrong USB alias")
@@ -124,6 +152,7 @@ def audit(vpu, modules, report):
     for module in ("usbip-core", "vhci-hcd"):
         path = modules / (module + ".ko")
         descriptor(path)
+        calls += queue_cpus(path, unbound)
         undefined = {line.split()[1] for line in output("nm", "-u", path).splitlines()}
         other = undefined - exports.keys()
         absent = other - core
@@ -135,6 +164,8 @@ def audit(vpu, modules, report):
             report.writerow([module, name, source, f"{exports[name]:#010x}" if name in exports else ""])
         core |= set(re.findall(r"^\w+ [Rr] __ksymtab_(\w+)$", output("nm", "--defined-only", path), re.M))
     check(not missing, "Unresolved names")
+    check(calls, "No workqueue calls found")
+    print(f"{calls} workqueue calls pass CPU {unbound}")
     print(f"{len(imports)} unique imports resolved, 0 missing")
 
 

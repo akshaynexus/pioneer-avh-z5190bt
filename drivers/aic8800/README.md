@@ -36,10 +36,15 @@ and supply corresponding GPL source before distributing a firmware build.
 
 The stock kernel has neither IKCONFIG nor modversions, so `insmod` accepts a
 module whose structure offsets are wrong. `unit-abi.config` and
-`unit-abi.patch` reproduce the receiver's layouts. `unit_abi.c` checks them
-against offsets read from stock kernel code and stops the build on any
-difference. `drivers/reference/` modules use another layout and are only for
+`unit-abi.patch` reproduce the receiver's layouts, `NR_CPUS` (4) and `HZ` (250).
+`unit_abi.c` checks them against values read from stock kernel code and stops
+the build on any difference. `drivers/reference/` modules use another layout and are only for
 the lab guest. Never stage them on the receiver.
+
+`schedule_work()` compiles `NR_CPUS` into the module. A module built for 8 CPUs
+loads, then crashes the receiver in the first USB completion. `verify.py` reads
+the number from stock kernel code and checks each workqueue call in the built
+modules.
 
 ## Integration
 

@@ -37,6 +37,10 @@ load_module() {
     [ -d "/sys/module/${2:-$1}" ] && return 0
     echo "Inserting $1"
     flight_mark "insmod_start $1"
+    # mtdblock keeps the last erase block in RAM and ignores flush requests,
+    # so fsync alone loses this mark if the module takes the kernel down.
+    # Writing back the remaining metadata pushes that block out to flash.
+    sync
     if ! insmod "$modules/$1.ko"; then
         echo "Failed to insert $1. Check dmesg and replug to retry."
         flight_mark "insmod_fail $1"
@@ -92,11 +96,13 @@ start_receiver() {
 }
 
 scan() {
+    present=
     for dev in /sys/bus/usb/devices/*; do
         [ -r "$dev/idVendor" ] || continue
         read -r vid < "$dev/idVendor" || continue
         read -r pid < "$dev/idProduct" || continue
         if [ "$vid" != 1d6b ]; then
+            present="$present $vid:$pid"
             case " $seen_usb " in
                 *" $vid:$pid "*) ;;
                 *)
@@ -211,7 +217,9 @@ scan() {
     fi
     tries=0
     last=
-    seen_usb=
+    # Forget only unplugged devices. Clearing the list logged and wrote a
+    # flash mark for every attached USB stick on each scan.
+    seen_usb=$present
     startup_status NoWifiDetected
 }
 

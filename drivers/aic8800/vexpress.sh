@@ -23,7 +23,7 @@ else
     install -m755 "$here/avh-wifi-setup.sh" usr/sbin/
 fi
 cp "$stock/bin/busybox" bin/
-for cmd in sh mkdir rmdir insmod sleep printf rm grep cat mv pidof; do ln -s busybox "bin/$cmd"; done
+for cmd in sh mkdir rmdir insmod sleep printf rm grep cat mv pidof sync; do ln -s busybox "bin/$cmd"; done
 ln -s tmp run
 ln -s /dev/null fixture/nodes/001/002
 cp -L "$stock"/lib/{ld-linux-armhf.so.3,libc.so.6} lib/
