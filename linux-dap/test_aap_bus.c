@@ -337,8 +337,9 @@ static int run_real_libusb_tests(void) {
     /* 1. Physical bus 1 & 2 devices untouched */
     CHECK(get_bus((struct libusb_device *)&phys_bus1) == 1u,
           "real-libusb: physical AOA phone on bus 1 untouched");
-    CHECK(get_bus((struct libusb_device *)&phys_bus2_wifi) == 2u,
-          "real-libusb: physical AIC 88M80 on bus 2 untouched");
+    CHECK(get_bus((struct libusb_device *)&phys_bus2_wifi) == 2u &&
+          get_port((struct libusb_device *)&phys_bus2_wifi) == 0u,
+          "real-libusb: physical AIC 88M80 hidden from the phone search");
 
     /* 2. Non-AOA devices on bus >= 3 untouched */
     CHECK(get_bus((struct libusb_device *)&vhci_hub) == 3u,
@@ -442,7 +443,15 @@ static int run_mock_libusb_tests(void) {
     /* Ensure vaoa_b is a distinct pointer or fresh cache slot: */
     n = libusb_get_device_list(NULL, &devs);
     CHECK(n == 4, "bus 2 occupied list has 4 devices");
-    CHECK(libusb_get_bus_number(aic2) == 2u, "AIC 88M80 on bus 2 stays on bus 2");
+    _ZN7android13PipeTransport13enableUsbPortEi(NULL, 2);
+    CHECK(libusb_get_bus_number(aic2) == 1u, "AIC 88M80 hidden while port 2 is searched");
+    _ZN7android13PipeTransport13enableUsbPortEi(NULL, 1);
+    CHECK(libusb_get_bus_number(aic2) == 2u, "AIC 88M80 hidden while port 1 is searched");
+    CHECK(libusb_get_port_number(aic2) == 0u, "AIC 88M80 counts as an internal port");
+    struct libusb_device *aic_disk = mock_usb_add(1u, 1u, 9u, 0x00u, 0x1111u, 0x1111u);
+    CHECK(libusb_get_bus_number(aic_disk) == 2u && libusb_get_port_number(aic_disk) == 0u,
+          "the adapter's storage mode is hidden too");
+    _ZN7android13PipeTransport13enableUsbPortEi(NULL, 0);
 
     /* Mutate vaoa_b pointer slot after evicting old cached entry via bus 1 then back to 3 */
     struct libusb_device *vaoa_fresh = mock_usb_add(3u, 1u, 3u, 0x00u, 0x18d1u, 0x2d04u);

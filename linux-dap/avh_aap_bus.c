@@ -25,7 +25,12 @@
  *   - Constructor immediately strips libavh_aap_bus.so from LD_PRELOAD so child
  *     processes never inherit this interposer.
  *   - Honors /tmp/avh-bypass: when present, every call is a 100% pass-through.
- *   - Leaves ALL physical USB devices on buses 1 and 2 100% untouched.
+ *   - Leaves physical USB devices on buses 1 and 2 untouched, except the AIC
+ *     Wi-Fi adapter: PipeTransport takes any unknown device for a phone, sends
+ *     it the Android accessory requests while its driver is loading, then
+ *     reports an incompatible device after 10 seconds. It is reported on the
+ *     bus Pioneer has not enabled and on port 0, which it calls "internal".
+ *     (A bus above 2 would not do: its type 0xFF passes isEnabledUsbPort.)
  *   - Leaves ALL non-AOA devices on bus >= 3 (including vhci-hcd root hubs
  *     1d6b:0002) 100% untouched.
  *   - ONLY for virtual AOA phone devices (real bus >= 3, VID 0x18d1,
@@ -263,6 +268,24 @@ static bool is_virtual_aoa_device(struct libusb_device *dev, uint8_t real_bus) {
            desc.idProduct <= AVH_AOA_PID_MAX;
 }
 
+/* The wireless adapter, in its storage mode or either Wi-Fi mode. */
+static bool is_wifi_adapter(struct libusb_device *dev) {
+    fn_get_device_descriptor_t get_desc =
+        atomic_load_explicit(&g_real_get_device_descriptor, memory_order_acquire);
+    struct libusb_device_descriptor desc;
+    memset(&desc, 0, sizeof(desc));
+    if (!dev || !get_desc || get_desc(dev, &desc) != 0) {
+        return false;
+    }
+    return desc.idVendor == 0xa69cu ||
+           (desc.idVendor == 0x1111u && desc.idProduct == 0x1111u);
+}
+
+/* Only one port is enabled at a time, so the other one is never searched. */
+static uint8_t hidden_bus(void) {
+    return atomic_load_explicit(&g_enabled_port, memory_order_acquire) == 2u ? 1u : 2u;
+}
+
 static void cache_evict_dev(const struct libusb_device *dev) {
     if (!dev) return;
     avh_spin_lock(&g_cache_lock);
@@ -401,10 +424,10 @@ AVH_EXPORT uint8_t libusb_get_bus_number(struct libusb_device *dev) {
 
     uint8_t real_bus = real_bus_fn(dev);
 
-    /* Fast path: physical buses 1 and 2 are NEVER modified. */
+    /* Physical buses 1 and 2 keep their number; only the adapter is hidden. */
     if (AVH_LIKELY(real_bus < 3u)) {
         cache_evict_dev(dev);
-        return real_bus;
+        return is_wifi_adapter(dev) && !avh_bypass_active() ? hidden_bus() : real_bus;
     }
 
     if (avh_bypass_active()) {
@@ -429,7 +452,7 @@ AVH_EXPORT uint8_t libusb_get_port_number(struct libusb_device *dev) {
 
     uint8_t real_port = real_port_fn(dev);
     if (AVH_LIKELY(real_port != 0u)) {
-        return real_port;
+        return is_wifi_adapter(dev) && !avh_bypass_active() ? 0u : real_port;
     }
 
     if (avh_bypass_active()) {
