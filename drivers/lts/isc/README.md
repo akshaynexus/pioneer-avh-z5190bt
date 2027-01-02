@@ -235,27 +235,65 @@ taking the local memory mutex and perform a no-fault copy under it.
 ## Physical binding and limits
 
 The physical path requires a Gerda machine with local MPIDR low bits 1,
-an enabled `panasonic,gerda-isc` node, an exact 16 KiB exclusive no-map
-control reservation at `0x00104000` and one 4 KiB doorbell page at
-`0x60400000`. The five OF interrupts must resolve in order to level-high
-GIC IDs 235, 236, 253, 254 and 255 (SPIs 203, 204, 221, 222 and 223).
-The translation is described in [GAPS.md](../GAPS.md). The driver checks
-all five before registering handlers. FIFO cursor barriers also apply on
-uniprocessor kernels because the controller runs outside Linux.
+an enabled `panasonic,gerda-isc` node, an exact 16 KiB `no-map` control
+reservation at `0x00104000` (`0x00104000..0x00108000`) and one 4 KiB
+doorbell page at `0x60400000`. The five OF interrupts must resolve in
+order to level-high GIC IDs 235, 236, 253, 254 and 255 (SPIs 203, 204,
+221, 222 and 223). The translation is described in [GAPS.md](../GAPS.md).
+The driver checks all five before registering handlers. FIFO cursor
+barriers also apply on uniprocessor kernels because the controller runs
+outside Linux.
+
+Part 0 controller ROM (`CVJ2791-G.avh`, VMA = file offset + `0x200fe600`)
+proves the exact CPU 0/CPU 1 memory layout and cacheability attributes:
+
+* **MMU & SCU (`0x2010022c..0x201002fc`, `0x20100480..0x201004bc`)**:
+  CPU 0 enables the Cortex-A9 SCU (`0x60000000`) and `ACTLR.SMP` (bit 6),
+  aliases `VA 0x00200000..0x00300000 -> PA 0x00100000` with section
+  attribute `0x0001100e` (Normal Inner/Outer WB-WA, Shareable `S=1`), and
+  maps `VA 0xa0000000..0xa8000000 -> PA 0xa0000000` with `0x0001100e`.
+  Both CPUs use `ldrexb`/`strexb` on `PA 0x00104008..0x00104009` with
+  local IRQs disabled (`0x20157a2c` on CPU 0; `isc_spin_lock_raw` in
+  `iscdrv.ko`).
+* **Control window (`0x20101fb0..0x20102030`)**: CPU 0 initializes `PA
+  0x00104000..0x00108000` (`16 KiB` via `VA 0x00204000`) with signature
+  `0x1062`, `count = 2`, `bytes = 0x2000` (8 KiB metadata prefix),
+  `offset = {0x0010, 0x2008}`, two `0x1fec`-byte (8,172-byte) FIFOs, and
+  `memory_base = 0xa2000000` in both rings. (CPU 0's pre-MMU stack at
+  `0x00107fc0` and one-time CPU 1 boot mailbox write at `0x00107fc4`
+  occur strictly before Linux boots.)
+* **Shared pool (`0x20101f0c..0x20101fac`)**: CPU 0 zeroes `0xa2000000..0xa2002000`
+  and initializes `header = {12, 1536, 768}` — an exact **6 MiB
+  (`0x00600000`, 1,536 × 4 KiB pages)** pool at `0xa2000000..0xa2600000`
+  with 2 prefix pages (`first = 2`) and 1,534 usable data pages, strictly
+  disjoint from CPU 0 private RAM (`0xa0000000..0xa2000000`), media/VPU
+  buffers (`0xa2800000..0xa59fffff`), PCM (`0xa5a00000..0xa5e00000`), and
+  Linux System RAM (`0xa6000000..0xafc00000`).
+* **Matching Linux attributes**: Stock 3.14.19 `iscdrv.ko` (`CONFIG_SMP=y`)
+  maps `0x00104000` (16 KiB) and `0xa2000000` (8 KiB) with `MT_MEMORY_RW`
+  (`kind = 10`, Normal WB-WA Shareable) and `iscdrv_mmap` passes unmodified
+  `vma->vm_page_prot` to `remap_pfn_range`. The Linux 6.18 port matches
+  this with `MEMREMAP_WB` in [peer.c](peer.c) and [memory.c](memory.c),
+  cacheable `remap_pfn_range` in `isc_map()`, and `local_irq_save()` around
+  the cross-CPU `lock[1]` critical section. [controller_boot.rs](controller_boot.rs)
+  executes CPU 0's `0x20101f0c` in Unicorn, feeds its raw 16 KiB control
+  and 8 KiB metadata pages into stock `iscdrv.ko`, verifies `iscdrv_mmap`,
+  and emits a 1,536-page trace verified word-for-word by [table-test.c](table-test.c)
+  (`AVH-ISC-CONTROLLER-BOOT-PASS`).
 
 An absent or disabled `panasonic,gerda-isc-memory` leaves only the message
-transport. Enabling this separate node requires one exclusive no-map
-reservation for the **entire** pool, based at `0xa2000000`. The port
-requires 4 KiB pages, the RX FIFO base equal to that physical base and
-the header page count equal to the reservation length in pages. It maps
-only the metadata prefix into the kernel. An inconsistent enabled node
-fails initialization. The VM alone seeds a new table.
+transport. Enabling this separate node requires one exact **6 MiB**
+`no-map` reservation at `0xa2000000` (`0x00600000`). The port requires
+4 KiB pages, both TX and RX `memory_base` equal to `0xa2000000`, and
+`header[1] == 1536`. It maps only the metadata prefix into the kernel.
+An inconsistent enabled node fails initialization. The VM alone seeds a
+new table.
 
 Physical memory operations require `CAP_SYS_RAWIO`. A mapping needs the
 same file's active attachment, a validated start and length, and an
 unchanged pending bit. No arbitrary PFN is accepted. Linux can attach
 a controller-created block but only frees allocations it made itself.
 Unload leaves shared blocks alone. A failed peer transaction may require
-controller recovery. The stock module supplies neither a fixed pool
-length nor evidence of exclusive ownership, memory attributes, working
-exclusive accesses or board interrupt delivery. No reservation is inferred.
+controller recovery. Physical SCU coherency, `ldrexb`/`strexb` contention
+with live µITRON, and physical GIC delivery of the five doorbell lines
+still require bench verification on hardware.

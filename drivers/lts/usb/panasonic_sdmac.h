@@ -4,8 +4,12 @@
 #include "panasonic_seq.h"
 
 /* Register model of external DMA, separate from the UDC-internal FIFOs.
- * The sixth bank exists only in the replay bus. Channels 8 and 9 exceed
- * the entire 0x300-byte resource in both original platform records.
+ * The sixth bank exists only in the replay bus. In stock panasonic_udc.ko,
+ * port 0 uses SDMAC ch 6/7 (0x9c005280..0x9c0052ff, GIC 175/176 = SPI 143/144)
+ * and port 1 uses ch 8/9 (0x9c005300..0x9c00537f, GIC 177/178 = SPI 145/146),
+ * exceeding the copy-pasted 0x300-byte resource (which only worked via 4 KiB
+ * page rounding). Part 0 ROM owns ch 0-5 & 29 and RMWs global +0x50 without a
+ * cross-CPU lock, while Linux gerdac_mmc owns ch 10-15 (0x9c005380..0x9c0054ff).
  */
 struct pan_sdma {
 	const struct pan_io *io;
@@ -116,5 +120,26 @@ static inline int pan_sdma_irq(const struct pan_sdma *s, int owned)
 	}
 	sdma_write(s, 0x14, sdma_read(s, 0x14) | status);
 	return 1;
+}
+
+/* panasonic_dma_stop +0x244c. Stops an owned endpoint's DMA state: if the
+ * channel is active (owner bit 4 set), cancels the SDMAC channel; otherwise
+ * detaches the UDC endpoint DMA registers and clears the owner byte.
+ */
+static inline unsigned int pan_sdma_stop(const struct pan_sdma *s, unsigned int owner)
+{
+	const struct pan_io *io = s->io;
+	unsigned int tx = s->channel & 1;
+
+	if ((owner & 0xf) != s->ep)
+		return owner;
+	if (owner & 0x10) {
+		pan_sdma_cancel(s);
+		return owner;
+	}
+	io->write(io->ctx, PAN_UDC, 0x1c, s->ep);
+	io->write(io->ctx, PAN_UDC, 0x44, 0);
+	io->write(io->ctx, PAN_UDC, tx ? 0x90 : 0x80, 0);
+	return 0;
 }
 #endif

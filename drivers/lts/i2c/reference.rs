@@ -192,9 +192,51 @@ fn stalled_timer(cpu: &Cpu) {
     assert_eq!(cpu.get(STATE + 60) >> 16, 0);
 }
 
+// Verify the 25 MHz I2C timing clock and channel-3 clock gate across the
+// stock FDT (0x225ea00), Linux 3.14.19 Image, and Part 0 controller ROM.
+fn verify_clock_provider(avh: &[u8], image: &[u8]) {
+    let le32 = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    let be32 = |buf: &[u8], off: usize| u32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
+    let rom32 = |vma: usize| le32(avh, vma - 0x200f_e600);
+    let rom16 = |vma: usize| {
+        let off = vma - 0x200f_e600;
+        u16::from_le_bytes(avh[off..off + 2].try_into().unwrap())
+    };
+    // Stock FDT defines aclk = 50 MHz and pclk = 100 MHz (pclk / 4 = 25 MHz).
+    assert_eq!(be32(avh, 0x225e_a00), 0xd00d_feed);
+    assert_eq!(be32(avh, 0x225e_e24), 50_000_000);
+    assert_eq!(be32(avh, 0x225e_e8c), 100_000_000);
+    // Stock Linux i2c_mn_set_busrate hardcodes 25,000,000 Hz (0x017d7840).
+    assert_eq!(le32(image, 0x27099c), 0xe307_0840); // movw r0, #0x7840
+    assert_eq!(le32(image, 0x2709a4), 0xe340_017d); // movt r0, #0x17d
+    // Part 0 boot init writes 0xafe2 to 0x9c010090 (bit 6 = ch3 gate, bit 15 = bus gate).
+    assert_eq!(rom32(0x2010_1b74), 0xe30a_1fe2); // movw r1, #0xafe2
+    assert_eq!(rom32(0x2010_1b78), 0xe583_1090); // str  r1, [r3, #0x90]
+    // Part 0 I2C clock-gate routine enables ch2/3 via 0x9c010090 |= 0x8000 | (8 << ch).
+    assert_eq!(rom32(0x2015_1170), 0xe592_8090);
+    assert_eq!(rom32(0x2015_1174), 0xe388_8902); // orr r8, r8, #0x8000
+    assert_eq!(rom32(0x2015_1178), 0xe3a0_a008); // mov r10, #8
+    assert_eq!(rom32(0x2015_117c), 0xe188_831a); // orr r8, r8, r10, lsl r3
+    assert_eq!(rom32(0x2015_1180), 0xe582_8090);
+    // Part 0 I2C divider calculator also uses 25,000,000 Hz, and its 100 kHz
+    // table entry matches DIV=250, HIGH=118, LOW=118, HOLD=7; ch3 IRQ = 144.
+    assert_eq!(rom32(0x20d1_9b8c), 0xe307_0840);
+    assert_eq!(rom32(0x20d1_9b90), 0xe340_017d);
+    let t100 = 0x2067_3394 + 6 * 8;
+    assert_eq!(
+        (rom16(t100), rom16(t100 + 2), rom16(t100 + 4), rom16(t100 + 6)),
+        (250, 118, 118, 7)
+    );
+    assert_eq!(avh[0x2067_3364 + 3 * 12 + 4 - 0x200f_e600], 144);
+    assert_eq!(rom32(0x2067_331c), 0x9c05_9100);
+    assert_eq!(rom32(0x2067_3360), 0x9c05_914c);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let image = stock_image::uncompress(&std::fs::read(&args[1]).unwrap());
+    let avh = std::fs::read(&args[1]).unwrap();
+    let image = stock_image::uncompress(&avh);
+    verify_clock_provider(&avh, &image);
     let cpu = Cpu::new(false);
     cpu.load(BASE, &image);
     assert_eq!(cpu.get(BASE + 0x5b7c48), BASE + 0x5ccbf0);

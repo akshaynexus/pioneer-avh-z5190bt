@@ -86,9 +86,13 @@ static const struct snd_pcm_hardware gerda_hw[] = {
 	},
 };
 
-/* These addresses are the original controller tokens. Only the physical
- * DT binding may map them. The Gerda fixture uses a separate translated
- * guest address. Plain VExpress retains its allocated test buffers.
+/* Exact 4 MiB shared Audio DMA ring pool (0xa5a00000..0xa5e00000), proven
+ * identically in Part 0 ROM (0x20670a40..0x20670a77) and stock gerda_pcm.ko
+ * (.data+0x364). CPU 0 programs these physical addresses into Audio DMA
+ * (0x9c045a20/0x9c045c20) and accesses them uncached (VA 0xadd00000 alias),
+ * matching stock gerda_pcm.ko's MT_DEVICE ioremap and devm_ioremap_resource()
+ * below. The Gerda VM fixture uses a translated guest address; plain VExpress
+ * retains private test buffers.
  */
 #define VM_WINDOW_BASE 0x6a000000
 #define PCM_POOL_SIZE SZ_4M

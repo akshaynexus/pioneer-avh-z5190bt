@@ -60,6 +60,9 @@ static int run(struct replay *b)
 	case 7:
 		channel[0x1c / 4] = v->arg & 0xffff;
 		return pan_sdma_irq(&s, v->arg >> 16);
+	case 8:
+		channel[0x10 / 4] = (v->arg & 0x10) ? 16 : 0;
+		return (int)pan_sdma_stop(&s, v->arg);
 	default: assert(0);
 	}
 	return 0;

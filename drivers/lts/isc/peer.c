@@ -100,7 +100,12 @@ static int map_link(struct isc_link *l, struct device_node *np)
 	if (!request_mem_region(base, SZ_16K, "gerda-isc-control"))
 		return -EBUSY;
 	l->control_base = base;
-	l->control = memremap(base, SZ_16K, MEMREMAP_WC);
+	/* Match CPU 0's MMU alias (0x00204000 -> PA 0x00104000, section attr
+	 * 0x0001100e = Normal WB-WA Shareable) and stock iscdrv.ko (+0xd9c:
+	 * __arm_ioremap(..., MT_MEMORY_RW)) so SCU coherency and ldrexb/strexb
+	 * share identical attributes on both CPUs.
+	 */
+	l->control = memremap(base, SZ_16K, MEMREMAP_WB);
 	if (!l->control)
 		return -ENOMEM;
 	l->notify = of_io_request_and_map(np, 0, "gerda-isc-bells");

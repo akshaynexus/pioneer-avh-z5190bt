@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Opt-in bench bring-up overlay on top of gerda-linux6.dtsi.
+ * Keeps the base gerda-linux6.dtb pinned and <= 4 KiB while supplying the
+ * binary-verified shared-memory no-map reservations (ISC, PCM, VPU) and the
+ * verified 25 MHz I2C channel 3 clock provider (pclk / 4).
+ *
+ * All physical nodes remain status = "disabled" until individually verified
+ * on a physical AVH-Z5190BT bench unit with UART console attached.
+ */
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Shared CPU 0/CPU 1 ISC control + dual 8172-byte FIFOs in SRAM.
+		 * CPU 0 initializes via WB-WA Shareable alias 0x00204000 (0x20101fb0).
+		 */
+		gerda_isc_control: isc-control@104000 {
+			reg = <0x00104000 0x00004000>;
+			no-map;
+		};
+
+		/* Shared CPU 0/CPU 1 ISC page allocator pool (1536 x 4 KiB pages,
+		 * 8 KiB metadata prefix, initialized by CPU 0 at 0x20101f0c).
+		 */
+		gerda_isc_pool: isc-pool@a2000000 {
+			reg = <0xa2000000 0x00600000>;
+			no-map;
+		};
+
+		/* VPU aligned video memory (191 x 16 KiB units from stock 0xa539dc00). */
+		gerda_vpu_mem: video@a53a0000 {
+			reg = <0xa53a0000 0x002fc000>;
+			no-map;
+		};
+
+		/* Shared Audio DMA rings: 3 x 1 MiB playback + 2 x 512 KiB capture
+		 * (Part 0 0x20670a40..0x20670a77, stock gerda_pcm.ko .data+0x364).
+		 */
+		gerda_pcm_pool: pcm-pool@a5a00000 {
+			reg = <0xa5a00000 0x00400000>;
+			no-map;
+		};
+	};
+};
+
+&{/clocks} {
+	i2c_clk: i2c-clk {
+		compatible = "fixed-factor-clock";
+		clocks = <&{/clocks/pclk}>;
+		clock-mult = <1>;
+		clock-div = <4>;
+		#clock-cells = <0>;
+	};
+};
+
+&{/i2c@9c059100} {
+	clocks = <&i2c_clk>;
+	clock-names = "timing";
+};
+
+&{/isc@60400000} {
+	memory-region = <&gerda_isc_control>;
+};
+
+&{/gerda-isc-memory} {
+	memory-region = <&gerda_isc_pool>;
+};
+
+&{/vpu@9c170000} {
+	memory-region = <&gerda_vpu_mem>;
+};
+
+&{/gerda-pcm} {
+	memory-region = <&gerda_pcm_pool>;
+};

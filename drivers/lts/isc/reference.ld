@@ -12,3 +12,4 @@ prepare_to_wait_event = 0x1f000c;
 schedule_timeout = 0x1f0010;
 finish_wait = 0x1f0014;
 __arm_ioremap = 0x1f0018;
+remap_pfn_range = 0x1f001c;

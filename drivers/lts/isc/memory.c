@@ -2,9 +2,11 @@
 // ARM libisc.so opens a new fd on each operation. A transaction spans the
 // pre/post ioctls and mmap or munmap, while a block may outlive that fd.
 #include <linux/capability.h>
+#include <linux/irqflags.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include "gerda-memory.h"
@@ -15,6 +17,10 @@
 #define VM_BYTES (16U << 20)
 #define MAX_BLOCKS 128
 #define ISC_POOL_BASE 0xa2000000U
+/* Part 0 ROM 0x20101f0c initializes 1536 x 4 KiB pages (6 MiB) at 0xa2000000
+ * with an 8 KiB (2-page) metadata prefix and 1534 usable pages.
+ */
+#define ISC_POOL_BYTES (6U << 20)
 
 /* Internal table operations. Neither is accepted as a user ioctl. */
 enum { TABLE_CHECK, TABLE_LAST_UNMAP };
@@ -36,54 +42,59 @@ static struct isc_link *link;
 static void *snapshot, *shared;
 static u32 pool_bytes, metadata_bytes;
 
-/* memblock_init uses control+4 for the metadata prefix length.
- * isc_attach_mem takes the CPU's base from FIFO+8. Require
- * agreement with a single independent full-pool reservation before mapping
- * even the header. No physical table is ever initialized by this driver.
+/* memblock_init uses control+4 for the metadata prefix length (8 KiB in
+ * Part 0 ROM 0x20101fc0). CPU 0 sets both FIFOs' memory_base to 0xa2000000
+ * and initializes 1536 pages (6 MiB). Require agreement with one exact
+ * no-map reservation before mapping the metadata prefix WB-WA Shareable.
  */
 static int map_table(struct device_node *np, struct isc_link *l)
 {
-	struct device_node *mem __free(device_node) = of_parse_phandle(np, "memory-region", 0);
 	struct resource res;
-	u32 bytes;
 	int rc;
 
-	if (!mem || of_address_to_resource(mem, 0, &res) ||
-	    resource_size(&res) > ((u32)U16_MAX << PAGE_SHIFT))
-		return -EINVAL;
-	bytes = resource_size(&res);
 	metadata_bytes = READ_ONCE(l->control->bytes);
-	if (!PAGE_ALIGNED(bytes) || !metadata_bytes || !PAGE_ALIGNED(metadata_bytes) ||
-	    metadata_bytes >= bytes || isc_table_bytes(bytes >> PAGE_SHIFT) > metadata_bytes ||
+	if (!metadata_bytes || !PAGE_ALIGNED(metadata_bytes) ||
+	    metadata_bytes >= ISC_POOL_BYTES ||
+	    isc_table_bytes(ISC_POOL_BYTES >> PAGE_SHIFT) > metadata_bytes ||
+	    READ_ONCE(l->tx->memory_base) != ISC_POOL_BASE ||
 	    READ_ONCE(l->rx->memory_base) != ISC_POOL_BASE)
 		return -EINVAL;
-	rc = gerda_reserved_window(np, ISC_POOL_BASE, bytes, &res);
+	rc = gerda_reserved_window(np, ISC_POOL_BASE, ISC_POOL_BYTES, &res);
 	if (rc)
 		return rc;
-	if (!request_mem_region(ISC_POOL_BASE, bytes, "gerda-isc-pool"))
+	if (!request_mem_region(ISC_POOL_BASE, ISC_POOL_BYTES, "gerda-isc-pool"))
 		return -EBUSY;
-	pool_bytes = bytes;
-	shared = memremap(ISC_POOL_BASE, metadata_bytes, MEMREMAP_WC);
+	pool_bytes = ISC_POOL_BYTES;
+	/* Match CPU 0 (0x0001100e WB-WA Shareable on 0xa0000000..0xa8000000)
+	 * and stock iscdrv.ko (+0xdc4: __arm_ioremap(..., MT_MEMORY_RW)).
+	 */
+	shared = memremap(ISC_POOL_BASE, metadata_bytes, MEMREMAP_WB);
 	return shared ? 0 : -ENOMEM;
 }
 
 /* block_lock serializes local transactions. The second shared lock byte
- * protects the peer table. Never fault on a user pointer or allocate while
- * holding it. No link read from the peer indexes live shared memory.
+ * protects the peer table. Disable local IRQs while holding the cross-CPU
+ * spinlock (matching CPU 0 0x20157a34 and stock iscdrv.ko +0xfac) so Linux
+ * preemption cannot stall CPU 0. Never fault or allocate while holding it.
  */
 static int update_table(struct block *b, unsigned int cmd)
 {
 	u8 *lock = &link->control->lock[1];
 	unsigned int bytes = isc_table_bytes(table.pages);
+	unsigned long flags;
 	int rc = -EINVAL;
 
-	if (isc_shared_lock(lock, BIT(0)))
+	local_irq_save(flags);
+	if (isc_shared_lock(lock, BIT(0))) {
+		local_irq_restore(flags);
 		return -EBUSY;
+	}
 	if (shared) {
 		u16 *header = snapshot;
 
 		memcpy(snapshot, shared, bytes);
 		if (READ_ONCE(link->control->bytes) != metadata_bytes ||
+		    READ_ONCE(link->tx->memory_base) != ISC_POOL_BASE ||
 		    READ_ONCE(link->rx->memory_base) != ISC_POOL_BASE ||
 		    header[0] != PAGE_SHIFT || header[1] != table.pages)
 			goto unlock;
@@ -126,6 +137,7 @@ static int update_table(struct block *b, unsigned int cmd)
 		isc_table_publish(&table, shared, cmd, b->page);
 unlock:
 	isc_shared_unlock(lock, BIT(0));
+	local_irq_restore(flags);
 	return rc;
 }
 
@@ -148,8 +160,8 @@ int isc_memory_init(struct isc_link *l)
 		first = metadata_bytes >> PAGE_SHIFT;
 	}
 	link = l;
-	snapshot = vzalloc(isc_table_bytes(pages));
-	table.heads = vzalloc(pages);
+	snapshot = kvzalloc(isc_table_bytes(pages), GFP_KERNEL);
+	table.heads = kvzalloc(pages, GFP_KERNEL);
 	if (!snapshot || !table.heads)
 		return -ENOMEM;
 	isc_table_bind(&table, snapshot, table.heads, pages, first);
@@ -396,10 +408,12 @@ int isc_map(struct file *file, struct vm_area_struct *vma)
 		rc = update_table(b, TABLE_CHECK);
 		if (rc)
 			return rc;
-		vm_flags_set(vma, VM_IO);
-		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-		rc = io_remap_pfn_range(vma, vma->vm_start, base + b->page,
-					b->bytes, vma->vm_page_prot);
+		/* Match CPU 0 (0x0001100e WB-WA Shareable on 0xa2000000) and
+		 * stock iscdrv_mmap (+0x10c), which passes vma->vm_page_prot
+		 * unchanged to remap_pfn_range for SCU-coherent media pages.
+		 */
+		rc = remap_pfn_range(vma, vma->vm_start, base + b->page,
+				     b->bytes, vma->vm_page_prot);
 	} else {
 		rc = remap_vmalloc_range(vma, b->data, 0);
 	}
@@ -437,10 +451,17 @@ void isc_memory_exit(void)
 	/* Outstanding controller allocations do not belong to module exit. */
 	for (i = 0; i < MAX_BLOCKS; i++)
 		discard(&blocks[i]);
-	vfree(snapshot);
-	vfree(table.heads);
-	if (shared)
+	kvfree(snapshot);
+	kvfree(table.heads);
+	snapshot = NULL;
+	table.heads = NULL;
+	if (shared) {
 		memunmap(shared);
-	if (pool_bytes)
+		shared = NULL;
+	}
+	if (pool_bytes) {
 		release_mem_region(ISC_POOL_BASE, pool_bytes);
+		pool_bytes = 0;
+	}
+	link = NULL;
 }

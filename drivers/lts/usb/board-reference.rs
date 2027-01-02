@@ -97,6 +97,14 @@ fn execute(c: &Cpu, op: u32, channel: u32, arg: u32) -> i32 {
             put(c, ep4 + 0x2c, ep4 + 0x2c);
             return call(c, 0x3128, 0, DEV, 0);
         }
+        8 => {
+            // panasonic_dma_stop +0x244c: arg is the owner byte for this direction.
+            put(c, chan + 0x10, if arg & 0x10 != 0 { 16 } else { 0 });
+            put(c, DEV + 0x3ac, if tx { arg << 8 } else { arg });
+            call(c, 0x244c, ep4, 0, 0);
+            let after = c.get(DEV + 0x3ac);
+            return ((if tx { after >> 8 } else { after }) & 0xff) as i32;
+        }
         _ => unreachable!(),
     }
     0
@@ -123,12 +131,13 @@ pub(super) fn vectors(c: &Cpu, dir: &std::path::Path) {
         0
     );
     for seed in [0, u32::MAX, 0xa5a55a5a] {
-        for op in 0..=7 {
+        for op in 0..=8 {
             let channels = if op < 4 { 0..1 } else { 6..10 };
             let args: &[u32] = match op {
                 4 | 6 => &[0, 1],
                 5 => &[8, 63, 512, 3072],
                 7 => &[0, 2, 0x2000, 0x2002, 0x10002, 0x12000, 0x12002],
+                8 => &[0, 3, 4, 0x14],
                 _ => &[0],
             };
             for channel in channels {

@@ -100,6 +100,46 @@ fn abandoned(cpu: &Cpu) {
     println!("#define ABANDONED_WORD {:#x}U", cpu.get(POOL + SIZE - 4));
 }
 
+// Execute the 0x5603 clock gate enable/disable paths, verify 0x5604/0x5607
+// no-op jump targets, and check vpu_irq_handler's conditional hardware ACK.
+fn clock_reset_and_irq(cpu: &Cpu) {
+    assert_eq!(cpu.get(TEXT + 0x1464), 0x1984);
+    assert_eq!(cpu.get(TEXT + 0x1468), 0x14e0);
+    assert_eq!(cpu.get(TEXT + 0x1474), 0x1c90);
+    for seed in [0u32, u32::MAX, 0xa5a5_5a5a, 0x1234_024f] {
+        // 0x5603 enable (.text+0x19c0..0x19dc): sets bits 0x180 at +0x1010.
+        cpu.write(OUT + 0x47c, &HEAP.to_le_bytes());
+        cpu.write(HEAP + 0x1010, &seed.to_le_bytes());
+        cpu.set(R0 + 2, OUT);
+        cpu.set(R0 + 3, 0x1010);
+        run(cpu, 0x19c0, 0x19dc);
+        assert_eq!(cpu.get(HEAP + 0x1010), seed | 0x180);
+        assert_eq!(cpu.reg(R0 + 1), seed | 0x180);
+        // 0x5603 disable (.text+0x1d74..0x1d90): clears bits 0x180 at +0x1010.
+        cpu.write(HEAP + 0x1010, &seed.to_le_bytes());
+        cpu.set(R0 + 2, OUT);
+        cpu.set(R0 + 3, 0x1010);
+        run(cpu, 0x1d74, 0x1d90);
+        assert_eq!(cpu.get(HEAP + 0x1010), seed & !0x180);
+        assert_eq!(cpu.reg(R0 + 1), seed & !0x180);
+    }
+    // vpu_irq_handler (.text+0x710..0x73c): ACK +0x0c only if firmware staged and +0x10 nonzero.
+    for (fw_size, status, expected_clear) in [
+        (0u32, 1u32, 0u32),
+        (0x40cu32, 0u32, 0u32),
+        (0x40cu32, 1u32, 1u32),
+    ] {
+        cpu.write(OUT + 0x0c, &fw_size.to_le_bytes());
+        cpu.write(OUT + 0x14, &0u32.to_le_bytes());
+        cpu.write(OUT + 0x418, &HEAP.to_le_bytes());
+        cpu.write(HEAP + 0x0c, &0u32.to_le_bytes());
+        cpu.write(HEAP + 0x10, &status.to_le_bytes());
+        cpu.set(R0 + 4, OUT);
+        run(cpu, 0x710, 0x73c);
+        assert_eq!(cpu.get(HEAP + 0x0c), expected_clear);
+    }
+}
+
 fn main() {
     let cpu = Cpu::new(false);
     let text = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
@@ -161,4 +201,5 @@ fn main() {
     println!("}};");
     efuse(&cpu);
     abandoned(&cpu);
+    clock_reset_and_irq(&cpu);
 }

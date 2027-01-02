@@ -633,11 +633,13 @@ static void drop_windows(void)
 
 		if (*w->base) {
 			iounmap(*w->base);
+			*w->base = NULL;
 			release_mem_region(w->address, w->bytes);
 		}
 	}
 	if (video_io) {
 		iounmap(video_io);
+		video_io = NULL;
 		release_mem_region(vm ? VM_VIDEO : HW_VIDEO, video.size);
 	}
 }
@@ -652,7 +654,7 @@ static int __init map_windows(void)
 	struct resource res;
 	int rc;
 
-	if (!np)
+	if (!np || !of_device_is_available(np))
 		return -ENODEV;
 	rc = gerda_reserved_window(np, base, video.size, &res);
 	if (rc)

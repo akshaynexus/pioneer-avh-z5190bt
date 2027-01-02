@@ -171,16 +171,64 @@ static void check_prefix(void)
 	free(heads);
 }
 
+/* Verify table.h directly against CPU 0's raw 0x20101f0c initialized 6 MiB
+ * pool metadata (1536 pages, first=2) and subsequent stock iscdrv.ko steps.
+ */
+static unsigned int check_boot_pool(const char *path)
+{
+	enum { PAGES = 1536, FIRST = 2 };
+	unsigned int bytes = isc_table_bytes(PAGES), steps = 0;
+	u32 buf[2048], published[2048], expected[2048], op[4];
+	u8 heads[PAGES];
+	struct isc_table table, peer;
+	FILE *f = fopen(path, "rb");
+
+	assert(f && bytes <= sizeof(buf));
+	assert(fread(buf, bytes, 1, f) == 1);
+	isc_table_bind(&table, buf, heads, PAGES, FIRST);
+	/* Validate CPU 0's raw initial bytes without calling isc_mark_run(). */
+	assert(!isc_table_check(&table));
+	memcpy(published, buf, bytes);
+	isc_table_bind(&peer, published, NULL, PAGES, FIRST);
+	while (fread(op, sizeof(op), 1, f)) {
+		unsigned int cmd = op[0], p = op[1], pages = op[2];
+		int rc = 0;
+
+		assert(fread(expected, bytes, 1, f) == 1);
+		if (cmd == ISC_ALLOC) {
+			assert(isc_table_alloc(&table, pages) == p);
+			if (!p)
+				rc = -ENOMEM;
+		} else if (cmd <= ISC_DETACH_POST) {
+			rc = isc_table_op(&table, cmd, p, pages);
+		} else {
+			assert(cmd == 7 || cmd == 8);
+			isc_bit_set(cmd == 7 ? table.attached[0] : table.pending[0], p, pages);
+			isc_bit_set(cmd == 7 ? peer.attached[0] : peer.pending[0], p, pages);
+		}
+		if (!rc && cmd <= ISC_DETACH_POST)
+			isc_table_publish(&table, published, cmd, p);
+		assert(rc == (int)op[3]);
+		assert(!memcmp(buf, expected, bytes));
+		assert(!memcmp(published, expected, bytes));
+		check_heads(&table);
+		steps++;
+	}
+	assert(feof(f) && !ferror(f) && steps == 20);
+	fclose(f);
+	return steps;
+}
+
 int main(int argc, char **argv)
 {
 	struct isc_table table, peer;
 	u32 buf[1024] = { 12 | (256U << 16) }, expected[1024], op[4];
 	u32 published[1024];
 	u8 heads[256];
-	unsigned int steps = 0;
+	unsigned int steps = 0, boot_steps = 0;
 	FILE *f;
 
-	assert(argc == 2);
+	assert(argc == 2 || argc == 3);
 	f = fopen(argv[1], "rb");
 	assert(f);
 	isc_table_bind(&table, buf, heads, 256, 1);
@@ -236,5 +284,8 @@ int main(int argc, char **argv)
 			check_run(first, n, false);
 			check_run(first, n, true);
 		}
-	printf("AVH-ISC-TABLE-PASS (%u stock transitions)\n", steps);
+	if (argc == 3)
+		boot_steps = check_boot_pool(argv[2]);
+	printf("AVH-ISC-TABLE-PASS (%u stock transitions, %u CPU0 boot-pool transitions)\n",
+	       steps, boot_steps);
 }

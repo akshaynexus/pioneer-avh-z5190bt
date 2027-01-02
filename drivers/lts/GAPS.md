@@ -116,18 +116,42 @@ timing are still unmeasured.
 The [channel 3 adapter](i2c/README.md) now accepts the stock FIFO reset,
 rate set and rate read requests. Only the MN algorithm supplies the new
 callback. The ARM reference compares 89 control calls as well as normal
-transfers. The derived tree supplies SPI 112 but leaves the adapter disabled
-until the effective 25 MHz input clock and pins can be confirmed.
+transfers and verifies the 25 MHz input clock (`pclk / 4`) across the stock
+FDT (`pclk = 100 MHz`), Linux 3.14 `i2c_mn_set_busrate`, and Part 0 ROM
+(`0x20d19b8c`, 100 kHz table `(250, 118, 118, 7)` and boot clock-gate
+`0x9c010090 = 0xafe2`). The base derived tree supplies SPI 112 while the
+opt-in [bench overlay](board/gerda-linux6-bench.dtsi) supplies the
+`fixed-factor-clock` (`pclk / 4`) provider, keeping the adapter disabled
+until physical pin routing, MFi bus timing, and CPU 0's `0x2017913c`
+reset interaction can be confirmed on a bench.
 
 ## Additional board bindings
 
 The [derived tree](board/gerda-linux6.dtsi) describes both PIO USB ports,
-ISC notifications and VPU resources from the stock platform records. Their
-nodes, the ISC memory service and PCM all stay disabled. The stock DT
-does not establish exclusive ownership of the shared-memory pools. The
-two USB ports use the same global controls. The [board driver](board/gerda-controls.c)
-now reserves their nine individual words, starts USB on first use and
-stops it on last release. The video clock shares one of those words
-under the same mutex. The host replay tests both port orders and video
-clock updates, including partial reservation failures. The controller's
-own access to these words and physical timing remain unverified.
+ISC notifications, VPU, and PCM resources from the stock platform records,
+and the opt-in [bench overlay](board/gerda-linux6-bench.dtsi) wires all
+four `no-map` `reserved-memory` regions proven jointly from Part 0 ROM and
+stock 3.14 modules:
+- `0x00104000` (`16 KiB`): ISC control + dual 8,172-byte FIFOs (WB-WA Shareable on both CPUs; `peer.c` now uses `MEMREMAP_WB`).
+- `0xa2000000` (`6 MiB`): ISC shared page pool (WB-WA Shareable on both CPUs; `memory.c` now uses `MEMREMAP_WB`, cacheable `remap_pfn_range`, exact 6 MiB validation, and IRQ-safe spinlock around `control->lock[1]`).
+- `0xa53a0000` (`0x2fc000` B): VPU aligned video memory (`vpu.c` enforces `of_device_is_available` and clears pointers on teardown; clock gate `+0x1010` mask `0x180`, reset no-op, and IRQ 233 ACK verified against `vpu.ko`).
+- `0xa5a00000` (`4 MiB`): Audio DMA pool (`3 × 1 MiB` playback + `2 × 512 KiB` capture, uncached on both CPUs; byte-exact with Part 0 `0x20670a40..0x20670a77` and `gerda_pcm.ko`).
+
+Their nodes all stay `status = "disabled"` until bench verification. The
+two USB ports share global controls with CPU 0; `panasonic_hw.c` remains
+PIO-only because CPU 0 owns copy engine `0x612d0000` and RMWs SDMAC global
+`0x9c005050` without a cross-CPU lock. The [board driver](board/gerda-controls.c)
+reserves the nine individual USB/VPU control words under a mutex; CPU 0's
+concurrent runtime RMW access to seven of those words and physical timing
+remain unverified on hardware.
+
+## Part 1 kernel & DTB slot fit
+
+Part 0 does not decompress LZO (`0x1f02c00..0x1f04614` is Linux 3.14's
+standard self-decompressing `zImage` stub). The built Linux 6.18.71 GZIP
+`zImage` (`3,494,248` B) fits inside stock Part 1's `3,522,048` B kernel
+slot (`+27,800` B spare, zero MAP changes; XZ gives `~615 KiB` spare).
+The full `gerda-linux6.dtb` exceeds the `2,560` B Entry 1 slot and requires
+either a trimmed bring-up DTB (`<= 2,560` B) or `CONFIG_ARM_APPENDED_DTB=y`
+inside Entry 0. Physical Gerda-C boot, `gerda-nor.c` retail console gating,
+and L2C-310 wiring remain bench bring-up items.

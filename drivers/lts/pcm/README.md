@@ -203,14 +203,40 @@ controller data.
 ## Physical binding and limits
 
 The physical path requires an active physical ISC link and a
-`panasonic,gerda-pcm` node with a single exact 4 MiB no-map reservation
-at `0xa5a00000`, outside System RAM. The five stock resource records
-at `.data+0x364` give three 1 MiB playback and two 512 KiB capture
-windows. The VM retains the controller addresses only in its packets
-and uses separate backing. Physical mode never creates the test peer
-devices.
+`panasonic,gerda-pcm` node with a single exact 4 MiB `no-map` reservation
+at `0xa5a00000` (`0xa5a00000..0xa5e00000`), outside System RAM.
+
+Part 0 controller ROM (`CVJ2791-G.avh`, VMA = file offset + `0x200fe600`)
+and stock `gerda_pcm.ko` jointly prove the exact shared-ring layout and
+uncached coherency model:
+
+* **Identical 5-window partition**: Part 0 ROM table `0x20670a40..0x20670a77`
+  matches stock `gerda_pcm.ko` `.data+0x364` (`gerda_resources_phy`)
+  byte-for-byte: three 1 MiB playback windows (`0xa5a00000`, `0xa5b00000`,
+  `0xa5c00000`, Part 0 `0x20670a60..0x20670a77`) and two 512 KiB capture
+  windows (`0xa5d00000`, `0xa5d80000`, Part 0 `0x20670a40..0x20670a4f`),
+  strictly disjoint from controller-internal audio buffers (`0x20670a50`:
+  `0xa519bc00+0x1b000`, `0xa51b6c00+0x1b000`), the 6 MiB ISC pool
+  (`0xa2000000..0xa2600000`), VPU (`0xa53a0000..0xa569c000`), and stock
+  FDT Linux System RAM (`0xa6000000..0xafc00000`).
+* **Shared Audio DMA rings, uncached on both sides**: CPU 0 programs
+  physical `0xa5a00000..0xa5e00000` addresses into the Audio DMA engine
+  (`0x9c045a20`/`0x9c045c00`, stripping the `0x08000000` uncached VA alias
+  in `0x20137b48` and `0x201365ec`) and performs CPU 0 software copies
+  through its uncached alias (`VA 0xadd00000`, MMU `0x00012002`, at
+  `0x20133fe0` and `0x20134024`). Stock `gerda_pcm.ko` maps all five
+  windows with `__arm_ioremap(start, size, 0 /* MT_DEVICE */)` (`+0x67c`,
+  `+0x808`), matching Linux 6.18's `devm_ioremap_resource()` on a `no-map`
+  region with `mb()`/`rmb()` around ISC slot handoffs.
+* [ownership_check.rs](ownership_check.rs) verifies the Part 0 table,
+  FDT disjointness, CPU 0 `0x20137b48` DMA address translation, and stock
+  `gerda_pcm.ko` `MT_DEVICE` `ioremap` arguments in Unicorn
+  (`AVH-PCM-OWNERSHIP-PASS`).
+
+The VM retains the controller addresses only in its packets and uses
+separate backing. Physical mode never creates the test peer devices.
 
 The original polling loops use delay calls and retry counters. Linux
-sleeps between empty reads and bounds the wait. Neither the packet traces
-nor the VM establish physical memory ownership, cache coherency, controller
-latency, real-time scheduling, routing, speaker behavior or audio quality.
+sleeps between empty reads and bounds the wait. Controller-side Audio DMA
+clocks, physical latency, real-time scheduling, routing, speaker behavior,
+and audio quality still require measurement on a bench unit.

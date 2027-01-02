@@ -2,6 +2,7 @@
 // shared RAM, an emulated notification page and kernel helper stubs.
 #![allow(dead_code)]
 include!("../../../tools/arm_cpu.rs");
+mod controller_boot;
 mod funcmng;
 const DRIVER: u32 = 0x20000c;
 const CONTROL: u32 = 0x210000;
@@ -383,7 +384,7 @@ fn main() {
     let code = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
     assert_eq!(code.len(), 0x1c14);
     c.load(0x100000, &code);
-    c.load(0x1f0000, &0xe12fff1eu32.to_le_bytes().repeat(7)); // bx lr stubs
+    c.load(0x1f0000, &0xe12fff1eu32.to_le_bytes().repeat(8)); // bx lr stubs
     c.map(0x200000, 0x80000, 3);
     let put = |a, v: u32| c.write(a, &v.to_le_bytes());
     let requests = start(&c);
@@ -438,5 +439,8 @@ fn main() {
     funcmng::replay(&c, &std::env::args().nth(3).expect("8.11 funcmng"));
     if let Some(path) = std::env::args().nth(2) {
         table_trace(&c, path);
+    }
+    if let (Some(avh), Some(boot_out)) = (std::env::args().nth(4), std::env::args().nth(5)) {
+        controller_boot::verify(&code, &avh, &boot_out);
     }
 }
