@@ -43,6 +43,11 @@ pub const AVH_LOG_SYS_ACTION: u8 = 13;
 pub const AVH_LOG_BT_EVENT: u8 = 14;
 pub const AVH_LOG_ISC_LOG_EXPORT: u8 = 15;
 pub const AVH_LOG_DIAG: u8 = 16;
+pub const AVH_LOG_KEY: u8 = 18;
+pub const AVH_LOG_STEERING: u8 = 19;
+pub const AVH_LOG_WINDOW: u8 = 20;
+pub const AVH_LOG_BUTTON: u8 = 21;
+pub const AVH_LOG_FRAMES: u8 = 22;
 
 pub const AVH_ACT_NONE: u32 = 0;
 pub const AVH_ACT_VOL_UP: u32 = 1;
@@ -140,6 +145,8 @@ pub const AVH_ACT_DVD_AUDIO: u32 = 148;
 pub const AVH_ACT_DVD_MENU: u32 = 149;
 pub const AVH_ACT_MIX_EFFECT: u32 = 150;
 pub const AVH_ACT_RADIO_PTY: u32 = 151;
+/// Answer the numeric comparison on screen: 1 accepts, 2 declines.
+pub const AVH_ACT_BT_PAIR: u32 = 152;
 pub const AVH_ACT_WHEEL_ASSIGN: u32 = 157;
 pub const AVH_ACT_SCREEN_FIT: u32 = 158;
 pub const AVH_ACT_KEY_MEMO: u32 = 154;
@@ -314,9 +321,13 @@ pub struct NativeTelemetry {
     pub wheel_mode: u8,
     pub wheel_keys: [u8; 40],
     pub screen_fit: u32,
+    /// Phase in the low byte, request serial above it. Zero is no request.
+    pub pair_ticket: u32,
+    /// Six comparison digits. `u32::MAX` means Pioneer supplied none.
+    pub pair_code: u32,
 }
 
-const _: () = assert!(size_of::<NativeTelemetry>() == 500);
+const _: () = assert!(size_of::<NativeTelemetry>() == 508);
 
 impl Default for NativeTelemetry {
     fn default() -> Self {
@@ -429,8 +440,18 @@ impl Default for NativeTelemetry {
             wheel_mode: 0,
             wheel_keys: [0; 40],
             screen_fit: 0,
+            pair_ticket: 0,
+            pair_code: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairPhase {
+    Confirm,
+    Working,
+    Done,
+    Failed,
 }
 
 pub fn cstr_clean(raw: &[u8]) -> &str {
@@ -470,6 +491,23 @@ impl NativeTelemetry {
             && self.aap_connected == 0
             && self.proj_audio_focus == 0)
             .then_some((self.bt_call_token, self.bt_hfp_state, self.bt_hfp_slot))
+    }
+
+    /// The pairing question or its result, while Home is on top and no camera
+    /// or call has priority. The controller decides when it ends.
+    pub(crate) fn pair_key(&self) -> Option<(u32, PairPhase)> {
+        let phase = match self.pair_ticket & 255 {
+            1 => PairPhase::Confirm,
+            2 => PairPhase::Working,
+            3 => PairPhase::Done,
+            4 => PairPhase::Failed,
+            _ => return None,
+        };
+        (self.pair_ticket >> 8 != 0
+            && self.top_window == 43
+            && self.cam_mode == 0
+            && self.call_key().is_none())
+        .then_some((self.pair_ticket, phase))
     }
 
     // 0x20384414 returns the decoded byte, one higher than event 0x287.
@@ -618,6 +656,11 @@ pub fn format_log_entry(ms: u32, tag: u8, a: u8, b: u8, val: u32) -> String {
         AVH_LOG_BT_EVENT => "BT_EVT",
         AVH_LOG_ISC_LOG_EXPORT => "LOG_EXP",
         AVH_LOG_DIAG => "DIAG",
+        AVH_LOG_KEY => "KEY",
+        AVH_LOG_STEERING => "WHEEL",
+        AVH_LOG_WINDOW => "WINDOW",
+        AVH_LOG_BUTTON => "BUTTON",
+        AVH_LOG_FRAMES => "FRAMES",
         _ => "EVT",
     };
     match tag {

@@ -32,14 +32,16 @@ const STOCK_HEAP_END: usize = 0xa15f_0000;
 const CANDIDATE: &str = "CVJ2791-G.avh.candidate";
 const CTOR: usize = 0xc1_5080;
 // AVH file offset, existing callee (also a file offset), linked function.
-const CALLS: [(usize, usize, &str); 4] = [
+const CALLS: [(usize, usize, &str); 6] = [
     (0x31a414, 0x1d1ca4, "avh_dispatch"),
     (0x31a5a4, 0x1d1adc, "avh_drain"),
     (0x22e814, 0x22c784, "avh_present"),
     (0x231080, 0x22c784, "avh_present"),
+    (0x3079e8, 0x370598, "avh_pair_prompt"),
+    (0x3079d4, 0x37089c, "avh_pair_result"),
 ];
 // Single early stock_morecore reservation before any tasks; late stock_malloc is forbidden.
-const SERVICES: [(&str, usize); 264] = [
+const SERVICES: [(&str, usize); 268] = [
     ("stock_constructor", 0x567674),
     ("stock_morecore", 0x05eb74),
     ("stock_tick", 0x236718),
@@ -304,6 +306,10 @@ const SERVICES: [(&str, usize); 264] = [
     ("stock_disc_cmd", 0x2e542c),
     ("stock_disc_repeat", 0x2e48b0),
     ("stock_disc_shuffle", 0x2e47d0),
+    ("stock_bt_pair_digits", 0x26d788),
+    ("stock_bt_pair_accept", 0x26fdac),
+    ("stock_pair_prompt", 0x370598),
+    ("stock_pair_result", 0x37089c),
 ];
 
 struct Application {
@@ -421,6 +427,8 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         "avh_drain",
         "avh_dispatch",
         "avh_present",
+        "avh_pair_prompt",
+        "avh_pair_result",
         "avh_call",
         "material_board_fault",
         "material_event",
@@ -446,6 +454,7 @@ fn application(bytes: &[u8], source: &str) -> Result<Application> {
         "material_native_action_take",
         "material_native_catalog",
         "material_native_cover",
+        "material_bt_art",
         "material_native_dial_take",
         "material_native_prefs",
         "material_native_prefs_restore",
@@ -1096,7 +1105,7 @@ mod tests {
         const PHDR: usize = 52;
         const PHNUM: usize = 5;
         const TEXT_OFF: usize = 0x200;
-        const TEXT_LEN: usize = 128;
+        const TEXT_LEN: usize = 192;
         const RODATA_OFF: usize = 0x280;
         const RODATA_LEN: usize = 64;
         const DATA_OFF: usize = 0x2c0;
@@ -1204,6 +1213,8 @@ mod tests {
             "avh_drain",
             "avh_dispatch",
             "avh_present",
+            "avh_pair_prompt",
+            "avh_pair_result",
             "avh_call",
             "material_board_fault",
             "material_event",
@@ -1229,6 +1240,7 @@ mod tests {
             "material_native_action_take",
             "material_native_catalog",
             "material_native_cover",
+            "material_bt_art",
             "material_native_dial_take",
             "material_native_prefs",
             "material_native_prefs_restore",
@@ -1328,10 +1340,9 @@ mod tests {
 
     #[test]
     fn stock_destinations_and_signed_range() {
-        for ((site, old, _), expected) in CALLS
-            .into_iter()
-            .zip([0xebfade22, 0xebfadd4c, 0xebfff7da, 0xebffedbf])
-        {
+        for ((site, old, _), expected) in CALLS.into_iter().zip([
+            0xebfade22, 0xebfadd4c, 0xebfff7da, 0xebffedbf, 0xeb01a2ea, 0xeb01a3b0,
+        ]) {
             assert_eq!(branch(BIAS + site, BIAS + old).unwrap(), expected);
         }
         let from = 0x21000000;
@@ -1353,8 +1364,8 @@ mod tests {
         let source = "a1".repeat(32);
         let valid = synthetic_elf(&source);
         let app = application(&valid, &source).unwrap();
-        assert_eq!(app.bytes.len(), 208);
-        assert_eq!(SERVICES.len(), 264);
+        assert_eq!(app.bytes.len(), 272);
+        assert_eq!(SERVICES.len(), 268);
         assert_eq!(ARENA, 0x1c_0000);
         assert_eq!(STACK_TOP, 0xa11c_0f00);
         assert_eq!(RESERVED_END, 0xa138_0f00);
@@ -1365,7 +1376,7 @@ mod tests {
         assert_eq!(app.symbols["stock_gfx_flush"], 0x2032_7b7c);
         assert_eq!(app.symbols["avh_construct"], XIP);
         assert_eq!(app.symbols["state"], LOCAL + 16);
-        assert_eq!(app.symbols["MATERIAL_SOURCE"], XIP + 128);
+        assert_eq!(app.symbols["MATERIAL_SOURCE"], XIP + 192);
         assert_eq!(app.symbols["stock_picture_adjust"], 0x2031_823c);
         assert_eq!(app.symbols["stock_backlight_duty"], 0x2038_3444);
         assert_eq!(app.symbols["stock_dimmer_mode"], 0x2037_266c);
@@ -1579,6 +1590,10 @@ mod tests {
             ("stock_bt_hangup", 0x2036_c4ec),
             ("stock_bt_pin_set", 0x2036_bf68),
             ("stock_bt_dial", 0x2036_cbec),
+            ("stock_bt_pair_digits", 0x2036_bd88),
+            ("stock_bt_pair_accept", 0x2036_e3ac),
+            ("stock_pair_prompt", 0x2046_eb98),
+            ("stock_pair_result", 0x2046_ee9c),
             ("stock_bt_control_bank", 0x2039_3328),
             ("stock_cam_setting", 0x2038_3790),
             ("stock_cam_polarity", 0x2038_379c),
@@ -1605,27 +1620,28 @@ mod tests {
         ] {
             assert_eq!(app.symbols[name], expected_vma, "VMA mismatch for {name}");
         }
-        assert_eq!(app.symbols["material_clock"], XIP + 7 * 4);
-        assert_eq!(app.symbols["material_display_report"], XIP + 8 * 4);
-        assert_eq!(app.symbols["material_playback"], XIP + 9 * 4);
-        assert_eq!(app.symbols["material_projection"], XIP + 10 * 4);
-        assert_eq!(app.symbols["material_native_sound"], XIP + 13 * 4);
-        assert_eq!(app.symbols["material_native_seed"], XIP + 14 * 4);
-        assert_eq!(app.symbols["material_native_stage"], XIP + 15 * 4);
-        assert_eq!(app.symbols["material_native_stage_seed"], XIP + 16 * 4);
-        assert_eq!(app.symbols["material_native_tone"], XIP + 17 * 4);
-        assert_eq!(app.symbols["material_native_tone_seed"], XIP + 18 * 4);
-        assert_eq!(app.symbols["material_native_display_report"], XIP + 22 * 4);
+        assert_eq!(app.symbols["material_clock"], XIP + 9 * 4);
+        assert_eq!(app.symbols["material_display_report"], XIP + 10 * 4);
+        assert_eq!(app.symbols["material_playback"], XIP + 11 * 4);
+        assert_eq!(app.symbols["material_projection"], XIP + 12 * 4);
+        assert_eq!(app.symbols["material_native_sound"], XIP + 15 * 4);
+        assert_eq!(app.symbols["material_native_seed"], XIP + 16 * 4);
+        assert_eq!(app.symbols["material_native_stage"], XIP + 17 * 4);
+        assert_eq!(app.symbols["material_native_stage_seed"], XIP + 18 * 4);
+        assert_eq!(app.symbols["material_native_tone"], XIP + 19 * 4);
+        assert_eq!(app.symbols["material_native_tone_seed"], XIP + 20 * 4);
+        assert_eq!(app.symbols["material_native_display_report"], XIP + 24 * 4);
 
-        assert_eq!(app.symbols["material_native_volume"], XIP + 23 * 4);
-        assert_eq!(app.symbols["material_native_telemetry"], XIP + 24 * 4);
-        assert_eq!(app.symbols["material_native_log"], XIP + 25 * 4);
-        assert_eq!(app.symbols["material_native_action_take"], XIP + 26 * 4);
-        assert_eq!(app.symbols["material_native_catalog"], XIP + 27 * 4);
-        assert_eq!(app.symbols["material_native_cover"], XIP + 28 * 4);
-        assert_eq!(app.symbols["material_native_dial_take"], XIP + 29 * 4);
-        assert_eq!(app.symbols["material_native_prefs"], XIP + 30 * 4);
-        assert_eq!(app.symbols["material_native_prefs_restore"], XIP + 31 * 4);
+        assert_eq!(app.symbols["material_native_volume"], XIP + 25 * 4);
+        assert_eq!(app.symbols["material_native_telemetry"], XIP + 26 * 4);
+        assert_eq!(app.symbols["material_native_log"], XIP + 27 * 4);
+        assert_eq!(app.symbols["material_native_action_take"], XIP + 28 * 4);
+        assert_eq!(app.symbols["material_native_catalog"], XIP + 29 * 4);
+        assert_eq!(app.symbols["material_native_cover"], XIP + 30 * 4);
+        assert_eq!(app.symbols["material_bt_art"], XIP + 31 * 4);
+        assert_eq!(app.symbols["material_native_dial_take"], XIP + 32 * 4);
+        assert_eq!(app.symbols["material_native_prefs"], XIP + 33 * 4);
+        assert_eq!(app.symbols["material_native_prefs_restore"], XIP + 34 * 4);
 
         // Source digest mismatches must be rejected.
         assert!(application(&valid, &"b1".repeat(32)).is_err());
@@ -1711,6 +1727,7 @@ mod tests {
             "material_native_action_take",
             "material_native_catalog",
             "material_native_cover",
+            "material_bt_art",
             "material_native_dial_take",
             "material_native_prefs",
             "material_native_prefs_restore",
@@ -1772,7 +1789,7 @@ mod tests {
         }
 
         // Fail-closed: wrong preimage at constructor or any call site is rejected.
-        for site in [CTOR, CALLS[0].0, CALLS[1].0, CALLS[2].0, CALLS[3].0] {
+        for site in [CTOR].into_iter().chain(CALLS.map(|call| call.0)) {
             let mut bad_site = stock.clone();
             bad_site[site] ^= 1;
             assert!(

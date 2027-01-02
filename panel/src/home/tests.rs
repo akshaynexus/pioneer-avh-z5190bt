@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge::{
     AVH_ACT_BT_AUTOANSWER, AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_CLEAR_MEM, AVH_ACT_BT_CONNECT,
-    AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_SELECT_DEV, AVH_ACT_BT_VISIBILITY,
+    AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_VISIBILITY,
 };
 use avh_state::catalog;
 const NOW: u32 = 29_974_208;
@@ -2916,11 +2916,11 @@ fn diagnostics_debug_log_paired_bt_and_hardware_settings_bridge() {
     );
     hit(&mut m, Act::Menu(Command::Open(View::Leaf("paired"))), 250);
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "paired-bt-live");
-    hit(&mut m, Act::BtSelectDevice(2), 280);
+    hit(&mut m, Act::BtConnect(2), 280);
     hit(&mut m, Act::Menu(Command::Open(View::PairPhone)), 310);
     assert_eq!(
         m.native_actions.pop_front(),
-        Some((AVH_ACT_BT_SELECT_DEV, 2, 9))
+        Some((crate::bridge::AVH_ACT_BT_CONNECT, 2, 9))
     );
     assert_eq!(m.panel.menu.current(), Some(View::PairPhone));
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "pair-phone");
@@ -4247,4 +4247,48 @@ fn camera_choices_require_live_values_and_an_explicit_parked_selection() {
         .center(choose("polarity", 1))
         .is_none());
     assert!(m.native_actions.is_empty());
+}
+
+/// Chunks of a real JPEG, as `linux-dap/avh_art.h` sends them.
+#[test]
+fn bluetooth_cover_arrives_in_chunks_and_stays_with_its_track() {
+    use crate::artwork::{chunks::CHUNK, jpeg::tests::fixtures::GRADIENT};
+    use crate::media::{Now, PLAYBACK, PLAYING};
+    let mut m = native_opened();
+    let f = m.focus;
+    assert_ne!(hit(&mut m, Act::Source(2), 20) & SOURCE, 0);
+    let mut track = Now {
+        session: m.session,
+        source: 2,
+        item: 3,
+        state: PLAYING,
+        caps: PLAYBACK,
+        modes: 0,
+        position_ms: 1100,
+        duration_ms: 180000,
+        band: 0,
+        khz: 0,
+        presets: [0; 6],
+        title: [0; 96],
+        artist: [0; 96],
+    };
+    assert_eq!(m.playback(f, track), Ok(FRAME));
+    let session = m.session;
+    assert_eq!(m.bt_art_show(session, 3, 1), Err(STALE), "nothing yet");
+    for (index, part) in GRADIENT.chunks(CHUNK).enumerate() {
+        assert!(m.panel.current_cover().is_none());
+        assert!(m.bt_art.push(1, GRADIENT.len(), index, part));
+    }
+    assert_eq!(m.bt_art_show(session, 4, 1), Err(STALE), "another track");
+    assert_eq!(m.bt_art_show(session, 3, 2), Err(STALE), "another image");
+    assert!(m.bt_art_show(session, 3, 1).unwrap() & FRAME != 0);
+    assert!(m.panel.current_cover().is_some());
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "Bluetooth cover");
+
+    // The next track drops it; the same image can be shown again without resending.
+    track.item = 4;
+    m.playback(f, track).unwrap();
+    assert!(m.panel.current_cover().is_none());
+    assert!(m.bt_art_show(session, 4, 1).is_ok());
+    assert!(m.panel.current_cover().is_some());
 }

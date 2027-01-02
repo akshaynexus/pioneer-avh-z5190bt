@@ -13,13 +13,17 @@ static struct {
     uint8_t head, count, seq, dirty, state[LINK_STATE_BYTES];
 } lnk;
 
-/* Allow-list only route, volume and light events with known numeric fields.
+/* Allow-list only events with known numeric fields.
  * Neither generic action arguments nor pairing/phone buffers belong here. */
 static void linux_link_note(uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
     switch (tag) {
     case AVH_LOG_SOURCE_SELECT: case AVH_LOG_SOURCE_REJECT:
     case AVH_LOG_VOLUME_OSD: case AVH_LOG_VOLUME_CMD: case AVH_LOG_LIGHT:
     case AVH_LOG_BT_EVENT: case AVH_LOG_ISC_LOG_EXPORT: case LINK_TAG_LIGHT_ERROR:
+    case AVH_LOG_OPEN: case AVH_LOG_RELEASE:
+    case AVH_LOG_PIONEER_ENTER: case AVH_LOG_PIONEER_RETURN:
+    case AVH_LOG_KEY: case AVH_LOG_STEERING: case AVH_LOG_WINDOW:
+    case AVH_LOG_BUTTON: case AVH_LOG_FRAMES:
         break;
     default: return;
     }

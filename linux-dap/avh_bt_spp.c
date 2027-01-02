@@ -437,11 +437,24 @@ __attribute__((constructor)) static void resolve(void) {
     av_register = dlsym(RTLD_NEXT, "BtAvNotiRegisterReq");
     av_set = dlsym(RTLD_NEXT, "BtAvSetAbsoluteVolReq");
     av_write = dlsym(RTLD_DEFAULT, "ISC_write");
+    art_attributes = dlsym(RTLD_NEXT, "BtAvGetElementAttributesReq");
+    art_thumbnail = dlsym(RTLD_NEXT, "BtAvGetLinkedThumbnailReq");
+    art_state = dlsym(RTLD_NEXT, "btGetCoverArtState");
     activate = dlsym(RTLD_NEXT, "BtSppActiveServerReq");
     deactivate = dlsym(RTLD_NEXT, "BtSppDeactiveServerReq");
     disconnect_peer = dlsym(RTLD_NEXT, "BtCmSppExtendUuidDisconReq");
     transmit = dlsym(RTLD_NEXT, "BtSppDataSendReq");
     security_flags = dlsym(RTLD_NEXT, "BTM_GetSecurityFlags");
+}
+
+/* The daemon asks for attributes 1-7. Add 8, the cover art handle, only for
+ * a phone whose service record made the stack open the art channel. */
+AVH_EXPORT int BtAvGetElementAttributesReq(uint8_t id, uint8_t mask) {
+    if (!art_attributes) return 1;
+    int saved = errno;
+    if (av.cb && art_request(mask) && access(AVH_SPP_BYPASS, F_OK)) mask |= 0x80;
+    errno = saved;
+    return art_attributes(id, mask);
 }
 
 AVH_EXPORT int BtAppRegisterBthandlecbReq(uint16_t slot, callback cb) {

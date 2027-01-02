@@ -43,10 +43,32 @@ to 1600 pixels and holds up to 24 KiB of image planes at once. It produces a
 224 × 224 thumbnail in the same 25,088-byte block format as the VM.
 Progressive JPEG uses the first interleaved DC scan for a coarse preview.
 Unsupported encodings, including PNG, invalid lengths, torn records and
-explicit clears leave the record illustration. No Bluetooth artwork
-producer has been verified in this build.
+explicit clears leave the record illustration.
 
 Host tests use synthetic images and altered records. The compact stress
 test exercises the decoder on ARM. The [stock controller case](../tools/native_sources.rs)
 feeds synthetic events into guest RAM and checks the resulting pixels and
 stock slot selector. Device timing and visual quality remain unverified.
+
+## Bluetooth
+
+This needs the Linux overlay (version 825 or later). Stock Linux shows the
+record illustration.
+
+Stock `libbt_stack.so` opens the AVRCP cover art channel by itself when the
+phone's service record advertises it (`SupportedFeatures` bit 8). The stock
+daemon never asks for the art: it requests metadata attributes 1 to 7 and
+omits 8, the cover art handle. The [overlay hook](../linux-dap/avh_avrcp_art.h)
+adds attribute 8 for such a phone, keeps that attribute away from the daemon,
+and downloads the linked thumbnail with `BtAvGetLinkedThumbnailReq`.
+
+The [controller](../panel/port/avh811/bt_art.h) asks for the image in windows of
+eight 88-byte chunks over the existing `0xd4` service 16 messages
+([format](../linux-dap/avh_art.h)). The [player](../panel/src/home/bt_art.rs)
+assembles at most 48 KiB in its arena and decodes it with the USB artwork
+decoder. A track change hides the image until the phone has named the new
+track's handle; tracks sharing a handle reuse the image already sent.
+
+Host, ARM and QEMU tests use a mock stack. No phone or receiver has run this
+path. Android needs AVRCP version 1.6 selected in Developer options. Whether
+any iPhone sends art over Bluetooth is unverified.

@@ -6,7 +6,7 @@
  * Those are the only two posters of either code. A stock screen flips to the
  * new slot with 0x20371ea4 when it draws it. Material only observes the event
  * and reads: 0x20371f88, 0x20371fc4 and 0x20372060 have no side effects.
- * No verified Bluetooth artwork producer was found in this build. */
+ * Bluetooth art takes another route, see bt_art.h. */
 #ifndef AVH811_ART_H
 #define AVH811_ART_H
 #include <stddef.h>

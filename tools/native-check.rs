@@ -43,7 +43,7 @@ const HEAP_BRK: u32 = 0xa064_81c8;
 const STOCK_MORECORE: u32 = 0x05eb74;
 const STOCK_FREE: u32 = 0x55521c;
 const STOCK_MALLOC: u32 = 0x555230;
-const TELEMETRY_BYTES: usize = 500;
+const TELEMETRY_BYTES: usize = 508;
 const MSG: u32 = OUT + 0x100;
 const PIXELS: usize = 840 * 480 * 4;
 const FRAMES: [u32; 2] = [0xa9a2_52e0, 0xa9ba_eee0];
@@ -69,6 +69,7 @@ const STOCK_GFX_DISPATCH: u32 = 0x234b54; // 0x20333154: synchronous blx [r0] in
 const STOCK_GFX_SEM: u32 = 0xa031_d690;
 const DISPATCH: u32 = 0x31a414;
 const DRAIN: u32 = 0x31a5a4;
+const PAIRING: [u32; 2] = [0x3079e8, 0x3079d4]; // prompt, result
 const ORIGINAL_DISPATCH: u32 = 0x1d1ca4;
 const STOCK_PRESENT: u32 = 0x22c784;
 const STOCK_WINDOW: u32 = 0x325dc8;
@@ -277,7 +278,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 271, "stock ABI changed");
+    assert_eq!(expected.len(), 275, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -316,6 +317,10 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("bt_hangup", 0x2036_c4ec),
         ("bt_pin_set", 0x2036_bf68),
         ("bt_dial", 0x2036_cbec),
+        ("bt_pair_digits", 0x2036_bd88),
+        ("bt_pair_accept", 0x2036_e3ac),
+        ("pair_prompt", 0x2046_eb98),
+        ("pair_result", 0x2046_ee9c),
         ("av_setting", 0x2038_3174),
         ("av_options", 0x204d_8afc),
         ("beep_setting", 0x2038_b964),
@@ -441,6 +446,8 @@ fn verify_packaged_sites(image: &[u8]) -> PackagedMeta {
         ("avh_drain", drain_dst),
         ("avh_present[0]", present0_dst),
         ("avh_present[1]", present1_dst),
+        ("avh_pair_prompt", decode_arm_bl(B + PAIRING[0], read_u32(image, PAIRING[0] as usize))),
+        ("avh_pair_result", decode_arm_bl(B + PAIRING[1], read_u32(image, PAIRING[1] as usize))),
     ] {
         assert!(
             (XIP_START..XIP_END).contains(&dst) && dst % 4 == 0,
@@ -1147,6 +1154,24 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     b.present_pioneer_home(0);
     b.tick(20000);
     b.present_pioneer_home(1);
+    // Factory Home is often still drawing when it presents. The button must
+    // wait for the accelerator instead of silently skipping the frame.
+    b.d.put(IDLE, 0);
+    let mut polls = 0;
+    b.d.with_code_hook(
+        0x2033_4d18,
+        0x2033_4d18,
+        |_| {
+            polls += 1;
+            if polls == 3 {
+                b.d.put(IDLE, 0x505);
+            }
+        },
+        || {
+            b.present_pioneer_home(0);
+        },
+    );
+    assert!(polls >= 3, "the button did not wait for a busy accelerator");
     b.write_msg(5, 0, 13, 0);
     b.forward(5);
     b.forward(0);

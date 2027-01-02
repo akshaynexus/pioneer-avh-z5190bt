@@ -94,6 +94,19 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         .as_ref()
         .and_then(NativeTelemetry::call_key);
     let call_changed = old_call != snap.call_key();
+    let old_pair = home
+        .panel
+        .telemetry
+        .as_ref()
+        .and_then(NativeTelemetry::pair_key);
+    let pair_changed = old_pair != snap.pair_key();
+    if pair_changed {
+        // A tap belongs to the code it was aimed at, never to the next one.
+        home.cancel();
+        home.panel.pair_pending = false;
+        home.native_actions
+            .retain(|&(op, _, _)| op != crate::bridge::AVH_ACT_BT_PAIR);
+    }
     if call_changed {
         use crate::bridge::{AVH_ACT_BT_ANSWER, AVH_ACT_BT_HANGUP};
         // A held Answer must never turn into Hang up, even if the hands-free
@@ -107,7 +120,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         home.cancel();
         home.native_actions
             .retain(|&(op, _, _)| !matches!(op, AVH_ACT_GUIDANCE_STEP | AVH_ACT_GUIDANCE_MUTE));
-    } else if home.pressed.is_some() || home.touch.preview().is_some() {
+    } else if !pair_changed && (home.pressed.is_some() || home.touch.preview().is_some()) {
         if !home.panel.tuner_interrupted(&snap)
             && !home.panel.video_interrupted(&snap)
             && !home.panel.mix_interrupted(&snap)
@@ -380,7 +393,13 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                     ))
             ));
 
-    if call_changed || visible || settings_changed || panel_changed || source_flags != 0 {
+    if call_changed
+        || pair_changed
+        || visible
+        || settings_changed
+        || panel_changed
+        || source_flags != 0
+    {
         Ok(home.paint() | source_flags)
     } else {
         Ok(0)
@@ -442,10 +461,10 @@ pub unsafe extern "C" fn material_native_catalog(
     })
 }
 
-/// Push live 500-byte hardware telemetry snapshot into Rust.
+/// Push live 508-byte hardware telemetry snapshot into Rust.
 ///
 /// # Safety
-/// `t` must point to a readable, aligned `NativeTelemetry` of 500 bytes.
+/// `t` must point to a readable, aligned `NativeTelemetry` of 508 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn material_native_telemetry(
     focus: u32,
@@ -640,6 +659,86 @@ mod tests {
             m.apply(Act::BtHangUp(token), 0, 0);
             assert_eq!(take_action(&mut m, f), Ok(None));
             ms += 200;
+        }
+        assert_eq!(push_telemetry(&mut m, f, idle), Ok(FRAME));
+        assert_eq!(m.frame.as_ref().unwrap().hits, before);
+    }
+
+    #[test]
+    fn pairing_question_is_modal_one_shot_and_bound_to_its_code() {
+        use crate::bridge::AVH_ACT_BT_PAIR;
+        use crate::home::tests::{assert_compact_frame_clean, native_opened};
+        use crate::home::Input;
+
+        let mut m = native_opened();
+        let f = m.focus;
+        m.input(f, Input::Eq, 1).unwrap();
+        let idle = hfp_report(1, 0);
+        push_telemetry(&mut m, f, idle).unwrap();
+        let before = m.frame.as_ref().unwrap().hits.clone();
+        let ask = |serial: u32, phase: u32, code| NativeTelemetry {
+            pair_ticket: serial << 8 | phase,
+            pair_code: code,
+            ..idle
+        };
+        for blocked in [
+            ask(0, 1, 5),
+            ask(1, 0, 5),
+            ask(1, 5, 5),
+            NativeTelemetry {
+                cam_mode: 1,
+                ..ask(1, 1, 5)
+            },
+            NativeTelemetry {
+                top_window: 16,
+                ..ask(1, 1, 5)
+            },
+            NativeTelemetry {
+                pair_ticket: 0x101,
+                ..hfp_report(2, 7)
+            },
+        ] {
+            assert!(blocked.pair_key().is_none());
+        }
+        let mut ms = 100;
+        for (serial, code, x, choice) in [
+            (1, 12_345, 664, 1),
+            (2, 999_999, 176, 2),
+            (3, u32::MAX, 664, 1),
+        ] {
+            let ticket = serial << 8 | 1;
+            assert_eq!(push_telemetry(&mut m, f, ask(serial, 1, code)), Ok(FRAME));
+            let frame = m.frame.as_ref().unwrap();
+            assert_compact_frame_clean(frame, "pairing question");
+            assert_eq!(frame.hits.len(), 2);
+            m.input(f, Input::Home, ms).unwrap();
+            assert_eq!(m.panel.page, Page::Eq);
+            m.apply(Act::BtPair(ticket + 256, true), 0, 0);
+            m.input(f, Input::Down(x, 378), ms + 10).unwrap();
+            assert_eq!(take_action(&mut m, f), Ok(None));
+            m.input(f, Input::Up(x, 378), ms + 40).unwrap();
+            assert_eq!(
+                take_action(&mut m, f),
+                Ok(Some((AVH_ACT_BT_PAIR, choice, ticket as i32)))
+            );
+            assert!(m.frame.as_ref().unwrap().hits.is_empty());
+            m.apply(Act::BtPair(ticket, true), 0, 0);
+            assert_eq!(take_action(&mut m, f), Ok(None));
+            ms += 200;
+        }
+        // A new code revokes both a held tap and one not yet sent.
+        push_telemetry(&mut m, f, ask(4, 1, 1)).unwrap();
+        m.input(f, Input::Down(664, 378), ms).unwrap();
+        push_telemetry(&mut m, f, ask(5, 1, 2)).unwrap();
+        assert!(m.pressed.is_none());
+        m.apply(Act::BtPair(5 << 8 | 1, true), 0, 0);
+        push_telemetry(&mut m, f, ask(6, 1, 3)).unwrap();
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        for phase in 2..=4 {
+            push_telemetry(&mut m, f, ask(6 + phase, phase, 0)).unwrap();
+            let frame = m.frame.as_ref().unwrap();
+            assert_compact_frame_clean(frame, "pairing result");
+            assert!(frame.hits.is_empty());
         }
         assert_eq!(push_telemetry(&mut m, f, idle), Ok(FRAME));
         assert_eq!(m.frame.as_ref().unwrap().hits, before);
@@ -1332,7 +1431,10 @@ mod tests {
 
     #[test]
     fn telemetry_layout_is_exact_500_bytes() {
-        assert_eq!(size_of::<NativeTelemetry>(), 500);
+        assert_eq!(size_of::<NativeTelemetry>(), 508);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, screen_fit), 496);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, pair_ticket), 500);
+        assert_eq!(core::mem::offset_of!(NativeTelemetry, pair_code), 504);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_main), 0);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_bt), 16);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, fw_mecha), 32);
@@ -1426,7 +1528,7 @@ mod tests {
         assert_eq!(material_native_volume(1, 20, AVH_MUTE_CLEAR, 1), STATE);
         assert_eq!(material_native_log(100, AVH_LOG_BOOT, 1, 0, 0), STATE);
         unsafe {
-            assert_eq!(material_native_telemetry(1, ptr::null(), 500), INVALID);
+            assert_eq!(material_native_telemetry(1, ptr::null(), 508), INVALID);
             assert_eq!(
                 material_native_action_take(1, ptr::null_mut(), &mut a0, &mut a1),
                 INVALID
@@ -1490,9 +1592,9 @@ mod tests {
             assert_eq!(material_native_telemetry(focus, &tel, 400), INVALID);
             assert_eq!(material_native_telemetry(focus, &tel, 428), INVALID);
             assert_eq!(material_native_telemetry(focus, &tel, 416), INVALID);
-            assert_eq!(material_native_telemetry(focus + 1, &tel, 500), STALE);
-            assert_eq!(material_native_telemetry(focus, &tel, 500), FRAME);
-            assert_eq!(material_native_telemetry(focus, &tel, 500), 0);
+            assert_eq!(material_native_telemetry(focus + 1, &tel, 508), STALE);
+            assert_eq!(material_native_telemetry(focus, &tel, 508), FRAME);
+            assert_eq!(material_native_telemetry(focus, &tel, 508), 0);
         }
         {
             let guard = APP.lock();
@@ -1528,7 +1630,7 @@ mod tests {
             assert_eq!(material_native_volume(focus, 15, AVH_MUTE_CLEAR, 1), BUSY);
             assert_eq!(material_native_log(500, AVH_LOG_BOOT, 0, 0, 0), BUSY);
             unsafe {
-                assert_eq!(material_native_telemetry(focus, &tel, 500), BUSY);
+                assert_eq!(material_native_telemetry(focus, &tel, 508), BUSY);
                 assert_eq!(
                     material_native_action_take(focus, &mut op, &mut a0, &mut a1),
                     BUSY

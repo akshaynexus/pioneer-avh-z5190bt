@@ -19,6 +19,8 @@ use super::{token, SoundIntent};
 #[cfg(any(test, target_os = "none"))]
 #[path = "art.rs"]
 mod art;
+#[path = "bt_art.rs"]
+mod bt_art;
 #[cfg(any(test, target_os = "none"))]
 #[path = "native_bridge.rs"]
 mod native_bridge;

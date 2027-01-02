@@ -1,7 +1,7 @@
 use super::*;
 use crate::artwork::{block_colors, record, BYTES};
 
-mod fixtures;
+pub(crate) mod fixtures;
 use fixtures::*;
 
 const RED: [i32; 3] = [200, 40, 40];

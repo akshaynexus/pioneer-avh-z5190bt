@@ -68,7 +68,13 @@ enum avh_log_tag {
     AVH_LOG_SYS_ACTION = 13,
     AVH_LOG_BT_EVENT = 14,
     AVH_LOG_ISC_LOG_EXPORT = 15,
-    AVH_LOG_DIAG = 16
+    AVH_LOG_DIAG = 16,
+    /* 17 is the Linux-only light error tag. */
+    AVH_LOG_KEY = 18,      /* a=message kind, b=has target, value=key code */
+    AVH_LOG_STEERING = 19, /* a=setting 81, b=setting 82, value=input model ok */
+    AVH_LOG_WINDOW = 20,   /* a=1 when factory Home owns the screen, value=window */
+    AVH_LOG_BUTTON = 21,   /* a=last draw result, value=attempts */
+    AVH_LOG_FRAMES = 22    /* a=frames, b=worst ms/4, value=total ms, per 2 s */
 };
 
 /* Outbound hardware action opcodes dequeued by material_native_action_take().
@@ -180,6 +186,7 @@ enum avh_native_action {
     AVH_ACT_DVD_MENU = 149,
     AVH_ACT_MIX_EFFECT = 150, /* arg0 = 1..10 toggle or 11 save, arg1 = observed mix_effects */
     AVH_ACT_RADIO_PTY = 151, /* arg0 = open/up/down/search/cancel/close, arg1 = observed route */
+    AVH_ACT_BT_PAIR = 152, /* arg0 = 1 accept or 2 decline, arg1 = one-shot pair_ticket */
     AVH_ACT_WHEEL_ASSIGN = 157, /* arg0 = function, arg1 = index | prior << 8 | mode << 16 */
     AVH_ACT_SCREEN_FIT = 158, /* arg0 = stock mode, arg1 = observed screen_fit */
     AVH_ACT_KEY_MEMO = 154, /* arg0 = 1 recall or 2 save, arg1 = live mode, tone, level */
@@ -299,8 +306,10 @@ struct avh_telemetry {
     uint8_t mix_needs_cut, wheel_mode;
     uint8_t wheel_keys[40];
     uint32_t screen_fit; /* mode, option group, media format, front source in LE order */
+    uint32_t pair_ticket; /* phase (1 confirm, 2 working, 3 paired, 4 failed) | serial << 8 */
+    uint32_t pair_code;   /* Comparison digits for the screen only, never a log or the saved PIN. */
 };
-_Static_assert(sizeof(struct avh_telemetry) == 500, "500-byte native telemetry struct");
+_Static_assert(sizeof(struct avh_telemetry) == 508, "508-byte native telemetry struct");
 
 /* Push live Master Volume (0..40 or 0xff), mute state (0..3), and whether
  * Pioneer's Volume/Mute OSD is active (1 -> display Material Volume HUD).
@@ -308,7 +317,9 @@ _Static_assert(sizeof(struct avh_telemetry) == 500, "500-byte native telemetry s
 extern int32_t material_native_volume(uint32_t focus, uint8_t vol, uint8_t mute_mode,
                                       uint8_t show_hud);
 
-/* Push live hardware telemetry snapshot (500 bytes) into Rust.
+#define AVH_PAIR_NO_CODE UINT32_MAX
+
+/* Push live hardware telemetry snapshot (508 bytes) into Rust.
  * Returns MATERIAL_FRAME (1) if a visible diagnostics/device/BT page changed. */
 extern int32_t material_native_telemetry(uint32_t focus, const struct avh_telemetry *t,
                                          size_t bytes);

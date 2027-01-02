@@ -719,12 +719,12 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         ),
         (
             "lib/modules/3.14.19/extra/usbip-core.ko",
-            "drivers/reference/usbip-core.ko",
+            "drivers/aic8800/out/rootfs/lib/modules/3.14.19/extra/usbip-core.ko",
             "644",
         ),
         (
             "lib/modules/3.14.19/extra/vhci-hcd.ko",
-            "drivers/reference/vhci-hcd.ko",
+            "drivers/aic8800/out/rootfs/lib/modules/3.14.19/extra/vhci-hcd.ko",
             "644",
         ),
         (

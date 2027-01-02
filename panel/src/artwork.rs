@@ -8,6 +8,7 @@ use crate::{
 use alloc::sync::Arc;
 
 mod ambient;
+pub mod chunks;
 #[cfg(not(target_os = "none"))]
 pub mod encode;
 pub mod jpeg;

@@ -29,6 +29,7 @@ static struct {
 static uint32_t slot, now, version = 822, front = AVH_SYS_BTAUDIO;
 static uint32_t ext, busy, connected = 1, active = 1, changed, send_error;
 static uint32_t sends, steps, seq, sent_ticket, operation;
+static uint32_t art_sends, art_serial, art_ticket;
 #define AVH_VOLUME_SLOT (&slot)
 
 static uint32_t word(uint32_t addr) { CHECK(addr == 0xa01b991cu); return version; }
@@ -48,6 +49,12 @@ static void store(uint32_t *v, uint32_t x) { __atomic_store_n(v, x, __ATOMIC_REL
 static uint32_t stock_isc_send(uint32_t service, uint32_t op, uint32_t len,
                                const uint8_t *p, uint32_t callback) {
     CHECK(!service && op == 0xd4 && len == 16 && !callback && vol_request(p));
+    if (p[12] == VOL_ART) {
+        ++art_sends;
+        art_serial = vol_get(p+4);
+        art_ticket = vol_get(p+8);
+        return 0;
+    }
     ++sends;
     seq = vol_get(p+4);
     sent_ticket = vol_get(p+8);
@@ -56,7 +63,11 @@ static uint32_t stock_isc_send(uint32_t service, uint32_t op, uint32_t len,
     if (operation != VOL_QUERY) ++steps;
     return send_error;
 }
+static int bt_art_receive(const uint8_t *msg);
+#define AVH_ART_RECEIVE(msg) bt_art_receive(msg)
 #include "../panel/port/avh811/phone_volume.h"
+enum { MATERIAL_INVALID = -1, MATERIAL_STATE = -2 };
+#include "../panel/port/avh811/bt_art.h"
 
 typedef void (*receiver)(const uint8_t *);
 static receiver callback(void) {
@@ -216,12 +227,124 @@ static void lost_reading(void) {
     CHECK(!phone_volume_step(-1, 0x987751) && steps == 3);
 }
 
+/* Bluetooth cover transfer. Chunk i of image g is filled with g + i. */
+static uint32_t art_pushed, art_shown, art_reject;
+static int32_t art_apply(uint32_t show, const uint8_t *data) {
+    if (show) {
+        CHECK(!data);
+        ++art_shown;
+        return 0;
+    }
+    if (art_reject) {
+        art_reject = 0;
+        return MATERIAL_INVALID;
+    }
+    CHECK(data[0] == (uint8_t)(ba.generation + ba.next) && data[ART_DATA-1] == data[0]);
+    ++art_pushed;
+    return 0;
+}
+static void art_chunk(uint32_t serial, uint32_t generation, uint32_t total,
+                      uint32_t index, int corrupt) {
+    _Alignas(4) uint8_t msg[6 + ART_LENGTH] = { 16, 0, 0xd4, 0, ART_LENGTH, 0 };
+    uint8_t *p = msg+6;
+    vol_put(p, ART_MAGIC);
+    vol_put(p+4, serial);
+    vol_put(p+8, generation | total << 16);
+    p[12] = (uint8_t)index;
+    p[13] = (uint8_t)(index >> 8);
+    for (unsigned i = 0; i < ART_DATA; ++i) p[16+i] = (uint8_t)(generation + index);
+    uint16_t crc = art_crc(p);
+    p[14] = (uint8_t)crc;
+    p[15] = (uint8_t)(crc >> 8);
+    if (corrupt) p[40] ^= 1;
+    callback()(msg);
+}
+static void art_window(uint32_t generation, uint32_t total, uint32_t first) {
+    for (uint32_t i = first; i < first + ART_WINDOW && i < art_chunks(total); ++i)
+        art_chunk(art_serial, generation, total, i, 0);
+}
+static void art_step(uint32_t time, uint32_t item) {
+    now = time;
+    bt_art_poll(time, 7, item, art_apply);
+}
+static void cover_transfer(void) {
+    const uint32_t total = 19 * ART_DATA + 5; /* 20 chunks */
+    slot = 0;
+    version = BT_ART_MIN_LINUX - 1;
+    art_step(100, 1);
+    CHECK(!art_sends);
+    version = BT_ART_MIN_LINUX;
+    art_step(100, 1);
+    CHECK(art_sends == 1 && art_ticket == 0);
+    art_step(499, 1); /* no reply yet */
+    CHECK(art_sends == 1);
+    art_step(500, 1);
+    CHECK(art_sends == 2);
+
+    /* Stale serial and damaged frames are dropped. */
+    art_chunk(art_serial - 1, 9, total, 0, 0);
+    art_chunk(art_serial, 9, total, 0, 1);
+    art_step(501, 1);
+    CHECK(!art_pushed && art_sends == 2);
+
+    art_window(9, total, 0);
+    art_step(510, 1);
+    CHECK(art_pushed == 8 && art_sends == 3 && art_ticket == (9u << 16 | 8));
+    /* Out of order within a window, and one lost frame. */
+    art_chunk(art_serial, 9, total, 9, 0);
+    art_step(520, 1);
+    CHECK(art_pushed == 8);
+    art_chunk(art_serial, 9, total, 8, 0);
+    art_step(530, 1);
+    CHECK(art_pushed == 10 && art_sends == 3);
+    art_step(910, 1);
+    CHECK(art_sends == 4 && art_ticket == (9u << 16 | 10));
+    art_window(9, total, 10);
+    art_step(920, 1);
+    CHECK(art_pushed == 18 && art_sends == 5 && !art_shown);
+    art_window(9, total, 18);
+    art_step(930, 1);
+    CHECK(art_pushed == 20 && art_shown == 1);
+    art_step(940, 1);
+    CHECK(art_shown == 1 && art_sends == 5);
+    art_step(920 + BT_ART_IDLE_MS, 1);
+    CHECK(art_sends == 6 && art_ticket == (9u << 16 | 20));
+
+    /* Same album: a "still current" frame is enough to show it again. */
+    art_step(3000, 2);
+    CHECK(art_sends == 7 && art_ticket == (9u << 16 | 20) && art_shown == 1);
+    art_chunk(art_serial, 9, total, 20, 0);
+    art_step(3010, 2);
+    CHECK(art_shown == 2 && art_pushed == 20);
+
+    /* A new image restarts at chunk 0 whatever was asked for. */
+    art_step(3020, 3);
+    art_window(10, 100, 0);
+    art_step(3030, 3);
+    CHECK(art_pushed == 22 && art_shown == 3 && ba.generation == 10);
+
+    /* The player lost its copy: ask from the start. */
+    art_step(4000, 4);
+    art_window(11, total, 0);
+    art_reject = 1;
+    art_step(4010, 4);
+    CHECK(art_ticket == 0 && art_pushed == 22 && art_shown == 3);
+    art_window(11, total, 0);
+    art_step(4020, 4);
+    CHECK(art_pushed == 30);
+    bt_art_stop();
+    art_chunk(art_serial, 11, total, 8, 0);
+    CHECK(!load(&ba.box[0].full));
+    SAY("AVH-BT-ART-ARM-PASS");
+}
+
 void _start(void) {
     registration_and_framing();
     single_step();
     route_changes();
     expiry();
     lost_reading();
+    cover_transfer();
     SAY("AVH-PHONE-VOLUME-ARM-PASS");
     finish(0);
 }

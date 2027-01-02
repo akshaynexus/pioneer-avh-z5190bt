@@ -167,6 +167,10 @@ stock_bt_hangup = 0x2036c4ec;
 stock_bt_pin_set = 0x2036bf68;
 stock_bt_dial = 0x2036cbec;
 stock_bt_control_bank = 0x20393328;
+stock_bt_pair_digits = 0x2036bd88;
+stock_bt_pair_accept = 0x2036e3ac;
+stock_pair_prompt = 0x2046eb98;
+stock_pair_result = 0x2046ee9c;
 stock_bt_ready = 0x2036b6f4;
 stock_bt_busy1 = 0x2036b6e4;
 stock_bt_busy2 = 0x2036b690;
@@ -285,7 +289,7 @@ stock_art_spare = 0x20372060;
 
 SECTIONS {
     .text : ALIGN(16) {
-        KEEP(*(.text.avh_construct .text.avh_dispatch .text.avh_drain .text.avh_present))
+        KEEP(*(.text.avh_construct .text.avh_dispatch .text.avh_drain .text.avh_present .text.avh_pair_prompt .text.avh_pair_result))
         *(.text .text.*)
     } > XIP
     .rodata : ALIGN(64) {

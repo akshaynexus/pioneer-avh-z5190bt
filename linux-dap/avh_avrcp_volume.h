@@ -7,7 +7,6 @@ enum { AV = 3, AV_CAP = 0x8305, AV_REGISTER = 0x8307, AV_SET = 0x8311, AV_STOP =
        AV_VOLUME_BIT = 1 << 12 };
 static int (*av_register)(uint8_t, uint32_t, uint32_t, uint32_t);
 static int (*av_set)(uint8_t, uint8_t);
-static int (*av_write)(int, int, const void *, int);
 static pthread_mutex_t av_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     callback cb;
@@ -15,6 +14,8 @@ static struct {
     uint8_t peer, level[256]; /* zero = unknown, otherwise value + 1 */
     uint32_t revision;
 } av;
+
+#include "avh_avrcp_art.h"
 
 static void av_changed(void) {
     if (!(++av.revision & 0xffffffu)) ++av.revision;
@@ -26,10 +27,13 @@ static void av_reset(void) {
     memset(av.capable, 0, sizeof av.capable);
     av_changed();
     pthread_mutex_unlock(&av_lock);
+    art_reset();
 }
 static void av_event(uint16_t event, void *payload) {
     const uint8_t *p = payload;
     uint8_t id;
+    /* Cover art replies are ours: Pioneer never asks for them. */
+    if (p && art_event(event, p)) return;
     /* Includes the high-frequency stream-data indication. */
     if (!p || (event != AV_REGISTER && event != AV_CAP && event != AV_SET && event != AV_VOLUME &&
                event != AV_LOST && event != AV_START && event != AV_STOP))
@@ -53,7 +57,10 @@ static void av_event(uint16_t event, void *payload) {
         break;
     case AV_LOST:
     case AV_STOP:
-        if (event == AV_LOST) av.capable[id] = false;
+        if (event == AV_LOST) {
+            av.capable[id] = false;
+            art_reset();
+        }
         if (event == AV_LOST || av.pending) av.level[id] = 0;
         if (current_peer) { av.active = av.pending = false; av_changed(); }
         break;
@@ -100,6 +107,10 @@ AVH_EXPORT int BtAvNotiRegisterReq(uint8_t id, uint32_t mask, uint32_t interval,
 static void av_request(const uint8_t *p) {
     if (!vol_request(p)) return;
     if (!access(AVH_SPP_BYPASS, F_OK)) { av_reset(); return; }
+    if (p[12] == VOL_ART) {
+        art_serve(vol_get(p+4), vol_get(p+8));
+        return;
+    }
     uint8_t reply[24] = {0x5a,0xa5,VOL_SERVICE,0,0xd4,0,24,0};
     pthread_mutex_lock(&av_lock);
     uint8_t id = av.peer, level = av.level[id];

@@ -125,6 +125,7 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_native_anim" { anim = 1 }
         $1 == "material_cover" { cover = 1 }
         $1 == "material_native_cover" { native_cover = 1 }
+        $1 == "material_bt_art" { bt_art = 1 }
         $1 == "material_native_sound" { c = 1 }
         $1 == "material_native_seed" { d = 1 }
         $1 == "material_native_stage" { e = 1 }
@@ -145,7 +146,7 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover && native_cover && prefs && prefs_restore && dial) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover && native_cover && bt_art && prefs && prefs_restore && dial) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"
@@ -186,6 +187,11 @@ if [[ $# == 1 ]]; then
             refresh=$(llvm-nm -gP --defined-only "$scratch/controller.elf" | awk '$1 == "avh_vm_refresh" {print "0x"$3}')
             [[ $refresh =~ ^0x[0-9a-fA-F]+$ ]] || fail "Missing VM refresh callback"
             args=(--layer "$refresh")
+            # tools/real-adapter/build.sh packages the same window.
+            if [[ -n ${AVH_VM_KEEP:-} ]]; then
+                install -m644 "$candidate" "$AVH_VM_KEEP/controller.avh"
+                echo "$state_addr $refresh" > "$AVH_VM_KEEP/controller.args"
+            fi
             if [[ $1 == vm-display-test ]]; then args+=(--test); fi
             if [[ $1 == vm-bench ]]; then args+=(--bench); fi
             tools/firmware-vm.sh --candidate "$candidate" "$state_addr" "${args[@]}" ;;

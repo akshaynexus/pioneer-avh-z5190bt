@@ -1,8 +1,8 @@
 //! Receiver phone controls. Discovery is phone-initiated. Incoming calls and
-//! pairing confirmations retain their normal hardware priority.
+//! pairing questions cover every page until the controller ends them.
 use super::{Act, Area, Command, Frame, Panel, View};
 use crate::bridge::{
-    NativeTelemetry, AVH_ACT_BT_AUTOANSWER, AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_CLEAR_MEM,
+    NativeTelemetry, PairPhase, AVH_ACT_BT_AUTOANSWER, AVH_ACT_BT_AUTOCONN, AVH_ACT_BT_CLEAR_MEM,
     AVH_ACT_BT_CONNECT, AVH_ACT_BT_DELETE, AVH_ACT_BT_DISCONNECT, AVH_ACT_BT_SELECT_DEV,
     AVH_ACT_BT_VISIBILITY, AVH_PROJ_AA_CALL,
 };
@@ -205,6 +205,69 @@ impl Frame {
         }
     }
 
+    /// Numeric comparison. Nothing else on the screen can be touched.
+    pub(crate) fn pair_screen(&mut self, ticket: u32, phase: PairPhase, code: u32, pending: bool) {
+        use crate::icons::Icon;
+        let t = self.p.t;
+        self.p.dot(420, 92, 44., t.shade);
+        self.p
+            .icon(Icon::Symbol('\u{e1a7}'), 420, 92, 46, t.on_shade);
+        let numeric = code <= 999_999;
+        let (title, line) = match phase {
+            PairPhase::Confirm if numeric => (
+                "Pair this phone?",
+                "Only pair if your phone shows the same code.",
+            ),
+            PairPhase::Confirm => (
+                "Pair this phone?",
+                "Only pair if you started this on your phone.",
+            ),
+            PairPhase::Working => ("Pairing\u{2026}", "Keep your phone nearby."),
+            PairPhase::Done => ("Phone paired", "It is now in Saved phones."),
+            PairPhase::Failed => ("Couldn\u{2019}t pair", "Start again from your phone."),
+        };
+        let confirm = phase == PairPhase::Confirm;
+        let y = if confirm { 148 } else { 190 };
+        self.p.label(Area(64, y, 712, 48), title, 34, t.text);
+        let code_row = confirm && numeric;
+        if code_row {
+            let code = format!("{:03} {:03}", code / 1000, code % 1000);
+            self.p.label(Area(64, 198, 712, 76), &code, 60, t.text);
+        }
+        let y = if code_row { 276 } else { y + 54 };
+        self.p
+            .text(Area(64, y, 712, 36), line, 21, t.hint, false, true);
+        if !confirm {
+            return;
+        }
+        if pending {
+            self.p.label(
+                Area(64, 336, 712, 108),
+                "Sending answer\u{2026}",
+                23,
+                t.hint,
+            );
+            return;
+        }
+        for (x, icon, label, color, accept) in [
+            (
+                60,
+                Icon::Symbol('\u{e14c}'),
+                "Don\u{2019}t pair",
+                0xb3261e,
+                false,
+            ),
+            (472, Icon::Check, "Pair", 0x146c43, true),
+        ] {
+            let r = Area(x, 336, 308, 108);
+            self.p.block(r, 54, color);
+            self.p.icon(icon, x + 64, r.cy(), 38, 0xffffff);
+            self.p
+                .label(Area(x + 88, r.1, 196, r.3), label, 29, 0xffffff);
+            self.add(r, Act::BtPair(ticket, accept));
+        }
+    }
+
     pub(super) fn forget_phone(&mut self, m: &Panel, slot: Option<u8>) {
         self.header("Bluetooth memory", true, true);
         let t = self.p.t;
@@ -390,12 +453,16 @@ mod tests {
         let f = p.render();
         let delete = Act::Menu(Command::Open(View::ForgetPhone(Some(1))));
         for act in [
-            Act::BtSelectDevice(1),
+            Act::BtSelectDevice(3),
             Act::BtConnect(1),
             Act::BtDisconnect(3),
             delete,
         ] {
             reachable(&f, act);
+        }
+        // Any point left of Delete connects an idle phone.
+        for x in [120, 300, 500, 680] {
+            assert_eq!(f.pick(x, 120), Some(Act::BtConnect(1)));
         }
         for act in [
             Act::BtConnect(0),

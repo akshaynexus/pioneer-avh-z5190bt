@@ -2197,7 +2197,7 @@ impl Frame {
         }
         let steps = if pairing {
             [
-                "Compare the digits on your phone and Pioneer’s pairing prompt.",
+                "A code appears here and on your phone. Pair only if they match.",
                 "Accept only if they match and you started this pairing.",
             ]
         } else if busy {
@@ -2344,35 +2344,40 @@ impl Frame {
         use crate::bridge::{AVH_BT_CAP_AUDIO, AVH_BT_CAP_HFP, AVH_BT_CAP_IAP, AVH_BT_CAP_SPP};
         let t = self.p.t;
         let mut shown = 0usize;
+        // Rows share the space above the buttons, so few phones get tall rows.
+        let bottom = if full { 352 } else { 384 };
         if let Some(tel) = &m.telemetry {
+            let saved = (0..5).filter(|&i| !tel.bt_name_str(i).is_empty()).count();
+            let row = ((bottom - 74) / saved.max(1) as i32).min(96);
             for idx in 0..5 {
                 let name = tel.bt_name_str(idx);
                 if name.is_empty() {
                     continue;
                 }
                 let slot = (idx + 1) as u8;
-                let y = 78 + 56 * shown as i32;
-                let info_r = Area(116, y, 420, 56);
+                let y = 76 + row * shown as i32;
+                let info_r = Area(112, y, 388, row);
+                let gap = if row > 64 { 4 } else { 2 };
                 let audio_active = tel.bt_connected != 0 && tel.bt_active_slot == slot;
                 let hfp_active = tel.bt_hfp_slot == slot && tel.bt_hfp_state != 0;
                 let active = audio_active || hfp_active;
-                if active {
-                    self.p.block(
-                        Area(info_r.0, info_r.1 + 3, info_r.2, info_r.3 - 6),
-                        14,
-                        t.shade,
-                    );
-                }
+                // One card per phone. Its whole left side connects the phone.
+                self.p.block(
+                    Area(112, y + gap, 700, row - 2 * gap),
+                    20,
+                    if active { t.shade } else { t.rail },
+                );
+                let top = y + row / 2 - 28;
                 self.p.left(
-                    Area(info_r.0 + 14, y + 4, info_r.2 - 22, 26),
+                    Area(info_r.0 + 20, top, info_r.2 - 28, 32),
                     name,
-                    17,
+                    22,
                     if active { t.on_shade } else { t.text },
                 );
                 let caps = tel.bt_slot_caps[idx];
                 let mut badges: Vec<&str> = Vec::new();
                 if active {
-                    badges.push("Active");
+                    badges.push("Connected");
                 }
                 if (caps & AVH_BT_CAP_AUDIO) != 0 {
                     badges.push("Audio");
@@ -2392,9 +2397,9 @@ impl Frame {
                     format!("Slot {slot} · {}", badges.join(" · "))
                 };
                 self.p.text(
-                    Area(info_r.0 + 14, y + 30, info_r.2 - 22, 22),
+                    Area(info_r.0 + 20, top + 32, info_r.2 - 28, 24),
                     &sub,
-                    13,
+                    15,
                     if active { t.on_shade } else { t.hint },
                     false,
                     false,
@@ -2405,42 +2410,38 @@ impl Frame {
                     } else {
                         "Refreshing devices"
                     };
-                    self.p.label(Area(544, y, 268, 56), status, 16, t.hint);
+                    self.p.label(Area(508, y, 296, row), status, 18, t.hint);
                     shown += 1;
                     continue;
                 }
-                self.add(info_r, Act::BtSelectDevice(slot));
-
-                let conn_r = Area(544, y, 148, 56);
-                self.p.block(
-                    Area(conn_r.0, conn_r.cy() - 22, conn_r.2, 44),
-                    22,
-                    if active { t.shade } else { t.rail },
-                );
-                self.p.label(
-                    conn_r,
-                    if active { "Disconnect" } else { "Connect" },
-                    15,
-                    if active { t.on_shade } else { t.key },
-                );
-                self.add(
-                    conn_r,
-                    if active {
-                        Act::BtDisconnect(slot)
-                    } else {
-                        Act::BtConnect(slot)
-                    },
-                );
-
-                let del_r = Area(700, y, 112, 56);
+                let inner = row - 2 * gap - 12;
+                let conn_r = Area(508, y, 178, row);
+                let pill = Area(conn_r.0, conn_r.cy() - inner / 2, conn_r.2, inner);
                 self.p
-                    .block(Area(del_r.0, del_r.cy() - 22, del_r.2, 44), 22, t.rail);
-                self.p.label(del_r, "Delete", 15, t.hint);
-                self.cmd(del_r, Command::Open(View::ForgetPhone(Some(slot))));
-
-                if shown < 4 && !active {
-                    self.rule(y + 55);
+                    .block(pill, inner / 2, if active { t.key } else { t.shade });
+                self.p.label(
+                    pill,
+                    if active { "Disconnect" } else { "Connect" },
+                    19,
+                    if active { t.on_key } else { t.on_shade },
+                );
+                if active {
+                    self.add(info_r, Act::BtSelectDevice(slot));
+                    self.add(conn_r, Act::BtDisconnect(slot));
+                } else {
+                    self.add(
+                        Area(info_r.0, y, conn_r.0 + conn_r.2 - info_r.0, row),
+                        Act::BtConnect(slot),
+                    );
                 }
+                let del_r = Area(692, y, 120, row);
+                self.p.label(
+                    del_r,
+                    "Delete",
+                    18,
+                    if active { t.on_shade } else { t.hint },
+                );
+                self.cmd(del_r, Command::Open(View::ForgetPhone(Some(slot))));
                 shown += 1;
             }
         }
@@ -2466,24 +2467,24 @@ impl Frame {
             );
         }
         for (x, label, view) in [
-            (116, "Pair phone", View::PairPhone),
-            (352, "Pairing settings", View::Leaf("pairing")),
-            (588, "Phone", View::HandsFree),
+            (112, "Pair phone", View::PairPhone),
+            (348, "Pairing settings", View::Leaf("pairing")),
+            (584, "Phone", View::HandsFree),
         ] {
-            let r = Area(x, 358, 224, 62);
+            let r = Area(x, bottom + 4, 228, 76);
             let primary = view == View::PairPhone;
             self.p.block(
-                Area(x, 361, 224, 56),
-                if primary { 28 } else { 18 },
+                r,
+                if primary { 38 } else { 24 },
                 if primary { t.key } else { t.shade },
             );
             self.p
-                .label(r, label, 18, if primary { t.on_key } else { t.on_shade });
+                .label(r, label, 20, if primary { t.on_key } else { t.on_shade });
             self.cmd(r, Command::Open(view));
         }
         if full {
             self.p.note(
-                Area(116, 428, 696, 39),
+                Area(116, 436, 696, 36),
                 "12 favorites pinned. Unpin one to add another.",
                 15,
             );

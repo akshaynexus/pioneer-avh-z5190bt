@@ -7,6 +7,8 @@ enum { AVH_SYS_MIN = 1, AVH_SYS_MAX = 34 };
 static struct {
     uint32_t focus, call_gap, page, detail, dial_route, dial_epoch;
     uint32_t bt_generation, bt_occupied, bt_hands_free;
+    uint32_t telemetry_ms;
+    uint32_t pair_phase, pair_serial, pair_code, pair_since, pair_shown, pair_dirty;
 } state = {.focus = 31};
 static uint8_t bank[0x500];
 static unsigned unavailable, writes, rejected, busy, lost, popup;
@@ -123,7 +125,130 @@ static void test_dial(void) {
     assert(submitted == 31);
 }
 
+enum { TELEMETRY_POLL_MS = 1000 };
+static uint32_t now;
+static unsigned stock_tick(void) { return now; }
+static int reserved(void) { return 1; }
+static int camera_priority(void) { return camera != 0; }
+static unsigned accepted, declined, prompts, results;
+static int stock_bt_cmd(uint32_t cmd, uint32_t arg) {
+    assert(cmd == 34 && arg == 0);
+    ++declined;
+    return 1;
+}
+static void stock_cam_prepare(void) {}
+#include "../panel/port/avh811/pair_prompt.h"
+static uint8_t ssp[7] = "012345";
+const uint8_t *stock_bt_pair_digits(void) { return ssp; }
+uint32_t stock_bt_pair_accept(void) { return ++accepted; }
+uint32_t stock_pair_prompt(void) { return ++prompts; }
+uint32_t stock_pair_result(uint32_t n) { assert(n >= 2 && n <= 5); return ++results; }
+
+static uint32_t pair_ticket(void) {
+    struct avh_telemetry t = {0};
+    read_pair_prompt(&t);
+    return t.pair_ticket;
+}
+static void answer(int32_t choice, uint32_t ticket, unsigned yes, unsigned no) {
+    struct native_action a = {.op = AVH_ACT_BT_PAIR, .a = choice, .b = (int32_t)ticket};
+    unsigned y = accepted, n = declined;
+    perform_pair(&a, 43, 31);
+    assert(accepted == y + yes && declined == n + no);
+}
+static void test_pair_prompt(void) {
+    struct avh_telemetry t = {0};
+    lost = popup = camera = 0;
+    now = 5000;
+    /* Shown here, with the leading zero kept by the six-digit format. */
+    avh_pair_prompt();
+    assert(!prompts && pair_changed(now) && !pair_changed(now));
+    assert(state.telemetry_ms == now - TELEMETRY_POLL_MS);
+    read_pair_prompt(&t);
+    assert((t.pair_ticket & 255) == AVH_PAIR_CONFIRM && t.pair_code == 12345);
+    /* Wrong choice, old ticket, changed digits, lost screen and focus. */
+    uint32_t ticket = pair_ticket();
+    answer(0, ticket, 0, 0);
+    answer(3, ticket, 0, 0);
+    answer(1, 0, 0, 0);
+    answer(1, ticket + 256, 0, 0);
+    answer(1, ticket + 1, 0, 0);
+    unsigned *gates[] = {&lost, &popup};
+    for (unsigned i = 0; i < 2; ++i) {
+        *gates[i] = 1;
+        answer(1, ticket, 0, 0);
+        *gates[i] = 0;
+    }
+    ++state.focus;
+    answer(1, ticket, 0, 0);
+    --state.focus;
+    ssp[5] = '6';
+    answer(1, ticket, 0, 0);
+    /* A replaced code becomes a new question. */
+    pair_watch(now);
+    assert(pair_ticket() != ticket && state.pair_code == 12346);
+    answer(1, ticket, 0, 0);
+    ticket = pair_ticket();
+    answer(1, ticket, 1, 0);
+    answer(1, ticket, 0, 0);
+    answer(2, ticket, 0, 0);
+    assert(state.pair_phase == AVH_PAIR_WORKING && !state.pair_code);
+    avh_pair_result(4);
+    assert(state.pair_phase == AVH_PAIR_DONE && !results);
+    now += PAIR_RESULT_MS;
+    pair_watch(now);
+    assert(!pair_ticket());
+    /* A late result of a declined request stays silent. */
+    avh_pair_prompt();
+    avh_pair_result(3);
+    assert(state.pair_phase == AVH_PAIR_CONFIRM);
+    answer(2, pair_ticket(), 0, 1);
+    avh_pair_result(2);
+    avh_pair_result(4);
+    assert(!pair_ticket() && !results);
+    /* The phone gives up first. */
+    avh_pair_prompt();
+    avh_pair_result(2);
+    assert(state.pair_phase == AVH_PAIR_FAILED);
+    avh_pair_result(5);
+    assert(!pair_ticket());
+    /* No answer: refused once. */
+    avh_pair_prompt();
+    unsigned n = declined;
+    now += PAIR_CONFIRM_MS;
+    pair_watch(now);
+    pair_watch(now);
+    assert(declined == n + 1 && state.pair_phase == AVH_PAIR_FAILED);
+    now += PAIR_RESULT_MS;
+    pair_watch(now);
+    /* Pioneer asks when Home is gone, but never over the camera. */
+    avh_pair_prompt();
+    pair_watch(now);
+    lost = camera = 1;
+    now += PAIR_HANDOVER_MS;
+    pair_watch(now);
+    assert(!prompts && state.pair_phase == AVH_PAIR_CONFIRM);
+    camera = 0;
+    pair_watch(now);
+    pair_watch(now);
+    assert(prompts == 1 && !pair_ticket());
+    avh_pair_prompt();
+    avh_pair_result(4);
+    assert(prompts == 2 && results == 1 && !pair_ticket());
+    lost = 0;
+    /* Missing digits are reported as such, never as a code. */
+    memset(ssp, 0, sizeof ssp);
+    avh_pair_prompt();
+    assert(state.pair_code == AVH_PAIR_NO_CODE);
+    now += PAIR_CONFIRM_MS;
+    pair_watch(now);
+    now += PAIR_RESULT_MS;
+    pair_watch(now);
+    assert(!pair_ticket());
+}
+
 int main(void) {
+    test_pair_prompt();
+    declined = 0;
     struct avh_telemetry t = {0};
     bank[0x480] = 1;
     read_pairing(&t);

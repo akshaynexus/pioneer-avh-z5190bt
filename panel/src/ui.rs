@@ -135,6 +135,7 @@ pub enum Act {
     BtClearMem,
     BtAnswer(u32),
     BtHangUp(u32),
+    BtPair(u32, bool),
     BtPinDigit(u8),
     BtPinErase,
     BtPinNext,
@@ -219,6 +220,7 @@ pub struct Panel {
     pub vol_hud_active: bool,
     /// Waiting for fresh call telemetry after a deliberate tap.
     pub call_pending: bool,
+    pub pair_pending: bool,
     /// Live 500-byte hardware telemetry snapshot from Pioneer 8.11 controller.
     pub telemetry: Option<crate::bridge::NativeTelemetry>,
     /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
@@ -525,6 +527,7 @@ impl Panel {
             | BtClearMem
             | BtAnswer(_)
             | BtHangUp(_)
+            | BtPair(_, _)
             | BtPinDigit(_)
             | BtPinErase
             | BtPinNext
@@ -637,6 +640,17 @@ impl Panel {
         {
             f.expanded_eq = false;
             f.hfp_screen(tel, self.call_pending);
+            f.feedback(self);
+            return f;
+        }
+        if let Some((tel, (ticket, phase))) = self
+            .telemetry
+            .as_ref()
+            .filter(|_| self.factory_home)
+            .and_then(|t| Some((t, t.pair_key()?)))
+        {
+            f.expanded_eq = false;
+            f.pair_screen(ticket, phase, tel.pair_code, self.pair_pending);
             f.feedback(self);
             return f;
         }

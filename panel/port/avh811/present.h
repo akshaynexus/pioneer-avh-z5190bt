@@ -124,6 +124,21 @@ static int wait_idle(uintptr_t dst) {
     return back() == dst && idle();
 }
 
+/* Factory Home has usually just queued its own drawing when it presents, so
+ * the accelerator needs far longer here than between Material frames. */
+static int wait_pill_idle(uintptr_t dst) {
+    uint32_t start = stock_tick();
+    for (unsigned n = 0; n < PILL_SPINS; ++n) {
+        if (back() != dst)
+            return 0;
+        if (idle())
+            return 1;
+        if (stock_tick() - start >= PILL_WAIT_MS)
+            break;
+    }
+    return back() == dst && idle();
+}
+
 static int present_rgb565_slot(uint32_t slot) {
     if (slot > 1u || word(0xa031de14u) != slot || word(0xa031de10u) != 1u - slot)
         return 0;
@@ -420,8 +435,16 @@ static void present_draw_pioneer_return_button(uintptr_t dst) {
     };
     static const uint8_t word_material[8] = {0, 1, 2, 3, 4, 5, 1, 6};
     static const uint8_t word_ui[2] = {7, 5};
-    if (!pioneer_return_eligible() || !dst || back() != dst || !idle())
+    if (!pioneer_return_eligible() || !dst || back() != dst) {
+        if (state.pioneer_mode)
+            state.button_result = 2;
         return;
+    }
+    if (!wait_pill_idle(dst)) {
+        state.button_result = 3;
+        return;
+    }
+    state.button_result = 1;
     volatile uint32_t *out = (volatile uint32_t *)dst;
     int pressed = state.pioneer_pill_down != 0;
     uint32_t fill = pressed ? 0xff2a5a8fu : 0xff1c3d63u;
@@ -978,6 +1001,7 @@ uint32_t avh_present(const void *rect) {
 
     /* Save the previous BACK_SLOT in the leased canvas only if it might
      * contain a clean stock frame. Always replace the tile metadata. */
+    uint32_t copy_began = stock_tick();
     uint32_t *src = (uint32_t *)state.pixels;
     uint32_t *tile_colors = (uint32_t *)(uintptr_t)(STACK_TOP - PT_TILES * sizeof(uint32_t));
     volatile uint32_t *out = (volatile uint32_t *)dst;
@@ -1189,6 +1213,12 @@ uint32_t avh_present(const void *rect) {
         store(&state.initial_grant_shown, 1u);
         store(&state.ever_visible, 1u);
         store(&state.visible, 1u);
+        uint32_t took = stock_tick() - copy_began, worst = took / 4u;
+        state.frame_copy_ms += took;
+        if (state.frames < 255u)
+            ++state.frames;
+        if (worst > state.frame_worst)
+            state.frame_worst = (uint8_t)(worst > 255u ? 255u : worst);
         present_need_redraw = 0u;
     } else {
         store(&state.visible, 0u);

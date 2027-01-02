@@ -60,6 +60,8 @@ enum {
     TELEMETRY_POLL_MS = 1000,
     ANIM_POLL_MS = 16,
     IDLE_SPINS = 64,
+    PILL_SPINS = 100000,
+    PILL_WAIT_MS = 30,
     CURRENT_TASK = 0xa0d91140u,
     STOCK_DRAW_PENDING = 0xa00096e4u,
     REDRAW_INHIBIT = 0xa018b194u
@@ -228,6 +230,10 @@ static struct {
     uint32_t pioneer_pill_ms;
     uint32_t anim_ms;
     uint32_t last_drain_ms;
+    /* Diagnostic history only. None of these grant or withhold ownership. */
+    uint32_t noted_key, noted_key_ms, noted_window, noted_wheel, noted_wheel_ms;
+    uint32_t button_retry_ms, frames_ms, frame_copy_ms, frame_draw_ms;
+    uint8_t button_result, button_noted, button_tries, frames, frame_worst;
 #ifdef AVH_VM_DISPLAY
     uint32_t vm_seq, vm_session, vm_item, vm_art;
 #endif
@@ -254,6 +260,7 @@ static struct {
     uintptr_t flush_dst;
     uint8_t drawn;
     uint32_t dial_route, dial_epoch;
+    uint32_t pair_phase, pair_serial, pair_code, pair_since, pair_shown, pair_dirty;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -511,8 +518,18 @@ enum {
     PLAYBACK = 104,
     PROJECTION = 105,
     SEED = 106,
-    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG, PREFS, ART
+    VOLUME, TELEMETRY, FLUSH_LOG, TAKE_ACTION, ANIM, CATALOG, PREFS, ART, BT_ART
 };
+/* One Bluetooth cover step, see bt_art.h. The result comes back here: a
+ * rejected chunk or a stale track must not retire the UI. */
+struct bt_art_job {
+    uint32_t show;
+    const uint8_t *data;
+    int32_t rc;
+};
+static int bt_art_receive(const uint8_t *msg);
+#define AVH_ART_RECEIVE(msg) bt_art_receive(msg)
+static int32_t bt_art_push(const struct bt_art_job *job);
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
 static int32_t application(void *arg) {
@@ -603,6 +620,14 @@ static int32_t application(void *arg) {
         if (flags == MATERIAL_STALE)
             return 0;
         if (state.anim_armed && flags >= 0 && (flags & MATERIAL_FRAME))
+            state.anim_active = 1;
+    } else if (r->op == BT_ART) {
+        struct bt_art_job *job = (struct bt_art_job *)r->payload;
+        job->rc = bt_art_push(job);
+        if (!job->show || job->rc < 0)
+            return 0;
+        flags = job->rc;
+        if (state.anim_armed && (flags & MATERIAL_FRAME))
             state.anim_active = 1;
     } else if (r->op == VOLUME) {
         flags = material_native_volume(load(&state.focus), (uint8_t)r->value,
@@ -706,7 +731,9 @@ static int32_t run_request(const struct request *r) {
         abandon();
         return MATERIAL_STATE;
     }
+    uint32_t began = stock_tick();
     int32_t result = avh_call(application, (void *)r);
+    state.frame_draw_ms += stock_tick() - began;
     if (*__stack_floor != GUARD || result < 0) {
         abandon();
         return MATERIAL_STATE;
@@ -827,6 +854,7 @@ static void enter_pioneer_mode(uint32_t now) {
     state.pioneer_left_home = 0;
     state.pioneer_pill_down = 0;
     state.return_home = 0;
+    state.button_result = state.button_noted = state.button_tries = 0;
     release();
     invalidate();
     log_event(now, AVH_LOG_PIONEER_ENTER, 0, 0, 0);
@@ -1239,6 +1267,7 @@ static uint32_t read_bt_devices(struct avh_telemetry *t) {
 
 #include "pairing.h"
 #include "dial.h"
+#include "pair_prompt.h"
 
 /* Single-phone hook at 0x204775b0. TEL (7) is a valid front here only.
  * 0x2036c600 and 0x2036c4ec target the current call slot implicitly.
@@ -1423,6 +1452,40 @@ static uint32_t camera_signal(void) {
 static int linux_link_receive(const uint8_t *p);
 #define AVH_LINK_RECEIVE(p) linux_link_receive(p)
 #include "phone_volume.h"
+#include "bt_art.h"
+
+/* panel/src/home/bt_art.rs */
+extern int32_t material_bt_art(uint32_t focus, uint32_t session, uint32_t item,
+                               uint32_t generation, uint32_t total, uint32_t index,
+                               const uint8_t *data);
+
+static int32_t bt_art_push(const struct bt_art_job *job) {
+    return material_bt_art(load(&state.focus), ba.session, ba.item, ba.generation,
+                           ba.total, ba.next, job->show ? 0 : job->data);
+}
+
+static int32_t bt_art_apply(uint32_t show, const uint8_t *data) {
+    struct bt_art_job job = {show, data, MATERIAL_STATE};
+    if (issue(BT_ART, stock_tick(), 0, &job, 0, 0) < 0)
+        return MATERIAL_STATE;
+    return job.rc;
+}
+
+/* Runs every drain, not at the source poll rate, so a cover arrives quickly. */
+static void sync_bt_art(uint32_t now, uint32_t root) {
+    if (load(&state.disabled) || load(&state.lost) || load(&state.bypass) ||
+        !load(&state.focus) || !load(&state.visible) || load(&state.pressed) ||
+        owner() != root || !back())
+        return;
+    if (state.source != MATERIAL_BLUETOOTH || !state.session ||
+        state.last_fb_source != MATERIAL_BLUETOOTH || state.last_fb_session != state.session ||
+        state.last_fb_front != AVH_SYS_BTAUDIO || !state.last_fb_item ||
+        stock_front_source() != AVH_SYS_BTAUDIO || stock_ext_mode()) {
+        bt_art_stop();
+        return;
+    }
+    bt_art_poll(now, state.session, state.last_fb_item, bt_art_apply);
+}
 #include "inputs.h"
 #include "mix.h"
 #include "video.h"
@@ -1468,6 +1531,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     read_bt_devices(&t);
     read_bt_mac(t.bt_local_mac);
     read_pairing(&t);
+    read_pair_prompt(&t);
     uint32_t autoconn = stock_bt_autoconn(), visibility = stock_bt_visibility();
     t.bt_autoconn = autoconn <= 1 ? autoconn : 0xff;
     t.bt_visibility = visibility <= 1 ? visibility : 0xff;
@@ -1659,6 +1723,7 @@ static void sync_services(uint32_t now) {
     }
     if (!state.want_select && !state.want_transport)
         sync_source_feedback(now, root);
+    sync_bt_art(now, root);
     if (!load(&state.disabled) && !load(&state.lost) && !load(&state.bypass) &&
         load(&state.focus) && load(&state.visible) && owner() == root && back()) {
         if (load(&state.pressed)) {
@@ -2191,6 +2256,9 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     if (action.op == AVH_ACT_BT_ANSWER || action.op == AVH_ACT_BT_HANGUP) {
         log_sys_action = 0;
         perform_call(&action, root, focus);
+    } else if (action.op == AVH_ACT_BT_PAIR) {
+        log_sys_action = 0;
+        perform_pair(&action, root, focus);
     } else if (grant_live(root) && load(&state.focus) == focus && owner() == root && !phone_busy()) {
         /* Mirroring previews the Mac's controls without routing commands to
          * either the Mac or the emulated Pioneer Bluetooth stack. */
@@ -2279,6 +2347,50 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     leave();
 }
 
+/* Numeric history for the exported log. Task 31 only. */
+static void note_diagnostics(uint32_t now) {
+    uint32_t window = stock_window(), home = owner() != 0;
+    uint32_t key = window | home << 31;
+    if (key != state.noted_window) {
+        state.noted_window = key;
+        log_event(now, AVH_LOG_WINDOW, (uint8_t)home, 0, window);
+    }
+    if (state.initial_grant_shown && now - state.noted_wheel_ms >= 5000u) {
+        state.noted_wheel_ms = now;
+        uint32_t source = stock_radio_setting(81), family = stock_radio_setting(82);
+        uint32_t model = (uint32_t)input_model();
+        uint32_t wheel = 1u << 24 | model << 16 | (family & 255u) << 8 | (source & 255u);
+        if (wheel != state.noted_wheel) {
+            state.noted_wheel = wheel;
+            log_event(now, AVH_LOG_STEERING, (uint8_t)source, (uint8_t)family, model);
+        }
+    }
+    if (state.frames && now - state.frames_ms >= 2000u) {
+        uint32_t copy = state.frame_copy_ms > 0xffffu ? 0xffffu : state.frame_copy_ms;
+        uint32_t draw = state.frame_draw_ms > 0xffffu ? 0xffffu : state.frame_draw_ms;
+        log_event(now, AVH_LOG_FRAMES, state.frames, state.frame_worst, copy | draw << 16);
+        state.frames_ms = now;
+        state.frames = state.frame_worst = 0;
+        state.frame_copy_ms = state.frame_draw_ms = 0;
+    }
+    if (!state.pioneer_mode)
+        return;
+    uint32_t tainted = load(&state.tainted) != 0;
+    if (state.button_result != state.button_noted) {
+        state.button_noted = state.button_result;
+        log_event(now, AVH_LOG_BUTTON, state.button_result, (uint8_t)(tainted | home << 1),
+                  state.button_tries);
+    }
+    /* A still Home screen may not redraw again. Ask for a few more frames
+     * until the return button has reached one. */
+    if (state.button_result != 1u && state.button_tries < 10u &&
+        now - state.button_retry_ms >= 500u && pioneer_return_eligible()) {
+        state.button_retry_ms = now;
+        ++state.button_tries;
+        invalidate();
+    }
+}
+
 /* Hidden Material does not poll telemetry. If the user changes the stock
  * speaker filters or alignment, stop the overlapping Linux stage. Preserve
  * other edits. A failed write keeps the previous request for the next poll. */
@@ -2336,6 +2448,7 @@ static void show_frame(void) {
  * still handles source, priority, popup, camera and update transitions. */
 uint32_t avh_drain(void) {
     uint32_t result = stock_drain();
+    if (reserved()) pair_watch(stock_tick());
     if (!ready()) {
         if (reserved() && load(&state.tainted) && load(&state.lost) &&
             !word(REDRAW_INHIBIT) && back()) {
@@ -2354,6 +2467,10 @@ uint32_t avh_drain(void) {
     uint32_t now = stock_tick();
     uint32_t focus = load(&state.focus);
     if (!focus && !load(&state.bypass)) check_hidden_music(now);
+    note_diagnostics(now);
+    /* Material's telemetry drains the Linux log only while it is shown. */
+    if (!focus && !load(&state.disabled))
+        linux_link_poll(now);
     if (load(&state.bypass)) {
         abandon();
     } else if (state.pioneer_mode) {
@@ -2441,7 +2558,8 @@ uint32_t avh_drain(void) {
         release();
         abandon();
     } else {
-        if (call_changed(now) || osd || load(&state.cancel)) {
+        int asked = pair_changed(now);
+        if (call_changed(now) || asked || osd || load(&state.cancel)) {
             cancel_contact(now);
             clear_contacts();
         }
@@ -2493,6 +2611,15 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         stock_front_source() == AVH_SYS_USB) {
         avh_art_event((uint32_t)msg->x, (const void *)(uintptr_t)(uint32_t)msg->y, state.session);
         state.want_query = 1;
+    }
+    /* Hardware key codes, for steering reports. Repeats are folded. */
+    if (!ctx && msg && (msg->kind == 5 || msg->kind == 6) && ready()) {
+        uint32_t code = (uint32_t)msg->x, id = code << 8 | msg->kind, now = stock_tick();
+        if (id != state.noted_key || now - state.noted_key_ms >= 1000u) {
+            state.noted_key = id;
+            state.noted_key_ms = now;
+            log_event(now, AVH_LOG_KEY, (uint8_t)msg->kind, msg->target != 0, code);
+        }
     }
     if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
         ready() && !load(&state.bypass)) {

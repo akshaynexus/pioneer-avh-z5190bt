@@ -5,7 +5,8 @@
 #define AVH_PHONE_VOLUME_H
 #include <stdint.h>
 
-enum { VOL_QUERY = 0, VOL_DOWN = 1, VOL_UP = 2, VOL_REPLY = 0x80,
+/* VOL_ART shares the request framing; see avh_art.h for its replies. */
+enum { VOL_QUERY = 0, VOL_DOWN = 1, VOL_UP = 2, VOL_ART = 3, VOL_REPLY = 0x80,
        VOL_SERVICE = 16, VOL_LENGTH = 16 };
 static inline uint32_t vol_get(const uint8_t *p) {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -40,7 +41,8 @@ static inline int vol_ticket(uint32_t v) {
     return (v >> 8) && (v & 255) && (v & 255) <= 128;
 }
 static inline int vol_request(const uint8_t *p) {
-    return vol_valid(p) && (p[12] == VOL_QUERY ? !vol_get(p+8) :
-           (p[12] == VOL_UP || p[12] == VOL_DOWN) && vol_ticket(vol_get(p+8)));
+    return vol_valid(p) && (p[12] == VOL_ART ||
+           (p[12] == VOL_QUERY ? !vol_get(p+8) :
+           (p[12] == VOL_UP || p[12] == VOL_DOWN) && vol_ticket(vol_get(p+8))));
 }
 #endif

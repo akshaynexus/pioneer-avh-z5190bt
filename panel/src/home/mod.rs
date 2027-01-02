@@ -334,6 +334,7 @@ pub struct Home {
     standalone_virtualizer: bool,
     native_actions: VecDeque<(u32, i32, i32)>,
     anim_enabled: bool,
+    bt_art: crate::artwork::chunks::Chunks,
     dirty_rect: [u16; 4],
     motion_patch: crate::draw::MotionPatch,
     session: u32,
@@ -383,6 +384,7 @@ impl Home {
             standalone_virtualizer: false,
             native_actions: VecDeque::new(),
             anim_enabled: false,
+            bt_art: Default::default(),
             dirty_rect: [0, 0, 840, 480],
             motion_patch: crate::draw::MotionPatch::default(),
             session: 0,
@@ -602,6 +604,7 @@ impl Home {
         self.panel.mute_mode = 0;
         self.panel.vol_hud_active = false;
         self.panel.call_pending = false;
+        self.panel.pair_pending = false;
         self.panel.telemetry = None;
         self.panel.smartphone_mode = 0;
         self.panel.autoeq_en = 0;
@@ -1073,7 +1076,30 @@ impl Home {
                 return self.paint();
             }
         }
-        if matches!(act, Act::BtAnswer(_) | Act::BtHangUp(_)) {
+        if self.panel.factory_home {
+            let pair = self.panel.telemetry.as_ref().and_then(|t| t.pair_key());
+            if let Some((ticket, phase)) = pair {
+                let accept = match act {
+                    Act::BtPair(id, accept)
+                        if id == ticket && phase == crate::bridge::PairPhase::Confirm =>
+                    {
+                        accept
+                    }
+                    _ => return 0,
+                };
+                if self.focus == 0 || self.panel.pair_pending {
+                    return 0;
+                }
+                self.panel.pair_pending = true;
+                self.queue_native_action(
+                    crate::bridge::AVH_ACT_BT_PAIR,
+                    if accept { 1 } else { 2 },
+                    ticket as i32,
+                );
+                return self.paint();
+            }
+        }
+        if matches!(act, Act::BtAnswer(_) | Act::BtHangUp(_) | Act::BtPair(_, _)) {
             return 0;
         }
         let entering = at.filter(|_| {
@@ -2225,8 +2251,7 @@ impl Home {
                 .panel
                 .telemetry
                 .as_ref()
-                .and_then(|t| t.call_key())
-                .is_none();
+                .is_none_or(|t| t.call_key().is_none() && t.pair_key().is_none());
         self.touch.configure(&self.panel.settings, raw);
         self.touch.set_native(self.panel.factory_home);
         let last = self.touch.preview();

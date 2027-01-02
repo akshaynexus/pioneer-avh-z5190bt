@@ -13,12 +13,17 @@ static struct {
 #define AVH_ISC_OTHER(msg) ((void)(msg))
 #endif
 /* The controller shares this service slot with linux_link.h. */
+/* Bluetooth cover chunks, bt_art.h. */
+#ifndef AVH_ART_RECEIVE
+#define AVH_ART_RECEIVE(p) 0
+#endif
 #ifndef AVH_LINK_RECEIVE
 #define AVH_LINK_RECEIVE(p) 0
 #endif
 
 static void phone_volume_receive(const uint8_t *msg) {
     AVH_ISC_OTHER(msg); /* prefs.h shares this slot; magics differ. */
+    if (AVH_ART_RECEIVE(msg)) return;
     if (!msg || vol_get(msg) != (0xd40000u | VOL_SERVICE) ||
         msg[4] != VOL_LENGTH || msg[5]) return;
     const uint8_t *p = msg+6;

@@ -617,4 +617,4 @@ pub fn cover(data: &[u8], out: &mut [u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
