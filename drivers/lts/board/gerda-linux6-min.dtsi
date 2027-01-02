@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal Linux 6 bring-up overlay for stock Part 1's 2,560-byte Entry 1
+ * FDT slot (0x225ea00..0x225f400). Drops the stock zero-length /memory
+ * placeholder and adds only the serial0 alias, chosen stdout-path and
+ * linux,usable-memory-range for CONFIG_AUTO_ZRELADDR (0xa6000000..0xafc00000),
+ * plus dtc schema fixes so the compiled DTB fits within 0xa00 bytes without
+ * altering the Part 1 MAP or enabling CONFIG_ARM_APPENDED_DTB.
+ *
+ * Disabled peripheral nodes (I2C, GPIO, SMSC, USB, ISC, VPU, PCM) and
+ * reserved-memory regions live in gerda-linux6.dtsi and gerda-linux6-bench.dtsi.
+ */
+/delete-node/ &{/memory};
+
+/ {
+	aliases {
+		serial0 = &{/serial@9c01c200};
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/* The ARM decompressor otherwise accepts 0xa8000000 as a
+		 * 128 MiB aligned base when loaded farther up this bank.
+		 */
+		linux,usable-memory-range = <0xa6000000 0x09c00000>;
+	};
+};
+
+&{/interrupt-controller@60001000} {
+	#address-cells = <0>;
+};
+
+&{/clocks} {
+	/delete-property/ #address-cells;
+	/delete-property/ #size-cells;
+};

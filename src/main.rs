@@ -305,6 +305,28 @@ fn main() -> Result<()> {
             Ok(())
         },
         Some("stock-export-version")=>{verify()?;package::controller::native::export_stock_version()},
+        Some("linux6-pack-dry-run")=>{
+            let args: Vec<String> = env::args().skip(2).collect();
+            check(
+                (3..=5).contains(&args.len()),
+                "usage: pioneer linux6-pack-dry-run <zImage> <dtb> <rootfs> [P1_VER] [MM.mm]",
+            )?;
+            let part1_ver = match args.get(3) {
+                Some(s) => s.parse::<u32>()?,
+                None => 820,
+            };
+            let part0_ver = match args.get(4) {
+                Some(s) => Some(package::parse_version(s)?),
+                None => None,
+            };
+            package::create_linux6_dry_run(
+                Path::new(&args[0]),
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                part1_ver,
+                part0_ver,
+            )
+        },
         Some("receiver-image")=>{verify()?;package::controller::build()},
         Some("pack")=>{verify()?;stage::stage()?;package::create()},
         Some("check-pack")=>package::check_saved(),
@@ -335,6 +357,6 @@ fn main() -> Result<()> {
             else{println!("Reference images absent. Skipping the optional donor comparison.")}
             vm::boot()
         },
-        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|native-assemble|native-original|receiver-image|pack|check-pack|test-pack|retest-pack|inspect|graphics|compare|lab|vm-root|vm|vm-lts|vm-gerda|vm-both|probe|driver|bench|all]".into())
+        _=>Err("usage: cargo run -- [web|bare|arm|assemble|build|verify|layout|native-assemble|native-original|receiver-image|pack|check-pack|test-pack|retest-pack|linux6-pack-dry-run|inspect|graphics|compare|lab|vm-root|vm|vm-lts|vm-gerda|vm-both|probe|driver|bench|all]".into())
     }
 }

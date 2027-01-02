@@ -33,7 +33,7 @@ Stock: `mn_nor_probe`, `mn_nor_read`, `mn_nor_write`,
 | Controller setup: width register, RDID, erase opcodes, address mode | added |
 | Program: 8-byte padded units and aligned 32 to 256-byte bursts | added, opt-in |
 | Sector erase and whole-chip erase with sleeping poll | added, opt-in |
-| `header` partition flags for the debug UART and external USB hubs | applied to 8250 console output and non-root hub detection, also exposed in sysfs |
+| `header` partition flags for the debug UART and external USB hubs | applied to 8250 console output and non-root hub detection, also exposed in sysfs; opt-in `gerda_nor.force_console=1` overrides retail console gating |
 | Suspend and resume | none in stock |
 | Two other chips in `mn_nor_ids` | not added: the pinned device tree names `mx66l51235f` only |
 
@@ -151,7 +151,15 @@ Part 0 does not decompress LZO (`0x1f02c00..0x1f04614` is Linux 3.14's
 standard self-decompressing `zImage` stub). The built Linux 6.18.71 GZIP
 `zImage` (`3,494,248` B) fits inside stock Part 1's `3,522,048` B kernel
 slot (`+27,800` B spare, zero MAP changes; XZ gives `~615 KiB` spare).
-The full `gerda-linux6.dtb` exceeds the `2,560` B Entry 1 slot and requires
-either a trimmed bring-up DTB (`<= 2,560` B) or `CONFIG_ARM_APPENDED_DTB=y`
-inside Entry 0. Physical Gerda-C boot, `gerda-nor.c` retail console gating,
-and L2C-310 wiring remain bench bring-up items.
+The full `gerda-linux6.dtb` (`3,869` B) exceeds the `2,560` B Entry 1 slot,
+so [gerda-linux6-min.dtsi](board/gerda-linux6-min.dtsi) builds a trimmed
+bring-up DTB (`2,520` B, `boot_cpuid_phys = 1`, `serial0` stdout alias,
+`linux,usable-memory-range = <0xa6000000 0x09c00000>`, 40 B spare) that
+fits Entry 1 without altering the Part 1 MAP or enabling
+`CONFIG_ARM_APPENDED_DTB`. `cargo run -- linux6-pack-dry-run` packages and
+verifies a dry-run container exclusively under `out/linux6-dry-run/` with
+`DO-NOT-FLASH.txt` (`hardware_validated: false`, `recommended_for_usb: false`).
+On retail units where NOR header `+0x7000 != 0xa55a5aa5`, passing
+`gerda_nor.force_console=1` keeps `ttyS0` kernel console active after NOR
+probe while keeping stock gating as the default. Physical Gerda-C boot and
+L2C-310 wiring remain bench bring-up items.

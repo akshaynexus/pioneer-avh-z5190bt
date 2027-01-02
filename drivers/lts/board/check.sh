@@ -56,6 +56,18 @@ echo AVH-GERDA-DTB-PASS
 # Match the derived header's boot CPU to the only CPU node (reg = <1>).
 "$dtc" -b 1 -I dts -O dtb -o "$out/gerda-linux6.dtb" "$out/gerda-linux6.dts"
 echo "698724e53772ec8a1e7e095fd67d93c9a10f9c1f4b7b4696ed426f2b9a4e61aa  $out/gerda-linux6.dtb" | sha256sum -c --quiet -
+# Also build the minimal Entry-1 bring-up DTB and verify it fits stock's 2,560-byte FDT slot.
+{
+    sed -e '/^[[:space:]]*linux,phandle = /d' \
+        -e 's/memory@0xa6000000 {/memory@a6000000 {/' \
+        -e 's!clocks = <0x02>;!clocks = <\&{/clocks/aclk}>;!' \
+        -e 's!clocks = <0x03>;!clocks = <\&{/clocks/pclk}>;!' \
+        -e 's!interrupt-parent = <0x01>;!interrupt-parent = <\&{/interrupt-controller@60001000}>;!' \
+        "$out/gerda.dts"
+    cat "$here/gerda-linux6-min.dtsi"
+} > "$out/gerda-linux6-min.dts"
+"$dtc" -b 1 -I dts -O dtb -o "$out/gerda-linux6-min.dtb" "$out/gerda-linux6-min.dts"
+(( $(wc -c < "$out/gerda-linux6-min.dtb") <= 2560 ))
 # Check the newly described resources stay off. No invented clock provider
 # or RAM reservation may make the physical MMIO drivers eligible to bind.
 "$dtc" -I dtb -O dts "$out/gerda-linux6.dtb" | awk '
@@ -74,7 +86,7 @@ entry=$(llvm-readelf -s "$kernel/arch/arm/boot/compressed/vmlinux" |
     awk '$4=="FUNC" && $8=="fdt_check_mem_start" {print $2}')
 [[ $entry =~ ^[[:xdigit:]]{8}$ ]]
 rustc -O --edition 2021 -L "native=$repo/tools/lib" "$here/registers.rs" -o "$work/registers"
-"$work/registers" "$kernel" "$avh" "$out/gerda-linux6.dtb" "$entry" | tee "$out/registers.log"
+"$work/registers" "$kernel" "$avh" "$out/gerda-linux6.dtb" "$entry" "$out/gerda-linux6-min.dtb" | tee "$out/registers.log"
 # Program and erase are compared on a register model. No flash is written.
 rustc -O --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/nor-reference.rs" -o "$work/nor-reference"
 "$work/nor-reference" "$avh" "$kernel/drivers/avh-gerda/gerda-nor.o" | tee "$out/nor.log"

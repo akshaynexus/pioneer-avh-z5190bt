@@ -60,6 +60,10 @@ static bool writable;
 module_param(writable, bool, 0444);
 MODULE_PARM_DESC(writable, "Enable program and erase of the boot flash");
 
+static bool force_console;
+module_param(force_console, bool, 0444);
+MODULE_PARM_DESC(force_console, "Keep ttyS0 kernel console enabled regardless of NOR header flag");
+
 struct gerda_nor_hw {
 	void __iomem *regs;	/* resource one */
 	void __iomem *prog;	/* resource two */
@@ -611,7 +615,7 @@ static int mn_nor_probe(struct platform_device *pdev)
 		return ret;
 	platform_set_drvdata(pdev, nor);
 	if (!vm) {
-		WRITE_ONCE(debug_enabled, nor->debug_serial);
+		WRITE_ONCE(debug_enabled, force_console || nor->debug_serial);
 		WRITE_ONCE(hubs_enabled, nor->usb_hub);
 	}
 	return 0;

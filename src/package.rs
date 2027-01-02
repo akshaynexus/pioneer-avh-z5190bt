@@ -16,16 +16,25 @@ const APP: usize = 0x800;
 const LINUX: usize = 0x1f01a00;
 const MAP: usize = LINUX + 0x1000;
 pub(crate) const ZIMAGE: usize = MAP + 512;
+const FDT: usize = crate::board::FDT;
 pub(crate) const ROOT: usize = 0x225f400;
 const TAIL: usize = 0x354b400;
 const SUMS: usize = LINUX + 0x58;
 const END: usize = 0x35cbc00;
 const CHECKS: usize = 6;
+const ZIMAGE_SLOT: usize = FDT - ZIMAGE;
+const FDT_SLOT: usize = ROOT - FDT;
+const ZIMAGE_ARM_NOP: usize = 0xe1a00000;
+const ZIMAGE_THUMB_SWITCH: usize = 0xe24ff003;
+const ZIMAGE_MAGIC: usize = 0x016f2818;
+const LINUX_LOAD_ADDR: usize = 0xa6008000;
 pub const NAME: &str = "CVJ2791-G.avh";
 pub const DIR: &str = "out/experimental-container";
 pub const FILE: &str = "out/experimental-container/CVJ2791-G.avh";
 pub const RUNTIME: &str = "out/avh-runtime.squashfs";
 pub const REPORT: &str = "analysis/experimental-container.json";
+pub const LINUX6_DRY_DIR: &str = "out/linux6-dry-run";
+pub const LINUX6_DRY_NAME: &str = "CVJ2791-G.avh.dry-run";
 
 #[derive(Clone, Copy)]
 struct Part {
@@ -95,7 +104,96 @@ pub(crate) fn parse_version(spec: &str) -> Result<(u8, u8)> {
     Ok((major, minor))
 }
 
-fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
+#[derive(Clone, Copy)]
+enum BootKind {
+    StockLzo,
+    Linux6,
+}
+
+fn be_word(data: &[u8], i: usize) -> usize {
+    u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize
+}
+
+pub(crate) fn validate_linux6_zimage(zimage: &[u8]) -> Result<()> {
+    check(
+        (0x30..=ZIMAGE_SLOT).contains(&zimage.len()),
+        "Linux 6 zImage must be 48..=3522048 bytes to fit stock Entry 0 slot",
+    )?;
+    for i in 0..7 {
+        check(
+            word(zimage, i * 4) == ZIMAGE_ARM_NOP,
+            "Linux 6 zImage missing ARM NOP sled at +0x00..+0x1c",
+        )?;
+    }
+    check(
+        matches!(word(zimage, 0x1c), ZIMAGE_ARM_NOP | ZIMAGE_THUMB_SWITCH),
+        "Linux 6 zImage unexpected entry instruction at +0x1c",
+    )?;
+    check(
+        word(zimage, 0x24) == ZIMAGE_MAGIC,
+        "Linux 6 zImage missing ARM zImage magic 0x016f2818 at +0x24",
+    )?;
+    let size = word(zimage, 0x2c).checked_sub(word(zimage, 0x28));
+    check(
+        size == Some(zimage.len()),
+        "Linux 6 zImage _magic_start/_magic_end disagrees with image size",
+    )?;
+    Ok(())
+}
+
+fn validate_linux6_boot_slots(data: &[u8]) -> Result<(usize, usize)> {
+    check(
+        word(data, MAP + 0x44) == LINUX_LOAD_ADDR,
+        "Part 1 load address at 0x1f02a44 must remain 0xa6008000",
+    )?;
+    check(
+        word(data, MAP + 0x48 + 8) == 0xaf200000 && word(data, MAP + 0x48 + 24 + 8) == 0xaf100000,
+        "Part 1 MAP Entry 0/1 RAM load addresses must remain 0xaf200000/0xaf100000",
+    )?;
+    let r4 = MAP + 0x48 + 4 * 24;
+    check(
+        word(data, r4) == 4
+            && word(data, r4 + 4) == 0
+            && word(data, r4 + 8) == 0xffffffff
+            && word(data, r4 + 12) == END - MAP
+            && word(data, r4 + 16) == 0
+            && word(data, r4 + 20) == 0,
+        "Part 1 MAP Entry 4 end marker changed",
+    )?;
+    let z_slot = &data[ZIMAGE..FDT];
+    let z_len = word(z_slot, 0x2c)
+        .checked_sub(word(z_slot, 0x28))
+        .ok_or("Linux 6 zImage size underflow")?;
+    check(
+        (0x30..=ZIMAGE_SLOT).contains(&z_len),
+        "Linux 6 zImage length outside Entry 0 slot",
+    )?;
+    validate_linux6_zimage(&z_slot[..z_len])?;
+    check(
+        z_slot[z_len..].iter().all(|&b| b == 0),
+        "Nonzero trailing padding in Linux 6 zImage slot",
+    )?;
+    let fdt_slot = &data[FDT..ROOT];
+    let fdt_len = be_word(fdt_slot, 4);
+    check(
+        (40..=FDT_SLOT).contains(&fdt_len),
+        "Linux 6 DTB length outside Entry 1 slot",
+    )?;
+    crate::board::validate_linux6_dtb(&fdt_slot[..fdt_len])?;
+    check(
+        fdt_slot[fdt_len..].iter().all(|&b| b == 0),
+        "Nonzero trailing padding in Linux 6 DTB slot",
+    )?;
+    Ok((z_len, fdt_len))
+}
+
+fn structure_with(
+    data: &[u8],
+    major: u8,
+    minor: u8,
+    part1_ver: u32,
+    kind: BootKind,
+) -> Result<()> {
     let part0_ver = usize::from(major) * 100 + usize::from(minor);
     let ver_str = format!("GERDAVER:{major:02}.{minor:02}");
     check(
@@ -171,7 +269,14 @@ fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Resu
         expected == END,
         "Unexpected Linux data after component table",
     )?;
-    crate::inspect::boot_sizes(data)?;
+    match kind {
+        BootKind::StockLzo => {
+            crate::inspect::boot_sizes(data)?;
+        }
+        BootKind::Linux6 => {
+            validate_linux6_boot_slots(data)?;
+        }
+    }
     check(
         &data[ROOT..ROOT + 4] == b"hsqs"
             && word(data, ROOT + 12) == 131072
@@ -186,11 +291,20 @@ fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Resu
         "Filesystem does not fit, or nonzero data in root padding",
     )
 }
+fn structure_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
+    structure_with(data, major, minor, part1_ver, BootKind::StockLzo)
+}
 fn structure(data: &[u8]) -> Result<()> {
     structure_versions(data, 8, 11, PARTS[1].kind as u32)
 }
-pub(crate) fn verify_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
-    structure_versions(data, major, minor, part1_ver)?;
+fn verify_with(
+    data: &[u8],
+    major: u8,
+    minor: u8,
+    part1_ver: u32,
+    kind: BootKind,
+) -> Result<()> {
+    structure_with(data, major, minor, part1_ver, kind)?;
     for p in PARTS {
         let mut count = 0;
         for (i, value) in sums(data, p).enumerate() {
@@ -202,6 +316,12 @@ pub(crate) fn verify_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32)
         check(count == p.blocks, "Block count mismatch")?;
     }
     Ok(())
+}
+pub(crate) fn verify_versions(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
+    verify_with(data, major, minor, part1_ver, BootKind::StockLzo)
+}
+pub(crate) fn verify_linux6(data: &[u8], major: u8, minor: u8, part1_ver: u32) -> Result<()> {
+    verify_with(data, major, minor, part1_ver, BootKind::Linux6)
 }
 pub(crate) fn verify_version(data: &[u8], major: u8, minor: u8) -> Result<()> {
     verify_versions(data, major, minor, PARTS[1].kind as u32)
@@ -427,6 +547,182 @@ pub fn create() -> Result<()> {
     fs::write(REPORT, serde_json::to_string_pretty(&report)? + "\n")?;
     check_saved()
 }
+
+/// Compose an offline/dry-run Linux 6 Part 1 container in memory.
+/// Keeps Part 1 MAP records (`0x1f02a48..0x1f02ac0`), flags (`0x1f02a40 = 0`),
+/// load address (`0x1f02a44 = 0xa6008000`), and trailing `[TAIL..END]` byte-exact.
+pub(crate) fn compose_linux6_dry_run(
+    base: &[u8],
+    zimage: &[u8],
+    dtb: &[u8],
+    rootfs: &[u8],
+    part0_ver: Option<(u8, u8)>,
+    part1_ver: u32,
+) -> Result<Vec<u8>> {
+    verify(base)?;
+    check(
+        (PARTS[1].kind as u32..=9999).contains(&part1_ver),
+        "Part 1 version must be in 820..=9999",
+    )?;
+    validate_linux6_zimage(zimage)?;
+    crate::board::validate_linux6_dtb(dtb)?;
+    check(
+        (96..=TAIL - ROOT).contains(&rootfs.len()),
+        "Root filesystem is too small or large",
+    )?;
+    let (major, minor) = part0_ver.unwrap_or((8, 11));
+    let expected_part0 = if (major, minor) == (8, 11) {
+        base.to_vec()
+    } else {
+        bump_part0_version(base, major, minor)?
+    };
+    let mut out = expected_part0.clone();
+    out[PART1_OUTER_VER..PART1_OUTER_VER + 4].copy_from_slice(&part1_ver.to_le_bytes());
+    out[PART1_INNER_VER..PART1_INNER_VER + 4].copy_from_slice(&part1_ver.to_le_bytes());
+    out[ZIMAGE..FDT].fill(0);
+    out[ZIMAGE..ZIMAGE + zimage.len()].copy_from_slice(zimage);
+    out[FDT..ROOT].fill(0);
+    out[FDT..FDT + dtb.len()].copy_from_slice(dtb);
+    out[ROOT..TAIL].fill(0);
+    out[ROOT..ROOT + rootfs.len()].copy_from_slice(rootfs);
+    let values = sums(&out, PARTS[1]).collect::<Vec<_>>();
+    for (entry, value) in out[SUMS..SUMS + CHECKS * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(values)
+    {
+        entry.copy_from_slice(&value.to_le_bytes());
+    }
+    verify_linux6(&out, major, minor, part1_ver)?;
+    check(
+        out[..PART1_OUTER_VER] == expected_part0[..PART1_OUTER_VER]
+            && out[PART1_OUTER_VER + 4..SUMS] == expected_part0[PART1_OUTER_VER + 4..SUMS]
+            && out[SUMS + CHECKS * 4..PART1_INNER_VER]
+                == expected_part0[SUMS + CHECKS * 4..PART1_INNER_VER]
+            && out[PART1_INNER_VER + 4..ZIMAGE] == expected_part0[PART1_INNER_VER + 4..ZIMAGE]
+            && out[TAIL..] == expected_part0[TAIL..],
+        "Unexpected bytes changed outside Part 1 version/sums/zImage/DTB/rootfs",
+    )?;
+    // Prove the stock Part 1 slots can be restored byte-for-byte in memory.
+    let mut restored = out.clone();
+    restored[PART1_OUTER_VER..PART1_OUTER_VER + 4]
+        .copy_from_slice(&(PARTS[1].kind as u32).to_le_bytes());
+    restored[PART1_INNER_VER..PART1_INNER_VER + 4]
+        .copy_from_slice(&(PARTS[1].kind as u32).to_le_bytes());
+    restored[ZIMAGE..TAIL].copy_from_slice(&base[ZIMAGE..TAIL]);
+    let stock_sums = sums(&restored, PARTS[1]).collect::<Vec<_>>();
+    for (entry, value) in restored[SUMS..SUMS + CHECKS * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(stock_sums)
+    {
+        entry.copy_from_slice(&value.to_le_bytes());
+    }
+    check(
+        restored == expected_part0,
+        "In-memory stock Part 1 restoration mismatch",
+    )?;
+    Ok(out)
+}
+
+/// Write an offline Linux 6 Part 1 dry-run package under `out/linux6-dry-run/`
+/// only, accompanied by `DO-NOT-FLASH.txt`, `SHA256SUMS`, and `report.json`.
+pub fn create_linux6_dry_run(
+    zimage_path: &Path,
+    dtb_path: &Path,
+    rootfs_path: &Path,
+    part1_ver: u32,
+    part0_ver: Option<(u8, u8)>,
+) -> Result<()> {
+    let original = crate::checked_image()?;
+    let zimage = fs::read(zimage_path)?;
+    let dtb = fs::read(dtb_path)?;
+    let rootfs = fs::read(rootfs_path)?;
+    let (major, minor) = part0_ver.unwrap_or((8, 11));
+    let data = compose_linux6_dry_run(&original, &zimage, &dtb, &rootfs, part0_ver, part1_ver)?;
+    let diff = (0..CHECKS)
+        .filter(|i| word(&data, SUMS + 4 * i) != word(&original, SUMS + 4 * i))
+        .collect::<Vec<_>>();
+    let dir = Path::new(LINUX6_DRY_DIR);
+    fs::create_dir_all(dir)?;
+    let out_file = dir.join(LINUX6_DRY_NAME);
+    let tmp = dir.join(format!(".image-{}", std::process::id()));
+    fs::write(&tmp, &data)?;
+    let readback = fs::read(&tmp)?;
+    verify_linux6(&readback, major, minor, part1_ver)?;
+    fs::rename(tmp, &out_file)?;
+    fs::write(
+        dir.join("DO-NOT-FLASH.txt"),
+        concat!(
+            "OFFLINE LINUX 6 PART 1 DRY-RUN CONTAINER -- DO NOT COPY TO USB OR FLASH.\n",
+            "This file verifies CVJ2791-G Part 1 slot sizing, zImage/DTB/SquashFS headers,\n",
+            "MAP invariance, and 37-block word sums offline only.\n",
+            "Physical Gerda-C boot, UART bring-up, and L2C-310 validation have NOT been\n",
+            "performed on receiver hardware yet.\n"
+        ),
+    )?;
+    fs::write(
+        dir.join("SHA256SUMS"),
+        format!("{}  {LINUX6_DRY_NAME}\n", sha(&readback)),
+    )?;
+    let report = json!({
+        "type": "Offline Linux 6 Part 1 dry-run container. Keep off USB media.",
+        "file": LINUX6_DRY_NAME,
+        "region": "India /XNID assumed",
+        "part0_version": format!("{major:02}.{minor:02}"),
+        "part1_version": part1_ver,
+        "sha256": sha(&readback),
+        "base_sha256": sha(&original),
+        "bytes": readback.len(),
+        "zimage": {
+            "offset": ZIMAGE,
+            "slot_bytes": ZIMAGE_SLOT,
+            "bytes": zimage.len(),
+            "headroom_bytes": ZIMAGE_SLOT - zimage.len(),
+            "sha256": sha(&zimage),
+        },
+        "dtb": {
+            "offset": FDT,
+            "slot_bytes": FDT_SLOT,
+            "bytes": dtb.len(),
+            "headroom_bytes": FDT_SLOT - dtb.len(),
+            "sha256": sha(&dtb),
+        },
+        "rootfs": {
+            "offset": ROOT,
+            "slot_bytes": TAIL - ROOT,
+            "bytes": rootfs.len(),
+            "headroom_bytes": TAIL - ROOT - rootfs.len(),
+            "sha256": sha(&rootfs),
+        },
+        "word_sum_counts": {"app": 31, "linux": CHECKS},
+        "changed_linux_sum_indices": diff,
+        "map_table_identical": true,
+        "part1_flags_zero": true,
+        "part1_load_addr": format!("{LINUX_LOAD_ADDR:#x}"),
+        "trailing_payload_identical": true,
+        "original_restored_in_memory": true,
+        "hardware_validated": false,
+        "recommended_for_usb": false,
+    });
+    fs::write(
+        dir.join("report.json"),
+        serde_json::to_string_pretty(&report)? + "\n",
+    )?;
+    println!(
+        "Linux 6 dry-run packed to {} (zImage {}/{} B, DTB {}/{} B, rootfs {}/{} B, P0={major:02}.{minor:02}, P1={part1_ver}). Keep off USB.",
+        out_file.display(),
+        zimage.len(),
+        ZIMAGE_SLOT,
+        dtb.len(),
+        FDT_SLOT,
+        rootfs.len(),
+        TAIL - ROOT,
+    );
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +809,249 @@ mod tests {
         );
         assert!(stock_dual_version(&original, 8, 14, 820).is_err());
         assert!(stock_dual_version(&original, 8, 14, 10000).is_err());
+    }
+
+    fn synthetic_linux6_zimage(len: usize, thumb: bool) -> Vec<u8> {
+        let mut z = vec![0u8; len];
+        for i in 0..7 {
+            z[i * 4..i * 4 + 4].copy_from_slice(&(ZIMAGE_ARM_NOP as u32).to_le_bytes());
+        }
+        let entry = if thumb {
+            ZIMAGE_THUMB_SWITCH as u32
+        } else {
+            ZIMAGE_ARM_NOP as u32
+        };
+        z[0x1c..0x20].copy_from_slice(&entry.to_le_bytes());
+        z[0x24..0x28].copy_from_slice(&(ZIMAGE_MAGIC as u32).to_le_bytes());
+        z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        z[0x2c..0x30].copy_from_slice(&(len as u32).to_le_bytes());
+        z
+    }
+
+    fn synthetic_linux6_dtb() -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut add_str = |s: &str| -> u32 {
+            let off = strings.len() as u32;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let p_compat = add_str("compatible");
+        let p_usable = add_str("linux,usable-memory-range");
+        let p_stdout = add_str("stdout-path");
+        let p_serial0 = add_str("serial0");
+        let p_reg = add_str("reg");
+        let p_label = add_str("label");
+
+        let mut st = Vec::new();
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+        let begin = |buf: &mut Vec<u8>, name: &str| {
+            push_u32(buf, 1);
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        };
+        let end = |buf: &mut Vec<u8>| push_u32(buf, 2);
+        let prop = |buf: &mut Vec<u8>, nameoff: u32, val: &[u8]| {
+            push_u32(buf, 3);
+            push_u32(buf, val.len() as u32);
+            push_u32(buf, nameoff);
+            buf.extend_from_slice(val);
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        };
+        let u32_pair = |a: u32, b: u32| -> [u8; 8] {
+            let mut out = [0u8; 8];
+            out[0..4].copy_from_slice(&a.to_be_bytes());
+            out[4..8].copy_from_slice(&b.to_be_bytes());
+            out
+        };
+
+        begin(&mut st, "");
+        prop(&mut st, p_compat, b"panasonic,gerdac-hwe\0");
+        begin(&mut st, "chosen");
+        prop(&mut st, p_stdout, b"serial0:115200n8\0");
+        prop(&mut st, p_usable, &u32_pair(0xa6000000, 0x09c00000));
+        end(&mut st);
+        begin(&mut st, "aliases");
+        prop(&mut st, p_serial0, b"/serial@9c01c200\0");
+        end(&mut st);
+        begin(&mut st, "memory@a6000000");
+        prop(&mut st, p_reg, &u32_pair(0xa6000000, 0x09c00000));
+        end(&mut st);
+        begin(&mut st, "mn_nor@1");
+        for (i, (label, off, sz)) in [
+            ("kernel", 0x000000u32, 0xb90000u32),
+            ("rootfs", 0xb90000, 0x1400000),
+            ("data", 0x2010000, 0x1ae0000),
+            ("log", 0x3af0000, 0x100000),
+            ("RWtest", 0x3bf0000, 0x8000),
+            ("header", 0x3bf8000, 0x8000),
+            ("image", 0x3c00000, 0x400000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            begin(&mut st, &format!("partition@{i}"));
+            let mut l = label.as_bytes().to_vec();
+            l.push(0);
+            prop(&mut st, p_label, &l);
+            prop(&mut st, p_reg, &u32_pair(off, sz));
+            end(&mut st);
+        }
+        end(&mut st);
+        end(&mut st);
+        push_u32(&mut st, 9);
+
+        let off_rsv = 40u32;
+        let off_struct = off_rsv + 16;
+        let off_strings = off_struct + st.len() as u32;
+        let totalsize = off_strings + strings.len() as u32;
+        let mut dtb = Vec::with_capacity(totalsize as usize);
+        for v in [
+            0xd00dfeed,
+            totalsize,
+            off_struct,
+            off_strings,
+            off_rsv,
+            17,
+            16,
+            1, // boot_cpuid_phys = 1
+            strings.len() as u32,
+            st.len() as u32,
+        ] {
+            push_u32(&mut dtb, v);
+        }
+        dtb.extend_from_slice(&[0u8; 16]);
+        dtb.extend_from_slice(&st);
+        dtb.extend_from_slice(&strings);
+        dtb
+    }
+
+    #[test]
+    fn linux6_dry_run_validation() {
+        let z_arm = synthetic_linux6_zimage(4096, false);
+        let z_thumb = synthetic_linux6_zimage(4096, true);
+        validate_linux6_zimage(&z_arm).unwrap();
+        validate_linux6_zimage(&z_thumb).unwrap();
+
+        let z_big = synthetic_linux6_zimage(ZIMAGE_SLOT + 1, true);
+        assert!(validate_linux6_zimage(&z_big).is_err());
+        let mut z_bad_magic = z_thumb.clone();
+        z_bad_magic[0x24] ^= 1;
+        assert!(validate_linux6_zimage(&z_bad_magic).is_err());
+        let mut z_bad_nop = z_thumb.clone();
+        z_bad_nop[0] ^= 1;
+        assert!(validate_linux6_zimage(&z_bad_nop).is_err());
+
+        let dtb = synthetic_linux6_dtb();
+        assert!(dtb.len() <= FDT_SLOT);
+        crate::board::validate_linux6_dtb(&dtb).unwrap();
+        let mut dtb_cpu0 = dtb.clone();
+        dtb_cpu0[28..32].copy_from_slice(&0u32.to_be_bytes());
+        assert!(crate::board::validate_linux6_dtb(&dtb_cpu0).is_err());
+        let mut dtb_bad_magic = dtb.clone();
+        dtb_bad_magic[0] ^= 1;
+        assert!(crate::board::validate_linux6_dtb(&dtb_bad_magic).is_err());
+        let mut dtb_oversized = vec![0u8; FDT_SLOT + 1];
+        dtb_oversized[..dtb.len()].copy_from_slice(&dtb);
+        dtb_oversized[4..8].copy_from_slice(&((FDT_SLOT + 1) as u32).to_be_bytes());
+        assert!(crate::board::validate_linux6_dtb(&dtb_oversized).is_err());
+
+        if !Path::new(crate::AVH).is_file() {
+            return;
+        }
+        let original = crate::checked_image().unwrap();
+        // Stock 3.14 DTB lacks linux,usable-memory-range and boot_cpuid_phys = 1.
+        assert!(crate::board::validate_linux6_dtb(&original[FDT..FDT + 2520]).is_err());
+
+        let mut packed =
+            compose_linux6_dry_run(&original, &z_thumb, &dtb, &original[ROOT..TAIL], None, 820)
+                .unwrap();
+        verify_linux6(&packed, 8, 11, 820).unwrap();
+        assert!(verify(&packed).is_err());
+
+        let bumped = compose_linux6_dry_run(
+            &original,
+            &z_arm,
+            &dtb,
+            &original[ROOT..TAIL],
+            Some((8, 29)),
+            833,
+        )
+        .unwrap();
+        verify_linux6(&bumped, 8, 29, 833).unwrap();
+        assert!(verify_linux6(&bumped, 8, 11, 820).is_err());
+
+        // Nonzero slot padding or single-bit corruption in Part 1 must be rejected.
+        for offset in [
+            MAP + 0x44,
+            MAP + 0x48 + 8,
+            MAP + 0x48 + 4 * 24,
+            ZIMAGE + 0x24,
+            ZIMAGE + z_thumb.len(),
+            FDT,
+            FDT + dtb.len(),
+            ROOT + 456,
+            TAIL,
+            END - 1,
+        ] {
+            packed[offset] ^= 1;
+            assert!(
+                verify_linux6(&packed, 8, 11, 820).is_err(),
+                "accepted Linux 6 corruption at {offset:#x}"
+            );
+            packed[offset] ^= 1;
+        }
+
+        // Reject oversized slots and out-of-range Part 1 versions.
+        assert!(compose_linux6_dry_run(
+            &original,
+            &z_big,
+            &dtb,
+            &original[ROOT..TAIL],
+            None,
+            820
+        )
+        .is_err());
+        assert!(compose_linux6_dry_run(
+            &original,
+            &z_thumb,
+            &dtb_oversized,
+            &original[ROOT..TAIL],
+            None,
+            820
+        )
+        .is_err());
+        assert!(compose_linux6_dry_run(
+            &original,
+            &z_thumb,
+            &dtb,
+            &original[ROOT..=TAIL],
+            None,
+            820
+        )
+        .is_err());
+        assert!(compose_linux6_dry_run(
+            &original,
+            &z_thumb,
+            &dtb,
+            &original[ROOT..TAIL],
+            None,
+            819
+        )
+        .is_err());
+        assert!(compose_linux6_dry_run(
+            &original,
+            &z_thumb,
+            &dtb,
+            &original[ROOT..TAIL],
+            None,
+            10000
+        )
+        .is_err());
     }
 }

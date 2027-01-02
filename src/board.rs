@@ -97,6 +97,115 @@ fn describe(d: &[u8]) -> Result<Value> {
     Ok(json!({"file_offset":format!("{FDT:#x}"),"compatible":devices,"partitions":nodes}))
 }
 
+/// Fail-closed validation for a Linux 6 Gerda-C Entry 1 DTB (`<= 0xa00` B).
+/// Verifies FDT magic/size, `boot_cpuid_phys == 1`, root compatibility,
+/// `memory@a6000000`, `chosen` `linux,usable-memory-range` + `stdout-path`,
+/// `aliases/serial0`, and all 7 stock NOR partitions (`rootfs` = 20 MiB).
+pub(crate) fn validate_linux6_dtb(d: &[u8]) -> Result<()> {
+    check(
+        (40..=0xa00).contains(&d.len()),
+        "Linux 6 DTB must be 40..=2560 bytes for stock Entry 1 slot",
+    )?;
+    check(
+        int(d, 0)? == 0xd00dfeed && int(d, 4)? == d.len(),
+        "Linux 6 DTB header magic or totalsize mismatch",
+    )?;
+    check(
+        int(d, 28)? == 1,
+        "Linux 6 DTB boot_cpuid_phys must be 1 for Gerda-C CPU 1",
+    )?;
+    let rsv = int(d, 16)?;
+    check(
+        rsv >= 40 && rsv + 16 <= d.len(),
+        "Linux 6 DTB reserve map out of bounds",
+    )?;
+    let desc = describe(d)?;
+    check(
+        desc["compatible"]["/"] == "panasonic,gerdac-hwe",
+        "Linux 6 DTB missing panasonic,gerdac-hwe root compatible",
+    )?;
+    let parts = desc["partitions"]
+        .as_object()
+        .ok_or("Linux 6 DTB missing NOR partitions")?;
+    for label in ["kernel", "rootfs", "data", "log", "RWtest", "header", "image"] {
+        check(
+            parts.contains_key(label),
+            "Linux 6 DTB missing required stock NOR partition",
+        )?;
+    }
+    check(
+        parts["rootfs"]["offset_bytes"] == 0xb90000
+            && parts["rootfs"]["size_bytes"] == ROOT_BUDGET,
+        "Linux 6 DTB rootfs partition bounds disagree with stock",
+    )?;
+    let start = int(d, 8)?;
+    let names = int(d, 12)?;
+    let bytes = d
+        .get(start..start + int(d, 36)?)
+        .ok_or("Invalid FDT structure")?;
+    let labels = d
+        .get(names..names + int(d, 32)?)
+        .ok_or("Invalid FDT names")?;
+    let mut here = Vec::new();
+    let mut usable_ok = false;
+    let mut stdout_ok = false;
+    let mut alias_ok = false;
+    let mut mem_ok = false;
+    let mut p = 0;
+    loop {
+        let token = int(bytes, p)?;
+        p += 4;
+        match token {
+            1 => {
+                let node = string(bytes, p)?;
+                p = (p + node.len() + 1).next_multiple_of(4);
+                here.push(node);
+            }
+            2 => {
+                here.pop().ok_or("Extra end node")?;
+            }
+            3 => {
+                let n = int(bytes, p)?;
+                let label = string(labels, int(bytes, p + 4)?)?;
+                p += 8;
+                let value = bytes.get(p..p + n).ok_or("Truncated FDT value")?;
+                p = (p + n).next_multiple_of(4);
+                let path = here.join("/");
+                if path == "/chosen" && label == "linux,usable-memory-range" {
+                    usable_ok = value.len() == 8
+                        && int(value, 0)? == 0xa6000000
+                        && int(value, 4)? == 0x09c00000;
+                } else if path == "/chosen" && label == "stdout-path" {
+                    stdout_ok = string(value, 0)?.starts_with("serial0:");
+                } else if path == "/aliases" && label == "serial0" {
+                    alias_ok = string(value, 0)? == "/serial@9c01c200";
+                } else if path == "/memory@a6000000" && label == "reg" {
+                    mem_ok = value.len() == 8
+                        && int(value, 0)? == 0xa6000000
+                        && int(value, 4)? == 0x09c00000;
+                }
+            }
+            4 => (),
+            9 => break,
+            _ => return Err("Bad FDT token".into()),
+        }
+    }
+    check(
+        usable_ok,
+        "Linux 6 DTB /chosen missing linux,usable-memory-range = <0xa6000000 0x09c00000>",
+    )?;
+    check(stdout_ok, "Linux 6 DTB /chosen missing serial0 stdout-path")?;
+    check(
+        alias_ok,
+        "Linux 6 DTB /aliases missing serial0 = \"/serial@9c01c200\"",
+    )?;
+    check(
+        mem_ok,
+        "Linux 6 DTB missing /memory@a6000000 reg = <0xa6000000 0x09c00000>",
+    )?;
+    Ok(())
+}
+
 fn read(path: &str) -> Result<Vec<u8>> {
     inspect::squash(&["-cat", ROOTFS, path])
 }

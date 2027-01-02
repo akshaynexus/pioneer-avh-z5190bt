@@ -177,12 +177,12 @@ fn main() {
         &fs::read(kernel.join("arch/arm/boot/Image")).unwrap(),
         sym("timer_base"),
     );
-    machine::placement(
-        &fs::read(kernel.join("arch/arm/boot/zImage")).unwrap(),
-        u32::from_str_radix(args[4].to_str().unwrap(), 16).unwrap(),
-        &avh,
-        &fs::read(&args[3]).unwrap(),
-    );
+    let zimage = fs::read(kernel.join("arch/arm/boot/zImage")).unwrap();
+    let entry = u32::from_str_radix(args[4].to_str().unwrap(), 16).unwrap();
+    machine::placement(&zimage, entry, &avh, &fs::read(&args[3]).unwrap());
+    if let Some(min_dtb) = args.get(5) {
+        machine::placement(&zimage, entry, &avh, &fs::read(min_dtb).unwrap());
+    }
     machine::bindings(&old, &new, &sym);
     // Stock inlined setup, starting after clock enable and ending before rate lookup.
     old.set(R0 + 4, 0xc06083fc);
