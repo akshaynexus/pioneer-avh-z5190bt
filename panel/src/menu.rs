@@ -62,6 +62,7 @@ pub enum View {
         expected: u32,
         target: u32,
     },
+    WheelSetup(u8),
     WheelKey {
         slot: u8,
         mode: u8,
@@ -957,12 +958,25 @@ impl Frame {
             self.add(r, Act::Pioneer);
         }
     }
-    fn tiles(&mut self, items: impl ExactSizeIterator<Item = (&'static str, &'static str, View)>) {
-        let rows = items.len().div_ceil(2).max(1) as i32;
-        let h = (388 / rows).min(96);
+    fn tiles(
+        &mut self,
+        dense: bool,
+        items: impl ExactSizeIterator<Item = (&'static str, &'static str, View)>,
+    ) {
+        // System, Speaker setup, and dense Favorites otherwise shrink to five or
+        // six narrow rows. A three-column grid keeps every card >= 96 px tall.
+        let cols = if dense { 3 } else { 2 };
+        let rows = items.len().div_ceil(cols).max(1) as i32;
+        let h = (388 / rows).min(if dense { 126 } else { 96 });
         for (i, (name, hex, view)) in items.enumerate() {
-            let hit = Area(112 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 344, h);
-            let (opacity, lift) = self.motion.settings_reveal(1 + i / 2);
+            let pitch = if dense { 236 } else { 360 };
+            let hit = Area(
+                112 + pitch * (i % cols) as i32,
+                78 + h * (i / cols) as i32,
+                if dense { 226 } else { 344 },
+                h,
+            );
+            let (opacity, lift) = self.motion.settings_reveal(1 + i / cols);
             let t = self.p.t.reveal(opacity);
             let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
             let ch = match hex {
@@ -976,6 +990,20 @@ impl Frame {
             let category = matches!(view, View::Category(_) | View::Favorites);
             self.p
                 .block(Area(r.0, r.1 + 4, r.2, h - 8), 20 + lift, t.rail);
+            if dense {
+                self.p.icon(Icon::Symbol(ch), r.cx(), r.cy() - 17, 29, t.key);
+                let label = match name {
+                    "Auto EQ & time alignment" => "Auto EQ & timing",
+                    "Auto EQ & measurement" => "Auto EQ test",
+                    "Hardware & radio test" => "Hardware test",
+                    "Steering controls" => "Button assignments",
+                    _ => name,
+                };
+                self.p
+                    .label(Area(r.0 + 6, r.cy(), r.2 - 12, 39), label, 19, t.text);
+                self.cmd(hit, Command::Open(view));
+                continue;
+            }
             if category {
                 self.p.dot(r.0 + 38, r.cy(), 23., t.shade);
             }
@@ -2703,10 +2731,20 @@ impl Frame {
         match m.menu.current() {
             None => {
                 self.header("Settings", false, m.factory_home);
-                self.tiles((0..groups().len() + 1).map(|i| match groups().get(i) {
-                    Some(g) => (g.title, g.icon, View::Category(i)),
-                    None => ("Favorites", "f09a", View::Favorites),
-                }))
+                if m.factory_home {
+                    // Keep visual pill and hitbox inside the Volume HUD clear rect (x=102..624, y=0..66).
+                    let r = Area(340, 10, 276, 56);
+                    self.p.block(Area(r.0, r.cy() - 24, r.2, 48), 24, t.rail);
+                    self.p.label(r, "Steering wheel", 20, t.key);
+                    self.cmd(r, Command::Open(View::Leaf("wheel")));
+                }
+                self.tiles(
+                    false,
+                    (0..groups().len() + 1).map(|i| match groups().get(i) {
+                        Some(g) => (g.title, g.icon, View::Category(i)),
+                        None => ("Favorites", "f09a", View::Favorites),
+                    }),
+                )
             }
             Some(View::Category(i)) => {
                 let g = &groups()[i];
@@ -2719,6 +2757,7 @@ impl Frame {
                 };
                 self.p.note(Area(178, 41, 624, 30), summary, 16);
                 self.tiles(
+                    g.sections.len() > 8,
                     g.sections
                         .iter()
                         .map(|p| (section_title(m, p), p.icon, View::Leaf(p.id))),
@@ -2744,6 +2783,7 @@ impl Frame {
                     )
                 } else {
                     self.tiles(
+                        m.settings.favorites.len() > 8,
                         m.settings
                             .favorites
                             .iter()
@@ -2765,6 +2805,7 @@ impl Frame {
             Some(View::AutoEqReview) => self.autoeq_review(m),
             Some(View::UpdateReview) => self.update_review(m),
             Some(View::ClockReview { expected, target }) => self.clock_review(m, expected, target),
+            Some(View::WheelSetup(target)) => self.wheel_setup_page(m, target),
             Some(View::WheelKey {
                 slot,
                 mode,

@@ -975,8 +975,7 @@ pub(super) fn lockouts_cancel_and_lease(image: &[u8], state: u32) -> usize {
 #[path = "native_radio_settings.rs"]
 pub(super) mod radio_settings;
 
-// Simulate status changes from a steering adapter or the stock UI. The key
-// messages always reach stock. Only the display bank supplies the new item.
+// Unclaimed keys are readback hints. Only the display bank supplies the new item.
 pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> String {
     radio_settings::verify(image, state, avh_call);
     SourceFixture::new(image, state).run_scoped(|f| {
@@ -1077,7 +1076,39 @@ pub(super) fn hardware_sources(image: &[u8], state: u32, avh_call: u32) -> Strin
         assert_eq!(ipc, 0, "readback unexpectedly submitted a stock command");
         b.check_stack();
     });
-    "Tuner settings matched stock callbacks. External tuner, delayed source switch, Bluetooth skips, USB/Disc session changes and Source OFF followed stock without echoing commands.".into()
+    // Observe the exact stock entry point for each shared player route.
+    for (front, status, command) in [(16, 4, 0x2038_a2cc), (6, 6, 0x203e_3a2c)] {
+        SourceFixture::new(image, state).run_scoped(|f| {
+            f.reset_stock();
+            f.set_stock_av(front, AVAIL_ALL, 2);
+            let b = &f.b;
+            let d = &b.d;
+            d.write(STSMNG_DISP + if front == 16 { 3 } else { 2 }, &[3]);
+            d.write(STSMNG_DISP + 0x1f6fc, &[status]);
+            d.put(command, 0xe12f_ff1e); // stop at the device boundary
+            d.flush_tb();
+            b.start();
+            b.present(0, true);
+            b.tick(3100);
+            let mut site = 1;
+            f.flush_if_dirty(&mut site);
+            let mut ops = Vec::new();
+            d.with_code_hook(command, command, |_| {
+                assert_eq!(b.s(BUSY), 0);
+                ops.push(d.reg(R0));
+            }, || {
+                b.dispatch_raw_swallowed(3200, 5, 9, 0);
+                b.tick(3210);
+                b.dispatch_raw_swallowed(3220, 6, 9, 0);
+                b.dispatch_raw_swallowed(3300, 5, 8, 0);
+                d.write(STSMNG_DISP, &[if front == 16 { 6 } else { 16 }]);
+                b.tick(3310);
+                b.dispatch_raw_swallowed(3320, 6, 8, 0);
+            });
+            assert_eq!(ops, [0], "steering crossed a source change on {front}");
+        });
+    }
+    "Tuner settings, external switches, unclaimed key readback, USB and disc steering, cancellation on route change and Source OFF passed.".into()
 }
 
 #[path = "../panel/src/artwork/jpeg/tests/fixtures.rs"]
@@ -1153,7 +1184,7 @@ pub(super) fn usb_art(image: &[u8], state: u32) -> String {
         show(3700, &mut site);
         assert!(raw() != plain);
         d.write(STSMNG_TEXT + 152, b"\x02\x09\x00Track B\0");
-        b.forward_key(5, 9, 0);
+        b.forward_key(5, 9, 125); // repeat without a Material down
         show(3740, &mut site);
         let next = raw();
         announce(2);
@@ -1255,6 +1286,37 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
             let _ = f.flush_if_dirty(&mut site);
             f.assert_player(focus);
         }
+        // Drop a queued Right on a phone change, a projection or call
+        // takeover, or a delayed drain.
+        for interrupt in 0..5 {
+            ms += 1200;
+            f.b.tick(ms);
+            f.flush_if_dirty(&mut site);
+            f.b.dispatch_raw_swallowed(ms + 10, 5, 9, 0);
+            match interrupt {
+                0 => f.set_android_auto(true, true, false),
+                1 => f.set_carplay(true, false),
+                2 => d.write(STSMNG_DISP, &[7]),
+                3 => d.write(STSMNG_COMMON + 0x4b5, &[3]),
+                _ => {}
+            }
+            let mut sent = 0;
+            d.with_code_hook(BT_CMD, BT_CMD, |_| sent += 1, || {
+                f.b.tick(ms + if interrupt == 4 { 600 } else { 20 });
+                f.b.dispatch_raw_swallowed(ms + 625, 6, 9, 125);
+            });
+            assert_eq!(sent, 0, "interrupted steering command {interrupt}");
+            f.set_android_auto(false, true, false);
+            d.write(STSMNG_COMMON + 0x8d5, &[3, 0]);
+            d.write(STSMNG_DISP, &[22]);
+            f.set_bt_phones();
+            f.flush_if_dirty(&mut site);
+        }
+        // A new press during a camera takeover goes to the stock dispatcher.
+        d.write(0xa040_3ade, &[1]);
+        f.b.forward_key(5, 9, 0);
+        f.b.forward_key(6, 9, 0);
+        d.write(0xa040_3ade, &[0]);
         // A second phone can have the same name and play the same item.
         // Neither a slot change nor a replacement in the original slot
         // may inherit an in-flight Next tap.
@@ -1280,7 +1342,7 @@ pub(super) fn bt_player(image: &[u8], state: u32, avh_call: u32) -> String {
         }
         f.b.check_stack();
     });
-    "CarPlay state 3, UTF-16 Bluetooth Now Playing, live capabilities, stock pause/play/next/previous IPC and cancellation of held skips across phone changes passed.".into()
+    "CarPlay state 3, UTF-16 Bluetooth Now Playing, live capabilities, stock pause/play/next/previous IPC, interrupted steering and held skips across phone changes passed.".into()
 }
 
 // Run the complete touch -> Material -> Task 31 -> radio dispatcher path.
@@ -1331,6 +1393,13 @@ pub(super) fn radio_player(image: &[u8], state: u32) -> usize {
             f.flush_if_dirty(&mut site);
             tap(3400, TILE_RADIO, &mut site);
             f.assert_player(focus);
+            for (ms, key, op) in [(3500, 8, 3), (3540, 9, 2)] {
+                b.dispatch_raw_swallowed(ms, 5, key, 0);
+                b.tick(ms + 10);
+                b.dispatch_raw_swallowed(ms + 20, 6, key, 0);
+                expect("steering seek", &[op]);
+                f.flush_if_dirty(&mut site);
+            }
             tap(3600, (592, 337), &mut site);
             expect("empty preset tap", &[]);
             tap(3800, (441, 337), &mut site);

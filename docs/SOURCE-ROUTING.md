@@ -134,7 +134,7 @@ helpers for Material Home's `MATERIAL_QUERY` and unavailable-source paths:
 
 ### Transport and policy
 
-Material follows hardware volume, mute, source and playback changes from receiver feedback. The physical button is handled once by the Pioneer task. If a selection fails, leaving the retry page restores the confirmed source. Disc and USB use distinct playback sessions. A Bluetooth command must still match the active registration and audio slot when dispatched.
+Material follows hardware volume, mute, source and playback changes from receiver feedback. Pioneer handles volume and mute. On a confirmed local media route, Material sends one skip or seek request per [directional press](NATIVE-INPUTS.md#steering-playback-controls). If a selection fails, leaving the retry page restores the confirmed source. Disc and USB use distinct playback sessions. A Bluetooth command must still match the active registration and audio slot when dispatched.
 
 * **`MATERIAL_TRANSPORT`** routes supported commands through
   `avh_source_transport`. Material uses the active source's capabilities

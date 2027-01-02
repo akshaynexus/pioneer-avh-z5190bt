@@ -147,6 +147,7 @@ pub const AVH_ACT_MIX_EFFECT: u32 = 150;
 pub const AVH_ACT_RADIO_PTY: u32 = 151;
 /// Answer the numeric comparison on screen: 1 accepts, 2 declines.
 pub const AVH_ACT_BT_PAIR: u32 = 152;
+pub const AVH_ACT_WHEEL_SETUP: u32 = 159;
 pub const AVH_ACT_WHEEL_ASSIGN: u32 = 157;
 pub const AVH_ACT_SCREEN_FIT: u32 = 158;
 pub const AVH_ACT_KEY_MEMO: u32 = 154;
@@ -325,9 +326,11 @@ pub struct NativeTelemetry {
     pub pair_ticket: u32,
     /// Six comparison digits. `u32::MAX` means Pioneer supplied none.
     pub pair_code: u32,
+    pub wheel_config: u16,
+    pub wheel_button: u16,
 }
 
-const _: () = assert!(size_of::<NativeTelemetry>() == 508);
+const _: () = assert!(size_of::<NativeTelemetry>() == 512);
 
 impl Default for NativeTelemetry {
     fn default() -> Self {
@@ -442,6 +445,8 @@ impl Default for NativeTelemetry {
             screen_fit: 0,
             pair_ticket: 0,
             pair_code: 0,
+            wheel_config: 0,
+            wheel_button: 0,
         }
     }
 }

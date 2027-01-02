@@ -856,11 +856,14 @@ fn native_all_settings_pages_keep_tile_centers_and_compact_bounds() {
         m.input(f_tok, Input::Down(x, y), ms).unwrap();
         m.input(f_tok, Input::Up(x, y), ms + 10).unwrap()
     };
-    let tile_xy = |i: usize, n: usize| -> (u16, u16) {
-        let h = (388 / n.div_ceil(2) as i32).min(96);
+    let tile_xy = |i: usize, n: usize, dense: bool| -> (u16, u16) {
+        let cols = if dense { 3 } else { 2 };
+        let pitch = if dense { 236 } else { 360 };
+        let w = if dense { 226 } else { 344 };
+        let h = (388 / n.div_ceil(cols) as i32).min(if dense { 126 } else { 96 });
         (
-            (284 + 360 * (i as i32 % 2)) as u16,
-            (78 + h * (i as i32 / 2) + h / 2) as u16,
+            (112 + pitch * (i % cols) as i32 + w / 2) as u16,
+            (78 + h * (i / cols) as i32 + h / 2) as u16,
         )
     };
     let mut ms = 10;
@@ -869,13 +872,13 @@ fn native_all_settings_pages_keep_tile_centers_and_compact_bounds() {
         ms += 30;
         assert_eq!(m.panel.page, Page::Settings);
         assert_compact_frame_clean(m.frame.as_ref().unwrap(), "settings-root");
-        let (gx, gy) = tile_xy(group_idx, catalog::groups().len() + 1);
+        let (gx, gy) = tile_xy(group_idx, catalog::groups().len() + 1, false);
         tap_xy(&mut m, gx, gy, ms);
         ms += 30;
         assert_eq!(m.panel.menu.current(), Some(View::Category(group_idx)));
         assert_compact_frame_clean(m.frame.as_ref().unwrap(), &format!("cat-{}", group.id));
         for (page_idx, section) in group.sections.iter().enumerate() {
-            let (px, py) = tile_xy(page_idx, group.sections.len());
+            let (px, py) = tile_xy(page_idx, group.sections.len(), group.sections.len() > 8);
             tap_xy(&mut m, px, py, ms);
             ms += 30;
             visited += 1;
@@ -889,7 +892,7 @@ fn native_all_settings_pages_keep_tile_centers_and_compact_bounds() {
     // Favorites tile at its existing center
     tap_xy(&mut m, 44, 423, ms);
     ms += 30;
-    let (fx, fy) = tile_xy(9, 10);
+    let (fx, fy) = tile_xy(9, 10, false);
     tap_xy(&mut m, fx, fy, ms);
     assert_eq!(m.panel.menu.current(), Some(View::Favorites));
     assert_compact_frame_clean(m.frame.as_ref().unwrap(), "favorites-empty");

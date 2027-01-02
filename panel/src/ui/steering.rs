@@ -1,5 +1,5 @@
-//! Live receiver feedback. Stock handles physical keys once. These touch
-//! actions use the same capabilities as the player and never replay a key.
+//! Live receiver feedback. Touch and steering use the player capabilities.
+//! The controller handles physical key ownership before events reach Rust.
 use super::{Act, Area, Command, Frame, Panel, View};
 #[cfg(any(test, target_os = "none"))]
 use crate::bridge::NativeTelemetry;
@@ -30,14 +30,32 @@ fn function(code: u8) -> Option<&'static str> {
     FUNCTIONS.iter().find(|p| p.0 == code).map(|p| p.1)
 }
 
+fn connection(config: u16) -> u8 {
+    match (config & 3, (config >> 8) & 3) {
+        (1, _) => 1,
+        (2, family @ 1..=2) => 1 + family as u8,
+        _ => 0,
+    }
+}
+
 impl Panel {
+    pub(crate) fn wheel_setup_request(&self) -> Option<(i32, i32)> {
+        let View::WheelSetup(target @ 1..=3) = self.menu.current()? else { return None };
+        let t = self.parked_receiver().ok()?;
+        (self.factory_home && self.page == Page::Settings && t.wheel_config & 0x8000 != 0
+            && connection(t.wheel_config) != target)
+            .then_some((target.into(), t.wheel_config.into()))
+    }
+
     fn wheel_editable(&self, slot: u8, mode: u8, from: u8) -> bool {
         self.factory_home
             && self.page == Page::Settings
             && matches!(mode, 2 | 3)
-            && function(from).is_some()
             && self.parked_receiver().is_ok_and(|t| {
-                t.wheel_mode == mode && t.wheel_keys.get(slot as usize) == Some(&from)
+                t.wheel_mode == mode
+                    && t.wheel_keys.get(slot as usize) == Some(&from)
+                    && (function(from).is_some()
+                        || (matches!(from, 0 | 0xff) && t.wheel_button == u16::from(slot) + 1))
             })
     }
 
@@ -60,10 +78,12 @@ impl Panel {
         self.page == Page::Settings
             && matches!(
                 self.menu.current(),
-                Some(View::WheelKey { .. } | View::Leaf("wheel_learn"))
+                Some(View::WheelKey { .. } | View::WheelSetup(_) | View::Leaf("wheel" | "wheel_learn"))
             )
             && self.telemetry.as_ref().is_some_and(|t| {
-                t.wheel_mode != fresh.wheel_mode
+                t.wheel_config != fresh.wheel_config
+                    || t.wheel_button != fresh.wheel_button
+                    || t.wheel_mode != fresh.wheel_mode
                     || t.wheel_keys != fresh.wheel_keys
                     || t.front_source != fresh.front_source
                     || t.parking_brake != fresh.parking_brake
@@ -142,18 +162,88 @@ impl Frame {
             }
         }
         let mode = m.telemetry.as_ref().map_or(0, |tel| tel.wheel_mode);
-        let caption = match mode {
-            1 => "External steering adapter",
-            2 | 3 => "Direct steering controls",
-            _ => "Press a button to check its response",
+        let caption = match m.last_volume_key {
+            Some(4 | 15) => "Last key · Volume up",
+            Some(3 | 16) => "Last key · Volume down",
+            Some(62) => "Last key · Mute",
+            Some(5) => "Last key · ATT",
+            _ => match mode {
+                1 => "External adapter",
+                2 | 3 => "Direct connection",
+                _ => "No confirmed setup",
+            },
         };
-        self.p.left(Area(124, 413, 422, 58), caption, 16, t.hint);
-        self.text_action(
-            Area(559, 414, 253, 56),
-            "Button assignments",
-            Act::Menu(Command::Open(View::Leaf("wheel_learn"))),
-            false,
-        );
+        self.p.left(Area(124, 413, 220, 58), caption, 16, t.hint);
+        self.wheel_tile(Area(350, 414, 198, 60), "Wheel setup", View::WheelSetup(0), true);
+        self.wheel_tile(Area(559, 414, 253, 60), "Button assignments", View::Leaf("wheel_learn"), false);
+    }
+
+    fn wheel_tile(&mut self, r: Area, title: &str, view: View, accent: bool) {
+        let t = self.p.t;
+        self.p.block(r, 21, if accent { t.shade } else { t.rail });
+        self.p.label(r, title, 19, if accent { t.on_shade } else { t.text });
+        self.cmd(r, Command::Open(view));
+    }
+
+    pub(super) fn wheel_setup_page(&mut self, m: &Panel, target: u8) {
+        self.header("Wheel setup", true, true);
+        let t = self.p.t;
+        let Ok(tel) = m.parked_receiver() else {
+            self.p.note(Area(116, 188, 690, 84), "Park and apply the parking brake to set up the wheel.", 20);
+            return;
+        };
+        if tel.wheel_config & 0x8000 == 0 {
+            self.p.note(Area(116, 188, 690, 84), "Waiting for steering settings from the receiver.", 20);
+            return;
+        }
+        let labels = ["Not configured", "With adapter", "Direct 1", "Direct 2"];
+        let current = connection(tel.wheel_config);
+        if target != 0 {
+            if m.wheel_setup_request().is_some() {
+                self.p.label(Area(116, 110, 696, 60), "Change steering connection?", 25, t.text);
+                self.p.label(Area(116, 174, 696, 68), &format!("{}  →  {}", labels[current as usize], labels[target as usize]), 26, t.key);
+                self.p.note(Area(116, 248, 696, 48), "Saved button assignments will be kept.", 18);
+                self.text_action(Area(126, 334, 245, 90), "Cancel", Act::Menu(Command::Back), false);
+                self.text_action(Area(390, 334, 410, 90), "Hold 2 seconds to apply", Act::Menu(Command::Confirm("wheel_setup")), true);
+            }
+            return;
+        }
+        self.p.left(Area(116, 76, 696, 46), "Connection", 21, t.text);
+        for i in 1..=3u8 {
+            let r = Area(114 + 236 * i32::from(i - 1), 128, 224, 80);
+            if current == i {
+                self.p.block(r, 21, t.shade);
+                self.p.label(r, labels[i as usize], 20, t.on_shade);
+            } else {
+                self.wheel_tile(r, labels[i as usize], View::WheelSetup(i), false);
+            }
+        }
+        let note = match current {
+            1 => "Your adapter supplies the button functions.",
+            2 | 3 if tel.wheel_mode < 2 => "Waiting for a matching button map from the receiver.",
+            2 | 3 => "Press a wheel button, then choose its function below.",
+            _ => "Choose your adapter or the direct profile for your wiring.",
+        };
+        self.p.note(Area(116, 216, 696, 54), note, 19);
+        if let Some(slot) = tel.wheel_button.checked_sub(1).filter(|&i| i < 40) {
+            let slot = slot as u8;
+            let from = tel.wheel_keys[slot as usize];
+            let mode = tel.wheel_mode;
+            if m.wheel_editable(slot, mode, from) {
+                self.p.label(Area(116, 280, 696, 66), &format!("Button {}  ·  {}",slot + 1, function(from).unwrap_or("Unassigned")), 24, t.key);
+                for (i,(to,name)) in [(3, "Volume down"), (4, "Volume up"), (0, "More functions")].into_iter().enumerate() {
+                    let r = Area(114 + 236 * i as i32, 360, 224, 88);
+                    if to != 0 && to == from {
+                        self.p.block(r, 21, t.rail);
+                        self.p.label(r, name, 19, t.hint);
+                    } else {
+                        self.wheel_tile(r, name, View::WheelKey { slot, mode, from, to }, to != 0);
+                    }
+                }
+                return;
+            }
+        }
+        self.wheel_tile(Area(184, 328, 560, 90), "View button assignments", View::Leaf("wheel_learn"), false);
     }
 
     pub(super) fn wheel_assignments(&mut self, m: &Panel) {
@@ -174,7 +264,7 @@ impl Frame {
                 ),
                 2 | 3 => (
                     "No learned buttons",
-                    "Complete steering calibration before assigning functions.",
+                    "Open Wheel setup and press the button you want to assign.",
                 ),
                 _ => (
                     "No button map available",
@@ -183,6 +273,7 @@ impl Frame {
             };
             self.p.label(Area(122, 178, 684, 66), title, 26, t.text);
             self.p.note(Area(124, 244, 680, 56), note, 17);
+            self.wheel_tile(Area(244, 332, 440, 86), "Wheel setup", View::WheelSetup(0), true);
             return;
         }
         let pages = count.div_ceil(8);
@@ -285,7 +376,7 @@ impl Frame {
             );
             self.p.label(
                 Area(120, 185, 690, 64),
-                &format!("{}  →  {}", function(from).unwrap(), function(to).unwrap()),
+                &format!("{}  →  {}", function(from).unwrap_or("Unassigned"), function(to).unwrap()),
                 25,
                 t.key,
             );

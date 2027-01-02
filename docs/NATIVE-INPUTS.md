@@ -16,6 +16,7 @@ These controls use the India AVH-Z5190BT, CVJ2791-G 8.11. Apply the parking brak
 | MIXTRAX | Short playback, display and cut-in effects, style, ten effect switches and Save custom | Play or pause a USB audio file. Stored Custom recall requires compatible cut-in status. |
 | Flash pattern | Sound 1–6, Bass 1–6, Random 1–3 and Off | Play or pause a USB audio file. |
 | Key illumination | Blue, Red, Orange, Green, White, Custom and Rainbow | Select Custom and wait for receiver feedback before changing color or brightness. Tap Memo to recall a color, or hold for two seconds and release to request a save. |
+| Steering wheel → Wheel setup | Select connection (With adapter, Direct 1, Direct 2) and identify direct buttons in Material | Park with the parking brake applied. Hold for two seconds to apply. |
 | Steering wheel → Button assignments | Change the function of a previously learned key | Requires a direct connection, matching button maps and an uninterrupted two-second hold. |
 
 Portable previews retain their local controls. On a receiver these values come directly from telemetry. Opening a page, restoring a profile or resetting local settings cannot issue a write. The separate QWERTY, QWERTZ and AZERTY layout preference remains local. The existing Pioneer camera controls and the Bluetooth PIN flow are separate.
@@ -79,6 +80,18 @@ The [receiver handler](../panel/port/avh811/mix.h) and [touch controls](../panel
 - Color uses steps 0–111 and brightness uses 1–20. The stock readback at `20559d70` and `20559dc8` and slider conversions at `20559354` and `205593ac` establish these limits. Mode and color add one in telemetry. Brightness passes through unchanged. The controller waits for all three values at status offsets `1c57e` through `1c580`. The RGB preview is available on portable builds only.
 - Page 37 of the AVH-Z5190BT manual describes holding Memo to store a custom color. The stock editor at `20559f64` assigns the Memo label (`087c`) to field 101. The group at `20cd9c7c` links the button images to control 121. The window callback at `20600d8c` routes held and released events to the two handlers above. They check elapsed milliseconds via `20423f44`. A short release at `20559300` sends command 130. A hold of at least 2,000 ms at `20559680` sends command 131 and suppresses recall on release.
 - Material sends one request on release inside Memo. Action 154 uses target 1 for recall and 2 for save. The expected value packs Custom mode 12, color and brightness in that order from the low byte up. Task 31 independently times the hold and cancels on a sampled change to any of these values. The receiver callback at `203d0e04` supplies the live color and brightness. The packet builder reports dispatch only. No separate save acknowledgement was identified, so the screen shows live readings and never reports that a color was saved.
+
+## Steering volume and setup
+
+Park and apply the parking brake. Open **Settings → Steering wheel** (also reachable from the top bar on **Settings**) and press the wheel volume buttons one at a time. “Last key” shows the most recent volume, mute or ATT press received on that page. The faceplate can produce the same report. Test the wheel by itself. “No confirmed setup” means the controller could not verify the connection or button map.
+
+**Wheel setup** lets you switch the steering connection (**With adapter**, **Direct 1**, **Direct 2**) and identify direct wheel buttons directly inside Material without opening Pioneer's Window 65. Changing the connection uses Pioneer's factory setters (`2038bebc` and `2038bed0`, action 159) after an uninterrupted two-second parked hold and preserves both saved assignment banks. On a direct profile, the `avh_wheel_stage` hook (`20460760`) observes the first raw type-4 input sample only while on Material's wheel screens, so you can press any wheel button (including previously unassigned `0x00` or `0xff` slots) and assign **Volume down**, **Volume up**, or any of the 14 Window 65 functions with a two-second parked hold. Recheck during music and a call. Pioneer chooses the active volume and handles repeats. Material never sends a second volume command.
+
+## Steering playback controls
+
+Pioneer maps physical inputs to functions before the Material dispatcher sees them. On Material Home, in the player and in settings, Left (8) and Right (9) request Previous and Next for Bluetooth, USB and disc, or Seek down and Seek up for radio. The current playback report must offer the corresponding control. A held button sends one command. Fast-forward and rewind on hold are unavailable in Material.
+
+The controller claims the initial press and consumes its repeats and release. It uses the same Task 31 queue and route checks as touch. A change of phone, source or session, a delayed dispatch over 500 ms, or an interruption can cancel the request. Pioneer retains volume, mute, source, calls, projection and any unclaimed input. A missing steering map does not establish that a physical key reached the dispatcher. Check for key events in the exported log before changing assignments.
 
 ## Steering button assignments
 

@@ -83,6 +83,9 @@ stock_radio_freq = 0x2038292c;
 stock_radio_ps = 0x203828c8;
 stock_radio_pty = 0x20382914;
 stock_radio_pty_group = 0x203828fc;
+stock_wheel_stage = 0x2044a0d8;
+stock_wheel_connection_set = 0x2038bebc;
+stock_wheel_family_set = 0x2038bed0;
 stock_wheel_table = 0x204605c8;
 stock_wheel_assign = 0x204617f4;
 stock_bt_connected = 0x2036b670;
@@ -289,7 +292,7 @@ stock_art_spare = 0x20372060;
 
 SECTIONS {
     .text : ALIGN(16) {
-        KEEP(*(.text.avh_construct .text.avh_dispatch .text.avh_drain .text.avh_present .text.avh_pair_prompt .text.avh_pair_result))
+        KEEP(*(.text.avh_construct .text.avh_dispatch .text.avh_drain .text.avh_present .text.avh_pair_prompt .text.avh_pair_result .text.avh_wheel_stage))
         *(.text .text.*)
     } > XIP
     .rodata : ALIGN(64) {

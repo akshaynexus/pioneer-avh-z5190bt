@@ -43,7 +43,7 @@ const HEAP_BRK: u32 = 0xa064_81c8;
 const STOCK_MORECORE: u32 = 0x05eb74;
 const STOCK_FREE: u32 = 0x55521c;
 const STOCK_MALLOC: u32 = 0x555230;
-const TELEMETRY_BYTES: usize = 508;
+const TELEMETRY_BYTES: usize = 512;
 const MSG: u32 = OUT + 0x100;
 const PIXELS: usize = 840 * 480 * 4;
 const FRAMES: [u32; 2] = [0xa9a2_52e0, 0xa9ba_eee0];
@@ -278,7 +278,7 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
             "erased stock_{name}"
         );
     }
-    assert_eq!(expected.len(), 275, "stock ABI changed");
+    assert_eq!(expected.len(), 278, "stock ABI changed");
     // These adjacent getters can be accidentally swapped without changing
     // the set of branch destinations.
     for (name, vma) in [
@@ -338,6 +338,9 @@ fn verify_stock_bindings(image: &[u8], avh_call: u32) {
         ("radio_setting", 0x2038_c084),
         ("radio_pty", 0x2038_2914),
         ("radio_pty_group", 0x2038_28fc),
+        ("wheel_stage", 0x2044_a0d8),
+        ("wheel_connection_set", 0x2038_bebc),
+        ("wheel_family_set", 0x2038_bed0),
         ("wheel_table", 0x2046_05c8),
         ("wheel_assign", 0x2046_17f4),
         ("auto_mix", 0x2042_5f14),
@@ -443,6 +446,7 @@ fn verify_packaged_sites(image: &[u8]) -> PackagedMeta {
     let present1_dst = decode_arm_bl(B + PRESENT[1], read_u32(image, PRESENT[1] as usize));
     for (name, dst) in [
         ("avh_dispatch", dispatch_dst),
+        ("avh_wheel_stage", decode_arm_bl(B + 0x362160, read_u32(image, 0x362160))),
         ("avh_drain", drain_dst),
         ("avh_present[0]", present0_dst),
         ("avh_present[1]", present1_dst),
@@ -1399,8 +1403,8 @@ fn volume_osd(image: &[u8], state: u32, avh_call: u32) -> String {
             hud[66 * 840 * 4..] == home[66 * 840 * 4..],
             "HUD displaced Material Home"
         );
-        let pixel = |frame: &[u8], x: usize| read_u32(frame, (49 * 840 + x) * 4);
-        assert_eq!(pixel(&hud, 270) == pixel(&hud, 570), mode == 2);
+        let pixel = |frame: &[u8], x: usize| read_u32(frame, (40 * 840 + x) * 4);
+        assert_eq!(pixel(&hud, 270) == pixel(&hud, 520), mode == 2);
         d.write(STSMNG_DISP_BASE0 + 0x28, &[32]);
         let next_mute = if win == 24 { 3 } else { 1 };
         d.write(STSMNG_DISP_BASE0 + 0x1c492, &[next_mute]);
@@ -1410,7 +1414,7 @@ fn volume_osd(image: &[u8], state: u32, avh_call: u32) -> String {
         let updated = b.present(0, true);
         retained();
         assert!(updated != hud);
-        assert_ne!(pixel(&updated, 480), pixel(&updated, 570));
+        assert_ne!(pixel(&updated, 460), pixel(&updated, 520));
         overlay(false);
         b.tick(4167);
         assert!(

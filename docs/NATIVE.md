@@ -31,7 +31,7 @@ The [receiver inventory](MATERIAL-PARITY.md) covers 65 settings pages and identi
 | [Brightness](LIGHT.md) | Day starts at 48/48 and Night at 14/48. Sunlight temporarily requests 48/48. Pioneer applies its own thermal limit. The UI separates requested brightness from reported drive duty. |
 | Clock | [Review a receiver change](LIGHT.md#setting-receiver-time) or use a local offset. An invalid reading or more than 90 seconds without a minute change hides the clock and pauses scheduling. |
 | Video and display | [Disc playback and screen fit](NATIVE-VIDEO.md) follow the active input. [Key illumination](NATIVE-INPUTS.md) includes Custom adjustment and Memo. |
-| Steering and volume | [Button assignments](NATIVE-INPUTS.md#steering-button-assignments) supports previously learned direct inputs. Material reads steering feedback without replaying keys. Master volume, mute and [guidance levels](NATIVE-GUIDANCE.md) have separate eligibility checks. |
+| Steering and volume | [Button assignments](NATIVE-INPUTS.md#steering-button-assignments) supports previously learned direct inputs. Material handles track and seek buttons once per press while a local player or tuner is available. Master volume, mute and [guidance levels](NATIVE-GUIDANCE.md) have separate eligibility checks. |
 
 A detected lock during a Stage or tone press cancels the edit. Loading a sound profile or resetting preferences preserves live Stage and tone values and restrictions. Those actions can still change EQ and subwoofer settings. Display reset and active-source dimmer changes can request brightness. [See the control details](SETTINGS.md).
 

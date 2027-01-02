@@ -360,6 +360,8 @@ static bool fault(uc_engine *u, uc_mem_type type, uint64_t a, int n,
     }
   return false;
 }
+static unsigned *steering_counts;
+static unsigned volume_steps[2];
 static void event(uc_engine *u, uint64_t a, unsigned n, void *d) {
   (void)n;
   (void)d;
@@ -390,6 +392,13 @@ static void event(uc_engine *u, uint64_t a, unsigned n, void *d) {
     return;
   }
   if (a == BT_SEND) {
+    if (steering_counts) {
+      unsigned h = word(reg(UC_ARM_REG_R0));
+      if ((h & 0xffffff) == (38u << 16 | 16u))
+        steering_counts[h >> 24]++;
+      if ((h >> 16 & 255) == 45 && (h >> 24) < 2)
+        volume_steps[h >> 24]++;
+    }
     bt_command();
     return;
   }
@@ -467,7 +476,7 @@ static void raster(uc_engine *u, uint64_t offset, unsigned size, uint64_t addr,
   }
 }
 #endif
-static void init(const char *image) {
+static void init(const char *image, bool test) {
   uc_hook h;
   CHECK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &cpu));
   CHECK(uc_ctl_set_cpu_model(cpu, UC_CPU_ARM_CORTEX_A9));
@@ -529,8 +538,9 @@ static void init(const char *image) {
   CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, DISPATCH, DISPATCH));
   if (phone)
     CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, AAP_SHOW, AAP_SHOW));
-  if (bt_port) {
+  if (bt_port || (test && state))
     CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, BT_SEND, BT_SEND));
+  if (bt_port) {
     CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, SELECT_SOURCE,
                       SELECT_SOURCE));
   }
@@ -863,6 +873,13 @@ static void display(bool test, bool bench) {
       if (e.type == SDL_KEYDOWN && !e.key.repeat && !held &&
           (e.key.keysym.sym == SDLK_h || e.key.keysym.sym == SDLK_HOME))
         phone_on ? phone_send(HIDE, 0, 0) : home_key();
+      // One physical button press per keystroke, using the stock producer.
+      if (e.type == SDL_KEYDOWN && !e.key.repeat && !held && !phone_on && material() &&
+          (e.key.keysym.sym == SDLK_LEFT || e.key.keysym.sym == SDLK_RIGHT)) {
+        unsigned code = e.key.keysym.sym == SDLK_LEFT ? 8 : 9;
+        input(0x20423fd8, 1, 0, code);
+        input(0x20423fd8, 0, 0, code);
+      }
       if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
         held = true;
         x = SDL_clamp(e.button.x, 0, view_w - 1) + crop;
@@ -961,6 +978,79 @@ static unsigned phone_region(int x0, int y0, int x1, int y1) {
   return result;
 }
 #endif
+// Simulate a learned direct input, one layer before the key producer.
+// Only guest RAM is involved. The speaker and phone are absent.
+static void exercise_volume(void) {
+  unsigned sp = reg(UC_ARM_REG_SP) - 64, orig = sp + 64;
+  unsigned saved[5];
+  CHECK(uc_mem_read(cpu, sp, saved, sizeof saved));
+  unsigned map = 0xa0086290, prior = word(map + 40);
+  verify((word(map) & 255) == 0x61, "First direct steering input");
+  CHECK(uc_reg_write(cpu, UC_ARM_REG_SP, &sp));
+  for (unsigned i = 0; i < 5; i++)
+    put(sp + i * 4, 0);
+  const unsigned sources[] = {BT_SOURCE, 7, 2};
+  for (unsigned i = 0; i < 3; i++) {
+    for (unsigned j = 0; j < 2; j++) {
+      unsigned bank = BT_STATUS + j * BT_STATUS_SIZE;
+      bt_byte(bank, sources[i]);
+      bt_byte(bank + 0x28, 12);
+      bt_byte(bank + 0x1c492, 1);
+    }
+    advance(1400);
+    for (unsigned code = 3; code <= 4; code++) {
+      bt_byte(map + 40, code);
+      put(sp, 0x01040061); // direct press, input 0x61, first sample
+      input(0x20460604, sp, 0, 0);
+      advance(110);
+      put(sp, 0x00040061);
+      input(0x20460604, sp, 0, 0);
+      advance(490);
+      verify(volume_steps[1] == i + 1 && volume_steps[0] == i + (code == 4),
+             code == 3 ? "Wheel Volume down once" : "Wheel Volume up once");
+    }
+  }
+  put(map + 40, prior);
+  CHECK(uc_mem_write(cpu, sp, saved, sizeof saved));
+  CHECK(uc_reg_write(cpu, UC_ARM_REG_SP, &orig));
+}
+
+// Observe the real controller's outgoing Bluetooth player IPC. Updating
+// track text alone cannot tell us whether a button sent a command twice.
+static void exercise_steering(void) {
+  unsigned counts[256] = {0};
+  bt_line("begin");
+  bt_line("state 1 0 1 1 0 020000000001");
+  bt_line("phone 1 192 020000000002 Phone");
+  bt_line("media 3 10 240 0 0");
+  bt_line("title Track A");
+  bt_line("end");
+  advance(1800);
+  verify(material() && (word(BT_STATUS) & 255) == BT_SOURCE,
+         "Bluetooth playing on Material Home");
+  steering_counts = counts;
+  for (unsigned key = 8; key <= 9; key++) {
+    input(0x20423fd8, 1, 0, key);
+    if (key == 8) {
+      advance(125);
+      input(0x20423fd8, 1, 125, key);
+      advance(125);
+    }
+    input(0x20423fd8, 0, key == 8 ? 125 : 0, key);
+    advance(350);
+    verify(counts[1] == 1 && counts[0] == key - 8,
+           key == 8 ? "Left sent Previous once" : "Right sent Next once");
+  }
+  exercise_volume();
+  steering_counts = NULL;
+  unsigned total = 0;
+  for (unsigned i = 0; i < 256; i++)
+    total += counts[i];
+  printf("Bluetooth steering: %u previous, %u next, %u total\n", counts[1],
+         counts[0], total);
+  verify(material() && counts[1] == 1 && counts[0] == 1 && total == 2,
+         "One track command per steering press including repeats");
+}
 static void exercise(void) {
   if (state) {
     tap(544, 43);
@@ -1057,6 +1147,8 @@ static void exercise(void) {
       media->art_revision++;
       advance(500);
       verify(material() && frame() && frame()[0] != themed, "EQ clears the previous album theme");
+      // End the read-only desktop mirror before testing the receiver's own player.
+      media->seq = 0;
       tap(58, 48);
       for (unsigned side = 0; side < 2; ++side) {
         const unsigned page = side ? MATERIAL_PAGE_ANDROID_AUTO : MATERIAL_PAGE_CARPLAY;
@@ -1093,6 +1185,8 @@ static void exercise(void) {
       }
     }
 #endif
+    if (!bt_port && !phone)
+      exercise_steering();
   } else {
     tap(646, 414);
     verify(home() && text_pixels(200) > 100, "Factory AV source grid");
@@ -1193,7 +1287,7 @@ int main(int argc, char **argv) {
   if (port)
     bt_port = atoi(port);
   phone_open();
-  init(image);
+  init(image, test);
   SDL_Thread *guard = SDL_CreateThread(watchdog, "vm-watchdog", NULL);
   if (!guard)
     return 1;

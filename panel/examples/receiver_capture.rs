@@ -89,9 +89,15 @@ impl Task {
         self.event(3, x, y);
         assert_ne!(self.info[11] & 1, 0, "no frame after tap ({x},{y})");
     }
-    fn tile(&mut self, i: usize, n: usize) {
-        let h = (388 / n.div_ceil(2) as u32).min(96);
-        self.tap(284 + 360 * (i as u32 % 2), 78 + h * (i as u32 / 2) + h / 2);
+    fn tile(&mut self, i: usize, n: usize, dense: bool) {
+        let cols = if dense { 3 } else { 2 };
+        let pitch = if dense { 236 } else { 360 };
+        let w = if dense { 226 } else { 344 };
+        let h = (388 / n.div_ceil(cols) as u32).min(if dense { 126 } else { 96 });
+        self.tap(
+            112 + pitch * (i % cols) as u32 + w / 2,
+            78 + h * (i / cols) as u32 + h / 2,
+        );
     }
     fn capture(&mut self, name: &str) {
         self.key(100);
@@ -402,10 +408,10 @@ fn main() {
     t.tap(44, 423);
     t.capture("settings");
     for (group, g) in catalog::groups().iter().enumerate() {
-        t.tile(group, catalog::groups().len() + 1);
+        t.tile(group, catalog::groups().len() + 1, false);
         t.capture(&format!("settings/group-{}", g.id));
         for (i, p) in g.sections.iter().enumerate() {
-            t.tile(i, g.sections.len());
+            t.tile(i, g.sections.len(), g.sections.len() > 8);
             assert_eq!(t.info[9], 4);
             assert_eq!(t.info[10], catalog::detail_code(p.id), "{}", p.id);
             assert!(t.pages.insert(t.info[10]));
@@ -420,9 +426,9 @@ fn main() {
         println!("ARM  {} / {} detailed pages", g.title, g.sections.len());
     }
     assert_eq!(t.pages.len(), 65);
-    t.tile(9, 10);
+    t.tile(9, 10, false);
     t.capture("favorites");
-    t.tile(0, 1);
+    t.tile(0, 1, false);
     assert_eq!(t.info[10], 8);
     t.key(15);
     t.key(15);

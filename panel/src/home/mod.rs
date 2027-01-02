@@ -452,6 +452,7 @@ impl Home {
             detail: match (self.panel.page, self.panel.menu.current()) {
                 (Page::Settings, Some(View::Leaf(id))) => avh_state::catalog::detail_code(id),
                 (Page::Settings, Some(View::Dial)) => avh_state::catalog::detail_code("calls"),
+                (Page::Settings, Some(View::WheelSetup(_))) => avh_state::catalog::detail_code("wheel"),
                 (Page::Settings, Some(View::WheelKey { .. })) => {
                     avh_state::catalog::detail_code("wheel_learn")
                 }
@@ -515,6 +516,11 @@ impl Home {
         if self.focus == 0 {
             return 0;
         }
+        if self.panel.page != Page::Settings
+            || self.panel.menu.current() != Some(View::Leaf("wheel"))
+        {
+            self.panel.last_volume_key = None;
+        }
         // Reuse the existing 840x480 Pixmap buffer in place to avoid 1.61 MiB
         // alloc/free churn and double-fill on every touch or redraw.
         let prev = self.frame.take().map(|f| f.p.pixels);
@@ -575,6 +581,7 @@ impl Home {
                     | View::UpdateReview
                     | View::ClockReview { .. }
                     | View::RadioScan { .. }
+                    | View::WheelSetup(_)
                     | View::WheelKey { .. }
             )
         ) {
@@ -1285,7 +1292,7 @@ impl Home {
                     }
                     return self.paint();
                 }
-                Act::Menu(Command::Confirm("wheel_assign")) => {
+                Act::Menu(Command::Confirm(command @ ("wheel_assign" | "wheel_setup"))) => {
                     if self.focus == 0
                         || !at.is_some_and(|ms| {
                             (2_000..=15_000).contains(&ms.wrapping_sub(self.press_started_ms))
@@ -1293,8 +1300,12 @@ impl Home {
                     {
                         return self.paint();
                     }
-                    if let Some((target, stamp)) = self.panel.wheel_request() {
-                        let op = crate::bridge::AVH_ACT_WHEEL_ASSIGN;
+                    let (op, request) = if command == "wheel_setup" {
+                        (crate::bridge::AVH_ACT_WHEEL_SETUP, self.panel.wheel_setup_request())
+                    } else {
+                        (crate::bridge::AVH_ACT_WHEEL_ASSIGN, self.panel.wheel_request())
+                    };
+                    if let Some((target, stamp)) = request {
                         if !self.native_actions.iter().any(|a| a.0 == op) {
                             self.queue_native_action(op, target, stamp);
                         }
@@ -2327,7 +2338,7 @@ impl Home {
             // Promote only a completed on-target release. The native ten-pixel
             // edge tolerance for ordinary taps must never authorize a write.
             let act = match act {
-                Act::Menu(Command::Confirm("wheel_assign"))
+                Act::Menu(Command::Confirm("wheel_assign" | "wheel_setup"))
                     if self
                         .frame
                         .as_ref()

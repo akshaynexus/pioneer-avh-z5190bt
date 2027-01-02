@@ -218,6 +218,7 @@ pub struct Panel {
     pub master_vol: Option<u8>,
     pub mute_mode: u8,
     pub vol_hud_active: bool,
+    pub last_volume_key: Option<u8>,
     /// Waiting for fresh call telemetry after a deliberate tap.
     pub call_pending: bool,
     pub pair_pending: bool,
@@ -2144,64 +2145,36 @@ impl Frame {
         use crate::bridge::{AVH_MUTE_ATT, AVH_MUTE_MUTED};
         let t = self.p.t;
         let muted = m.mute_mode == AVH_MUTE_MUTED;
-        let is_att = m.mute_mode == AVH_MUTE_ATT;
-        // Soft Material You outer tonal halo + crisp accent border + pill surface (all y < 66).
-        self.p
-            .block(Area(222, 2, 396, 64), 30, tint(t.key, t.canvas, 22));
-        self.p
-            .block(Area(226, 5, 388, 58), 28, tint(t.key, t.rail, 58));
-        self.p.block(Area(228, 7, 384, 54), 26, t.rail);
-        self.p
-            .dot(250, 23, 12., if muted { t.track } else { t.shade });
-        self.p.icon(
-            Icon::Symbol('\u{e050}'),
-            250,
-            23,
-            16,
-            if muted { t.hint } else { t.on_shade },
-        );
-        let title = if muted {
-            "Muted".into()
-        } else if is_att {
-            match m.master_vol {
-                Some(v) => format!("ATT  ·  Volume {v} / 40"),
-                None => "ATT (-20 dB)".into(),
-            }
-        } else if let Some(v) = m.master_vol {
-            format!("Volume {v} / 40")
+        let att = m.mute_mode == AVH_MUTE_ATT;
+        // Replace the title and its actions as a unit. Never leave a partial
+        // title or an invisible Pioneer shortcut under the meter.
+        self.hits
+            .retain(|(r, _)| r.1 >= 66 || r.0 >= 624 || r.0 + r.2 <= 102);
+        self.p.block(Area(102, 0, 522, 66), 0, t.canvas);
+        self.p.block(Area(110, 14, 510, 52), 26, t.rail);
+        let level = m.master_vol.filter(|&v| v <= 40);
+        let ink = if muted { t.hint } else { t.key };
+        self.p.icon(Icon::Symbol('\u{e050}'), 143, 40, 30, ink);
+        if muted {
+            self.p.guide_line(&[(132, 29), (154, 51)], 5., t.rail);
+            self.p.guide_line(&[(131, 30), (153, 52)], 2., ink);
+        }
+        let label = if muted {
+            "Muted"
+        } else if att {
+            "ATT"
         } else {
-            "Master Volume".into()
+            "Volume"
         };
-        self.p.label(
-            Area(266, 10, 326, 26),
-            &title,
-            18,
-            if muted || is_att { t.key } else { t.text },
-        );
-        let track = Area(254, 44, 332, 10);
-        self.p.block(track, 5, t.track);
-        // Subtle quarter-scale tick dividers along the track (avoiding x=270 / x=570).
-        for frac in [1, 2, 3] {
-            let tx = track.0 + (track.2 * frac) / 4;
-            self.p.block(
-                Area(tx, track.1 + 2, 2, track.3 - 4),
-                1,
-                tint(t.rail, t.track, 55),
-            );
+        self.p.left(Area(168, 14, 80, 52), label, 19, t.text);
+        let track = Area(254, 34, 280, 12);
+        self.p.block(track, 6, t.track);
+        if let Some(v) = level.filter(|&v| v > 0 && !muted) {
+            let fill = i32::from(v) * 7;
+            self.p.block(Area(track.0, track.1, fill, track.3), 6, ink);
         }
-        if !muted {
-            let vol = i32::from(m.master_vol.unwrap_or(0).min(40));
-            let fill = (track.2 * vol + 20) / 40;
-            if fill > 0 {
-                self.p
-                    .block(Area(track.0, track.1, fill, track.3), 5, t.key);
-                if fill >= 10 && fill <= track.2 - 6 {
-                    let tip_x = track.0 + fill;
-                    self.p.dot(tip_x, track.1 + 5, 6.5, t.key);
-                    self.p.dot(tip_x, track.1 + 5, 2.8, t.on_key);
-                }
-            }
-        }
+        let value = level.map_or_else(|| "—".into(), |v| format!("{v}"));
+        self.p.label(Area(544, 14, 64, 52), &value, 30, ink);
     }
     fn phone(&mut self, m: &Panel, mode: Mode) {
         use avh_state::wireless::Signal;

@@ -161,9 +161,13 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         });
     }
     if home.panel.wheel_interrupted(&snap) {
-        home.native_actions
-            .retain(|a| a.0 != crate::bridge::AVH_ACT_WHEEL_ASSIGN);
-        while matches!(home.panel.menu.current(), Some(View::WheelKey { .. })) {
+        home.native_actions.retain(|a| {
+            !matches!(
+                a.0,
+                crate::bridge::AVH_ACT_WHEEL_ASSIGN | crate::bridge::AVH_ACT_WHEEL_SETUP
+            )
+        });
+        while matches!(home.panel.menu.current(), Some(View::WheelKey { .. } | View::WheelSetup(1..))) {
             home.panel.menu_action(crate::menu::Command::Back, 0);
         }
     }
@@ -318,6 +322,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
                         | View::AutoEqReview
                         | View::UpdateReview
                         | View::ClockReview { .. }
+                        | View::WheelSetup(_)
                         | View::WheelKey { .. }
                         | View::RadioScan { .. }
                 ) | Some(View::Choices(
@@ -415,6 +420,17 @@ pub(super) fn push_log(home: &mut Home, ms: u32, tag: u8, a: u8, b: u8, val: u32
     log.push_back(line);
     if home.focus != 0
         && home.panel.page == Page::Settings
+        && home.panel.menu.current() == Some(View::Leaf("wheel"))
+        && tag == crate::bridge::AVH_LOG_KEY
+        && a == 5
+        && b == 0
+        && matches!(val, 3..=5 | 15 | 16 | 62)
+    {
+        home.panel.last_volume_key = Some(val as u8);
+        return Ok(home.paint());
+    }
+    if home.focus != 0
+        && home.panel.page == Page::Settings
         && home.panel.menu.current() == Some(View::Leaf("debug_log"))
     {
         Ok(home.paint())
@@ -461,10 +477,10 @@ pub unsafe extern "C" fn material_native_catalog(
     })
 }
 
-/// Push live 508-byte hardware telemetry snapshot into Rust.
+/// Push live 512-byte hardware telemetry snapshot into Rust.
 ///
 /// # Safety
-/// `t` must point to a readable, aligned `NativeTelemetry` of 508 bytes.
+/// `t` must point to a readable, aligned `NativeTelemetry` of 512 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn material_native_telemetry(
     focus: u32,
@@ -1431,7 +1447,7 @@ mod tests {
 
     #[test]
     fn telemetry_layout_is_exact_500_bytes() {
-        assert_eq!(size_of::<NativeTelemetry>(), 508);
+        assert_eq!(size_of::<NativeTelemetry>(), 512);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, screen_fit), 496);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, pair_ticket), 500);
         assert_eq!(core::mem::offset_of!(NativeTelemetry, pair_code), 504);
@@ -1528,7 +1544,7 @@ mod tests {
         assert_eq!(material_native_volume(1, 20, AVH_MUTE_CLEAR, 1), STATE);
         assert_eq!(material_native_log(100, AVH_LOG_BOOT, 1, 0, 0), STATE);
         unsafe {
-            assert_eq!(material_native_telemetry(1, ptr::null(), 508), INVALID);
+            assert_eq!(material_native_telemetry(1, ptr::null(), 512), INVALID);
             assert_eq!(
                 material_native_action_take(1, ptr::null_mut(), &mut a0, &mut a1),
                 INVALID
@@ -1592,9 +1608,9 @@ mod tests {
             assert_eq!(material_native_telemetry(focus, &tel, 400), INVALID);
             assert_eq!(material_native_telemetry(focus, &tel, 428), INVALID);
             assert_eq!(material_native_telemetry(focus, &tel, 416), INVALID);
-            assert_eq!(material_native_telemetry(focus + 1, &tel, 508), STALE);
-            assert_eq!(material_native_telemetry(focus, &tel, 508), FRAME);
-            assert_eq!(material_native_telemetry(focus, &tel, 508), 0);
+            assert_eq!(material_native_telemetry(focus + 1, &tel, 512), STALE);
+            assert_eq!(material_native_telemetry(focus, &tel, 512), FRAME);
+            assert_eq!(material_native_telemetry(focus, &tel, 512), 0);
         }
         {
             let guard = APP.lock();
@@ -1630,7 +1646,7 @@ mod tests {
             assert_eq!(material_native_volume(focus, 15, AVH_MUTE_CLEAR, 1), BUSY);
             assert_eq!(material_native_log(500, AVH_LOG_BOOT, 0, 0, 0), BUSY);
             unsafe {
-                assert_eq!(material_native_telemetry(focus, &tel, 508), BUSY);
+                assert_eq!(material_native_telemetry(focus, &tel, 512), BUSY);
                 assert_eq!(
                     material_native_action_take(focus, &mut op, &mut a0, &mut a1),
                     BUSY

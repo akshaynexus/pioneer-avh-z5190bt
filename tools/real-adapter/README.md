@@ -35,6 +35,8 @@ Wi-Fi modes.
    window with the phone.
 3. Deleting a phone in the window also removes it from the computer.
 
+With Material visible and a Bluetooth track playing, press **Left** or **Right** to simulate the steering buttons. The window sends one Previous or Next command per press. These shortcuts are inactive while the projection screen is visible.
+
 Each run writes `logs/latest/`: `receiver.log` is the Linux side with every
 kernel message, `adapter.log` the USB traffic, `bluetooth.log` the phone side
 and `window.log` the interface.

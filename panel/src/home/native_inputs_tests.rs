@@ -438,6 +438,119 @@ fn mixtrax_requires_usb_audio_and_waits_for_receiver_feedback() {
 }
 
 #[test]
+fn wheel_setup_needs_parking_and_captures_unassigned_buttons() {
+    use crate::bridge::{AVH_ACT_WHEEL_ASSIGN, AVH_ACT_WHEEL_SETUP};
+    use crate::home::{Input, STATE};
+    let mut m = settings(View::Leaf("wheel"));
+    let f = m.focus;
+    let base = NativeTelemetry {
+        wheel_config: 0x8000,
+        ..parked()
+    };
+    push_telemetry(&mut m, f, base).unwrap();
+    super::push_log(&mut m, 140, crate::bridge::AVH_LOG_KEY, 5, 0, 4).unwrap();
+    assert_eq!(m.panel.last_volume_key, Some(4));
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "steering page");
+
+    // Open in-Material Wheel setup and select Direct 1 (target 2).
+    hit(&mut m, Act::Menu(Command::Open(View::WheelSetup(0))), 200);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "wheel setup page");
+    hit(&mut m, Act::Menu(Command::Open(View::WheelSetup(2))), 300);
+    assert_compact_frame_clean(m.frame.as_ref().unwrap(), "wheel setup confirm");
+
+    let apply_setup = Act::Menu(Command::Confirm("wheel_setup"));
+    let (x, y) = m.frame.as_ref().unwrap().center(apply_setup).unwrap();
+    let (x, y) = (x as u16, y as u16);
+
+    // Too-short hold does not emit an action.
+    m.input(f, Input::Down(x, y), 400).unwrap();
+    m.input(f, Input::Up(x, y), 2399).unwrap();
+    assert_eq!(take_action(&mut m, f), Ok(None));
+
+    // Releasing parking brake during the hold cancels it.
+    m.input(f, Input::Down(x, y), 3000).unwrap();
+    push_telemetry(
+        &mut m,
+        f,
+        NativeTelemetry {
+            parking_brake: 1,
+            ..base
+        },
+    )
+    .unwrap();
+    assert_eq!(m.input(f, Input::Up(x, y), 5100), Err(STATE));
+    assert_eq!(take_action(&mut m, f), Ok(None));
+    assert!(m.frame.as_ref().unwrap().center(apply_setup).is_none());
+
+    // Valid 2-second parked hold emits AVH_ACT_WHEEL_SETUP(2, 0x8000).
+    assert_eq!(m.panel.menu.current(), Some(View::WheelSetup(0)));
+    push_telemetry(&mut m, f, base).unwrap();
+    hit(&mut m, Act::Menu(Command::Open(View::WheelSetup(2))), 5300);
+    let (x, y) = m.frame.as_ref().unwrap().center(apply_setup).unwrap();
+    let (x, y) = (x as u16, y as u16);
+    m.input(f, Input::Down(x, y), 5400).unwrap();
+    m.input(f, Input::Up(x, y), 7400).unwrap();
+    assert_eq!(
+        take_action(&mut m, f),
+        Ok(Some((AVH_ACT_WHEEL_SETUP, 2, 0x8000)))
+    );
+
+    // Once Direct 1 is active, pressing an unassigned (0x00 or 0xff) wheel
+    // button offers quick Volume down / Volume up / More functions right in Material.
+    for empty in [0u8, 0xff] {
+        let mut keys = [0u8; 40];
+        keys[4] = empty;
+        let captured = NativeTelemetry {
+            wheel_config: 0x8102,
+            wheel_mode: 2,
+            wheel_button: 5,
+            wheel_keys: keys,
+            ..parked()
+        };
+        push_telemetry(&mut m, f, captured).unwrap();
+        assert_eq!(m.panel.menu.current(), Some(View::WheelSetup(0)));
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), "wheel setup captured");
+        let assign_vol_up = Act::Menu(Command::Open(View::WheelKey {
+            slot: 4,
+            mode: 2,
+            from: empty,
+            to: 4,
+        }));
+        hit(&mut m, assign_vol_up, 8100);
+        let apply_key = Act::Menu(Command::Confirm("wheel_assign"));
+        let (kx, ky) = m.frame.as_ref().unwrap().center(apply_key).unwrap();
+        let (kx, ky) = (kx as u16, ky as u16);
+        m.input(f, Input::Down(kx, ky), 8200).unwrap();
+        m.input(f, Input::Up(kx, ky), 10200).unwrap();
+        assert_eq!(
+            take_action(&mut m, f),
+            Ok(Some((
+                AVH_ACT_WHEEL_ASSIGN,
+                4,
+                4 | (i32::from(empty) << 8) | (2 << 16)
+            )))
+        );
+    }
+
+    // Verify 3-column submenu layout for dense categories (Speaker setup & System)
+    // and top-bar Steering wheel shortcut on Settings root render cleanly.
+    let mut root = native_opened();
+    root.apply(Act::Show(Page::Settings), 0, 0);
+    assert_compact_frame_clean(root.frame.as_ref().unwrap(), "settings root");
+    assert!(root
+        .frame
+        .as_ref()
+        .unwrap()
+        .center(Act::Menu(Command::Open(View::Leaf("wheel"))))
+        .is_some());
+    for (cat, label) in [(2, "speaker setup 3-col"), (8, "system 3-col")] {
+        hit(&mut root, Act::Menu(Command::Open(View::Category(cat))), 200);
+        assert_compact_frame_clean(root.frame.as_ref().unwrap(), label);
+        hit(&mut root, Act::Menu(Command::Back), 250);
+    }
+}
+
+#[test]
 fn wheel_edits_require_a_live_learned_key_and_a_parked_hold() {
     use crate::bridge::AVH_ACT_WHEEL_ASSIGN;
     use crate::home::{Input, STATE};

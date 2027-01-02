@@ -309,7 +309,7 @@ pub(super) fn telemetry(image: &[u8], state: u32, avh_call: u32) -> String {
     };
     navigate(3300, 44, 423, 0);
     navigate(3500, 284, 424, 0); // System
-    let diag = navigate(3700, 284, 430, 63);
+    let diag = navigate(3700, 461, 417, 63);
     d.write(MODE_BASE + 0x8d5, &[2]);
     d.put(LINUX_VERSION, 821);
     let changed = b.sample_payload(avh_call, 108, super::TELEMETRY_BYTES, 4200);

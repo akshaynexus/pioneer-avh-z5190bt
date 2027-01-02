@@ -261,6 +261,9 @@ static struct {
     uint8_t drawn;
     uint32_t dial_route, dial_epoch;
     uint32_t pair_phase, pair_serial, pair_code, pair_since, pair_shown, pair_dirty;
+    uint32_t last_fb_caps;
+    uint32_t direction_ms, wheel_capture;
+    uint8_t claimed_directions, direction_transport;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -451,6 +454,8 @@ static void deactivate_services(void) {
     state.want_query = 0;
     state.proj_packed = 0;
     state.source_sampled = 0;
+    store(&state.wheel_capture, 0);
+    state.last_fb_caps = 0;
     state.last_fb_session = 0;
     state.last_fb_front = 0;
     state.last_fb_bt_generation = 0;
@@ -530,6 +535,21 @@ struct bt_art_job {
 static int bt_art_receive(const uint8_t *msg);
 #define AVH_ART_RECEIVE(msg) bt_art_receive(msg)
 static int32_t bt_art_push(const struct bt_art_job *job);
+/* Capture the route behind the displayed controls. USB and Disc share
+ * one Material source, and two phones can supply identical track text. */
+static void queue_transport(uint32_t source, uint32_t session, uint32_t cmd,
+                            uint32_t arg, uint32_t item) {
+    state.want_transport = 1;
+    state.direction_transport = 0;
+    state.transport_front = state.last_fb_front;
+    state.transport_bt_generation = state.last_fb_bt_generation;
+    state.transport_source = source;
+    state.transport_session = session;
+    state.transport_radio_item = item;
+    state.transport_cmd = cmd;
+    state.transport_arg = arg;
+}
+
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
 static int32_t application(void *arg) {
@@ -690,6 +710,12 @@ static int32_t application(void *arg) {
     store(&state.focus, s.focus);
     state.frame = s.frame;
     state.peak = material_heap_peak();
+    /* Listen only on the Material wheel screens. Changing menus invalidates
+     * the ID so a later visit cannot offer yesterday's button. */
+    if (s.page != MATERIAL_PAGE_SETTINGS || (s.detail != 54 && s.detail != 62))
+        store(&state.wheel_capture, 0);
+    else if (!load(&state.wheel_capture))
+        store(&state.wheel_capture, 1);
     state.page = s.page;
     state.detail = s.detail;
     if (s.revision != state.revision || !pf.have)
@@ -704,21 +730,12 @@ static int32_t application(void *arg) {
     if (flags & MATERIAL_QUERY)
         state.want_query = 1;
     if (flags & MATERIAL_TRANSPORT) {
-        state.want_transport = 1;
-        /* Preserve the stock route behind the displayed controls. Both
-         * USB and Disc report MATERIAL_USB, even during a source switch. */
-        state.transport_front = state.last_fb_front;
-        state.transport_bt_generation = state.last_fb_bt_generation;
-        state.transport_source = s.source;
-        state.transport_session = s.session;
+        queue_transport(s.source, s.session, s.transport, s.argument, s.item);
         /* Use the releasing gesture's item even if feedback advances before
          * dispatch. A transient interruption invalidates the entire hold. */
-        state.transport_radio_item = s.item;
         if (s.source == MATERIAL_RADIO && r->op == MATERIAL_UP &&
             state.radio_press_operation != (s.transport == MATERIAL_CANCEL_BEST_STATIONS ? 2u : 0u))
             state.transport_radio_item = 0;
-        state.transport_cmd = s.transport;
-        state.transport_arg = s.argument;
     }
     if (avh_sound_capture(s.revision, s.sound_revision) < 0)
         avh_sound_cancel();
@@ -1132,6 +1149,7 @@ static void sync_source_feedback(uint32_t now, uint32_t root) {
                 fb->state != state.last_fb_state || fb->item != state.last_fb_item) {
                 if (issue(PLAYBACK, now, 0, &track, 0, 0) < 0)
                     return;
+                state.last_fb_caps = fb->caps;
                 state.last_fb_detail = detail;
                 state.last_fb_front = reported_front;
                 state.last_fb_bt_generation = bt_generation;
@@ -1512,7 +1530,7 @@ static void sync_telemetry(uint32_t now, uint32_t root) {
     if (state.telemetry_valid && front == state.telemetry_front && ext == state.telemetry_ext &&
         now - state.telemetry_ms < (ta_wait.field && now - ta_wait.since < TA_TIMEOUT_MS ?
                                      TA_REFRESH_MS : state.guide_wait || state.mix_pending ? GUIDE_REFRESH_MS :
-                                     radio_pty_poll(now, front) ? 175u : TELEMETRY_POLL_MS))
+                                     radio_pty_poll(now, front) || load(&state.wheel_capture) ? 175u : TELEMETRY_POLL_MS))
         return;
     /* TEL can supply the call screen but never creates a playback session.
      * Defer other interrupted routes while Home owns the display. */
@@ -2035,6 +2053,8 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         return autoeq_idle() ? radio_settings_action(op, arg, (uint32_t)b) : 0;
     case AVH_ACT_RADIO_PTY:
         return autoeq_idle() ? radio_pty_action(arg, (uint32_t)b) : 0;
+    case AVH_ACT_WHEEL_SETUP:
+        return wheel_setup_action(arg, (uint32_t)b);
     case AVH_ACT_WHEEL_ASSIGN:
         return wheel_action(arg, (uint32_t)b);
     case AVH_ACT_SMARTPHONE_MODE:
@@ -2197,6 +2217,12 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
     return 1;
 }
 
+static int local_media_keys(void) {
+    int cp, aa;
+    return avh_projection_state(&cp, &aa) && !cp && !aa &&
+           !stock_ext_mode() && avh_overlay_state() == 0;
+}
+
 /* Called with the lease. Dequeue on the private stack, then drop the lease
  * around every stock command, including nested window transitions. Returns
  * with no lease. One command per drain bounds work and preserves queue order. */
@@ -2219,6 +2245,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
     uint32_t transport = state.want_transport && !selecting &&
                          state.transport_session == state.session &&
                          state.transport_source == state.source;
+    uint32_t direction = state.direction_transport, sent = state.direction_ms;
     uint32_t cmd = state.transport_cmd, arg = state.transport_arg;
     uint32_t expected_front = state.transport_front;
     uint32_t radio_item = state.transport_radio_item;
@@ -2270,7 +2297,9 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         if (selecting)
             rc = avh_source_select(source);
         else if (transport) {
-            if (source == MATERIAL_RADIO)
+            if (direction && (now - sent > 500u || !local_media_keys()))
+                rc = 0;
+            else if (source == MATERIAL_RADIO)
                 rc = avh_radio_transport(cmd, arg, expected_front, radio_item);
             else if (source != MATERIAL_BLUETOOTH ||
                 (expected_phone && expected_phone == state.bt_generation &&
@@ -2314,7 +2343,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
             (action.op >= AVH_ACT_DVD_ASPECT && action.op <= AVH_ACT_DVD_MENU) ||
             (action.op >= AVH_ACT_RADIO_FM_STEP && action.op <= AVH_ACT_RADIO_NEWS) ||
             action.op == AVH_ACT_RADIO_PTY || action.op == AVH_ACT_WHEEL_ASSIGN ||
-            action.op == AVH_ACT_SCREEN_FIT ||
+            action.op == AVH_ACT_WHEEL_SETUP || action.op == AVH_ACT_SCREEN_FIT ||
             action.op == AVH_ACT_GUIDANCE_STEP || action.op == AVH_ACT_GUIDANCE_MUTE ||
             action.op == AVH_ACT_CAM_EN || action.op == AVH_ACT_CAM_GUIDES ||
             action.op == AVH_ACT_CAM_POLARITY || action.op == AVH_ACT_CAM_SIGNAL ||
@@ -2599,6 +2628,42 @@ uint32_t avh_drain(void) {
     return result;
 }
 
+/* The stock Left/Right handlers belong to the source window, which is
+ * absent on Home. Claim only a fresh down on a confirmed Material route.
+ * The producer at 0x204607f0 supplies elapsed time in y. Keep repeats and
+ * the matching up together even if a priority window takes over mid-hold. */
+static int direction_key(const struct event *msg) {
+    uint8_t mask = msg->x == 8 ? 1 : 2;
+    if (state.claimed_directions & mask) {
+        /* A zero-duration down starts a new press even after a lost up. */
+        if (msg->kind == 5 && msg->y) return 1;
+        state.claimed_directions &= ~mask;
+        if (msg->kind == 6) return 1;
+    }
+    if (msg->kind != 5 || msg->y || !enter()) return 0;
+    uint32_t source = state.source, front = state.last_fb_front;
+    uint32_t cmd = 0;
+    if (source == MATERIAL_RADIO && front == AVH_SYS_RADIO &&
+        (state.last_fb_caps & MATERIAL_CAN_SCAN))
+        cmd = msg->x == 8 ? MATERIAL_SCAN_DOWN : MATERIAL_SCAN_UP;
+    else if ((state.last_fb_caps & MATERIAL_CAN_SKIP) &&
+             ((source == MATERIAL_BLUETOOTH && front == AVH_SYS_BTAUDIO &&
+               state.last_fb_bt_generation && state.last_fb_bt_generation == state.bt_generation) ||
+              (source == MATERIAL_USB && (front == AVH_SYS_USB || front == AVH_SYS_DISC))))
+        cmd = msg->x == 8 ? MATERIAL_PREVIOUS : MATERIAL_NEXT;
+    if (cmd && state.session && state.session == state.last_fb_session &&
+        source == state.last_fb_source && !state.want_select && !state.want_transport &&
+        !state.claimed && !state.queued && !load(&state.pressed) && !load(&state.selecting) &&
+        grant_live(owner()) && !phone_busy() && local_media_keys() && avh_media_route_live(front)) {
+        queue_transport(source, state.session, cmd, 0, state.last_fb_item);
+        state.direction_transport = 1;
+        state.direction_ms = stock_tick();
+        state.claimed_directions |= mask;
+    }
+    leave();
+    return (state.claimed_directions & mask) != 0;
+}
+
 /* The stock 16-byte message already includes the compact panel's +20 X
  * correction. Forward hardware keys, timers, calls and all service messages. */
 uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
@@ -2622,6 +2687,9 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         }
     }
     if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
+        (msg->x == 8 || msg->x == 9) && reserved() && direction_key(msg))
+        return 0;
+    if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
         ready() && !load(&state.bypass)) {
         if (msg->kind == 5 && msg->x == 14 && state.pioneer_mode) {
             /* Navigation history is diagnostic only. HOME over a priority
@@ -2639,9 +2707,7 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
             state.volume_key = 1;
         } else if (load(&state.focus) && (msg->x == 1 || msg->x == 8 || msg->x == 9 ||
                                           msg->x == 66 || msg->x == 67)) {
-            /* 0x20423fd8 emits kind 5/6. Source cycle (0x204152d0) and
-             * skip (0x20480628, 0x20480dcc) are readback hints only.
-             * Stock decides what the key means for this source and hold. */
+            /* Unclaimed keys still need prompt readback from stock. */
             state.want_query = 1;
         }
     }
@@ -2746,7 +2812,7 @@ uintptr_t avh_vm_refresh(void) {
         return 0;
     uintptr_t pixels = 0;
     if (!load(&state.lost) && !load(&state.bypass) && load(&state.focus) &&
-        state.pixels && back() && owner() == load(&state.root) && load(&state.root)) {
+        state.pixels && back() && owner_continuity(0) == load(&state.root) && load(&state.root)) {
         if (state.anim_armed && state.anim_active && !load(&state.pressed) &&
             !state.pending && issue(ANIM, stock_tick(), 0, 0, 0, 0) < 0) {
             leave();
