@@ -221,6 +221,6 @@ static void art_serve(uint32_t serial, uint32_t ticket) {
     for (unsigned i = 0, full = 0; i < count;) {
         if (av_write(0, 0, frames[i], 8 + ART_LENGTH) >= 0) ++i;
         else if (++full > 10) break;
-        else (void)usleep(3000);
+        else (void)poll(NULL, 0, 3);
     }
 }
