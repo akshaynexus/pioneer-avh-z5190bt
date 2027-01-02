@@ -13,7 +13,7 @@
 enum {
     ART_LENGTH = 104,
     ART_DATA = 88,
-    ART_WINDOW = 8,
+    ART_WINDOW = 32,
     ART_MAX = 48 * 1024
 };
 #define ART_MAGIC 0x31545241u

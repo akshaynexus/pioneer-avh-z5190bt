@@ -111,7 +111,7 @@ static void chunk(callback av, const uint8_t *data, uint16_t len) {
     av(0x8342, &e);
 }
 static void cover_art(callback av) {
-    static uint8_t jpeg[1000], got[1100];
+    static uint8_t jpeg[3000], got[3200];
     for (unsigned i = 0; i < sizeof jpeg; ++i) jpeg[i] = (uint8_t)(i * 7);
     jpeg[0] = 0xff; jpeg[1] = 0xd8;
     uint8_t done[4] = {0}, failed[4] = {0,0,9,0};
@@ -135,33 +135,33 @@ static void cover_art(callback av) {
     ask(0, 0, 0);
     av(0x8341, done);
     chunk(av, jpeg, 600);
-    chunk(av, jpeg + 600, 400);
+    chunk(av, jpeg + 600, 2400);
     av(0x8343, done);
     CHECK(forwarded == before + 1);
 
-    /* 1000 bytes are 12 chunks: a window of 8, then 4, then "current". */
+    /* 3000 bytes are 35 chunks: a window of 32, then 3, then "current". */
     ask(0, 0, ART_WINDOW);
     uint32_t generation = art_frames[0][16] | art_frames[0][17] << 8;
-    CHECK(generation && (art_frames[0][18] | art_frames[0][19] << 8) == 1000);
+    CHECK(generation && (art_frames[0][18] | art_frames[0][19] << 8) == 3000);
     for (int i = 0; i < ART_WINDOW; ++i) {
         CHECK(art_frames[i][20] == i);
         memcpy(got + i * ART_DATA, art_frames[i] + 24, ART_DATA);
     }
-    ask(generation, 8, 4);
-    for (int i = 0; i < 4; ++i) {
-        CHECK(art_frames[i][20] == 8 + i);
-        memcpy(got + (8 + i) * ART_DATA, art_frames[i] + 24, ART_DATA);
+    ask(generation, 32, 3);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(art_frames[i][20] == 32 + i);
+        memcpy(got + (32 + i) * ART_DATA, art_frames[i] + 24, ART_DATA);
     }
     CHECK(!memcmp(got, jpeg, sizeof jpeg));
-    ask(generation, 12, 1);
-    CHECK(art_frames[0][20] == 12);
+    ask(generation, 35, 1);
+    CHECK(art_frames[0][20] == 35);
 
     /* The next track hides it until its own handle is known. */
     CHECK(!BtAvGetElementAttributesReq(0, 0x7f));
-    ask(generation, 12, 0);
+    ask(generation, 35, 0);
     attribute(av, 0, 8, "0000001"); /* same album: no second download */
     CHECK(art_fetches == 1);
-    ask(generation, 12, 1);
+    ask(generation, 35, 1);
 
     CHECK(!BtAvGetElementAttributesReq(0, 0x7f));
     attribute(av, 0, 8, "0000002");
@@ -188,6 +188,40 @@ static void cover_art(callback av) {
     attribute(av, 0, 8, "123");
     attribute(av, 0, 8, "00000x1");
     CHECK(art_fetches == 4 && forwarded == before + 1);
+    /* A picture that is not ready when the track is announced is asked for
+     * again, also when the phone first names the previous track's. */
+    for (int stale = 0; stale < 2; ++stale) {
+        int fetches = art_fetches;
+        CHECK(!BtAvGetElementAttributesReq(0, 0x7f));
+        if (stale) attribute(av, 0, 8, "0000006");
+        art_mask = 0;
+        ask(0, 0, stale ? ART_WINDOW : 0);
+        CHECK(!art_mask);
+        usleep(400000);
+        ask(0, 0, stale ? ART_WINDOW : 0);
+        CHECK(art_mask == 0xff);
+        art_mask = 0;
+        ask(0, 0, stale ? ART_WINDOW : 0);
+        CHECK(!art_mask && art_fetches == fetches);
+        attribute(av, 0, 8, stale ? "0000007" : "0000006");
+        CHECK(art_fetches == fetches + 1);
+        ask(0, 0, 0); /* never the old picture once a new one is named */
+        chunk(av, jpeg, sizeof jpeg);
+        av(0x8343, done);
+        ask(0, 0, ART_WINDOW);
+        usleep(1000000);
+        ask(0, 0, ART_WINDOW);
+        CHECK(!art_mask); /* answered: no more requests */
+    }
+    /* A failed download is tried again. */
+    CHECK(!BtAvGetElementAttributesReq(0, 0x7f));
+    attribute(av, 0, 8, "0000008");
+    int fetches = art_fetches;
+    av(0x8343, failed);
+    usleep(500000);
+    ask(0, 0, 0);
+    CHECK(art_fetches == fetches + 1 && !memcmp(art_handle, "0000008", 7));
+    av(0x8343, failed);
     /* Losing the phone forgets its handles. */
     CHECK(!BtAvGetElementAttributesReq(0, 0x7f));
     attribute(av, 0, 8, "0000005");

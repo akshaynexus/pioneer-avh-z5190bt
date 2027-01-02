@@ -452,7 +452,7 @@ __attribute__((constructor)) static void resolve(void) {
 AVH_EXPORT int BtAvGetElementAttributesReq(uint8_t id, uint8_t mask) {
     if (!art_attributes) return 1;
     int saved = errno;
-    if (av.cb && art_request(mask) && access(AVH_SPP_BYPASS, F_OK)) mask |= 0x80;
+    if (av.cb && art_request(id, mask) && access(AVH_SPP_BYPASS, F_OK)) mask |= 0x80;
     errno = saved;
     return art_attributes(id, mask);
 }

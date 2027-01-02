@@ -8,8 +8,9 @@
 
 /* First overlay that answers VOL_ART. */
 #define BT_ART_MIN_LINUX 825u
+#define BT_ART_SOON_MS 200u  /* in the first second of a track */
 #define BT_ART_RETRY_MS 400u /* waiting for an image or a lost frame */
-#define BT_ART_WAIT_MS 5000u /* then assume this track has none for a while */
+#define BT_ART_WAIT_MS 15000u /* then assume this track has none for a while */
 #define BT_ART_IDLE_MS 1500u
 
 static struct {
@@ -103,6 +104,7 @@ static void bt_art_poll(uint32_t now, uint32_t session, uint32_t item,
     if (ba.ready && !ba.shown && apply(1, 0) >= 0) ba.shown = 1;
     if (!ba.ready && ba.next - ba.window >= ART_WINDOW) bt_art_request(now);
     else if (now - ba.sent >= (ba.ready || now - ba.since >= BT_ART_WAIT_MS
-                               ? BT_ART_IDLE_MS : BT_ART_RETRY_MS))
+                               ? BT_ART_IDLE_MS :
+                               now - ba.since < 1000 && !ba.next ? BT_ART_SOON_MS : BT_ART_RETRY_MS))
         bt_art_request(now);
 }

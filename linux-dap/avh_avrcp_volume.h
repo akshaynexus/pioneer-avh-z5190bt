@@ -108,6 +108,7 @@ static void av_request(const uint8_t *p) {
     if (!vol_request(p)) return;
     if (!access(AVH_SPP_BYPASS, F_OK)) { av_reset(); return; }
     if (p[12] == VOL_ART) {
+        art_retry();
         art_serve(vol_get(p+4), vol_get(p+8));
         return;
     }

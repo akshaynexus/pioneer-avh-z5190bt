@@ -63,11 +63,14 @@ adds attribute 8 for such a phone, keeps that attribute away from the daemon,
 and downloads the linked thumbnail with `BtAvGetLinkedThumbnailReq`.
 
 The [controller](../panel/port/avh811/bt_art.h) asks for the image in windows of
-eight 88-byte chunks over the existing `0xd4` service 16 messages
+32 88-byte chunks over the existing `0xd4` service 16 messages
 ([format](../linux-dap/avh_art.h)). The [player](../panel/src/home/bt_art.rs)
 assembles at most 48 KiB in its arena and decodes it with the USB artwork
 decoder. A track change hides the image until the phone has named the new
 track's handle; tracks sharing a handle reuse the image already sent.
+Phones often announce a track before its picture is ready. While the player is
+open, the hook asks again after 0.4, 1, 2, 4, 7, 12 and 20 seconds until the
+phone names a new handle, and retries a failed download.
 
 Host, ARM and QEMU tests use a mock stack. No phone or receiver has run this
 path. Android needs AVRCP version 1.6 selected in Developer options. Whether

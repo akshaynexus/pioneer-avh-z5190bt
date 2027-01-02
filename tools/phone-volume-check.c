@@ -268,7 +268,8 @@ static void art_step(uint32_t time, uint32_t item) {
     bt_art_poll(time, 7, item, art_apply);
 }
 static void cover_transfer(void) {
-    const uint32_t total = 19 * ART_DATA + 5; /* 20 chunks */
+    const uint32_t total = (ART_WINDOW * 2 + 3) * ART_DATA + 5;
+    const uint32_t chunks = ART_WINDOW * 2 + 4, W = ART_WINDOW;
     slot = 0;
     version = BT_ART_MIN_LINUX - 1;
     art_step(100, 1);
@@ -276,62 +277,62 @@ static void cover_transfer(void) {
     version = BT_ART_MIN_LINUX;
     art_step(100, 1);
     CHECK(art_sends == 1 && art_ticket == 0);
-    art_step(499, 1); /* no reply yet */
+    art_step(299, 1); /* no reply yet */
     CHECK(art_sends == 1);
-    art_step(500, 1);
+    art_step(300, 1);
     CHECK(art_sends == 2);
 
     /* Stale serial and damaged frames are dropped. */
     art_chunk(art_serial - 1, 9, total, 0, 0);
     art_chunk(art_serial, 9, total, 0, 1);
-    art_step(501, 1);
+    art_step(301, 1);
     CHECK(!art_pushed && art_sends == 2);
 
     art_window(9, total, 0);
-    art_step(510, 1);
-    CHECK(art_pushed == 8 && art_sends == 3 && art_ticket == (9u << 16 | 8));
+    art_step(310, 1);
+    CHECK(art_pushed == W && art_sends == 3 && art_ticket == (9u << 16 | W));
     /* Out of order within a window, and one lost frame. */
-    art_chunk(art_serial, 9, total, 9, 0);
-    art_step(520, 1);
-    CHECK(art_pushed == 8);
-    art_chunk(art_serial, 9, total, 8, 0);
-    art_step(530, 1);
-    CHECK(art_pushed == 10 && art_sends == 3);
-    art_step(910, 1);
-    CHECK(art_sends == 4 && art_ticket == (9u << 16 | 10));
-    art_window(9, total, 10);
-    art_step(920, 1);
-    CHECK(art_pushed == 18 && art_sends == 5 && !art_shown);
-    art_window(9, total, 18);
-    art_step(930, 1);
-    CHECK(art_pushed == 20 && art_shown == 1);
-    art_step(940, 1);
+    art_chunk(art_serial, 9, total, W + 1, 0);
+    art_step(320, 1);
+    CHECK(art_pushed == W);
+    art_chunk(art_serial, 9, total, W, 0);
+    art_step(330, 1);
+    CHECK(art_pushed == W + 2 && art_sends == 3);
+    art_step(710, 1);
+    CHECK(art_sends == 4 && art_ticket == (9u << 16 | (W + 2)));
+    art_window(9, total, W + 2);
+    art_step(720, 1);
+    CHECK(art_pushed == W * 2 + 2 && art_sends == 5 && !art_shown);
+    art_window(9, total, W * 2 + 2);
+    art_step(730, 1);
+    CHECK(art_pushed == chunks && art_shown == 1);
+    art_step(740, 1);
     CHECK(art_shown == 1 && art_sends == 5);
-    art_step(920 + BT_ART_IDLE_MS, 1);
-    CHECK(art_sends == 6 && art_ticket == (9u << 16 | 20));
+    art_step(720 + BT_ART_IDLE_MS, 1);
+    CHECK(art_sends == 6 && art_ticket == (9u << 16 | chunks));
 
     /* Same album: a "still current" frame is enough to show it again. */
     art_step(3000, 2);
-    CHECK(art_sends == 7 && art_ticket == (9u << 16 | 20) && art_shown == 1);
-    art_chunk(art_serial, 9, total, 20, 0);
+    CHECK(art_sends == 7 && art_ticket == (9u << 16 | chunks) && art_shown == 1);
+    art_chunk(art_serial, 9, total, chunks, 0);
     art_step(3010, 2);
-    CHECK(art_shown == 2 && art_pushed == 20);
+    CHECK(art_shown == 2 && art_pushed == chunks);
 
     /* A new image restarts at chunk 0 whatever was asked for. */
     art_step(3020, 3);
     art_window(10, 100, 0);
     art_step(3030, 3);
-    CHECK(art_pushed == 22 && art_shown == 3 && ba.generation == 10);
+    CHECK(art_pushed == chunks + 2 && art_shown == 3 && ba.generation == 10);
 
     /* The player lost its copy: ask from the start. */
     art_step(4000, 4);
     art_window(11, total, 0);
     art_reject = 1;
     art_step(4010, 4);
-    CHECK(art_ticket == 0 && art_pushed == 22 && art_shown == 3);
+    CHECK(art_ticket == 0 && art_pushed == chunks + 2 && art_shown == 3);
     art_window(11, total, 0);
     art_step(4020, 4);
-    CHECK(art_pushed == 30);
+    CHECK(art_pushed == chunks + 2 + W);
     bt_art_stop();
     art_chunk(art_serial, 11, total, 8, 0);
     CHECK(!load(&ba.box[0].full));
