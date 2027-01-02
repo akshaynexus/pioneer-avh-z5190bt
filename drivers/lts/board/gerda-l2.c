@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Gerda-C outer cache. The callbacks are compiled for ARM differential
- * tests. No live machine descriptor or initcall attaches them to hardware.
+ * Gerda-C outer cache. This is Panasonic's shared system cache, not a PL310.
+ * CPU 0 owns it: the 8.11 controller invalidates it, splits its ways and
+ * writes 0x02360001 to the control register (0x201004b0) before it releases
+ * CPU 1. Linux only attaches maintenance operations. It never resets the
+ * cache, changes the way split at +0xc00 or writes the control register.
  *
  * All cache MMIO must be relaxed. ARM's writel() uses wmb() which may
  * itself dispatch to outer_cache.sync, causing recursion here.
  */
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/kstrtox.h>
 #include <linux/of_address.h>
+#include <linux/printk.h>
 #include <linux/sizes.h>
 #include <asm/mach/map.h>
 #include <asm/outercache.h>
+#include "gerda-l2.h"
 
 #define GERDA_LINE		128U
 #define GERDA_ALIAS		0xfe000000
@@ -183,7 +189,10 @@ static void gerda_l2_flush_all(void)
 	gerda_l2_lines(0, 0, GERDA_ALL | GERDA_FLUSH);
 }
 
-static noinline void __init gerda_l2_enable(void)
+/* The 8.11 kernel would invalidate and enable a disabled cache. Kept for the
+ * comparison only, since that would discard lines CPU 0 may own.
+ */
+static noinline void __init __used gerda_l2_enable(void)
 {
 	void __iomem *ctrl = gerda_l2_base + GERDA_CTRL;
 
@@ -194,9 +203,8 @@ static noinline void __init gerda_l2_enable(void)
 	}
 }
 
-/* This is the stock map_io mapping of the first physical RAM page. Do
- * not install it from an initcall. The board descriptor must own that VA
- * during paging_init() and the physical alias must be validated first.
+/* This is the stock map_io mapping of the first physical RAM page. The
+ * machine descriptor installs it during paging_init().
  */
 static noinline void __init gerda_l2_desc(struct map_desc *map, unsigned long pfn)
 {
@@ -206,7 +214,7 @@ static noinline void __init gerda_l2_desc(struct map_desc *map, unsigned long pf
 	map->type = MT_UNCACHED;
 }
 
-static void __init __used gerda_l2_map_io(void)
+void __init gerda_l2_map_io(void)
 {
 	struct map_desc map;
 
@@ -215,15 +223,28 @@ static void __init __used gerda_l2_map_io(void)
 	gerda_drain = (void __iomem *)GERDA_ALIAS;
 }
 
-/* Intentionally unregistered until the platform handoff is verified. */
-static int __init __used gerda_l2_init(void)
+static bool gerda_l2_wanted __initdata = true;
+
+/* gerda_l2=off is for bench isolation. EHCI then refuses to start. */
+static int __init gerda_l2_param(char *arg)
+{
+	return kstrtobool(arg, &gerda_l2_wanted);
+}
+early_param("gerda_l2", gerda_l2_param);
+
+static int __init gerda_l2_init(void)
 {
 	struct device_node *np;
 	struct resource res;
 	unsigned int i;
 
+	/* No boot fixture has this controller, so their device trees have no
+	 * matching node and no drain alias is mapped for them.
+	 */
 	if (!of_machine_is_compatible("panasonic,gerdac-hwe") || !gerda_drain ||
-	    outer_cache.sync ||
+	    !gerda_l2_wanted)
+		return 0;
+	if (outer_cache.sync ||
 	    outer_cache.inv_range || outer_cache.clean_range ||
 	    outer_cache.flush_range || outer_cache.flush_all)
 		return -ENODEV;
@@ -245,11 +266,19 @@ static int __init __used gerda_l2_init(void)
 	of_node_put(np);
 	if (!gerda_l2_base)
 		return -ENOMEM;
-	gerda_l2_enable();
+	if (!(readl_relaxed(gerda_l2_base + GERDA_CTRL) & BIT(0))) {
+		pr_err("gerda-l2: CPU 0 left the system cache off, not attaching\n");
+		iounmap(gerda_l2_base);
+		gerda_l2_base = NULL;
+		return -ENODEV;
+	}
 	outer_cache.inv_range = gerda_l2_inv;
 	outer_cache.clean_range = gerda_l2_clean;
 	outer_cache.flush_range = gerda_l2_flush;
 	outer_cache.flush_all = gerda_l2_flush_all;
 	outer_cache.sync = gerda_l2_sync;
+	pr_info("gerda-l2: attached to the running system cache\n");
 	return 0;
 }
+/* Before secondary CPUs, platform devices and the first DMA mapping. */
+early_initcall(gerda_l2_init);

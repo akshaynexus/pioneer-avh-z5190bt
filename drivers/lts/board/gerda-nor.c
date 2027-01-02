@@ -2,8 +2,9 @@
 /*
  * Gerda-C MN SPI NOR. Reads go through memory aperture zero. Program and
  * erase follow the 8.11 mn_nor_write/mn_nor_erase register order and are
- * offered only with gerda_nor.writable=1, because this flash also holds
- * the boot image and the mounted root filesystem.
+ * offered only with gerda_nor.writable=1, or above the root filesystem with
+ * gerda_nor.data_writable=1, because this flash also holds the boot image
+ * and the mounted root.
  */
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -46,6 +47,7 @@
 #define NOR_PROG_START		0x00c
 #define NOR_PROG_DATA		0x100
 
+#define NOR_DATA_START		0x2010000	/* end of rootfs */
 #define NOR_JEDEC		0xc2201a	/* mx66l51235f */
 #define NOR_HEADER_MAGIC	0xa55a5aa5
 #define NOR_HEADER_DEBUG	0x7000
@@ -59,6 +61,14 @@
 static bool writable;
 module_param(writable, bool, 0444);
 MODULE_PARM_DESC(writable, "Enable program and erase of the boot flash");
+
+/* funcmng and the Bluetooth service keep settings, pairings, logs and the
+ * splash image in partitions two to six. The kernel and root come first and
+ * hold everything needed for the next boot, so they stay protected here.
+ */
+static bool data_writable;
+module_param(data_writable, bool, 0444);
+MODULE_PARM_DESC(data_writable, "Enable program and erase above the kernel and rootfs partitions");
 
 static bool force_console;
 module_param(force_console, bool, 0444);
@@ -448,6 +458,12 @@ static int mn_read(struct mtd_info *mtd, loff_t from, size_t len,
 	return 0;
 }
 
+/* Checked on absolute flash offsets, below every partition's own flags. */
+static noinline bool gerda_nor_allowed(u64 start)
+{
+	return writable || (data_writable && start >= NOR_DATA_START);
+}
+
 static int mn_write(struct mtd_info *mtd, loff_t to, size_t len,
 		    size_t *retlen, const u_char *buf)
 {
@@ -459,6 +475,8 @@ static int mn_write(struct mtd_info *mtd, loff_t to, size_t len,
 		return -EINVAL;
 	if (!len)
 		return 0;
+	if (!gerda_nor_allowed(to))
+		return -EROFS;
 	mutex_lock(&nor->lock);
 	ret = gerda_nor_ready(&nor->hw);
 	if (!ret)
@@ -477,6 +495,10 @@ static int mn_erase(struct mtd_info *mtd, struct erase_info *instr)
 		return -EINVAL;
 	if (!instr->len)
 		return 0;
+	if (!gerda_nor_allowed(instr->addr)) {
+		instr->fail_addr = instr->addr;
+		return -EROFS;
+	}
 	mutex_lock(&nor->lock);
 	ret = gerda_nor_ready(&nor->hw);
 	if (!ret)
@@ -585,7 +607,7 @@ static int mn_nor_probe(struct platform_device *pdev)
 	mtd_set_of_node(mtd, dev->of_node);
 	mn_nor_geometry(mtd, resource_size(res));
 	mtd->_read = mn_read;
-	if (writable) {
+	if (writable || data_writable) {
 		if (vm)
 			return dev_err_probe(dev, -EINVAL, "no NOR controller in the VM\n");
 		/* The Ethernet bridge registers sit inside this page, so map

@@ -323,7 +323,7 @@ Bluetooth firmware download and actual phone connections remain unverified.
 The tree's sole CPU node is `cpu@1`. Its populated RAM entry gives 156 MiB
 at `0xa6000000`. A VExpress CPU configuration does not authorize bringing up
 other cores on the receiver. Remaining board dependencies include bootloader
-handoff, platform setup at `0x595230`, safe L2 and GPIO attachment, and
+handoff, platform setup at `0x595230`, L2 coherency and GPIO effects on the board, and
 other peripherals outside the tree. The old
 `extra/vpu.ko` exports a character-device interface with private ioctl, mmap,
 DMA and interrupt handling. The old `panasonic_udc.ko` implements endpoint

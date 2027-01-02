@@ -93,7 +93,9 @@ fn run_bounded(
             0
         );
         cpu.flush_tb();
-        let rc = uc_emu_start(cpu.0, entry.into(), stop.into(), 300000, limit);
+        // The instruction limit bounds the run. The wall clock only catches a
+        // stuck emulator, so a busy build machine cannot fail the check.
+        let rc = uc_emu_start(cpu.0, entry.into(), stop.into(), 20_000_000, limit);
         assert_eq!(uc_hook_del(cpu.0, hook), 0);
         assert_eq!(rc, 0, "ARM callback {entry:#x}, PC {:#x}", cpu.reg(PC));
     }

@@ -22,7 +22,7 @@ class PortReport(unittest.TestCase):
             for files, markers in checks.items():
                 for path in (files if isinstance(files, tuple) else (files,)):
                     logs[path].extend(f"AVH-{m}-PASS" for m in markers.split())
-        rows.extend(f"module\tother{i}.ko\tupstream-module\tf.ko" for i in range(21))
+        rows.extend(f"module\tother{i}.ko\tupstream-module\tf.ko" for i in range(20))
         rows.extend(f"builtin\tbuiltin{i}.ko\tupstream-builtin\tb.o" for i in range(128))
         self.inventory = self.root / "driver-coverage.tsv"
         self.inventory.write_text("\n".join(rows) + "\n")

@@ -164,6 +164,9 @@ pub(super) fn vectors(c: &Cpu, dir: &std::path::Path) {
             }
         }
     }
+    // Release both DMA owners. The interrupt vectors run on the same device and
+    // would otherwise take their first endpoint 4 event as a DMA completion.
+    put(c, DEV + 0x3ac, 0);
     assert_eq!(unsafe { uc_hook_del(c.0, hook) }, 0);
     std::fs::write(dir.join("board_vectors.h"), text).unwrap();
 }

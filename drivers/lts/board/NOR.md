@@ -5,6 +5,10 @@ checks all four resources, the seven partitions and the SquashFS magic
 before registration. It leaves the command registers unmapped and lets
 readers copy from the fixed aperture concurrently. The existing writable
 option requires the physical Gerda board binding. VExpress rejects it.
+`gerda_nor.data_writable=1` is narrower: program and erase work from
+`0x2010000` up, and return `-EROFS` for the kernel and rootfs partitions. The
+comparison runs both modes at the edges of all five writable partitions and
+checks that a refused request never reaches the controller.
 
 ## Stock observations
 

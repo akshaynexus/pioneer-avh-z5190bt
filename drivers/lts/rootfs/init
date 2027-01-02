@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Replaces /init of the 8.11 rootfs on Linux 6.18. The order of the drivers
+# is unchanged. Two things differ: 8.11 inserted single files and had every
+# dependency built in or listed by hand, and Linux 6 keeps several formerly
+# built-in drivers as modules. Nothing here may stop the boot. funcmng, which
+# also runs the updater, has to start even if a driver refuses its device.
+
+exec 0</dev/console
+exec 1>/dev/console
+exec 2>/dev/console
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+mount /proc
+
+load() {
+	modprobe "$@" || echo "init: $1 is unavailable"
+}
+
+# ISC and VPU create their own nodes through devtmpfs. Add one only if the
+# driver registered a plain character device without it.
+load_node() {
+	load "$1"
+	[ -e "/dev/$2" ] && return
+	major=$(awk '$2 == "'"$2"'" {print $1}' /proc/devices)
+	[ -z "$major" ] || mknod "/dev/$2" c "$major" 0
+}
+
+rm -f /dev/random
+ln -s /dev/urandom /dev/random
+
+# The accessory chip and the Ethernet port were ready before 8.11 reached
+# userspace.
+load i2c-mn
+load smsc911x
+
+load_node iscdrv isc
+load_node vpu vpu
+# Class drivers first, so devices found by the host bind at once.
+load sd_mod
+load usb-storage
+load usbhid
+load hid-generic
+load snd-usb-audio
+load cdc_ncm
+load ehci-hcd
+# The port drives hardware only when asked to by name.
+load panasonic_udc physical=1
+load usb_f_iap2
+load usb_f_ncm
+load gerda_pcm
+load fuse
+
+exec /sbin/init $*

@@ -102,20 +102,22 @@ same decoder and DSP through ALSA's file plugin on 3.14 and 6.18.
 | [Video](vpu/README.md) | Exercise stock VPU, Bellagio OpenMAX and ScreenStream code. Check the original GStreamer parser at 30 and 60 fps. Submit 120 pictures before and after module reload and decode the captured stream in software. | Physical codec, clock, interrupts and display integration. |
 | [I²C](i2c/README.md) | Bus 3, 89 private controls, 2,053 register accesses across clock setup and 44 transfers, 204 interrupts, timeout recovery, suspend, resume and rebind. | Confirm the clock, pins, interrupt routing and real devices before enabling the board node. |
 | [USB device](usb/README.md) | Panasonic controller model, PIO register sequencing, iAP2 bulk and CDC-NCM traffic both ways, teardown and audio configuration. | Physical controller, PHY and DMA. The separate Panasonic fixture checks UAC2 packets and timing in RAM. |
+| [USB host](GAPS.md#usb-host-usbehci-panasonicc-usbhub-gerdah) | Match the stock power, pin and setup register sequences. Switch port power through funcmng's files on a virtual root hub and reload the module. | Physical ports, PHY, interrupts, DMA through the system cache and over-current. |
+| [Root filesystem](rootfs/README.md) | Boot a staged 8.11 root from emulated NOR. Load every driver, mount ext4 `/data` with the stock script and keep a file across a remount. | The stock services on the board, and writes to real flash. |
 | [Android Open Accessory](aoa/aoa-acs.c) | Exercise bulk stalls, asynchronous reports, suspend, reset, disconnect and HID re-registration against a guest gadget. | Physical USB host and phone session. The port uses dynamic device numbers. |
 | [Phone projection](projection/README.md) | Linux 6 runs the LIVI-based Android Auto and CarPlay processes. Virtual Android Auto over USB and wireless, separate CarPlay discovery and loopback media. | Real pairing, trust, the wired authentication chip, complete iPhone session and physical microphone. |
 | [Radios](radio.sh) | Load Bluetooth, Broadcom and AIC8800D80 modules and bring up two simulated Wi-Fi radios. | Chip detection, board data, calibration, RF tests, phone pairing and projection. |
 
-The 6.18.71 test kernel measured 3,494,248 bytes, leaving 27,800 bytes
+The 6.18.71 test kernel measured 3,501,024 bytes, leaving 21,024 bytes
 in the 3,522,048-byte stock kernel field. That size check excludes the
 initramfs and modules. It says nothing about bootloader compatibility.
 
 `out/lts/driver-coverage.tsv` classifies 35 stock modules and 128 built-ins.
 A matching name or upstream capability does not demonstrate equivalent
-behavior. Fourteen records are partial ports, including the Panasonic
+behavior. Fifteen records are partial ports, including the Panasonic
 controller with an opt-in PIO backend. Six older APIs are retired and one
 entry is a library. See [the port notes](GAPS.md) for the remaining work.
-The rest map to 79 modules, 48 built-ins, 14 upstream features and one
+The rest map to 78 modules, 48 built-ins, 14 upstream features and one
 renamed component. Inspect [the mapping rules](inventory.sh) before changing
 this list. The Material controller has a separate renderer. Its physical
 refresh rate cannot be inferred from the [Linux measurements](../../docs/KERNEL-BENCHMARKS.md).

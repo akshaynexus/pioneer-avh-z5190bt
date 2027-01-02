@@ -266,6 +266,11 @@ fn port(object: &[u8], steer: &Rc<Steer>) -> Port {
 // Supply the pinned DT and platform resources. Run the actual Linux 6 probe
 // to obtain its MTD, without guessing any private structure offsets.
 fn bind(port: &mut Port, writable: bool, vm: bool) -> i32 {
+    bind_mode(port, writable, false, vm)
+}
+
+fn bind_mode(port: &mut Port, full: bool, data: bool, vm: bool) -> i32 {
+    let writable = full || data;
     let lab = &mut port.lab;
     let windows = [
         (PHYS, SIZE),
@@ -363,7 +368,8 @@ fn bind(port: &mut Port, writable: bool, vm: bool) -> i32 {
         c.set(registered, c.arg(0));
         0
     });
-    lab.write(port.object.sym("writable"), &[u8::from(writable)]);
+    lab.write(port.object.sym("writable"), &[u8::from(full)]);
+    lab.write(port.object.sym("data_writable"), &[u8::from(data)]);
     let pdev = lab.alloc(2048);
     let result = lab.call(port.object.sym("mn_nor_probe"), &[pdev]) as i32;
     port.mtd = lab.get(registered);
@@ -419,6 +425,55 @@ impl Port {
         let failed = u64::from_le_bytes(self.lab.read(instr + 16, 8).try_into().unwrap());
         (rc as i32, failed, registers(self.lab.take()))
     }
+}
+
+// The data mode must match full access above the rootfs partition, and may
+// not send a single command, or even take the lock, for anything below it.
+fn data_mode(object: &[u8], steer: &Rc<Steer>, full: &mut Port) {
+    let mut data = port(object, steer);
+    *steer.id.borrow_mut() = VecDeque::from(ID);
+    assert_eq!(bind_mode(&mut data, false, true, false), 0);
+    data.lab.take();
+    const START: u64 = 0x201_0000;
+    const EROFS: i32 = -30;
+    for (addr, len) in [
+        (0, 1),
+        (0xb8_ffff, 2),
+        (0xb9_0000, 256),
+        (START - 1, 1),
+        (START - 1, 2),
+        (START - 256, 1024),
+    ] {
+        let (rc, done, events) = data.rw("mn_write", addr, len);
+        assert_eq!((rc, done), (EROFS, 0), "write {addr:#x}+{len}");
+        assert!(events.is_empty(), "write {addr:#x} reached the controller");
+    }
+    for (addr, len) in [
+        (0, 0x1000),
+        (0, u64::from(SIZE)),
+        (0xb9_0000, 0x1000),
+        (START - 0x1000, 0x1000),
+        (START - 0x1000, 0x2000),
+    ] {
+        let (rc, failed, events) = data.erase(addr, len);
+        assert_eq!((rc, failed), (EROFS, addr), "erase {addr:#x}+{len:#x}");
+        assert!(events.is_empty(), "erase {addr:#x} reached the controller");
+    }
+    for (_, offset, size) in PARTS.into_iter().filter(|p| u64::from(p.1) >= START) {
+        for addr in [offset, offset + size - 0x1000] {
+            let addr = u64::from(addr);
+            let (a, b) = (full.erase(addr, 0x1000), data.erase(addr, 0x1000));
+            assert_eq!(b.0, 0);
+            assert_eq!(a, b, "erase {addr:#x}");
+            let a = full.rw("mn_write", addr, 300);
+            let b = data.rw("mn_write", addr, 300);
+            assert_eq!((b.0, b.1), (0, 300));
+            assert_eq!(a, b, "write {addr:#x}");
+        }
+    }
+    let mut vm = port(object, steer);
+    assert_eq!(bind_mode(&mut vm, false, true, true), -22);
+    println!("AVH-GERDA-NOR-DATA-PASS");
 }
 
 fn read_cases(old: &mut Stock, new: &mut Port, rom: &mut Port) {
@@ -686,6 +741,7 @@ fn main() {
     assert!(rom.lab.take().is_empty());
     read_cases(&mut old, &mut new, &mut rom);
     bounds(&mut new);
+    data_mode(&object, &steer, &mut new);
 
     let data: Vec<u8> = (0..2048u32).map(|i| (i * 7 + (i >> 8)) as u8).collect();
     let mut writes = 0;

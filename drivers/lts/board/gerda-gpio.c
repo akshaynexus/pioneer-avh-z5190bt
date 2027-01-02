@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/spinlock.h>
+#include <linux/gerda-controls.h>
 
 #define GERDA_GPIO_COUNT	195
 #define GERDA_LATCH_PIN		150
@@ -33,7 +34,6 @@ static const struct resource gerda_gpio_resource __used =
 struct gerda_gpio {
 	struct gpio_chip chip;
 	void __iomem *base;
-	raw_spinlock_t lock;
 };
 
 /*
@@ -72,9 +72,9 @@ static void gerda_gpio_vm_shutdown(struct platform_device *pdev)
 
 	if (!of_device_is_compatible(pdev->dev.of_node, "pioneer,gerda-gpio-vm"))
 		return;
-	raw_spin_lock_irqsave(&gpio->lock, flags);
+	raw_spin_lock_irqsave(&gerda_pin_lock, flags);
 	gerda_backup_off(gpio->base);
-	raw_spin_unlock_irqrestore(&gpio->lock, flags);
+	raw_spin_unlock_irqrestore(&gerda_pin_lock, flags);
 }
 
 /* Stock repeats this same write until power disappears. Drop the latch
@@ -86,9 +86,9 @@ static irqreturn_t gerda_backup_irq(int irq, void *data)
 	struct gerda_gpio *gpio = data;
 
 	disable_irq_nosync(irq);
-	raw_spin_lock(&gpio->lock);
+	raw_spin_lock(&gerda_pin_lock);
 	gerda_backup_off(gpio->base);
-	raw_spin_unlock(&gpio->lock);
+	raw_spin_unlock(&gerda_pin_lock);
 	return IRQ_HANDLED;
 }
 
@@ -184,7 +184,7 @@ static int gerda_gpio_get_multiple(struct gpio_chip *chip, unsigned long *mask,
 {
 	struct gerda_gpio *gpio = gpiochip_get_data(chip);
 
-	guard(raw_spinlock_irqsave)(&gpio->lock);
+	guard(raw_spinlock_irqsave)(&gerda_pin_lock);
 	gerda_gpio_banks(gpio->base, mask, bits, false);
 	return 0;
 }
@@ -199,7 +199,7 @@ static int gerda_gpio_set_multiple(struct gpio_chip *chip, unsigned long *mask,
 	 */
 	if (test_bit(GERDA_LATCH_PIN, mask))
 		return -EPERM;
-	guard(raw_spinlock_irqsave)(&gpio->lock);
+	guard(raw_spinlock_irqsave)(&gerda_pin_lock);
 	gerda_gpio_banks(gpio->base, mask, bits, true);
 	return 0;
 }
@@ -225,9 +225,9 @@ static int gerda_gpio_set(struct gpio_chip *chip, unsigned int pin, int value)
 
 	if (pin == GERDA_LATCH_PIN)
 		return -EPERM;
-	raw_spin_lock_irqsave(&gpio->lock, flags);
+	raw_spin_lock_irqsave(&gerda_pin_lock, flags);
 	gerda_gpio_write(gpio->base, pin, value);
-	raw_spin_unlock_irqrestore(&gpio->lock, flags);
+	raw_spin_unlock_irqrestore(&gerda_pin_lock, flags);
 	return 0;
 }
 
@@ -238,9 +238,9 @@ static int gerda_gpio_input(struct gpio_chip *chip, unsigned int pin)
 
 	if (pin == GERDA_LATCH_PIN)
 		return -EPERM;
-	raw_spin_lock_irqsave(&gpio->lock, flags);
+	raw_spin_lock_irqsave(&gerda_pin_lock, flags);
 	gerda_gpio_mode(gpio->base, pin, false);
-	raw_spin_unlock_irqrestore(&gpio->lock, flags);
+	raw_spin_unlock_irqrestore(&gerda_pin_lock, flags);
 	return 0;
 }
 
@@ -251,13 +251,13 @@ static int gerda_gpio_output(struct gpio_chip *chip, unsigned int pin, int value
 
 	if (pin == GERDA_LATCH_PIN)
 		return -EPERM;
-	raw_spin_lock_irqsave(&gpio->lock, flags);
+	raw_spin_lock_irqsave(&gerda_pin_lock, flags);
 	/* The 8.11 direction callback left the latch unchanged. Honor the
 	 * gpiolib initial value using the separate stock set sequence first.
 	 */
 	gerda_gpio_write(gpio->base, pin, value);
 	gerda_gpio_mode(gpio->base, pin, true);
-	raw_spin_unlock_irqrestore(&gpio->lock, flags);
+	raw_spin_unlock_irqrestore(&gerda_pin_lock, flags);
 	return 0;
 }
 
@@ -329,7 +329,6 @@ static int gerda_gpio_probe(struct platform_device *pdev)
 	if (IS_ERR(select))
 		return PTR_ERR(select);
 
-	raw_spin_lock_init(&gpio->lock);
 	gerda_boot_pins(gpio->base, select);
 	platform_set_drvdata(pdev, gpio);
 	gpio->chip = (struct gpio_chip) {

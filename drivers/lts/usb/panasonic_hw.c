@@ -88,7 +88,10 @@ static int pullup(struct usb_gadget *g, int on)
 	unsigned long flags;
 
 	spin_lock_irqsave(&hw->dev.lock, flags);
+	/* EHCI sets bit 0 of this PHY word when its module loads. */
+	spin_lock(&gerda_phy_lock);
 	pan_link(&hw->io, on);
+	spin_unlock(&gerda_phy_lock);
 	spin_unlock_irqrestore(&hw->dev.lock, flags);
 	return 0;
 }
@@ -194,7 +197,9 @@ static int pan_probe(struct platform_device *pdev)
 	/* .text+0x1f6c loads 0x0ffffe38, 1000 * 268435 at HZ=250. */
 	usleep_range(1000, 1500);
 	controller_write(hw, P_INTR, 0);
+	spin_lock_irq(&gerda_phy_lock);
 	pan_link(&hw->io, 0);
+	spin_unlock_irq(&gerda_phy_lock);
 	rc = pan_init(&hw->dev, (struct pan_bus){
 		.ctx = hw, .read = controller_read, .write = controller_write,
 		.push_aligned = fifo_push, .kick = schedule_prime,

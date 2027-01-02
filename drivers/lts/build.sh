@@ -3,7 +3,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 cd "$repo"
-for init in guest-init wireless-init.sh board/check-guest.sh; do sh -n "$here/$init"; done
+for init in guest-init wireless-init.sh board/check-guest.sh rootfs/init rootfs/guest-test.sh; do sh -n "$here/$init"; done
 avh=$repo/firmware/CVJ2791-G.avh
 echo "f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269  $avh" | sha256sum -c -
 export PATH="$repo/tools/bin:$repo/tools/qemu:$PATH"
@@ -53,6 +53,13 @@ gerda_checks() {
     "$here/board/check.sh" "$kernel" "$avh" "$out/board"
     bash "$here/board/check-reservations.sh" "$kernel" "$out" "$guest"
     "$here/run.sh" "$out" --gerda
+    # A complete 8.11 root on this kernel, then the image with the whole
+    # board description. Neither is published or put in a package.
+    unsquashfs -no-progress -processors 2 -o $((0x225f400)) -d "$work/rootfs" "$avh" >/dev/null 2>&1 ||
+        [[ -x $work/rootfs/usr/bin/funcmng ]]
+    "$here/rootfs/stage.sh" "$work/rootfs" "$guest/lib" "$work/rootfs-6"
+    "$here/rootfs/test.sh" "$work/rootfs-6" "$kernel" "$out/board" "$out/board"
+    "$here/board/full-boot.sh" "$kernel" "$out/board" "$work/full"
 }
 . "$here/jobs.sh"
 avh_logs=$work/check-logs

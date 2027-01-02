@@ -5,21 +5,23 @@
 
 /* The two controllers use the same global start/stop sequence. Only the
  * clock at 9c011010 is also touched by VPU. The efuse gate at 9c010004
- * belongs to VPU alone and is never requested by the USB path.
+ * belongs to VPU alone and is never requested by the USB path. The two
+ * EHCI ports form one further user. Its own enable bits are disjoint from
+ * the device controller's, so either may start or stop first.
  */
-enum { PAN_USB0 = 1, PAN_USB1 = 2, PAN_USB = 3, PAN_VIDEO = 4 };
+enum { PAN_USB0 = 1, PAN_USB1 = 2, PAN_USB = 3, PAN_VIDEO = 4, PAN_HOST = 8 };
 static const struct pan_word {
 	enum pan_bank bank;
 	unsigned int reg, address, users;
 } pan_words[] = {
-	{ PAN_RST,  0,    0x9c011010, PAN_USB | PAN_VIDEO },
-	{ PAN_RST,  4,    0x9c011014, PAN_USB },
-	{ PAN_SYS,  0,    0x9c010000, PAN_USB },
-	{ PAN_SYS,  0x0c, 0x9c01000c, PAN_USB },
-	{ PAN_SYS,  0x68, 0x9c010068, PAN_USB },
-	{ PAN_SYS,  0x80, 0x9c010080, PAN_USB },
-	{ PAN_PINS, 4,    0x9c000004, PAN_USB },
-	{ PAN_PINS, 0x0c, 0x9c00000c, PAN_USB },
+	{ PAN_RST,  0,    0x9c011010, PAN_USB | PAN_VIDEO | PAN_HOST },
+	{ PAN_RST,  4,    0x9c011014, PAN_USB | PAN_HOST },
+	{ PAN_SYS,  0,    0x9c010000, PAN_USB | PAN_HOST },
+	{ PAN_SYS,  0x0c, 0x9c01000c, PAN_USB | PAN_HOST },
+	{ PAN_SYS,  0x68, 0x9c010068, PAN_USB | PAN_HOST },
+	{ PAN_SYS,  0x80, 0x9c010080, PAN_USB | PAN_HOST },
+	{ PAN_PINS, 4,    0x9c000004, PAN_USB | PAN_HOST },
+	{ PAN_PINS, 0x0c, 0x9c00000c, PAN_USB | PAN_HOST },
 	{ PAN_PINS, 0x10, 0x9c000010, PAN_USB },
 };
 #define PAN_WORDS (sizeof(pan_words) / sizeof(pan_words[0]))
@@ -47,7 +49,8 @@ static inline int pan_join(struct pan_domain *d, unsigned int user)
 {
 	unsigned int i;
 
-	if ((user != PAN_USB0 && user != PAN_USB1 && user != PAN_VIDEO) || (d->users & user))
+	if ((user != PAN_USB0 && user != PAN_USB1 && user != PAN_VIDEO &&
+	     user != PAN_HOST) || (d->users & user))
 		return -EBUSY;
 	for (i = 0; i < PAN_WORDS; i++) {
 		unsigned int mask = pan_words[i].users;

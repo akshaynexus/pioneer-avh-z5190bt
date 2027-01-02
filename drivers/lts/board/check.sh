@@ -13,7 +13,7 @@ trap 'rm -rf -- "$work"' EXIT
 [[ -f $avh ]]
 echo "f7521771fb45afd11c3946a9b3b986ffff5370c744b855c255f7bd9068af0269  $avh" | sha256sum -c --quiet -
 for opt in USE_OF OF_EARLY_FLATTREE OF_ADDRESS OF_IRQ OF_RESERVED_MEM ARM_PATCH_PHYS_VIRT AUTO_ZRELADDR \
-    CMDLINE_FROM_BOOTLOADER GPIOLIB GPIO_CDEV HAVE_ARM_TWD HIGH_RES_TIMERS SERIAL_CORE \
+    CMDLINE_FROM_BOOTLOADER GPIOLIB GPIO_CDEV GPIO_SYSFS_LEGACY HAVE_ARM_TWD HIGH_RES_TIMERS SERIAL_CORE \
     ARM_GIC COMMON_CLK TIMER_OF MTD_OF_PARTS MTD_BLOCK SERIAL_8250 SERIAL_8250_CONSOLE \
     SQUASHFS SQUASHFS_ZLIB MODULE_UNLOAD PACKET; do
     grep -qx "CONFIG_$opt=y" "$kernel/.config" || { echo "Missing CONFIG_$opt"; exit 1; }
@@ -93,6 +93,14 @@ rustc -O --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/nor-refere
 # The Ethernet bridge operations live inside the private SMSC driver.
 rustc -O --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/smsc-reference.rs" -o "$work/smsc-reference"
 "$work/smsc-reference" "$avh" "$kernel/drivers/net/ethernet/smsc/smsc911x.o" | tee "$out/smsc.log"
+# The stock EHCI module carries the board's USB host power-up. Run it beside
+# the port's built-in controls and its glue in ehci-hcd.ko.
+host=lib/modules/3.14.19/kernel/drivers/usb/host/ehci-hcd.ko
+unsquashfs -no-progress -processors 1 -o $((0x225f400)) -d "$work/host" "$avh" "$host" >/dev/null
+echo "589c00e2d043162ae582ab8961fec61cb4bb612b70224782f2dff042210f35ee  $work/host/$host" | sha256sum -c --quiet -
+rustc -O --edition 2021 -Dwarnings -L "native=$repo/tools/lib" "$here/../usb/ehci-reference.rs" -o "$work/ehci-reference"
+"$work/ehci-reference" "$work/host/$host" "$kernel/drivers/avh-gerda/gerda-controls.o" \
+    "$kernel/drivers/usb/host/ehci-hcd.o" | tee "$out/ehci.log"
 # Use VExpress's LAN9118 address and interrupt with the Gerda board setup.
 # No host network, and no changes to either input DTB.
 rustc --edition 2021 -Dwarnings "$here/ethernet.rs" -o "$work/ethernet"
@@ -257,6 +265,22 @@ for cycle in 1 2; do
     fi
 done
 echo AVH-GERDA-GPIO-IRQ-PASS
+# The numbered files and exact commands of funcmng and libbt_stack. Line 144
+# is the one funcmng drives. The power latch must stay out of reach.
+gpio=/sys/class/gpio
+[ "$(busybox cat $gpio/gpiochip0/base)" = 0 ]
+[ "$(busybox cat $gpio/gpiochip0/ngpio)" = 195 ]
+echo 144 > $gpio/export
+echo out > $gpio/gpio144/direction
+for value in 1 0 1; do
+    echo $value > $gpio/gpio144/value
+    [ "$(busybox cat $gpio/gpio144/value)" = $value ]
+done
+[ "$(busybox cat $gpio/gpio144/direction)" = out ]
+echo 144 > $gpio/unexport
+[ ! -e $gpio/gpio144 ]
+if echo 150 > $gpio/export 2>/dev/null; then exit 1; fi
+echo AVH-GERDA-GPIO-SYSFS-PASS
 i=0
 set -- 0 0xb90000 0x2010000 0x3af0000 0x3bf0000 0x3bf8000 0x3c00000
 for name in kernel rootfs data log RWtest header image; do
@@ -407,6 +431,7 @@ if ((rc)) || ! grep -Fxq AVH-GERDA-ROM-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-GPIO-VECTOR-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-GPIO-SMP-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-GPIO-CDEV-PASS "$out/rom.log" ||
+    ! grep -Fxq AVH-GERDA-GPIO-SYSFS-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-UART-TTY-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SIOEXT-TTY-PASS "$out/rom.log" ||
     ! grep -Fxq AVH-GERDA-SERIAL-IRQ-PASS "$out/rom.log" ||

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Complete Linux 6 board description. Apply after gerda-linux6.dtsi and
+ * gerda-linux6-bench.dtsi. Adds the two EHCI ports and enables every
+ * device the 8.11 userspace opens. full-boot.sh appends the result to the
+ * kernel, because it is larger than stock's 2,560-byte DTB slot.
+ *
+ * UNTESTED ON HARDWARE. The minimal tree is for the first boot. Enable the
+ * devices below one at a time on a bench before using this tree as a whole.
+ */
+/ {
+	/* host_res in the 8.11 ehci-hcd.ko: interrupt IDs 159 and 164. The
+	 * module powers both ports before either probes.
+	 */
+	usb@9c00a000 {
+		compatible = "panasonic,gerda-ehci";
+		reg = <0x9c00a000 0x200>;
+		interrupts = <0 127 4>;
+		status = "okay";
+	};
+
+	usb@9c03a000 {
+		compatible = "panasonic,gerda-ehci";
+		reg = <0x9c03a000 0x200>;
+		interrupts = <0 132 4>;
+		status = "okay";
+	};
+};
+
+&{/i2c@9c059100} { status = "okay"; };
+&{/gpio@9c016000} { status = "okay"; };
+&{/ethernet@9c041804} { status = "okay"; };
+&{/usb@9c009000} { status = "okay"; };
+&{/usb@9c039000} { status = "okay"; };
+&{/isc@60400000} { status = "okay"; };
+&{/gerda-isc-memory} { status = "okay"; };
+&{/vpu@9c170000} { status = "okay"; };
+&{/gerda-pcm} { status = "okay"; };

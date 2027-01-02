@@ -1,0 +1,37 @@
+# Modules in the Linux 6 rootfs, by file name. stage.sh adds dependencies.
+# Loaded by init, in the order the 8.11 /init used.
+iscdrv
+vpu
+ehci-hcd
+panasonic_udc
+usb_f_iap2
+usb_f_ncm
+gerda_pcm
+# Built into the 3.14 kernel, so no 8.11 script loads them.
+i2c-mn
+smsc911x
+usb-storage
+sd_mod
+usbhid
+hid-generic
+snd-usb-audio
+cdc_ncm
+# Loaded on demand by mount through the fs- and nls_ aliases.
+ext4
+vfat
+fuse
+nls_cp437
+nls_cp932
+nls_iso8859-1
+# Inserted by funcmng, CDP-IC and the accessory libraries.
+g_carplay
+g_iap2
+g_zero
+usb_f_ss_lb
+# Radio, wireless projection and wired Android Auto.
+cfg80211
+aic_load_fw
+aic8800_fdrv
+usbip-core
+vhci-hcd
+aoa-acs

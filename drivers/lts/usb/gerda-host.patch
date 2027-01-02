@@ -1,0 +1,93 @@
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -1809,6 +1809,8 @@
+ 
+ static unsigned highspeed_hubs;
+ 
++#include "hub-gerda.h"
++
+ static void hub_disconnect(struct usb_interface *intf)
+ {
+ 	struct usb_hub *hub = usb_get_intfdata(intf);
+@@ -1841,6 +1843,7 @@
+ 
+ 	if (hub->hdev->speed == USB_SPEED_HIGH)
+ 		highspeed_hubs--;
++	gerda_oc_forget(hdev);
+ 
+ 	usb_free_urb(hub->urb);
+ 	kfree(hub->ports);
+@@ -5450,8 +5453,10 @@
+ 		/*
+ 		 * maybe switch power back on (e.g. root hub was reset)
+ 		 * but only if the port isn't owned by someone else.
++		 * 8.11 drops this step, so port_ctrl can hold a port off.
+ 		 */
+-		if (hub_is_port_power_switchable(hub)
++		if (!gerda_hub(hdev)
++				&& hub_is_port_power_switchable(hub)
+ 				&& !usb_port_is_power_on(hub, portstatus)
+ 				&& !port_dev->port_owner)
+ 			set_port_feature(hdev, port1, USB_PORT_FEAT_POWER);
+@@ -5806,7 +5811,8 @@
+ 		usb_clear_port_feature(hdev, port1,
+ 				USB_PORT_FEAT_C_OVER_CURRENT);
+ 		msleep(100);	/* Cool down */
+-		hub_power_on(hub, true);
++		if (!gerda_port_overcurrent(hub, port1, portstatus, portchange))
++			hub_power_on(hub, true);
+ 		usb_hub_port_status(hub, port1, &status, &unused);
+ 		if (status & USB_PORT_STAT_OVERCURRENT)
+ 			dev_err(&port_dev->dev, "over-current condition\n");
+--- a/drivers/usb/core/sysfs.c
++++ b/drivers/usb/core/sysfs.c
+@@ -958,6 +958,7 @@
+ 	&dev_attr_grp,
+ 	&dev_string_attr_grp,
+ 	&dev_bin_attr_grp,
++	&gerda_hub_attr_grp,
+ 	NULL
+ };
+ 
+--- a/drivers/usb/core/usb.h
++++ b/drivers/usb/core/usb.h
+@@ -181,6 +181,7 @@
+ extern const char *usbcore_name;
+ 
+ /* sysfs stuff */
++extern const struct attribute_group gerda_hub_attr_grp;
+ extern const struct attribute_group *usb_device_groups[];
+ extern const struct attribute_group *usb_interface_groups[];
+ 
+--- a/drivers/usb/host/ehci-hcd.c
++++ b/drivers/usb/host/ehci-hcd.c
+@@ -1332,6 +1332,8 @@
+ #include "ehci-grlib.c"
+ #endif
+ 
++#include "ehci-panasonic.c"
++
+ static struct platform_driver * const platform_drivers[] = {
+ #ifdef CONFIG_USB_EHCI_SH
+ 	&ehci_hcd_sh_driver,
+@@ -1379,8 +1381,12 @@
+ 		goto clean1;
+ #endif
+ 
++	retval = pan_ehci_start();
++	if (retval < 0)
++		goto clean2;
+ 	return 0;
+ 
++clean2:
+ #ifdef CONFIG_PPC_PS3
+ clean1:
+ #endif
+@@ -1397,6 +1403,7 @@
+ 
+ static void __exit ehci_hcd_cleanup(void)
+ {
++	pan_ehci_stop();
+ #ifdef CONFIG_PPC_PS3
+ 	ps3_ehci_driver_unregister(&ps3_ehci_driver);
+ #endif

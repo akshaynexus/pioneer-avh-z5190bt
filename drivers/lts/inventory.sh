@@ -26,6 +26,9 @@ classify() {
             ;;
         */g_carplay.ko|*/g_iap2.ko|*/gerda_pcm.ko|*/iscdrv.ko|*/usb_f_iap2.ko|*/vpu.ko|*/i2c-mn.ko)
             port=$module ;;
+        # The upstream library plus the board glue built into the same file.
+        */ehci-hcd.ko) kind=partial-port
+            llvm-nm --defined-only "$root/lib/$module" | grep -E ' [tT] pan_ehci_probe$' >/dev/null ;;
         */xfrm[46]_mode_*.ko) flag=XFRM ;;
         */sha1_generic.ko) flag=CRYPTO_SHA1 ;;
         */serial_core.ko) flag=SERIAL_CORE ;;

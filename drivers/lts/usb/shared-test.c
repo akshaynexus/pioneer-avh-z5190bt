@@ -85,35 +85,52 @@ static void check(struct pan_domain *d, unsigned int before)
 
 int main(void)
 {
-	static const unsigned int orders[6][3] = {
-		{ 1, 2, 4 }, { 1, 4, 2 }, { 2, 1, 4 },
-		{ 2, 4, 1 }, { 4, 1, 2 }, { 4, 2, 1 }
-	};
+	unsigned int orders[24][4], n = 0;
 	struct fixture f = {0};
 	struct pan_domain d = { .io = { &f, read_word, write_word }, .claim = claim, .drop = drop };
-	unsigned int i, j, k, before;
+	unsigned int i, j, k, before, failures = 0;
 
+	/* Every order of the two device ports, the VPU and the host pair. */
+	for (i = 0; i < 256; i++) {
+		unsigned int a = i & 3, b = i >> 2 & 3, c = i >> 4 & 3, e = i >> 6;
+
+		if ((1U << a | 1U << b | 1U << c | 1U << e) != 15)
+			continue;
+		orders[n][0] = 1U << a;
+		orders[n][1] = 1U << b;
+		orders[n][2] = 1U << c;
+		orders[n++][3] = 1U << e;
+	}
+	assert(n == 24);
+	assert(pan_join(&d, PAN_USB) == -EBUSY && pan_join(&d, 16) == -EBUSY);
 	for (i = 0; i < PAN_WORDS; i++) {
 		f.failure = i;
 		assert(pan_join(&d, PAN_USB0) == -EBUSY);
+		failures++;
 		assert(!d.users && !f.claimed && !f.writes);
+		if (pan_words[i].users & PAN_HOST) {
+			assert(pan_join(&d, PAN_HOST) == -EBUSY);
+			failures++;
+			assert(!d.users && !f.claimed && !f.writes);
+		}
 		if (i) {
 			assert(!pan_join(&d, PAN_VIDEO));
 			assert(pan_join(&d, PAN_USB1) == -EBUSY);
+			failures++;
 			assert(d.users == PAN_VIDEO && f.claimed == 1 && !f.writes);
 			pan_leave(&d, PAN_VIDEO);
 		}
 	}
-	for (i = 0; i < 6; i++) {
-		for (j = 0; j < 6; j++) {
+	for (i = 0; i < n; i++) {
+		for (j = 0; j < n; j++) {
 			f = (struct fixture){ .failure = PAN_WORDS, .values = { 0xfeed0000 } };
-			for (k = 0; k < 3; k++) {
+			for (k = 0; k < 4; k++) {
 				before = d.users;
 				assert(!pan_join(&d, orders[i][k]));
 				assert(pan_join(&d, orders[i][k]) == -EBUSY);
 				check(&d, before);
 			}
-			for (k = 0; k < 3; k++) {
+			for (k = 0; k < 4; k++) {
 				before = d.users;
 				if (orders[j][k] == PAN_VIDEO) {
 					pan_video_clock(&d, 0);
@@ -126,6 +143,6 @@ int main(void)
 			assert(!d.users && !f.claimed && (f.values[0] & 0xffff0000) == 0xfeed0000);
 		}
 	}
-	puts("AVH shared USB/VPU controls PASS (36 lifecycle orders, 17 claim failures)");
+	printf("AVH shared USB/VPU controls PASS (576 lifecycle orders, %u claim failures)\n", failures);
 	return 0;
 }

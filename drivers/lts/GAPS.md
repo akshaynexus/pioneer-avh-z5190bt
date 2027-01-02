@@ -36,10 +36,15 @@ Stock: `mn_nor_probe`, `mn_nor_read`, `mn_nor_write`,
 | `header` partition flags for the debug UART and external USB hubs | applied to 8250 console output and non-root hub detection, also exposed in sysfs; opt-in `gerda_nor.force_console=1` overrides retail console gating |
 | Suspend and resume | none in stock |
 | Two other chips in `mn_nor_ids` | not added: the pinned device tree names `mx66l51235f` only |
+| `/data`, pairing, log and splash partitions without boot-image access | added as `gerda_nor.data_writable=1` |
 
 Program and erase need `gerda_nor.writable=1`. Stock always permits them. The
 default stays read-only because the flash holds the boot image and the mounted
-root. `nor-reference.rs` matches the setup sequence, 196 program calls across
+root. `gerda_nor.data_writable=1` allows both only from `0x2010000`, the end of
+the rootfs partition, and returns `-EROFS` below it without touching the
+controller. That covers the ext4 `/data`, the Bluetooth records in `header`,
+the error log and the splash image. `rom_update` writes its update request to
+`mtdblock0`, so it needs full access. The data mode blocks it. `nor-reference.rs` matches the setup sequence, 196 program calls across
 alignments and lengths and 16 erase requests with delayed completion, register
 by register. The port bounds every wait; stock loops forever.
 
@@ -64,8 +69,11 @@ Stock: `gerdac_gpio_*`, the pin setup in `gerdac_init_machine`,
 | Restart releases GPIO 150 | added |
 | Suspend, resume, shutdown, pin mux callbacks | none in stock |
 
-No stock program or library refers to `/sys/class/gpio`, so the legacy sysfs
-interface stays off. The board check compares the handler's writes with the
+`CDP-IC`, `funcmng`, `libbt_stack.so` and `libiPod_cp_dio.so` export numbered
+lines through `/sys/class/gpio`. An earlier version of this note said no stock
+program does. `CONFIG_GPIO_SYSFS_LEGACY` now provides those files, and the
+board guest drives line 144 through them. The power latch cannot be exported.
+The board check compares the handler's writes with the
 first pass of the stock loop. The Linux handler masks its interrupt and
 releases the latch once under the GPIO lock. It returns even if power stays
 on. Restart uses the output write already compared for all 195 lines.
@@ -151,6 +159,8 @@ Part 0 does not decompress LZO (`0x1f02c00..0x1f04614` is Linux 3.14's
 standard self-decompressing `zImage` stub). The built Linux 6.18.71 GZIP
 `zImage` (`3,494,248` B) fits inside stock Part 1's `3,522,048` B kernel
 slot (`+27,800` B spare, zero MAP changes; XZ gives `~615 KiB` spare).
+Those sizes are from the previous build. With GPIO sysfs and the USB host the
+same `zImage` is `3,501,024` B, which leaves `21,024` B.
 The full `gerda-linux6.dtb` (`3,869` B) exceeds the `2,560` B Entry 1 slot,
 so [gerda-linux6-min.dtsi](board/gerda-linux6-min.dtsi) builds a trimmed
 bring-up DTB (`2,520` B, `boot_cpuid_phys = 1`, `serial0` stdout alias,
@@ -161,5 +171,49 @@ verifies a dry-run container exclusively under `out/linux6-dry-run/` with
 `DO-NOT-FLASH.txt` (`hardware_validated: false`, `recommended_for_usb: false`).
 On retail units where NOR header `+0x7000 != 0xa55a5aa5`, passing
 `gerda_nor.force_console=1` keeps `ttyS0` kernel console active after NOR
-probe while keeping stock gating as the default. Physical Gerda-C boot and
-L2C-310 wiring remain bench bring-up items.
+probe while keeping stock gating as the default. Physical Gerda-C boot remains
+a bench bring-up item.
+
+The minimal tree has no USB, ISC, VPU, PCM, I²C, GPIO or Ethernet nodes, so a
+kernel using it cannot run the 8.11 interface. [full-boot.sh](board/full-boot.sh)
+builds a second `zImage` with `CONFIG_ARM_APPENDED_DTB` and
+[the complete tree](board/gerda-linux6-full.dtsi) behind it. The result is
+`3,505,858` B, `16,190` B under the slot, still with gzip. A QEMU boot with a
+different tree in r2 confirms the appended one is used. The ordinary build and
+both pinned trees are unchanged. No packager accepts this image yet.
+
+## USB host (`usb/ehci-panasonic.c`, `usb/hub-gerda.h`)
+
+Stock: `panasonic-ehci`, built into `ehci-hcd.ko`, and Panasonic's changes to
+the 3.14 hub driver. `inventory.sh` used to count this as upstream.
+
+| Gap | State |
+| --- | --- |
+| Power, clock, PHY and reset sequence, pins 88 and 89, shutdown | added, 576 ordered accesses match stock |
+| Capability offset, built-in TT, two bus words after setup | added, compared with stock |
+| Same module name for `funcmng`'s `rmmod` and `insmod` | kept |
+| `port_ctrl`, `port_status` and `oc_ind` on the root hubs | added |
+| Port stays off after `port_ctrl` or an over-current event | added: 8.11 removed upstream's automatic re-power |
+| `port_reset` | not added: no 8.11 program refers to it |
+| Shared words with the device controller and VPU | one owner in `gerda-controls.c`, all 576 start and stop orders tested |
+| Device tree nodes, SPI 127 and 132 | added to the full tree only |
+
+Descriptors and payloads need the L2 callbacks below. The driver refuses to
+bind without them. Over-current has no virtual source, so its record and the
+power-off path are compiled and reviewed but never triggered.
+
+## System cache (`board/gerda-l2.c`)
+
+The cache at `0x610c0000` is Panasonic's own, not an L2C-310. CPU 0 enables it
+before Linux starts (Part 0 `0x20100430..0x201004b0`). The port had the
+maintenance routines but attached nothing, so every DMA buffer would have been
+stale. An early initcall now attaches them on the board. It never resets or
+enables the cache and refuses to attach if CPU 0 left it off. `gerda_l2=off`
+skips it for isolation. The routines match stock in the register lab. Real
+coherence can only be shown on the board.
+
+## Root filesystem ([rootfs/](rootfs/README.md))
+
+Linux 6 builds several formerly built-in drivers as modules, among them ext4,
+FAT, USB storage, ALSA PCM, I²C and Ethernet. The stock `/init` would leave
+them out. The new one loads them. funcmng and the updater are untouched.

@@ -9,10 +9,10 @@ for field in 'VERSION = 6' 'PATCHLEVEL = 18' 'SUBLEVEL = 71'; do
 done
 target=$tree/drivers/avh-gerda
 mkdir -p "$target"
-for name in Kbuild Kconfig gerda-serial-vm.h gerda-{machine,uart,timer,nor,sioext,l2,gpio,smsc911x,controls}.c; do
+for name in Kbuild Kconfig gerda-serial-vm.h gerda-l2.h gerda-{machine,uart,timer,nor,sioext,l2,gpio,smsc911x,controls}.c; do
     cmp -s "$here/$name" "$target/$name" || install -m 644 "$here/$name" "$target/$name"
 done
-for name in panasonic_seq.h panasonic_shared.h; do
+for name in panasonic_seq.h panasonic_shared.h panasonic_host.h; do
     cmp -s "$here/../usb/$name" "$target/$name" || install -m 644 "$here/../usb/$name" "$target/$name"
 done
 controls=$tree/include/linux/gerda-controls.h
@@ -45,6 +45,16 @@ if ! grep -Fq 'gerda_console_allowed()' "$tree/drivers/tty/serial/8250/8250_core
     patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/gerda-policy.patch"
 fi
 grep -Fq 'gerda_external_hub_allowed()' "$tree/drivers/usb/core/hub.c"
+# Panasonic's EHCI glue stays inside ehci-hcd.ko because funcmng inserts and
+# removes that name. The root hub files and short-circuit policy are usbcore's.
+usb=$tree/drivers/usb
+cmp -s "$here/../usb/ehci-panasonic.c" "$usb/host/ehci-panasonic.c" ||
+    install -m 644 "$here/../usb/ehci-panasonic.c" "$usb/host/ehci-panasonic.c"
+cmp -s "$here/../usb/hub-gerda.h" "$usb/core/hub-gerda.h" ||
+    install -m 644 "$here/../usb/hub-gerda.h" "$usb/core/hub-gerda.h"
+if ! grep -Fq '#include "ehci-panasonic.c"' "$usb/host/ehci-hcd.c"; then
+    patch -s --fuzz=0 -d "$tree" -p1 --no-backup-if-mismatch < "$here/../usb/gerda-host.patch"
+fi
 # The NCM network device moves off its UDC on unbind. A reference to
 # the old net/ class directory otherwise pins the gadget after close.
 if ! grep -Fq 'cleanup_glue_dir(dev, old_glue_dir)' "$tree/drivers/base/core.c"; then

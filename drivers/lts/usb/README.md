@@ -7,6 +7,11 @@ profile can also be assembled under configfs with the `iap2` function first.
 The application still owns session setup and authentication. Passing this test
 does not establish a phone session, wireless projection or a physical USB connection.
 
+The receiver's two USB host ports are separate: `ehci-panasonic.c` and
+`hub-gerda.h` port `panasonic-ehci`, and `gerda-host.patch` adds them to the
+kernel tree. [../board/check.sh](../board/check.sh) compares them with the stock
+module. [GAPS.md](../GAPS.md) lists what is open.
+
 ## Build and test
 
 The parent `stage.sh` invokes `build.sh GUEST-ROOT KERNEL-TREE STOCK-ROOT`.
