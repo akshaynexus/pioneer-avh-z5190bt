@@ -368,6 +368,171 @@ impl SourceFixture {
         calls
     }
 
+    /// Pioneer opens its own source screen once a switch completes. Material
+    /// must come back from it, but never from a screen that has priority.
+    fn stock_screen_returns_home(&self, ms: &mut u32, site: &mut usize) {
+        let d = &self.b.d;
+        let home = [Handoff::WinOpen(43, 110, 0, 0)];
+        let tick = |ms: &mut u32, step: u32, answer: Option<u32>| {
+            *ms += step;
+            self.intercept(answer, || self.b.tick(*ms)).1
+        };
+        // Resume on the page that was open, without the Pioneer Home pause.
+        let resume = |ms: &mut u32, site: &mut usize, page: u32| {
+            assert!(tick(ms, 17, None).is_empty());
+            assert!(tick(ms, 50, None).is_empty());
+            assert_ne!(self.b.s(FOCUS), 0, "Material did not come back");
+            let (_, calls) = self.intercept(None, || self.b.present(*site, true));
+            assert!(calls.is_empty());
+            *site = 1 - *site;
+            // The first receiver report confirms the source and its player.
+            for _ in 0..3 {
+                assert!(tick(ms, 100, None).is_empty());
+                self.flush_if_dirty(site);
+            }
+            assert_eq!((self.b.s(PAGE), self.b.s(DISABLED)), (page, 0));
+        };
+        // The car: tapping Bluetooth put window 6 over Home a moment later.
+        for (tile, req, front, win) in [
+            (TILE_BLUETOOTH, 15, 22, 6),
+            (TILE_RADIO, 5, 2, 81),
+            (TILE_USB, 11, 16, 91),
+            (TILE_USB, 11, 16, 92),
+            (TILE_AUX, 10, 14, 3),
+        ] {
+            self.set_stock_av(1, AVAIL_ALL, 2);
+            *ms += 400;
+            assert_eq!(self.tap_raw(ms, tile, None), [Handoff::SelectSource(req, 0)]);
+            self.flush_if_dirty(site);
+            self.set_stock_av(front, AVAIL_ALL, 2);
+            d.put(TOP, win);
+            assert_eq!(tick(ms, 17, Some(43)), home, "window {win}");
+            assert_eq!(d.get(TOP), 43);
+            resume(ms, site, 7);
+            self.return_to_home_rail(ms, site);
+        }
+
+        // Nothing was chosen in Material: audio screens still return, video stays.
+        for (win, returns) in [(33, true), (6, true), (81, true), (91, true), (92, false), (3, false)] {
+            d.put(TOP, win);
+            *ms += 11000;
+            let calls = tick(ms, 17, returns.then_some(43));
+            if returns {
+                assert_eq!(calls, home, "window {win}");
+                resume(ms, site, 0);
+            } else {
+                assert!(calls.is_empty(), "took the display from window {win}");
+                assert!(tick(ms, 5000, None).is_empty());
+                self.reenter_home_after_release(ms, site, 250);
+            }
+        }
+
+        // A request that stock ignores is repeated a few times, then dropped.
+        d.put(TOP, 6);
+        assert_eq!(tick(ms, 17, None), home);
+        assert!(tick(ms, 499, None).is_empty());
+        for _ in 0..3 {
+            assert_eq!(tick(ms, 501, None), home);
+        }
+        for _ in 0..4 {
+            assert!(tick(ms, 1000, None).is_empty(), "kept fighting for Home");
+        }
+        d.put(TOP, 43);
+        resume(ms, site, 0);
+
+        // Camera, calls, speech, projection, alerts and held redraws keep the
+        // display. Home is requested only after they clear.
+        for guard in 0..7 {
+            let set = |on: bool| match guard {
+                0 => d.write(0xa040_3ade, &[u8::from(on)]),
+                1 => self.set_underlay_windows(1, if on { &[17] } else { &[] }),
+                2 => self.set_underlay_windows(1, if on { &[72] } else { &[] }),
+                3 => d.write(STSMNG_DISP, &[if on { 7 } else { 2 }]),
+                4 => self.set_carplay(false, on),
+                5 => self.set_ext_mode(if on { 3 } else { 0 }),
+                _ => d.put(REDRAW_INHIBIT, u32::from(on)),
+            };
+            set(true);
+            d.put(TOP, 6);
+            for _ in 0..3 {
+                assert!(tick(ms, 600, None).is_empty(), "guard {guard} lost the display");
+            }
+            set(false);
+            assert_eq!(tick(ms, 17, Some(43)), home, "guard {guard}");
+            resume(ms, site, 0);
+        }
+        for win in [16, 17, 20, 28, 32, 44, 45, 72, 74] {
+            d.put(TOP, win);
+            assert!(tick(ms, 600, None).is_empty(), "closed window {win}");
+            assert!(tick(ms, 600, None).is_empty());
+            self.reenter_home_after_release(ms, site, 250);
+        }
+
+        // Pioneer mode stays with Pioneer on every screen until long HOME.
+        assert!(self.tap_raw(ms, (545, 42), None).is_empty());
+        assert_eq!(self.b.s(FOCUS), 0);
+        for win in [6, 81, 33, 91, 43] {
+            d.put(TOP, win);
+            for _ in 0..4 {
+                assert!(tick(ms, 1000, None).is_empty(), "left Pioneer mode on window {win}");
+                assert_eq!(self.b.s(FOCUS), 0);
+            }
+        }
+        *ms += 17;
+        self.b.dispatch_raw_swallowed(*ms, 5, 14, 1000);
+        resume(ms, site, 0);
+    }
+
+    /// Selecting composite AV stays in Material. Only its own button leaves
+    /// for Pioneer's picture, and nothing pulls the display back.
+    fn composite_av(&self, ms: &mut u32, site: &mut usize) {
+        const AV_CHIP: (u32, u32) = (144, 42);
+        const AV_VIDEO: (u32, u32) = (394, 42);
+        let d = &self.b.d;
+        let av = |front| {
+            self.set_stock_av(front, [AVAIL_RADIO, AVAIL_USB | AVAIL_AV_ONLY, AVAIL_BT, 0], 2);
+            d.write(STSMNG_CFG_BUF + 16, &[1, 16, 23, 14, 13, 0, 0xff]);
+        };
+        let settle = |ms: &mut u32, site: &mut usize| {
+            for _ in 0..8 {
+                *ms += 100;
+                let (_, calls) = self.intercept(None, || self.b.tick(*ms));
+                assert!(calls.is_empty(), "{calls:?}");
+                self.flush_if_dirty(site);
+            }
+            assert_ne!(self.b.s(FOCUS), 0);
+            assert_eq!(self.b.s(PAGE), 0);
+        };
+        av(1);
+        settle(ms, site);
+        assert_eq!(self.tap_raw(ms, AV_CHIP, None), [Handoff::SelectSource(9, 0)]);
+        self.flush_if_dirty(site);
+        // Pioneer completes the switch and covers Home with window 3.
+        av(13);
+        d.put(TOP, 3);
+        *ms += 17;
+        let (_, calls) = self.intercept(Some(43), || self.b.tick(*ms));
+        assert_eq!(calls, [Handoff::WinOpen(43, 110, 0, 0)]);
+        *ms += 17;
+        self.b.tick(*ms);
+        *ms += 50;
+        self.b.tick(*ms);
+        assert_ne!(self.b.s(FOCUS), 0, "Material did not come back from AV");
+        let (_, calls) = self.intercept(None, || self.b.present(*site, true));
+        assert!(calls.is_empty());
+        *site = 1 - *site;
+        settle(ms, site);
+        assert_eq!(self.tap_raw(ms, AV_VIDEO, Some(3)), [Handoff::SelectSource(9, 0)]);
+        assert_eq!(self.b.s(FOCUS), 0);
+        for _ in 0..4 {
+            *ms += 1000;
+            let (_, calls) = self.intercept(None, || self.b.tick(*ms));
+            assert!(calls.is_empty(), "took the picture away: {calls:?}");
+        }
+        av(1);
+        self.reenter_home_after_release(ms, site, 250);
+    }
+
     fn return_to_home_rail(&self, ms: &mut u32, site: &mut usize) {
         let _ = self.flush_if_dirty(site);
         let calls = self.tap_raw(ms, RAIL_HOME, None);
@@ -737,6 +902,9 @@ pub(super) fn valid_handoffs_and_reentry(image: &[u8], state: u32) -> usize {
             }
             f.set_underlay_windows(2, &[]);
         }
+
+        f.stock_screen_returns_home(&mut ms, &mut site);
+        f.composite_av(&mut ms, &mut site);
 
         // A navigation overlay beneath Home must be left for Pioneer to mediate.
         f.set_stock_av(2, AVAIL_ALL, 2);

@@ -288,9 +288,8 @@ impl Frame {
                 168,
                 68,
             );
-            let (opacity, lift) = self.motion.settings_reveal(1 + i / 4);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + 4 + lift, hit.2, hit.3 - 8);
+            let t = self.p.t;
+            let r = Area(hit.0, hit.1 + 4, hit.2, hit.3 - 8);
             let on = selected == Ok(i as i16);
             self.p.block(r, 18, if on { t.shade } else { t.rail });
             let ink = if on {

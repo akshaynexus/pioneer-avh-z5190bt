@@ -157,8 +157,11 @@ and search. A change during a press or before dispatch drops the request.
 Each command waits up to two seconds for changed status before allowing a
 fresh tap. Timeouts and status changes never generate commands. The
 receiver reports “Not found” via the transient event 63 at `0x203bf85c`
-and the four-second dialog at `0x20549f40`. Material has no copy of this
-event and shows the reported station when the tuner returns to idle.
+and the four-second dialog at `0x20549f40`. That event leaves no state to
+read, so Material infers the result. If a search ends by itself and the
+frequency is the one it started from, Radio and Program type show **No other
+station found** until you tap **Done** or retune. Cancelling shows nothing.
+The notice sends no command.
 
 ## Live controls and stale requests
 

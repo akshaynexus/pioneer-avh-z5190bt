@@ -1,7 +1,7 @@
 mod daylight;
 mod player;
 use crate::{
-    draw::{tint, Area, Canvas, Theme},
+    draw::{tint, Area, Canvas, Dirty, Theme},
     icons::Icon,
     media::{Now, Transport},
 };
@@ -32,12 +32,19 @@ const BANDS: [&str; 13] = [
     "50", "80", "125", "200", "315", "500", "800", "1.25k", "2k", "3.15k", "5k", "8k", "12.5k",
 ];
 const GROUPS: [(&str, usize, usize); 3] = [("Bass", 0, 3), ("Mids", 4, 8), ("Treble", 9, 12)];
+/// Where the volume overlay replaces the page title.
+pub(crate) const HUD: Area = Area(102, 0, 522, 66);
 const EQ_MODE: Area = Area(314, 420, 300, 60);
 const EQ_GAIN: Area = Area(110, 325, 700, 72);
 const EQ_HINT: Area = Area(273, 13, 190, 56);
 
 // A band affects only its two adjacent curve segments. Include both neighboring
 // lanes so the handles can be repainted whole, including antialiased edges.
+/// The overlay takes the place of every control that it touches.
+pub(crate) fn below_hud(r: &Area) -> bool {
+    r.1 >= HUD.3 || r.0 >= HUD.0 + HUD.2 || r.0 + r.2 <= HUD.0
+}
+
 fn eq_columns(x: i32, step: i32, drag: Option<usize>) -> core::ops::Range<i32> {
     let Some(i) = drag else { return 0..840 };
     x + step * i.saturating_sub(1) as i32..x + step * (i + 2).min(13) as i32
@@ -158,6 +165,9 @@ pub enum Act {
     AutoEqToggle,
     AutoEqMeasure,
     SourceOff(u8),
+    AvOpen,
+    /// Leave Material for Pioneer's picture of the composite input.
+    AvVideo,
     LogScroll(i16),
     Palette,
     Sunlight,
@@ -222,12 +232,14 @@ pub struct Panel {
     /// Waiting for fresh call telemetry after a deliberate tap.
     pub call_pending: bool,
     pub pair_pending: bool,
-    /// Live 500-byte hardware telemetry snapshot from Pioneer 8.11 controller.
+    /// Live 512-byte hardware telemetry snapshot from Pioneer 8.11 controller.
     pub telemetry: Option<crate::bridge::NativeTelemetry>,
     /// Session-only smartphone setup mirror (2=iPhone, 3=Android, 4=Other, 0=Unknown).
     pub smartphone_mode: u8,
     /// Session-only Auto EQ enable mirror (1=Off, 2=On, 0=Unknown).
     pub autoeq_en: u8,
+    /// The last program type search, until its outcome is seen.
+    pub pty_search: Option<crate::menu::PtySearch>,
     /// True when the user explicitly opened Disc Now Playing in Player view.
     pub disc_view: bool,
     /// A live player subview. Never restore it across receiver sessions.
@@ -549,6 +561,8 @@ impl Panel {
             | FileUp(_)
             | AutoEqToggle
             | AutoEqMeasure
+            | AvOpen
+            | AvVideo
             | SourceOff(_) => return None,
             LogScroll(delta) => {
                 let max_off = self.debug_log.len().saturating_sub(1);
@@ -618,6 +632,11 @@ impl Panel {
         self.render_into(None)
     }
     pub fn render_into(&self, existing: Option<tiny_skia::Pixmap>) -> Frame {
+        self.render_rows(existing, 480)
+    }
+    /// Repaint only the rows above `bottom` of an existing frame. The result
+    /// has every hit area of the page.
+    pub(crate) fn render_rows(&self, existing: Option<tiny_skia::Pixmap>, bottom: i32) -> Frame {
         let t = Theme::new(self.dark(), self.sunlight || self.settings.contrast).accent(
             self.settings.value("accent"),
             self.page == Page::Home && self.settings.value("home_background") == 1,
@@ -625,7 +644,7 @@ impl Panel {
         let t = self.current_cover().map_or(t, |cover| cover.theme(t));
         let t = daylight::palette(t, &self.settings);
         let mut f = Frame {
-            p: Canvas::reuse(existing, t),
+            p: Canvas::strip(existing, t, bottom),
             #[cfg(not(target_os = "none"))]
             eq_pixels: None,
             native: self.factory_home,
@@ -642,6 +661,7 @@ impl Panel {
             f.expanded_eq = false;
             f.hfp_screen(tel, self.call_pending);
             f.feedback(self);
+            f.p.bottom = 480;
             return f;
         }
         if let Some((tel, (ticket, phase))) = self
@@ -653,6 +673,7 @@ impl Panel {
             f.expanded_eq = false;
             f.pair_screen(ticket, phase, tel.pair_code, self.pair_pending);
             f.feedback(self);
+            f.p.bottom = 480;
             return f;
         }
         let image = match self.page {
@@ -661,12 +682,11 @@ impl Panel {
             _ => false,
         };
         if let Some(cover) = self.current_cover().filter(|_| self.page == Page::Player) {
-            cover.background(&mut f.p, self.motion.cover_radius);
+            cover.background(&mut f.p, Area(0, 0, 840, 480));
         } else if image && !t.contrast {
             if let Some(rgb) = &self.wallpaper {
                 for (dest, src) in
-                    f.p.pixels
-                        .data_mut()
+                    f.p.rows()
                         .as_chunks_mut::<4>()
                         .0
                         .iter_mut()
@@ -687,9 +707,7 @@ impl Panel {
             Page::Phone(mode) => f.phone(self, mode),
             Page::Player => f.player(self),
             Page::Settings => {
-                f.p.t = t.reveal(self.motion.settings_reveal(0).0);
                 f.menu(self);
-                f.p.t = t;
             }
         }
         let (dx, dy) = self.motion.content_offset();
@@ -705,6 +723,7 @@ impl Panel {
             f.nav(self);
         }
         f.feedback(self);
+        f.p.bottom = 480;
         f
     }
     /// Moving the thumb previews the curve and label. Committing on release
@@ -717,18 +736,27 @@ impl Panel {
         existing: Option<tiny_skia::Pixmap>,
         drag: Option<(Act, i32)>,
     ) -> Frame {
+        self.preview_rows(existing, drag, 480)
+    }
+    /// See [`Panel::render_rows`].
+    pub(crate) fn preview_rows(
+        &self,
+        existing: Option<tiny_skia::Pixmap>,
+        drag: Option<(Act, i32)>,
+        bottom: i32,
+    ) -> Frame {
         let Some((a, x)) = drag else {
-            return self.render_into(existing);
+            return self.render_rows(existing, bottom);
         };
         if self.factory_home {
             if let Act::Band(i) = a {
                 let mut next = self.clone();
                 next.held_band = Some(i.min(12));
-                return next.render_into(existing);
+                return next.render_rows(existing, bottom);
             }
         }
         if !a.is_slider() {
-            return self.render_into(existing);
+            return self.render_rows(existing, bottom);
         }
         let mut next = self.clone();
         if let (Act::Media(Transport::Seek), Some(now)) = (a, &mut next.now) {
@@ -741,7 +769,7 @@ impl Panel {
                 }
             }
         }
-        next.render_into(existing)
+        next.render_rows(existing, bottom)
     }
 }
 
@@ -841,11 +869,11 @@ impl Frame {
     pub fn add(&mut self, r: Area, act: Act) {
         self.hits.push((r, act));
     }
-    pub fn repaint_nav(&mut self, m: &Panel) -> Area {
+    /// Redraw the two destinations that exchange the indicator.
+    pub fn repaint_nav(&mut self, m: &Panel) -> [Area; 2] {
         self.motion = m.motion;
         self.draw_nav_visuals(m, true);
-        let rail_w = if m.factory_home { 96 } else { 88 };
-        Area(0, 0, rail_w, 480)
+        [m.motion.nav_from, m.motion.nav_to].map(|i| self.rail_item(i.into()))
     }
     pub fn repaint_switch(&mut self, m: &Panel, x: i32, y: i32, on: bool) -> Area {
         self.motion = m.motion;
@@ -976,7 +1004,28 @@ impl Frame {
             (true, None) => "Move a source",
             (true, Some(_)) => "Swap with…",
         };
-        if native_clock && native_disc_ready {
+        let av = m
+            .telemetry
+            .as_ref()
+            .filter(|tel| m.factory_home && !m.arranging && tel.av_ready());
+        let av_live = av.is_some() && front_source == 13;
+        if av.is_some() {
+            let chips = [
+                native_disc_ready.then_some(("Disc", Act::DiscOpen, native_disc_playing)),
+                Some(("AV", Act::AvOpen, av_live)),
+                source_on.then_some(("Off", Act::SourceOff(front_source), false)),
+            ];
+            for (i, (name, act, on)) in chips.into_iter().flatten().enumerate() {
+                let r = Area(112 + i as i32 * 70, 10, 64, 64);
+                self.p.block(
+                    Area(r.0, r.cy() - 24, r.2, 48),
+                    24,
+                    if on { t.shade } else { t.rail },
+                );
+                self.p.label(r, name, 18, if on { t.on_shade } else { t.key });
+                self.add(r, act);
+            }
+        } else if native_clock && native_disc_ready {
             self.p
                 .text(Area(116, 8, 86, 68), "Sources", 23, t.text, true, false);
             self.text_action(
@@ -1011,7 +1060,16 @@ impl Frame {
             self.title(heading);
         }
         if m.factory_home {
-            if native_clock {
+            if av_live {
+                // Material has no video surface. Say where the picture is.
+                let r = Area(324, 8, 140, 68);
+                self.p.block(r, 24, t.key);
+                self.p
+                    .label(Area(r.0 + 6, 16, r.2 - 12, 28), "Open video", 19, t.on_key);
+                self.p
+                    .label(Area(r.0 + 6, 42, r.2 - 12, 24), "in Pioneer", 16, t.on_key);
+                self.add(r, Act::AvVideo);
+            } else if native_clock {
                 let stamp = m.settings.clock();
                 let date = stamp.date(m.settings.value("date_order"));
                 let dial = m.settings.value("clock_style") == 1;
@@ -1049,7 +1107,7 @@ impl Frame {
                     self.p.dot(346, 42, 2., t.on_shade);
                 }
                 self.add(r, Act::Clock);
-            } else if native_disc_ready {
+            } else if native_disc_ready && av.is_none() {
                 let r = Area(324, 10, 140, 64);
                 self.p.block(
                     Area(r.0, r.cy() - 24, r.2, 48),
@@ -1500,28 +1558,61 @@ impl Frame {
     /// A second sample on the same band keeps the entire page layout.
     /// Only the held label, curve, undo availability and gain can change.
     /// Use the same drawing and hit testing routines as a full render.
-    pub(crate) fn repaint_band(&mut self, m: &Panel, band: usize, travel: i32) {
+    /// Returns what it drew.
+    pub(crate) fn repaint_band(&mut self, m: &Panel, band: usize, travel: i32) -> Dirty {
         let mut next = m.clone();
         next.apply(Act::TuneBand(band), travel);
         next.held_band = Some(band);
         let t = self.p.t;
-        self.p.block(Area(724, 14, 88, 56), 0, t.canvas);
+        let mut drawn = Dirty::default();
+        let has = |act| self.hits.iter().any(|&(_, a)| a == act);
+        let k = Knob::Equalize(band, band);
+        let gain = next.settings.mixer.gain(band);
+        // The +/- buttons only change at either end of the gain range.
+        let steps = has(Act::Adjust(k, -1)) != (gain > -12) || has(Act::Adjust(k, 1)) != (gain < 12);
+        let inner = !steps && gain.unsigned_abs() < 12;
+        let undo = next.settings.mixer.undo_ready();
+        let undo_changed = has(Act::Undo) != undo;
         // Keep the static controls. Rebuild the remaining hits in their original
         // order, including +/- at either end of the gain range.
-        self.hits
-            .retain(|(_, act)| matches!(act, Act::Preset(_) | Act::Flat | Act::ExpandEq(false)));
-        self.undo_action(next.settings.mixer.undo_ready());
+        self.hits.retain(|(_, act)| match act {
+            Act::Undo => !undo_changed,
+            _ => matches!(act, Act::Preset(_) | Act::Flat | Act::ExpandEq(false)),
+        });
+        if undo_changed {
+            let area = Area(724, 14, 88, 56);
+            self.p.block(area, 0, t.canvas);
+            self.undo_action(undo);
+            drawn.add(area);
+        }
         if next.expanded_eq {
-            self.graphic_bands(&next, Some(band));
-            return;
+            self.graphic_bands(&next, Some((band, steps)));
+            let columns = eq_columns(56, 58, Some(band));
+            drawn.add(Area(columns.start, 84, columns.end - columns.start, 290));
+            drawn.add(if steps {
+                Area(178, 392, 484, 71)
+            } else {
+                Area(310, 419, 220, 44)
+            });
+            return drawn;
         }
         self.p.block(EQ_HINT, 0, t.canvas);
         self.eq_hint(&next);
-        self.p.block(EQ_GAIN, 0, t.canvas);
+        drawn.add(EQ_HINT);
         self.eq_curve(&next, Some((band, band)));
-        self.eq_band_controls(&next, GainPaint::Controls);
+        let columns = eq_columns(101, 54, Some(band));
+        drawn.add(Area(columns.start, 76, columns.end - columns.start, 158));
+        let y = EQ_GAIN.cy();
+        if inner {
+            self.eq_band_controls(&next, GainPaint::Track);
+            drawn.add(Area(288, y - 16, 520, 32));
+        } else {
+            self.eq_band_controls(&next, GainPaint::Controls);
+            drawn.add(Area(228, y - 24, 580, 48));
+        }
         self.add(EQ_MODE, Act::Detail(false));
         self.nav_hits(&next);
+        drawn
     }
     fn eq_row(i: usize) -> Area {
         Area(110, 234 + 62 * i as i32, 700, 62)
@@ -1673,20 +1764,24 @@ impl Frame {
         self.graphic_bands(m, None);
     }
 
-    fn graphic_bands(&mut self, m: &Panel, drag: Option<usize>) {
+    /// `drag` is a held band and whether its +/- buttons need a redraw.
+    fn graphic_bands(&mut self, m: &Panel, drag: Option<(usize, bool)>) {
         let t = self.p.t;
         let c = &m.settings.mixer;
         let selected = m.held_band.unwrap_or(m.band);
         let gain = c.gain(selected);
-        let columns = eq_columns(56, 58, drag);
+        let columns = eq_columns(56, 58, drag.map(|d| d.0));
+        let steps = drag.is_none_or(|d| d.1);
         if drag.is_some() {
             self.p.block(
                 Area(columns.start, 84, columns.end - columns.start, 290),
                 0,
                 t.canvas,
             );
-            self.p.block(Area(178, 392, 124, 68), 0, t.canvas);
-            self.p.block(Area(538, 392, 124, 68), 0, t.canvas);
+            if steps {
+                self.p.block(Area(178, 392, 124, 68), 0, t.canvas);
+                self.p.block(Area(538, 392, 124, 68), 0, t.canvas);
+            }
             self.p.block(Area(310, 419, 220, 44), 0, t.canvas);
         }
 
@@ -1765,7 +1860,7 @@ impl Frame {
             } else {
                 (t.shade, t.on_shade)
             };
-            if drag.is_none() || knob == k {
+            if drag.is_none() || steps && knob == k {
                 self.p.block(Area(x - 62, 392, 124, 68), 30, fill);
                 self.p.icon(icon, x, 426, 32, ink);
             }
@@ -1887,11 +1982,6 @@ impl Frame {
                 true,
             );
         }
-        let paint = if m.factory_home {
-            GainPaint::Row
-        } else {
-            paint
-        };
         self.eq_gain(EQ_GAIN, m.band, m.band, "Gain", m, paint);
     }
     pub fn switch(&mut self, x: i32, y: i32, on: bool) {
@@ -2162,16 +2252,16 @@ impl Frame {
         let (fill_a, ring_a) = if t.contrast { (46, 165) } else { (30, 118) };
         self.p.state_layer(r, corner, t.key, fill_a, ring_a);
     }
-    fn volume_hud(&mut self, m: &Panel) {
+    /// Cover [`HUD`] with the volume overlay. Every pixel there is replaced.
+    pub(crate) fn volume_hud(&mut self, m: &Panel) {
         use crate::bridge::{AVH_MUTE_ATT, AVH_MUTE_MUTED};
         let t = self.p.t;
         let muted = m.mute_mode == AVH_MUTE_MUTED;
         let att = m.mute_mode == AVH_MUTE_ATT;
         // Replace the title and its actions as a unit. Never leave a partial
         // title or an invisible Pioneer shortcut under the meter.
-        self.hits
-            .retain(|(r, _)| r.1 >= 66 || r.0 >= 624 || r.0 + r.2 <= 102);
-        self.p.block(Area(102, 0, 522, 66), 0, t.canvas);
+        self.hits.retain(|(r, _)| below_hud(r));
+        self.p.block(HUD, 0, t.canvas);
         self.p.block(Area(110, 14, 510, 52), 26, t.rail);
         let level = m.master_vol.filter(|&v| v <= 40);
         let ink = if muted { t.hint } else { t.key };

@@ -32,6 +32,7 @@ static uc_context *idle_context;
 static bool trace, ui, pending, acknowledged;
 static unsigned request[4];
 #define WINDOW_REQUEST 0x2045ef48u
+#define STOCK_WIN_OPEN 0x20424fbcu
 static unsigned char *ram;
 static unsigned palette, tiles, down, up, state;
 static unsigned refresh, layer;
@@ -480,6 +481,10 @@ static void init(const char *image, bool test) {
   uc_hook h;
   CHECK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &cpu));
   CHECK(uc_ctl_set_cpu_model(cpu, UC_CPU_ARM_CORTEX_A9));
+  // The unit boots secure, where NSACR does not limit CPACR. Unicorn starts
+  // non-secure with NSACR 0, which would drop the stock grant of cp10 and cp11.
+  uc_arm_cp_reg nsacr = {.cp = 15, .crn = 1, .crm = 1, .opc2 = 2, .val = 0xc00};
+  CHECK(uc_reg_write(cpu, UC_ARM_REG_CP_REG, &nsacr));
   FILE *f = fopen(image, "rb");
   if (!f) {
     perror("firmware");
@@ -576,8 +581,8 @@ static void run(unsigned start) {
   uint64_t began = clock(), until = began + 3 * CLOCKS_PER_SEC;
   atomic_store(&deadline, until);
   uc_err e = uc_emu_start(cpu, start, IDLE, 0, 0);
-  // Unicorn rejects the NSACR write on some hosts. Only the secure CPU
-  // runs here, so nonsecure VFP access permissions have no consumer.
+  // Unicorn rejects the NSACR write on some hosts. Setup already granted what
+  // it asks for.
   if (e == UC_ERR_INSN_INVALID && reg(UC_ARM_REG_PC) == 0x201004d8 &&
       word(0x201004d8) == 0xee011f51)
     e = uc_emu_start(cpu, 0x201004dc, IDLE, 0, 0);
@@ -1051,6 +1056,28 @@ static void exercise_steering(void) {
   verify(material() && counts[1] == 1 && counts[0] == 1 && total == 2,
          "One track command per steering press including repeats");
 }
+// Pioneer opens its own screen when a source switch completes. Material must
+// return from it unless the driver chose Pioneer's interface.
+static void exercise_source_screens(void) {
+  const unsigned windows[] = {6, 81, 33};
+  for (unsigned i = 0; i < 3; i++) {
+    unsigned opened = down;
+    notify(STOCK_WIN_OPEN, windows[i], 110, 0, 0);
+    bool covered = false;
+    for (unsigned t = 0; t < 2000; t += 50) {
+      advance(50);
+      covered |= !material();
+    }
+    verify(covered && home() && material() && down == opened,
+           "Pioneer source screen returned to Material without a touch");
+  }
+  tap(544, 43);
+  verify(home() && !material(), "Pioneer UI handback before a source screen");
+  notify(STOCK_WIN_OPEN, 6, 110, 0, 0);
+  advance(4000);
+  verify(!home() && !material() && request[0] == 6,
+         "Pioneer mode keeps its own source screen");
+}
 static void exercise(void) {
   if (state) {
     tap(544, 43);
@@ -1192,8 +1219,10 @@ static void exercise(void) {
       }
     }
 #endif
-    if (!bt_port && !phone)
+    if (!bt_port && !phone) {
       exercise_steering();
+      exercise_source_screens();
+    }
   } else {
     tap(646, 414);
     verify(home() && text_pixels(200) > 100, "Factory AV source grid");
@@ -1316,6 +1345,18 @@ int main(int argc, char **argv) {
   if (state) {
     advance(2000);
     verify(material(), "Material presenter owns Home");
+    // The constructor ran on the real boot path with the MMU on.
+    bool mapped = true;
+    for (unsigned i = 0; i < 4; i++)
+      mapped &= word(0xa0000000 + (0xb1a + i) * 4) == 0xa1a01c12 + (i << 20);
+    verify(mapped, "Write-combining framebuffer window");
+    // The stock kernel started on its own here, so this is the real gate.
+    const char *neon = getenv("AVH_NEON");
+    if (neon) {
+      unsigned flag = strtoul(neon, NULL, 10);
+      verify(word(0xa0d91128) == 1 && (word(flag & ~3u) >> 8 * (flag & 3) & 255) == 1,
+             "Stock boot approves the NEON pixel loops");
+    }
   }
   fflush(stdout);
 #ifdef AVH_VM_DISPLAY

@@ -21,6 +21,12 @@
  * - Separate gutter bits (PT_SLOT_GUTTER_LO/HI) allow fresh 800-col compact
  *   redraws (x=20..819) to pass without starvation while retaining gutter tile
  *   hashes so a later switch to 840-wide scanout still blocks stale edges.
+ * - While Material owns the screen it never reads the old slot contents back.
+ *   A lost frame then stays unflipped until stock redraws the slot.
+ * - Copies only what Rust drew since a slot's own last frame, and only while
+ *   every frame in between was Material's. See present_epoch.
+ * - Writes pixels through the write-combining window when avh_construct()
+ *   could map it. All reads, restores and the pill use Pioneer's window.
  * - Uses stock presenter rect strictly as negative evidence after validating
  *   the pointer lies in mapped controller RAM.
  * - Exposes state.tainted nonzero ONLY to preserve a saved stock frame in
@@ -70,6 +76,73 @@ static struct present_slot_meta present_slots[2];
 static uint32_t present_unif_mask[PT_MASK_WORDS];
 static uint32_t present_reach_mask[PT_MASK_WORDS];
 static uint32_t present_need_redraw;
+
+/* Area of the canvas that each slot does not show yet: up to DIRTY_RECTS
+ * rectangles {x0, y0, x1, y1}, unused ones empty. They can overlap. Written
+ * only under the canvas lease. */
+static uint16_t present_stale[2][DIRTY_RECTS][4];
+/* Counts every presentation that could draw or flip, ours or stock's. The
+ * slots hold exactly our last two frames only if present_shown (the count at
+ * our last confirmed flip) directly precedes the current one. */
+static uint32_t present_epoch, present_shown;
+static uintptr_t present_next; /* back slot right after that flip */
+
+static inline int present_rect_empty(const uint16_t r[4]) {
+    return r[0] >= r[2] || r[1] >= r[3];
+}
+
+static inline uint32_t present_rect_size(const uint16_t r[4]) {
+    return (uint32_t)(r[2] - r[0]) * (uint32_t)(r[3] - r[1]);
+}
+
+static inline void present_rect_join(uint16_t a[4], const uint16_t b[4]) {
+    if (b[0] < a[0]) a[0] = b[0];
+    if (b[1] < a[1]) a[1] = b[1];
+    if (b[2] > a[2]) a[2] = b[2];
+    if (b[3] > a[3]) a[3] = b[3];
+}
+
+/* Add one rectangle to a slot. With all entries in use, grow the one that
+ * gains the fewest pixels. */
+static void present_add(uint16_t stale[DIRTY_RECTS][4], const uint16_t rect[4]) {
+    unsigned best = 0;
+    uint32_t least = UINT32_MAX;
+    for (unsigned i = 0; i < DIRTY_RECTS; ++i) {
+        uint16_t both[4];
+        uint32_t extra = 0;
+        for (unsigned k = 0; k < 4u; ++k)
+            both[k] = rect[k];
+        if (!present_rect_empty(stale[i])) {
+            present_rect_join(both, stale[i]);
+            /* Prefer a free entry unless little or nothing is added. */
+            extra = 1u + present_rect_size(both) - present_rect_size(stale[i]);
+        } else {
+            extra = 8u * WIDTH;
+        }
+        if (extra < least) {
+            least = extra;
+            best = i;
+        }
+    }
+    if (present_rect_empty(stale[best]))
+        for (unsigned k = 0; k < 4u; ++k)
+            stale[best][k] = rect[k];
+    else
+        present_rect_join(stale[best], rect);
+}
+
+static void present_damage(const uint16_t rects[DIRTY_RECTS][4]) {
+    for (unsigned i = 0; i < DIRTY_RECTS; ++i)
+        if (!present_rect_empty(rects[i]))
+            for (unsigned slot = 0; slot < 2u; ++slot)
+                present_add(present_stale[slot], rects[i]);
+}
+
+static const uint16_t present_whole[DIRTY_RECTS][4] = {{0, 0, WIDTH, HEIGHT}};
+
+static void present_damage_all(void) {
+    present_damage(present_whole);
+}
 
 static inline uint32_t colors(uint32_t p) {
     uint32_t v = __builtin_bswap32(p);
@@ -418,7 +491,7 @@ static void present_draw_glyph2x(volatile uint32_t *out, int x0, int y0,
 }
 
 /* Draw a crisp Material You return pill onto Pioneer's Factory Home and
- * expanded Factory AV Source Grid while state.pioneer_mode == 1.
+ * expanded Factory AV Source Grid while pioneer_return_offered().
  * Strictly writes only inside [PILL_X, PILL_X+PILL_W) x [PILL_Y, PILL_Y+PILL_H)
  * on the validated inactive format-9 back slot when hardware is idle. */
 __attribute__((noinline))
@@ -436,7 +509,7 @@ static void present_draw_pioneer_return_button(uintptr_t dst) {
     static const uint8_t word_material[8] = {0, 1, 2, 3, 4, 5, 1, 6};
     static const uint8_t word_ui[2] = {7, 5};
     if (!pioneer_pill_eligible() || !dst || back() != dst) {
-        if (state.pioneer_mode)
+        if (pioneer_return_offered())
             state.button_result = 2;
         return;
     }
@@ -770,29 +843,60 @@ static uint32_t present_settle_slot(uint32_t slot, const void *rect, int locked,
     return 1u;
 }
 
-/* The grid has only three widths. Let the compiler generate a short,
- * fixed sequence of aligned word transfers for each row. Keep every
- * store and the exact per-pixel FNV order used by the handback checks. */
+/* Four pixels per store multiple, so the write-combining window sees bursts
+ * instead of single words. One block per group keeps the compiler from
+ * hoisting a row and spilling it into the stock task stack. Words only, so
+ * strict alignment holds. Same order as the per-pixel FNV in the handback
+ * checks. */
 static inline __attribute__((always_inline))
 uint32_t present_write_fixed(volatile uint32_t *out, const uint32_t *src,
                              unsigned tw, uint32_t th) {
     uint32_t first = src[0], diff = 0;
     for (unsigned dy = 0; dy < PT_TH; ++dy) {
-        volatile uint32_t *o = out + dy * WIDTH;
-        const uint32_t *s = src + dy * WIDTH;
 #pragma clang loop unroll(full)
-        for (unsigned dx = 0; dx < tw; ++dx) {
-            /* Keep only the rolling hash and difference live between
-             * pixels. Without the compiler barrier Clang hoists the
-             * whole row, spilling pixels into the stock task stack.
-             * No extra CPU fence or display access is emitted. */
-            __asm__ volatile("" : "+r"(diff), "+r"(th) :: "memory");
-            uint32_t rgba = s[dx];
+        for (unsigned n = tw / 4u; n; --n) {
+            uint32_t tmp;
+            __asm__ volatile("ldmia %[s]!, {r4, r5, r6, r7}\n\t"
+                             "eor %[tmp], r4, %[first]\n\t"
+                             "orr %[diff], %[diff], %[tmp]\n\t"
+                             "eor %[tmp], r5, %[first]\n\t"
+                             "orr %[diff], %[diff], %[tmp]\n\t"
+                             "eor %[tmp], r6, %[first]\n\t"
+                             "orr %[diff], %[diff], %[tmp]\n\t"
+                             "eor %[tmp], r7, %[first]\n\t"
+                             "orr %[diff], %[diff], %[tmp]\n\t"
+                             "rev r4, r4\n\t" /* colors() */
+                             "rev r5, r5\n\t"
+                             "rev r6, r6\n\t"
+                             "rev r7, r7\n\t"
+                             "ror r4, r4, #8\n\t"
+                             "ror r5, r5, #8\n\t"
+                             "ror r6, r6, #8\n\t"
+                             "ror r7, r7, #8\n\t"
+                             "stmia %[o]!, {r4, r5, r6, r7}\n\t"
+                             "eor %[th], %[th], r4\n\t"
+                             "mul %[th], %[th], %[prime]\n\t"
+                             "eor %[th], %[th], r5\n\t"
+                             "mul %[th], %[th], %[prime]\n\t"
+                             "eor %[th], %[th], r6\n\t"
+                             "mul %[th], %[th], %[prime]\n\t"
+                             "eor %[th], %[th], r7\n\t"
+                             "mul %[th], %[th], %[prime]"
+                             : [s] "+&r"(src), [o] "+&r"(out), [diff] "+&r"(diff),
+                               [th] "+&r"(th), [tmp] "=&r"(tmp)
+                             : [first] "r"(first), [prime] "r"(PT_FNV_PRIME)
+                             : "r4", "r5", "r6", "r7", "memory");
+        }
+#pragma clang loop unroll(full)
+        for (unsigned n = tw % 4u; n; --n) {
+            uint32_t rgba = *src++;
             uint32_t bgra = colors(rgba);
             diff |= rgba ^ first;
-            o[dx] = bgra;
+            *out++ = bgra;
             th = (th ^ bgra) * PT_FNV_PRIME;
         }
+        src += WIDTH - tw;
+        out += WIDTH - tw;
     }
     return pt_mix21(th) | ((uint32_t)(diff != 0) << 21);
 }
@@ -805,6 +909,23 @@ static uint32_t present_write_tile(volatile uint32_t *out, const uint32_t *src,
     if (tw == 14u)
         return present_write_fixed(out, src, 14u, th);
     return present_write_fixed(out, src, 20u, th);
+}
+
+/* Does slot tile `t` still hold exactly the mixed pixels we put there? */
+__attribute__((noinline))
+static int present_tile_matches(const volatile uint32_t *out, unsigned t, unsigned base,
+                                unsigned tw, uint32_t stored) {
+    uint32_t first = out[base], diff = 0;
+    uint32_t th = ((PT_FNV_OFFSET ^ (t * PT_SEED)) ^ first) * PT_FNV_PRIME;
+    for (unsigned dy = 0; dy < PT_TH; ++dy) {
+        unsigned row = base + dy * WIDTH;
+        for (unsigned dx = (dy == 0); dx < tw; ++dx) {
+            uint32_t px = out[row + dx];
+            diff |= px ^ first;
+            th = (th ^ px) * PT_FNV_PRIME;
+        }
+    }
+    return (pt_mix21(th) | (diff ? 1u << 21 : 0u)) == stored;
 }
 
 /* A single matching mixed visible tile disqualifies the whole slot as a
@@ -821,25 +942,95 @@ static int present_has_witness(const struct present_slot_meta *s, uint32_t prior
             uint32_t stored = pt_get(s->tiles, t);
             if (!(stored >> 21))
                 continue;
-            unsigned base = ty * PT_TH * WIDTH + pt_col_x0(tx);
-            unsigned tw = pt_col_w(tx);
-            uint32_t first = out[base], diff = 0;
-            uint32_t th = ((PT_FNV_OFFSET ^ (t * PT_SEED)) ^ first) * PT_FNV_PRIME;
-            for (unsigned dy = 0; dy < PT_TH; ++dy) {
-                unsigned row = base + dy * WIDTH;
-                for (unsigned dx = (dy == 0); dx < tw; ++dx) {
-                    uint32_t px = out[row + dx];
-                    diff |= px ^ first;
-                    th = (th ^ px) * PT_FNV_PRIME;
-                }
-            }
-            if (diff && (pt_mix21(th) | (1u << 21)) == stored)
+            if (present_tile_matches(out, t, ty * PT_TH * WIDTH + pt_col_x0(tx),
+                                     pt_col_w(tx), stored))
                 return 1;
             if (!--remaining)
                 return 0;
         }
     }
     return 0;
+}
+
+static inline int present_tile_stale(const uint16_t rects[DIRTY_RECTS][4], unsigned ty,
+                                     unsigned tx) {
+    unsigned x0 = pt_col_x0(tx), y0 = ty * PT_TH, x1 = x0 + pt_col_w(tx);
+    for (const uint16_t *r = rects[0]; r != rects[DIRTY_RECTS]; r += 4)
+        if (y0 < r[3] && y0 + PT_TH > r[1] && x0 < r[2] && x1 > r[0])
+            return 1;
+    return 0;
+}
+
+/* Skipping a tile relies on the slot still holding it. present_epoch already
+ * says so. Also read a few skipped tiles back, a different set each frame,
+ * and refuse the partial copy if any of them changed. */
+enum { PT_PROBES = 16, PT_PROBE_STEP = 299 /* coprime to PT_TILES */ };
+__attribute__((noinline))
+static int present_kept(const struct present_slot_meta *s, const volatile uint32_t *out,
+                        const uint16_t rects[DIRTY_RECTS][4], uint32_t seed) {
+    unsigned t = (seed * 97u) & 1023u, found = 0, detail = 0;
+    for (unsigned n = 0; n < PT_TILES && (found < PT_PROBES || !detail); ++n) {
+        t += PT_PROBE_STEP;
+        if (t >= PT_TILES)
+            t -= PT_TILES;
+        uint32_t stored = pt_get(s->tiles, t);
+        /* A plain tile can also show an overwrite. One with detail must match. */
+        if (found >= PT_PROBES && !(stored >> 21))
+            continue;
+        unsigned ty = t / PT_COLS, tx = t - ty * PT_COLS;
+        if (present_tile_stale(rects, ty, tx))
+            continue;
+        if (!present_tile_matches(out, t, ty * PT_TH * WIDTH + pt_col_x0(tx), pt_col_w(tx), stored))
+            return 0;
+        detail |= stored >> 21;
+        ++found;
+    }
+    return detail != 0;
+}
+
+/* Write-only copy of every tile that touches `rects`. The hashes of skipped
+ * tiles still describe the slot, so the handback checks cover all tiles.
+ * Returns the number of tiles written. */
+__attribute__((noinline))
+static unsigned present_copy(struct present_slot_meta *s, uintptr_t dst, const uint32_t *src,
+                             const uint16_t rects[DIRTY_RECTS][4]) {
+    const volatile uint32_t *slot = (const volatile uint32_t *)dst;
+    volatile uint32_t *out = (volatile uint32_t *)(dst + state.fb_off);
+    unsigned nonu[2] = {0, 0}, count = 0, last = 0, last_w = 1;
+    /* The idle and descriptor checks must complete before Normal memory
+     * writes, which are not ordered against Device reads. */
+    __asm__ volatile("dmb sy" ::: "memory");
+    for (unsigned ty = 0; ty < PT_ROWS; ++ty) {
+        for (unsigned tx = 0; tx < PT_COLS; ++tx) {
+            unsigned t = ty * PT_COLS + tx;
+            uint32_t val;
+            if (present_tile_stale(rects, ty, tx)) {
+                last = ty * PT_TH * WIDTH + pt_col_x0(tx);
+                last_w = pt_col_w(tx);
+                val = present_write_tile(out + last, src + last, last_w,
+                                         PT_FNV_OFFSET ^ (t * PT_SEED));
+                pt_set(s->tiles, t, val);
+                ++count;
+            } else {
+                val = pt_get(s->tiles, t);
+            }
+            if ((val >> 21) && tx && tx != PT_COLS - 1u)
+                ++nonu[ty >= PT_HALF_ROWS];
+        }
+    }
+    s->nonu_lo = (uint16_t)nonu[0];
+    s->nonu_hi = (uint16_t)nonu[1];
+    /* Drain the CPU, then read the last lines written back through the stock
+     * window, so none is still waiting in an outer store buffer at the flip. */
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (count && state.fb_off) {
+        for (unsigned dy = 0; dy < PT_TH; ++dy) {
+            (void)slot[last + dy * WIDTH];
+            (void)slot[last + dy * WIDTH + last_w - 1u];
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    return count;
 }
 
 /* The presenter and every avh_call() hold state.busy exclusively. Presentation
@@ -912,11 +1103,13 @@ uint32_t avh_present(const void *rect) {
     if (requested)
         store(&state.flush_task, 0u);
     int direct = !word(STOCK_DRAW_PENDING);
+    /* Nothing was drawn, so stock neither flips nor changes a slot. */
+    if (direct && !requested)
+        return stock_present(rect);
+    uint32_t epoch = __atomic_add_fetch(&present_epoch, 1u, __ATOMIC_ACQ_REL);
     uintptr_t dst;
     uint32_t root;
     if (direct) {
-        if (!requested)
-            return stock_present(rect);
         if (!enter())
             return 1u;
         dst = present_flush_target();
@@ -1009,7 +1202,17 @@ uint32_t avh_present(const void *rect) {
     struct present_slot_meta *s = &present_slots[slot];
     uint32_t prior_flags = s->flags & PT_SLOT_ANY_MAT;
     int compact_now = present_is_compact_crop();
-    int write_only = (prior_flags & PT_SLOT_MAT_ALL) && present_has_witness(s, prior_flags, out);
+    /* Once a frame has been shown, stock only draws its covered Home here.
+     * Overwrite it. If this frame is lost, stock has to redraw the slot. The
+     * first frame of a grant keeps a copy for an immediate handback. */
+    int write_only = (!direct && load(&state.ever_visible)) ||
+                     ((prior_flags & PT_SLOT_MAT_ALL) && present_has_witness(s, prior_flags, out));
+    if (!present_shown || epoch != present_shown + 1u)
+        present_damage_all();
+    const uint16_t (*stale)[4] = present_whole;
+    if (direct && write_only && dst == present_next &&
+        present_kept(s, out, present_stale[slot], epoch))
+        stale = present_stale[slot];
     /* A descriptor switch or accelerator restart during the probes must
      * leave both the old metadata and the new owner's pixels untouched. */
     if ((prior_flags & PT_SLOT_MAT_ALL) && (back() != dst || !idle() ||
@@ -1032,23 +1235,24 @@ uint32_t avh_present(const void *rect) {
     /* Clear any stale SAVED flag on the other slot since state.arena is reused. */
     present_slots[1u - slot].flags &= ~PT_SLOT_SAVED;
 
-    for (unsigned ty = 0; ty < PT_ROWS; ++ty) {
-        int in_lo = (ty < PT_HALF_ROWS);
-        int prior_vis = (prior_flags & (in_lo ? PT_SLOT_MAT_LO : PT_SLOT_MAT_HI)) != 0u;
-        int prior_gut = (prior_flags & (in_lo ? PT_SLOT_GUTTER_LO : PT_SLOT_GUTTER_HI)) != 0u;
-        for (unsigned tx = 0u; tx < PT_COLS; ++tx) {
-            unsigned x0 = pt_col_x0(tx);
-            unsigned tw = pt_col_w(tx);
-            unsigned t = ty * PT_COLS + tx;
-            int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
-            uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
-            unsigned tile_base = ty * PT_TH * WIDTH + x0;
-            uint32_t val;
-            /* Write every tile. Reading the slot back to skip unchanged ones
-             * costs more than writing them on the uncached window. */
-            if (write_only) {
-                val = present_write_tile(out + tile_base, src + tile_base, tw, th);
-            } else {
+    unsigned tiles = PT_TILES;
+    if (write_only) {
+        tiles = present_copy(s, dst, src, stale);
+    } else {
+        /* This swaps the canvas and the slot, and the swap back reads pixels
+         * that stock may have changed since. */
+        present_damage_all();
+        for (unsigned ty = 0; ty < PT_ROWS; ++ty) {
+            int in_lo = (ty < PT_HALF_ROWS);
+            int prior_vis = (prior_flags & (in_lo ? PT_SLOT_MAT_LO : PT_SLOT_MAT_HI)) != 0u;
+            int prior_gut = (prior_flags & (in_lo ? PT_SLOT_GUTTER_LO : PT_SLOT_GUTTER_HI)) != 0u;
+            for (unsigned tx = 0u; tx < PT_COLS; ++tx) {
+                unsigned x0 = pt_col_x0(tx);
+                unsigned tw = pt_col_w(tx);
+                unsigned t = ty * PT_COLS + tx;
+                int is_gutter = (tx == 0u || tx == PT_COLS - 1u);
+                uint32_t th = PT_FNV_OFFSET ^ (t * PT_SEED);
+                unsigned tile_base = ty * PT_TH * WIDTH + x0;
                 uint32_t first = colors(src[tile_base]);
                 uint32_t nonu = 0u;
                 /* Only mixed visible matches can veto a restore. Gutters
@@ -1108,24 +1312,22 @@ uint32_t avh_present(const void *rect) {
                         }
                     }
                 }
-                val = pt_mix21(th) | (nonu << 21);
+                uint32_t val = pt_mix21(th) | (nonu << 21);
                 tile_colors[t] = first;
-            }
-            pt_set(s->tiles, t, val);
-            if ((val >> 21) && !is_gutter) {
-                if (in_lo)
-                    ++nonu_lo;
-                else
-                    ++nonu_hi;
+                pt_set(s->tiles, t, val);
+                if ((val >> 21) && !is_gutter) {
+                    if (in_lo)
+                        ++nonu_lo;
+                    else
+                        ++nonu_hi;
+                }
             }
         }
-    }
-    if (!write_only) {
         s->h1 = h1;
         s->h2 = h2;
+        s->nonu_lo = nonu_lo;
+        s->nonu_hi = nonu_hi;
     }
-    s->nonu_lo = nonu_lo;
-    s->nonu_hi = nonu_hi;
     s->flags = PT_SLOT_ANY_MAT;
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -1194,7 +1396,9 @@ uint32_t avh_present(const void *rect) {
 
     if (direct)
         *(volatile uint32_t *)STOCK_DRAW_PENDING = 1u;
+    uint32_t flip_began = stock_tick();
     uint32_t result = stock_present(rect);
+    uint32_t waited = stock_tick() - flip_began;
     uintptr_t next = back();
     int flipped = (result == 1u && next && next != dst);
     int shown = flipped && owner_continuity(0) == root && !load(&state.lost) && !load(&state.bypass) &&
@@ -1215,11 +1419,23 @@ uint32_t avh_present(const void *rect) {
         store(&state.visible, 1u);
         uint32_t took = stock_tick() - copy_began, worst = took / 4u;
         state.frame_copy_ms += took;
-        if (state.frames < 255u)
+        state.frame_put_ms += took - waited;
+        state.frame_wait_ms += waited;
+        if (state.frames < 255u) {
             ++state.frames;
+            state.frame_tiles += tiles;
+            if (write_only)
+                ++state.frame_direct;
+            else
+                ++state.frame_exchanged;
+        }
         if (worst > state.frame_worst)
             state.frame_worst = (uint8_t)(worst > 255u ? 255u : worst);
         present_need_redraw = 0u;
+        for (unsigned i = 0; i < DIRTY_RECTS; ++i)
+            present_stale[slot][i][2] = 0u; /* empty */
+        present_next = next;
+        present_shown = epoch;
     } else {
         store(&state.visible, 0u);
         store(&state.lost, 1u);

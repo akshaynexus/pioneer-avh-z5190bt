@@ -23,7 +23,8 @@ static void linux_link_note(uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
     case AVH_LOG_OPEN: case AVH_LOG_RELEASE:
     case AVH_LOG_PIONEER_ENTER: case AVH_LOG_PIONEER_RETURN:
     case AVH_LOG_KEY: case AVH_LOG_STEERING: case AVH_LOG_WINDOW:
-    case AVH_LOG_BUTTON: case AVH_LOG_FRAMES:
+    case AVH_LOG_BUTTON: case AVH_LOG_FRAMES: case AVH_LOG_COPY:
+    case LINK_TAG_OFF: case LINK_TAG_WAIT: case LINK_TAG_HOME:
         break;
     default: return;
     }
@@ -37,6 +38,15 @@ static void linux_link_note(uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
     else
         lnk.head = (uint8_t)((lnk.head + 1) % LINK_EVENTS);
 }
+
+/* Material is off for this boot. Its reason still has to reach the log, so
+ * avh_drain keeps polling until the queue is empty. A Rust stack overflow may
+ * have run into this block. Drop it instead of trusting its indices. */
+static void linux_link_retired(uint8_t reason, uint32_t value) {
+    if (*__stack_floor != GUARD) avh_zero_bytes((uint8_t *)&lnk, sizeof lnk);
+    linux_link_note(LINK_TAG_OFF, reason, 0, value);
+}
+static int linux_link_busy(void) { return lnk.count != 0; }
 
 /* ISC task. Atomically replace the pending query with a single reply. Bit
  * 31 marks a report, including an explicit "unknown". Cancellation cannot

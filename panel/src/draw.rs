@@ -22,26 +22,6 @@ pub struct Theme {
     pub contrast: bool,
 }
 impl Theme {
-    /// Blend theme roles before rasterization. This fades text and surfaces
-    /// together without allocating or blending a second 840 × 480 image.
-    pub fn reveal(mut self, opacity: u32) -> Self {
-        if opacity < 100 && !self.contrast {
-            for role in [
-                &mut self.rail,
-                &mut self.edge,
-                &mut self.text,
-                &mut self.hint,
-                &mut self.key,
-                &mut self.on_key,
-                &mut self.shade,
-                &mut self.on_shade,
-                &mut self.track,
-            ] {
-                *role = tint(*role, self.canvas, opacity);
-            }
-        }
-        self
-    }
     pub fn accent(mut self, index: i16, soft: bool) -> Self {
         let colors = match (index, self.night) {
             (1, false) => [0x00695e, 0xb9efe6, 0x00201a, 0xc5e3de, 0xffffff],
@@ -121,8 +101,11 @@ impl Area {
         (self.0..self.0 + self.2).contains(&x) && (self.1..self.1 + self.3).contains(&y)
     }
 }
+mod dirty;
+pub(crate) mod kernel;
 #[cfg(feature = "vm-display")]
 mod vm;
+pub(crate) use dirty::{Dirty, Tiles};
 pub trait Surface {
     fn data_mut(&mut self) -> &mut [u8];
 }
@@ -135,6 +118,9 @@ pub struct Canvas<P = Pixmap> {
     pub pixels: P,
     fonts: [&'static FontRef<'static>; 3],
     pub t: Theme,
+    /// Rows from here down keep their pixels. The full height except while
+    /// [`Canvas::strip`] repaints the top of a page.
+    pub(crate) bottom: i32,
 }
 
 // Each parsed font has a sizeable table of references to the embedded file.
@@ -388,7 +374,7 @@ fn blend_px(dst: &mut [u8], rgba: [u8; 3], cov: u32) {
 fn fill_span(buf: &mut [u8], y: i32, x0: i32, x1: i32, px: [u8; 4]) {
     let x0 = x0.max(0) as usize;
     let x1 = x1.clamp(0, W as i32) as usize;
-    if x0 >= x1 || y < 0 || y >= H as i32 {
+    if x0 >= x1 || y < 0 || (y as usize + 1) * W as usize * 4 > buf.len() {
         return;
     }
     let row = y as usize * W as usize;
@@ -415,11 +401,18 @@ pub(crate) struct MotionPatch {
     area: Option<Area>,
 }
 
-struct Run {
-    x0: u16,
-    x1: u16,
-    y: u16,
-    pixel: [u8; 4],
+/// Opaque pixels of one color within columns 96..820: the first column
+/// relative to 96 in bits 0..10, the length in 10..20 and the row in 20..29.
+struct Run(u32, [u8; 4]);
+
+impl Run {
+    fn new(x: usize, n: usize, y: i32, pixel: [u8; 4]) -> Self {
+        Self((x - 96) as u32 | (n as u32) << 10 | (y as u32) << 20, pixel)
+    }
+    fn span(&self) -> (i32, i32, i32) {
+        let x0 = 96 + (self.0 & 1023) as i32;
+        (x0, x0 + (self.0 >> 10 & 1023) as i32, (self.0 >> 20) as i32)
+    }
 }
 
 impl MotionPatch {
@@ -477,12 +470,8 @@ impl MotionPatch {
                         self.clear();
                         return;
                     }
-                    self.runs.push(Run {
-                        x0: x as u16 + from as u16,
-                        x1: x as u16 + i as u16,
-                        y: row as u16,
-                        pixel,
-                    });
+                    self.runs
+                        .push(Run::new(x as usize + from, i - from, row, pixel));
                 }
             }
         }
@@ -493,13 +482,8 @@ impl MotionPatch {
     pub fn restore(&self, canvas: &mut Canvas, (dx, dy): (i32, i32)) {
         let buf = canvas.pixels.data_mut();
         for run in &self.runs {
-            fill_span(
-                buf,
-                i32::from(run.y) + dy,
-                (i32::from(run.x0) + dx).max(96),
-                (i32::from(run.x1) + dx).min(820),
-                run.pixel,
-            );
+            let (x0, x1, y) = run.span();
+            fill_span(buf, y + dy, (x0 + dx).max(96), (x1 + dx).min(820), run.1);
         }
     }
 }
@@ -528,9 +512,10 @@ pub(crate) fn atlas_width(font_index: usize, pt: i32, label: &str) -> Option<f32
 }
 
 fn draw_mask(buf: &mut [u8], bx: i32, by: i32, w: usize, h: usize, alpha: &[u8], rgba: [u8; 3]) {
+    let rows = (buf.len() / (W as usize * 4)) as u32;
     for dy in 0..h {
         let py = by + dy as i32;
-        if (py as u32) >= H {
+        if (py as u32) >= rows {
             continue;
         }
         let row_px = py as usize * W as usize;
@@ -557,36 +542,43 @@ fn draw_mask(buf: &mut [u8], bx: i32, by: i32, w: usize, h: usize, alpha: &[u8],
 
 impl Canvas {
     pub fn new(t: Theme) -> Self {
-        Self::reuse(None, t)
+        Self::strip(None, t, H as i32)
     }
     /// Reuse an existing 840x480 Pixmap when available to avoid 1.61 MiB
     /// allocation/free churn and double-zeroing on every touch/repaint.
-    pub fn reuse(existing: Option<Pixmap>, t: Theme) -> Self {
-        let mut pixels = match existing {
+    /// Clear and draw only the rows above `bottom`.
+    pub(crate) fn strip(existing: Option<Pixmap>, t: Theme, bottom: i32) -> Self {
+        let pixels = match existing {
             Some(p) if p.width() == W && p.height() == H => p,
             _ => Pixmap::new(W, H).unwrap(),
         };
         let fonts = [font(0), font(1), font(2)];
         #[cfg(all(feature = "vm-display", target_os = "none"))]
         if vm::send(vm::BLOCK, Area(0, 0, 840, 480), t.canvas, [0; 4], "") {
-            return Self { pixels, fonts, t };
+            return Self { pixels, fonts, t, bottom: H as i32 };
         }
-        let bg = ink_rgba(t.canvas);
-        let word = u32::from_ne_bytes(bg);
-        let data = pixels.data_mut();
-        // SAFETY: data length is 840*480*4 (multiple of 4) and aligned for u32 writes.
-        let (pre, mid, post) = unsafe { data.align_to_mut::<u32>() };
-        if pre.is_empty() && post.is_empty() {
-            fill_words(mid, word);
-        } else {
-            for chunk in data.as_chunks_mut::<4>().0 {
-                *chunk = bg;
-            }
-        }
-        Self { pixels, fonts, t }
+        let mut canvas = Self { pixels, fonts, t, bottom };
+        let word = u32::from_ne_bytes(ink_rgba(t.canvas));
+        fill_words(kernel::words(canvas.rows()), word);
+        canvas
     }
 }
 impl<P: Surface> Canvas<P> {
+    /// The pixels that may change, whole rows from the top.
+    pub(crate) fn rows(&mut self) -> &mut [u8] {
+        let end = self.bottom as usize * W as usize * 4;
+        &mut self.pixels.data_mut()[..end]
+    }
+    /// Cover columns `x0..x1` of a row with one translucent color.
+    fn blend_span(buf: &mut [u8], y: i32, x0: i32, x1: i32, c: [u8; 4], alpha: u32) {
+        let (x0, x1) = (x0.max(0), x1.min(W as i32));
+        let row = y as usize * W as usize * 4;
+        if alpha == 0 || x0 >= x1 || y < 0 || row >= buf.len() {
+            return;
+        }
+        let line = &mut buf[row + x0 as usize * 4..row + x1 as usize * 4];
+        kernel::blend(kernel::words(line), u32::from_ne_bytes(c), alpha);
+    }
     /// Pure-integer anti-aliased thick segment (zero tiny_skia, zero allocs).
     fn thick_segment(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius_q4: u32, c: Ink) {
         let r_out = radius_q4 + 8;
@@ -595,13 +587,13 @@ impl<P: Surface> Canvas<P> {
         let min_x = x0.min(x1).saturating_sub(pad).max(0);
         let max_x = x0.max(x1).saturating_add(pad).min(W as i32 - 1);
         let min_y = y0.min(y1).saturating_sub(pad).max(0);
-        let max_y = y0.max(y1).saturating_add(pad).min(H as i32 - 1);
+        let max_y = y0.max(y1).saturating_add(pad).min(self.bottom - 1);
         let dx = i64::from(x1 - x0);
         let dy = i64::from(y1 - y0);
         let len2 = dx * dx + dy * dy;
         let px = ink_rgba(c);
         let rgb3 = [px[0], px[1], px[2]];
-        let buf = self.pixels.data_mut();
+        let buf = self.rows();
         for py in min_y..=max_y {
             let row = py as usize * W as usize;
             let vy = i64::from(py - y0);
@@ -655,16 +647,17 @@ impl<P: Surface> Canvas<P> {
         let y0 = r.1;
         let x1 = r.0 + r.2;
         let y1 = r.1 + r.3;
-        if x1 <= 0 || y1 <= 0 || x0 >= W as i32 || y0 >= H as i32 {
+        if x1 <= 0 || y1 <= 0 || x0 >= W as i32 || y0 >= self.bottom {
             return;
         }
         let px = ink_rgba(c);
         let rgb3 = [px[0], px[1], px[2]];
-        let buf = self.pixels.data_mut();
+        let bottom = self.bottom;
+        let buf = self.rows();
         let rad = corner.max(0).min(r.2 / 2).min(r.3 / 2);
         if rad == 0 {
             let cy0 = y0.max(0);
-            let cy1 = y1.min(H as i32);
+            let cy1 = y1.min(bottom);
             for y in cy0..cy1 {
                 fill_span(buf, y, x0, x1, px);
             }
@@ -672,7 +665,7 @@ impl<P: Surface> Canvas<P> {
         }
         // Full-width center band (zero soft-float / zero tiny_skia allocations).
         let mid_y0 = (y0 + rad).max(0);
-        let mid_y1 = (y1 - rad).min(H as i32);
+        let mid_y1 = (y1 - rad).min(bottom);
         for y in mid_y0..mid_y1 {
             fill_span(buf, y, x0, x1, px);
         }
@@ -693,7 +686,7 @@ impl<P: Surface> Canvas<P> {
             let span_l = x0 + inset;
             let span_r = x1 - inset;
             for y in [y0 + row, y1 - 1 - row] {
-                if y < 0 || y >= H as i32 {
+                if y < 0 || y >= bottom {
                     continue;
                 }
                 fill_span(buf, y, span_l, span_r, px);
@@ -737,45 +730,31 @@ impl<P: Surface> Canvas<P> {
         let h = H as usize;
         let bg = ink_rgba(fill);
         let buf = self.pixels.data_mut();
+        let clear = |buf: &mut [u8], y: usize, x0: usize, x1: usize| {
+            fill_span(buf, y as i32, x0 as i32, x1 as i32, bg);
+        };
 
         // Vertical shift first (in-place row copy without extra framebuffer).
-        if dy > 0 {
-            let s = (dy as usize).min(h);
-            for y in (s..h).rev() {
-                let src = ((y - s) * w + rail_w) * 4;
-                let dst = (y * w + rail_w) * 4;
-                buf.copy_within(src..src + cw * 4, dst);
+        let s = (dy.unsigned_abs() as usize).min(h);
+        for i in 0..h - s {
+            let (from, to) = if dy > 0 { (h - 1 - s - i, h - 1 - i) } else { (i + s, i) };
+            if s != 0 {
+                let px = kernel::words(buf);
+                kernel::copy(px, from * w + rail_w, to * w + rail_w, cw);
             }
-            for y in 0..s {
-                fill_span(buf, y as i32, rail_w as i32, right as i32, bg);
-            }
-        } else if dy < 0 {
-            let s = ((-dy) as usize).min(h);
-            for y in 0..h - s {
-                let src = ((y + s) * w + rail_w) * 4;
-                let dst = (y * w + rail_w) * 4;
-                buf.copy_within(src..src + cw * 4, dst);
-            }
-            for y in (h - s)..h {
-                fill_span(buf, y as i32, rail_w as i32, right as i32, bg);
-            }
+        }
+        for y in if dy > 0 { 0..s } else { h - s..h } {
+            clear(buf, y, rail_w, right);
         }
 
         // Horizontal shift second, strictly inside [rail_w..right).
-        if dx > 0 {
-            let s = (dx as usize).min(cw);
-            for y in 0..h {
-                let base = (y * w + rail_w) * 4;
-                buf.copy_within(base..base + (cw - s) * 4, base + s * 4);
-                fill_span(buf, y as i32, rail_w as i32, (rail_w + s) as i32, bg);
-            }
-        } else if dx < 0 {
-            let s = ((-dx) as usize).min(cw);
-            for y in 0..h {
-                let base = (y * w + rail_w) * 4;
-                buf.copy_within(base + s * 4..base + cw * 4, base);
-                fill_span(buf, y as i32, (right - s) as i32, right as i32, bg);
-            }
+        let s = (dx.unsigned_abs() as usize).min(cw);
+        for y in 0..if s == 0 { 0 } else { h } {
+            let row = y * w + rail_w;
+            let (from, to) = if dx > 0 { (row, row + s) } else { (row + s, row) };
+            kernel::copy(kernel::words(buf), from, to, cw - s);
+            let x = if dx > 0 { rail_w } else { right - s };
+            clear(buf, y, x, x + s);
         }
     }
 
@@ -808,11 +787,11 @@ impl<P: Surface> Canvas<P> {
         let r_out_sq = (rad as u32 * 2) * (rad as u32 * 2);
         let rip_sq = (radius as u32) * (radius as u32);
         let px = ink_rgba(c);
-        let rgb3 = [px[0], px[1], px[2]];
-        let buf = self.pixels.data_mut();
+        let bottom = self.bottom;
+        let buf = self.rows();
 
         let sy0 = (cy - radius).max(y0).max(0);
-        let sy1 = (cy + radius + 1).min(y1).min(H as i32);
+        let sy1 = (cy + radius + 1).min(y1).min(bottom);
         for y in sy0..sy1 {
             let dy = (y - cy).unsigned_abs();
             let dy_sq = dy * dy;
@@ -842,16 +821,7 @@ impl<P: Surface> Canvas<P> {
                 sx0 = sx0.max(x0 + inset);
                 sx1 = sx1.min(x1 - inset);
             }
-            let a = sx0.max(0) as usize;
-            let b = sx1.clamp(0, W as i32) as usize;
-            if a >= b {
-                continue;
-            }
-            let row_base = y as usize * W as usize;
-            for x in a..b {
-                let off = (row_base + x) * 4;
-                blend_px(&mut buf[off..off + 3], rgb3, alpha);
-            }
+            Self::blend_span(buf, y, sx0, sx1, px, alpha);
         }
     }
 
@@ -875,28 +845,16 @@ impl<P: Surface> Canvas<P> {
         let y0 = r.1;
         let x1 = r.0 + r.2;
         let y1 = r.1 + r.3;
-        if x1 <= 0 || y1 <= 0 || x0 >= W as i32 || y0 >= H as i32 {
+        if x1 <= 0 || y1 <= 0 || x0 >= W as i32 || y0 >= self.bottom {
             return;
         }
         let rad = corner.max(0).min(r.2 / 2).min(r.3 / 2);
         let px = ink_rgba(c);
-        let rgb3 = [px[0], px[1], px[2]];
-        let buf = self.pixels.data_mut();
+        let bottom = self.bottom;
+        let buf = self.rows();
 
-        let blend_span = |buf: &mut [u8], y: i32, sx0: i32, sx1: i32, alpha: u32| {
-            if alpha == 0 || y < 0 || y >= H as i32 {
-                return;
-            }
-            let a = sx0.max(0) as usize;
-            let b = sx1.min(W as i32) as usize;
-            if a >= b {
-                return;
-            }
-            let row = y as usize * W as usize;
-            for x in a..b {
-                let off = (row + x) * 4;
-                blend_px(&mut buf[off..off + 3], rgb3, alpha);
-            }
+        let blend_span = |buf: &mut [u8], y, sx0, sx1, alpha| {
+            Self::blend_span(buf, y, sx0, sx1, px, alpha);
         };
 
         let width = |r: i32, row: i32| {
@@ -937,7 +895,7 @@ impl<P: Surface> Canvas<P> {
         }
 
         let mid_y0 = (y0 + rad).max(0);
-        let mid_y1 = (y1 - rad).min(H as i32);
+        let mid_y1 = (y1 - rad).min(bottom);
         let in_l = (x0 + ring).min(x1);
         let in_r = (x1 - ring).max(in_l);
         for y in mid_y0..mid_y1 {
@@ -969,10 +927,11 @@ impl<P: Surface> Canvas<P> {
         let max_dy = (r_out / 16) as i32;
         let px = ink_rgba(c);
         let rgb3 = [px[0], px[1], px[2]];
-        let buf = self.pixels.data_mut();
+        let bottom = self.bottom;
+        let buf = self.rows();
         for dy in -max_dy..=max_dy {
             let py = cy + dy;
-            if py < 0 || py >= H as i32 {
+            if py < 0 || py >= bottom {
                 continue;
             }
             let dy16 = (dy.unsigned_abs()) * 16;
@@ -1033,7 +992,8 @@ impl<P: Surface> Canvas<P> {
         let c = self.t.key;
         let px = ink_rgba(c);
         let rgb3 = [px[0], px[1], px[2]];
-        let buf = self.pixels.data_mut();
+        let bottom = self.bottom;
+        let buf = self.rows();
         const RAD_Q4: u32 = 24; // 1.5 px radius = 3.0 px stroke width
         const R_OUT: u32 = RAD_Q4 + 8;
         const R_IN: u32 = RAD_Q4 - 8;
@@ -1081,7 +1041,7 @@ impl<P: Surface> Canvas<P> {
                 let y_center = y_q4 >> 4;
                 let half_span = ((R_OUT * scale_q4) >> 8) as i32 + 2;
                 let py0 = (y_center - half_span).max(0);
-                let py1 = (y_center + half_span).min(H as i32 - 1);
+                let py1 = (y_center + half_span).min(bottom - 1);
                 for py in py0..=py1 {
                     let vdist_q4 = ((py << 4) - y_q4).unsigned_abs();
                     // Reject and fill by exact scaled thresholds. Only
@@ -1131,6 +1091,10 @@ impl<P: Surface> Canvas<P> {
         {
             return;
         }
+        // No glyph reaches further above its center than the font size.
+        if r.cy() - pt >= self.bottom {
+            return;
+        }
         let face = self.fonts[font_index];
         let scale = pt as f32 * face.height_unscaled() / face.units_per_em().unwrap_or(1000.);
         let mut font = face.as_scaled(scale);
@@ -1143,7 +1107,7 @@ impl<P: Surface> Canvas<P> {
                 r.0 as f32
             };
             let iy = libm::roundf(r.cy() as f32 + (font.ascent() + font.descent()) * 0.5) as i32;
-            let buf = self.pixels.data_mut();
+            let buf = self.rows();
             for ch in label.chars() {
                 let &Glyph(_, offset, advance, [bx, by, w, h]) =
                     lookup(font_index, pt, ch).unwrap();
@@ -1175,7 +1139,7 @@ impl<P: Surface> Canvas<P> {
         };
         let y = libm::roundf(r.cy() as f32 + (font.ascent() + font.descent()) * 0.5);
         let iy = y as i32;
-        let buf = self.pixels.data_mut();
+        let buf = self.rows();
         let mut guard = GLYPH_CACHE.lock();
         let cache = guard.get_or_insert_with(GlyphCache::new);
         for ch in label.chars() {
@@ -1315,4 +1279,72 @@ fn both_text_faces_cover_the_menu_catalog() {
             assert_ne!(face.glyph_id(ch).0, 0, "Missing menu glyph {ch:?}");
         }
     }
+}
+
+#[test]
+fn shifting_moves_every_pixel_like_a_separate_copy() {
+    let t = Theme::new(true, false);
+    let mut px = Canvas::new(t);
+    let mut seed = 3u32;
+    for p in kernel::words(px.rows()) {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *p = seed | 0xff00_0000;
+    }
+    let source = px.pixels.data().as_chunks::<4>().0.to_vec();
+    let fill = ink_rgba(0x123456);
+    for (rail, right) in [(96usize, 820usize), (88, 840), (0, 840), (101, 133)] {
+        let columns = rail as i32..right as i32;
+        for (dx, dy) in [
+            (36, 0), (-36, 0), (1, 0), (-1, 0), (7, 0), (-9, 0), (0, 24), (0, -24), (0, 1),
+            (0, -1), (0, 0), (31, 0), (-33, 0), (900, 0), (-900, 0), (0, 500), (0, -500), (5, -3),
+        ] {
+            px.pixels.data_mut().as_chunks_mut::<4>().0.copy_from_slice(&source);
+            px.shift_content(dx, dy, 0x123456, rail, right);
+            for (i, got) in px.pixels.data().as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i as i32 % 840, i as i32 / 840);
+                let (sx, sy) = (x - dx, y - dy);
+                let want = if !columns.contains(&x) {
+                    source[i]
+                } else if columns.contains(&sx) && (0..480).contains(&sy) {
+                    source[(sy * 840 + sx) as usize]
+                } else {
+                    fill
+                };
+                assert_eq!(*got, want, "({x}, {y}) moved by ({dx}, {dy}) in {columns:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_runs_hold_every_column_row_and_length() {
+    assert_eq!(size_of::<Run>(), 8);
+    assert_eq!(MotionPatch::LIMIT, 2304);
+    for (x, n, y) in [(96, 1, 0), (96, 724, 479), (819, 1, 479), (500, 320, 255), (400, 31, 256)] {
+        let run = Run::new(x, n, y, [1, 2, 3, 255]);
+        assert_eq!(run.span(), (x as i32, (x + n) as i32, y));
+    }
+}
+
+#[test]
+fn a_strip_draws_the_same_rows_and_keeps_the_rest() {
+    let t = Theme::new(true, false);
+    let draw = |p: &mut Canvas| {
+        p.block(Area(100, 20, 300, 90), 30, 0x6080a0);
+        p.dot(500, 60, 40., 0xa08060);
+        p.guide_line(&[(600, 10), (700, 120)], 5., 0xffffff);
+        p.response(&[(100, 40), (200, 90), (300, 50)]);
+        p.left(Area(110, 30, 300, 60), "Strip", 40, 0xffffff);
+        p.ripple(Area(400, 20, 200, 100), 24, (480, 60), 70, 0xff8800, 60);
+        p.state_layer(Area(620, 30, 120, 80), 20, 0x00ff88, 40, 90);
+    };
+    let mut whole = Canvas::new(t);
+    draw(&mut whole);
+    let mut old = Canvas::new(t);
+    old.pixels.data_mut().fill(0x5a);
+    let mut strip = Canvas::strip(Some(old.pixels), t, 66);
+    draw(&mut strip);
+    let split = 66 * 840 * 4;
+    assert!(strip.pixels.data()[..split] == whole.pixels.data()[..split]);
+    assert!(strip.pixels.data()[split..].iter().all(|&v| v == 0x5a));
 }

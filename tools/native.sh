@@ -122,6 +122,7 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_native_start" { a = 1 }
         $1 == "material_native_pixels" { b = 1 }
         $1 == "material_native_dirty" { dirty = 1 }
+        $1 == "material_native_simd" { simd = 1 }
         $1 == "material_native_anim" { anim = 1 }
         $1 == "material_cover" { cover = 1 }
         $1 == "material_native_cover" { native_cover = 1 }
@@ -146,7 +147,7 @@ if [[ $profile == receiver && -f "$sealed" ]] &&
         $1 == "material_playback" { i = 1 }
         $1 == "material_projection" { j = 1 }
         $1 == "MATERIAL_SOURCE" { k = 1 }
-        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && anim && cover && native_cover && bt_art && prefs && prefs_restore && dial) }
+        END { exit !(a && b && c && d && e && f && g && h && i && j && k && tone && tone_seed && display && vol && telem && catalog && has_log && act && dirty && simd && anim && cover && native_cover && bt_art && prefs && prefs_restore && dial) }
     '; then
     panel_input="$sealed"
     panel_kind="sealed-object"
@@ -162,11 +163,21 @@ ld.lld -m armelf -static --no-undefined --gc-sections "${ldflags[@]}" \
     "$scratch/controller.o" "$scratch/task.o" "$panel_input" \
     -o "$scratch/controller.elf"
 check_strict_alignment "$scratch/controller.elf"
+tools/neon-check.sh audit "$scratch/controller.elf" | tee "$scratch/logs/neon-audit.log"
 llvm-objcopy -O binary "$scratch/controller.elf" "$scratch/controller.bin"
 
 if grep -aFq -e "$PWD/" -e "$HOME/" "$scratch/controller.bin"; then
     fail "Host path leaked into controller.bin."
 fi
+
+# Where the controller keeps the result of its NEON check, and the check itself.
+neon=()
+for symbol in avh_neon_on material_native_simd; do
+    address=$(llvm-nm -gP --defined-only "$scratch/controller.elf" | awk -v s="$symbol" '$1 == s {print $3}')
+    [[ $address =~ ^[0-9a-f]+$ ]] || fail "Missing $symbol in the controller."
+    neon+=("$((16#$address))")
+done
+export AVH_NEON="${neon[*]}"
 
 target/release/pioneer native-assemble "$scratch" | tee "$scratch/logs/native-assemble.log"
 
@@ -358,7 +369,7 @@ for screen in "${expected_screens[@]}"; do
 done
 
 cp "$scratch/controller.su" "$pkg/logs/controller.su"
-for log in native-assemble.log light-check.log sources-check.log controls-check.log compact-stress.log compact-gallery.log encode-native.log; do
+for log in native-assemble.log neon-audit.log light-check.log sources-check.log controls-check.log compact-stress.log compact-gallery.log encode-native.log; do
     sed -E "s|$pkg/||g; s|$scratch/||g; s|out/native/\.compact\.[^/]+/||g; s/; finished in [0-9.]+s//g" "$scratch/logs/$log" > "$pkg/logs/$log"
     if grep -aFq -e "$PWD/" -e "$HOME/" "$pkg/logs/$log"; then
         fail "Host path leaked into packaged log $log."

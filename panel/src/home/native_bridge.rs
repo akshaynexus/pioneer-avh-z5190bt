@@ -10,7 +10,7 @@ use crate::{
 };
 use core::mem::size_of;
 
-pub(super) fn push_volume(
+pub(in crate::home) fn push_volume(
     home: &mut Home,
     focus: u32,
     vol: u8,
@@ -42,6 +42,9 @@ pub(super) fn push_volume(
             ))
         );
     if hud_changed || (vol_changed && (next_hud || visible_vol)) {
+        if !(vol_changed && visible_vol) && home.paint_volume() {
+            return Ok(crate::home::FRAME);
+        }
         Ok(home.paint())
     } else {
         Ok(0)
@@ -147,7 +150,9 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         snap.front_source == 6,
         snap.disc_active(),
     ));
-    let disc_changed = prev_disc != next_disc;
+    let av = |t: &NativeTelemetry| (t.av_ready(), t.front_source == 13);
+    let disc_changed =
+        prev_disc != next_disc || home.panel.telemetry.as_ref().map(av) != Some(av(&snap));
     let wireless_changed = home.panel.wireless_report() != snap.wireless();
     if home.panel.video_interrupted(&snap) {
         home.native_actions
@@ -200,6 +205,7 @@ pub(super) fn push_telemetry(home: &mut Home, focus: u32, snap: NativeTelemetry)
         home.panel.clear_disc_code();
     }
     let music_before = home.panel.pcm_tuning();
+    home.panel.track_pty(&snap);
     home.panel.telemetry = Some(snap);
     if music_before != home.panel.pcm_tuning() {
         home.queue_dap_sync();

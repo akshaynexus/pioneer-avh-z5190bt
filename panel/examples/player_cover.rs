@@ -44,10 +44,10 @@ fn main() {
         let mut last = 0;
         for ms in (0..=340).step_by(17) {
             p.motion.advance(ms);
-            if p.motion.cover_radius == last {
+            if p.motion.cover_veil == last {
                 continue;
             }
-            last = p.motion.cover_radius;
+            last = p.motion.cover_veil;
             let file = std::path::Path::new(&args[2]).with_extension(format!("{ms}.png"));
             p.render().p.pixels.save_png(file).unwrap();
             if last == 0 {

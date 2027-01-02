@@ -41,6 +41,8 @@ enum avh_stock_ids {
     AVH_WIN_CAM_VIEW = 18,
     AVH_WIN_CARPLAY = 20,
     AVH_WIN_POWER_OFF = 32,
+    AVH_WIN_SOURCE_OFF = 33,
+    AVH_WIN_DISC = 39,
     AVH_WIN_FLAP = 42,
     AVH_WIN_HOME = 43,
     AVH_WIN_ALERT = 72,
@@ -57,6 +59,7 @@ enum avh_stock_ids {
     AVH_SYS_RADIO = 2,
     AVH_SYS_DISC = 6,
     AVH_SYS_TEL_INTERRUPT = 7,
+    AVH_SYS_AV = 13,
     AVH_SYS_AUX = 14,
     AVH_SYS_USB = 16,
     AVH_SYS_BTAUDIO = 22,
@@ -64,6 +67,7 @@ enum avh_stock_ids {
 
     AVH_REQ_RADIO = 5,
     AVH_REQ_DISC = 6,
+    AVH_REQ_AV = 9,
     AVH_REQ_AUX = 10,
     AVH_REQ_USB = 11,
     AVH_REQ_BTAUDIO = 15,
@@ -356,7 +360,9 @@ static inline int avh_overlay_state(void) {
  * Fails closed (returns AVH_SOURCE_UNAVAILABLE) whenever ineligible, and
  * never performs unsolicited overlay teardown: stock handles its own
  * transitions and busy/superseded rejections. Returning AVH_SOURCE_DISPATCHED
- * confirms only request submission, not on-device switch completion. */
+ * confirms only request submission, not on-device switch completion.
+ * AVH_SOURCE_STAY_IN_MATERIAL: stock still opens its source screen when the
+ * switch completes. keep_home() in controller.c brings Home back. */
 static inline int avh_select_target(uint32_t source, int pioneer) {
     if (stock_window() != AVH_WIN_HOME)
         return AVH_SOURCE_UNAVAILABLE;
@@ -443,6 +449,29 @@ static inline uint32_t avh_disc_open(void) {
     uint8_t avail[4], alt[4];
     if (!avh_source_initialized(&cur, avail, alt) || !(avail[0] & 1)) return 0;
     stock_select_source(AVH_REQ_DISC, 0);
+    return AVH_SOURCE_DISPATCHED;
+}
+
+/* Composite AV. Pioneer selects it with request 9 at 0x203d2ab4 and shows
+ * its picture in window 3, which AUX uses too (0x205e3938). Material has no
+ * video surface, so the picture opens only from its own button. */
+static inline uint32_t avh_av_open(int video) {
+    int live = stock_front_source() == AVH_SYS_AV;
+    if (video) {
+        uint32_t window = stock_win_exists(AVH_WIN_AUX);
+        int overlay = avh_overlay_state();
+        if (!live || window > 1u || overlay < 0) return 0;
+        if (window && !overlay) {
+            stock_win_close(AVH_WIN_HOME, 0);
+            return AVH_SOURCE_DISPATCHED;
+        }
+    } else {
+        uint32_t cur;
+        uint8_t avail[4], alt[4];
+        if (live || !avh_source_initialized(&cur, avail, alt) ||
+            !avh_source_configured(AVH_SYS_AV) || !((avail[1] >> 5) & 1u)) return 0;
+    }
+    stock_select_source(AVH_REQ_AV, 0);
     return AVH_SOURCE_DISPATCHED;
 }
 

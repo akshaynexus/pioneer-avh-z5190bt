@@ -42,9 +42,8 @@ before starting another build in this tree.
 
 Opening a category, detail or picker moves it in from the right. Going up
 the menu hierarchy reverses direction, including when a choice closes its
-picker automatically. The header fades in first. Each row follows 10 ms
-later and the transition finishes in 245 ms. The sidebar and touch targets
-stay fixed. High contrast skips the fades.
+picker automatically. The page is drawn once and then slides into place in
+245 ms. The sidebar and touch targets stay fixed.
 
 ## Full-screen graphic equalizer
 

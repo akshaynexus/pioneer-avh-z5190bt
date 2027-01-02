@@ -29,6 +29,9 @@ echo '43 event=light a=10 b=15 value=90 seq=3' >> "$root/run/avh-diag.log"
 echo '44 state front=22 ext=0 bt_connected=1 bt_play_state=3 bt_audio_enabled=1 bt_slot=5 volume=20 mute=1 dimmer=2 backlight=60 brightness_request=48 wheel=2' >> "$root/run/avh-diag.log"
 echo '45 event=pin a=0 b=0 value=8642 seq=4' >> "$root/run/avh-diag.log"
 echo '46 event=key a=5 b=0 value=14 seq=5' >> "$root/run/avh-diag.log"
+echo '46 event=material_wait a=1 b=0 value=15728880 seq=6' >> "$root/run/avh-diag.log"
+echo '46 event=material_home a=6 b=1 value=22 seq=7' >> "$root/run/avh-diag.log"
+echo '46 event=frame_copy a=40 b=1 value=2366963792 seq=8' >> "$root/run/avh-diag.log"
 echo '47 funcmng_usb action=hide_wifi vid=1111 pid=1111 bus=1' >> "$root/run/avh-diag.log"
 cat > "$root/data/log/avh-boot.0.txt" <<'DATA'
 AVH flight log v1
@@ -38,6 +41,13 @@ AVH flight log v1
 8 kmsg [<bf010044>] (aicwf_usb_probe+0x44/0x280 [aic8800_fdrv]) from [<c0262a10>] (usb_probe_interface+0x120/0x1f0)
 9 kmsg PIN 8642 never-copy-this
 10 kmsg Bluetooth 00:11:22:aa:bb:cc
+11 kmsg Jan  1 00:00:12 buildroot [funcmng]: load module parameter : idVendor=0x8e4 idProduct=460 iManufacturer="Pioneer" iProduct="AV Receiver" iSerialNumber=BC825D47CAAD dev_addr=BC
+12 kmsg Jan  1 00:00:12 buildroot [funcmng]: gadget iSerialNumber=UNIT77
+13 kmsg Jan  1 00:00:12 buildroot [funcmng]: gadget dev_addr=UNIT77
+14 kmsg Jan  1 00:00:12 buildroot [funcmng]: gadget BC825D47CAAD ready
+15 kmsg Jan  1 00:00:12 buildroot [funcmng]: media_detect_thread running.
+16 kmsg <0>kernel PANIC: fatal exception in interrupt
+diag 17 event=material_off a=1 b=0 value=3000 seq=6
 DATA
 printf 'AVH flight log v1\n2 mark prev_boot_1\n' > "$root/data/log/avh-boot.1.txt"
 printf 'AVH flight log v1\n2 mark prev_boot_2\n' > "$root/data/log/avh-boot.2.txt"
@@ -87,6 +97,13 @@ grep -Fq '7 kmsg PC is at aicwf_usb_probe+0x44/0x280 [aic8800_fdrv]' "$file"
 grep -Fq '2 mark prev_boot_1' "$file"
 grep -Fq '2 mark prev_boot_2' "$file"
 grep -Fq '2 mark prev_boot_3' "$file"
+grep -Fxq '46 event=material_wait a=1 b=0 value=15728880 seq=6' "$file"
+grep -Fxq '46 event=material_home a=6 b=1 value=22 seq=7' "$file"
+grep -Fxq '46 event=frame_copy a=40 b=1 value=2366963792 seq=8' "$file"
+grep -Fxq 'diag 17 event=material_off a=1 b=0 value=3000 seq=6' "$file"
+grep -Fq 'media_detect_thread running.' "$file"
+grep -Fq 'kernel PANIC: fatal exception in interrupt' "$file"
+if grep -Eiq 'serialnumber|dev_addr|BC825D47CAAD|UNIT77' "$file"; then exit 1; fi
 if grep -Eq '8642|30 30 31|00:11:22|never-copy-this|98765' "$file"; then exit 1; fi
 [ "$(ls -A "$usb" | wc -l)" -eq 1 ]
 cmp secrets "$root/var/log/kern.log"

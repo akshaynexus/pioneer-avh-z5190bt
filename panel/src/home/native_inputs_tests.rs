@@ -438,6 +438,64 @@ fn mixtrax_requires_usb_audio_and_waits_for_receiver_feedback() {
 }
 
 #[test]
+fn a_source_picked_before_an_interruption_reopens_once_the_receiver_confirms_it() {
+    let on = |front_source| NativeTelemetry {
+        front_source,
+        top_window: 43,
+        ..Default::default()
+    };
+    // (tile, front after the return, page)
+    for (tile, front, page) in [
+        (2, 22, Page::Player),
+        (3, 2, Page::Player),
+        (4, 16, Page::Player),
+        (4, 6, Page::Player),
+        (5, 14, Page::Player),
+        (2, 1, Page::Home),
+        (2, 2, Page::Home),
+        (2, 7, Page::Home),
+    ] {
+        let mut m = native_opened();
+        hit(&mut m, Act::Source(tile), 20);
+        let f = m.focus;
+        // The receiver can answer "not available yet" while it switches.
+        if front != 2 {
+            let waiting = crate::media::Now {
+                session: m.session,
+                source: tile as u32,
+                item: 0,
+                state: 0,
+                caps: 0,
+                modes: 0,
+                position_ms: 0,
+                duration_ms: 0,
+                band: 0,
+                khz: 0,
+                presets: [0; 6],
+                title: [0; 96],
+                artist: [0; 96],
+            };
+            m.playback(f, waiting).unwrap();
+        }
+        m.release(f).unwrap();
+        m.acquire().unwrap();
+        assert_eq!(m.panel.page, Page::Home);
+        let f = m.focus;
+        push_telemetry(&mut m, f, on(front)).unwrap();
+        assert_eq!(m.panel.page, page, "tile {tile} front {front}");
+        assert!(m.native_actions.is_empty(), "selected the source again");
+        if page == Page::Player {
+            assert_ne!(m.session, 0);
+            assert_eq!(m.panel.disc_view, front == 6);
+        } else {
+            // Only the first report counts. Home must not jump away later.
+            push_telemetry(&mut m, f, on(22)).unwrap();
+            assert_eq!(m.panel.page, Page::Home);
+        }
+    }
+}
+
+#[test]
 fn wheel_setup_needs_parking_and_captures_unassigned_buttons() {
     use crate::bridge::{AVH_ACT_WHEEL_ASSIGN, AVH_ACT_WHEEL_SETUP};
     use crate::home::{Input, STATE};
@@ -985,4 +1043,45 @@ fn key_memo_requires_a_completed_custom_hold_and_unchanged_feedback() {
         Ok(Some((AVH_ACT_KEY_MEMO, 1, 12 | (1 << 8) | (20 << 16))))
     );
     assert_eq!(m.snapshot().unwrap(), before);
+}
+
+#[test]
+fn composite_av_is_separate_from_aux_and_only_its_button_opens_the_picture() {
+    use crate::bridge::AVH_ACT_AV_OPEN;
+    let mut m = native_opened();
+    let f = m.focus;
+    let has = |m: &Home, act| m.frame.as_ref().unwrap().center(act).is_some();
+    let mut t = NativeTelemetry {
+        front_source: 1,
+        avail_mask: [0, 1 << 3, 0, 0],
+        ..parked()
+    };
+    push_telemetry(&mut m, f, t).unwrap();
+    assert!(!has(&m, Act::AvOpen) && !has(&m, Act::AvVideo));
+    for disc in [0, 1] {
+        t.disc_avail = disc;
+        t.front_source = 16;
+        t.avail_mask[1] = 1 << 5;
+        push_telemetry(&mut m, f, t).unwrap();
+        m.apply(Act::Show(Page::Home), 0, 0);
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-av-ready");
+        assert!(has(&m, Act::SourceOff(16)) && !has(&m, Act::AvVideo));
+        assert_eq!(has(&m, Act::DiscOpen), disc != 0);
+        m.apply(Act::AvVideo, 0, 0);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        hit(&mut m, Act::AvOpen, 100);
+        assert_eq!(take_action(&mut m, f), Ok(Some((AVH_ACT_AV_OPEN, 0, 0))));
+
+        // The input can drop out of the selectable mask while it is playing.
+        t.front_source = 13;
+        t.avail_mask[1] = 0;
+        push_telemetry(&mut m, f, t).unwrap();
+        assert_eq!((m.session, m.panel.page), (0, Page::Home));
+        assert_compact_frame_clean(m.frame.as_ref().unwrap(), "home-av-playing");
+        assert!(has(&m, Act::SourceOff(13)) && has(&m, Act::Pioneer));
+        m.apply(Act::AvOpen, 0, 0);
+        assert_eq!(take_action(&mut m, f), Ok(None));
+        hit(&mut m, Act::AvVideo, 300);
+        assert_eq!(take_action(&mut m, f), Ok(Some((AVH_ACT_AV_OPEN, 1, 0))));
+    }
 }

@@ -48,6 +48,7 @@ pub const AVH_LOG_STEERING: u8 = 19;
 pub const AVH_LOG_WINDOW: u8 = 20;
 pub const AVH_LOG_BUTTON: u8 = 21;
 pub const AVH_LOG_FRAMES: u8 = 22;
+pub const AVH_LOG_COPY: u8 = 26;
 
 pub const AVH_ACT_NONE: u32 = 0;
 pub const AVH_ACT_VOL_UP: u32 = 1;
@@ -145,6 +146,8 @@ pub const AVH_ACT_DVD_AUDIO: u32 = 148;
 pub const AVH_ACT_DVD_MENU: u32 = 149;
 pub const AVH_ACT_MIX_EFFECT: u32 = 150;
 pub const AVH_ACT_RADIO_PTY: u32 = 151;
+/// Select composite AV (0), or open its picture in Pioneer (1).
+pub const AVH_ACT_AV_OPEN: u32 = 155;
 /// Answer the numeric comparison on screen: 1 accepts, 2 declines.
 pub const AVH_ACT_BT_PAIR: u32 = 152;
 pub const AVH_ACT_WHEEL_SETUP: u32 = 159;
@@ -482,6 +485,11 @@ impl NativeTelemetry {
         .then(|| (ticket, level - 1))
     }
 
+    /// Composite AV is selectable, or already playing.
+    pub(crate) fn av_ready(&self) -> bool {
+        self.avail_mask[1] & 0x20 != 0 || self.front_source == 13
+    }
+
     /// Task 31 issues a token only for the current, unambiguous HFP target.
     /// Keep the displayed phase and phone slot part of touch identity too.
     pub(crate) fn call_key(&self) -> Option<(u32, u8, u8)> {
@@ -666,6 +674,7 @@ pub fn format_log_entry(ms: u32, tag: u8, a: u8, b: u8, val: u32) -> String {
         AVH_LOG_WINDOW => "WINDOW",
         AVH_LOG_BUTTON => "BUTTON",
         AVH_LOG_FRAMES => "FRAMES",
+        AVH_LOG_COPY => "COPY",
         _ => "EVT",
     };
     match tag {
@@ -686,6 +695,13 @@ pub fn format_log_entry(ms: u32, tag: u8, a: u8, b: u8, val: u32) -> String {
         AVH_LOG_ISC_LOG_EXPORT => {
             format!("[{min:02}:{s:02}.{tenths}] {name} st={a} code={b} n={val}")
         }
+        AVH_LOG_COPY => format!(
+            "[{min:02}:{s:02}.{tenths}] {name} wo={a} ex={b} put={} wait={} area={}% wc={}",
+            val & 0xfff,
+            val >> 12 & 0xfff,
+            val >> 24 & 127,
+            val >> 31
+        ),
         _ => format!("[{min:02}:{s:02}.{tenths}] {name} a={a} b={b} v={val}"),
     }
 }

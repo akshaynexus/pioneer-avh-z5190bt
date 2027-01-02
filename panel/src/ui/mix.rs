@@ -191,9 +191,8 @@ impl Frame {
             .enumerate()
         {
             let hit = Area(116 + 176 * i as i32, 76, 168, 62);
-            let (opacity, lift) = self.motion.settings_reveal(1);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + 4 + lift, hit.2, hit.3 - 8);
+            let t = self.p.t;
+            let r = Area(hit.0, hit.1 + 4, hit.2, hit.3 - 8);
             let selected = style == Some(i as i16);
             let enabled = style.is_some() && !busy && (i < 3 || changed) && (i != 2 || !needs_cut);
             self.p.block(r, 27, if selected { t.shade } else { t.rail });
@@ -219,9 +218,8 @@ impl Frame {
         for (i, &(name, bit)) in EFFECTS.iter().enumerate() {
             let row = i / 2;
             let hit = Area(116 + 352 * (i % 2) as i32, 146 + 58 * row as i32, 344, 58);
-            let (opacity, lift) = self.motion.settings_reveal(2 + row);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + lift + 2, hit.2, hit.3 - 4);
+            let t = self.p.t;
+            let r = Area(hit.0, hit.1 + 2, hit.2, hit.3 - 4);
             self.p.block(r, 15, t.rail);
             let enabled = feedback.is_some() && !busy;
             self.p.left(
@@ -259,9 +257,8 @@ impl Frame {
                 168,
                 86,
             );
-            let (opacity, lift) = self.motion.settings_reveal(1 + cell / 4);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + 4 + lift, hit.2, hit.3 - 8);
+            let t = self.p.t;
+            let r = Area(hit.0, hit.1 + 4, hit.2, hit.3 - 8);
             let on = selection == Ok(i as u8 + 1);
             self.p.block(r, 18, if on { t.shade } else { t.rail });
             let ink = if on {
@@ -297,9 +294,8 @@ impl Frame {
         let settings = m.key_settings();
         for (i, &(mode, label, color)) in MODES.iter().enumerate() {
             let hit = Area(116 + 100 * i as i32, 78, 96, 118);
-            let (opacity, lift) = self.motion.settings_reveal(1);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + 4 + lift, hit.2, hit.3 - 8);
+            let t = self.p.t;
+            let r = Area(hit.0, hit.1 + 4, hit.2, hit.3 - 8);
             let on = settings.is_ok_and(|s| s.key_mode == mode);
             let ink = if on {
                 t.on_shade
@@ -310,16 +306,15 @@ impl Frame {
             };
             self.p.block(r, 18, if on { t.shade } else { t.rail });
             let (x, y) = (r.0 + 48, r.1 + 42);
-            let swatch = |c| crate::draw::tint(c, t.canvas, if t.contrast { 100 } else { opacity });
             if mode == 12 {
                 self.p.icon(Icon::Edit, x, y, 32, ink);
             } else if mode == 13 {
                 for (j, &c) in [0xef5350, 0xff9800, 0x33bf73, 0x4285f4].iter().enumerate() {
-                    self.p.dot(x - 15 + 10 * j as i32, y, 9., swatch(c));
+                    self.p.dot(x - 15 + 10 * j as i32, y, 9., c);
                 }
             } else {
                 self.p.dot(x, y, 22., t.edge);
-                self.p.dot(x, y, 20., swatch(color));
+                self.p.dot(x, y, 20., color);
             }
             if on {
                 self.p.icon(Icon::Check, r.0 + 77, r.1 + 17, 20, ink);
@@ -343,7 +338,7 @@ impl Frame {
             .enumerate()
         {
             let y = 252 + i as i32 * 108;
-            let t = self.p.t.reveal(self.motion.settings_reveal(i + 2).0);
+            let t = self.p.t;
             let ink = if custom { t.text } else { t.hint };
             self.p.block(Area(116, y - 48, 696, 96), 20, t.rail);
             self.p.left(Area(132, y - 24, 126, 48), label, 18, ink);

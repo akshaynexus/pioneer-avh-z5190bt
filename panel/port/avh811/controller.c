@@ -47,8 +47,22 @@ enum {
     HOME_ID = 43,
     STOCK_GRACE_MS = 2000,
     FAST_GRACE_MS = 250,
+    /* Recovery: keep a finger on Pioneer Home this long before Material's
+     * first frame to keep Pioneer for the boot. Held touches repeat every
+     * 125 ms. A longer gap means the release was lost. */
+    RECOVERY_HOLD_MS = 3000,
+    TOUCH_GAP_MS = 500,
+    /* Pioneer opens its own source screen once a switch completes. Go back to
+     * Home from it, see keep_home(). */
+    HOME_RETRY_MS = 500,
+    HOME_TRIES = 4,
+    HOME_ARMED_MS = 10000,
+    RESTORE_GRACE_MS = 50,
+    WAIT_NOTE_MS = 3000,
+    WAIT_NOTES_MAX = 16,
     RETURN_TO_HOME = 1u,
     RETURN_FAST_REENTRY = 2u,
+    RETURN_RESTORED = 4u,
     PRESENT_TIMEOUT_MS = 3000,
     LIGHT_POLL_MS = 250,
     LIGHT_MAX_RETRIES = 4,
@@ -58,7 +72,7 @@ enum {
     VOLUME_HUD_MS = 1200,
     EXPORT_COOLDOWN_MS = 10000,
     TELEMETRY_POLL_MS = 1000,
-    ANIM_POLL_MS = 16,
+    ANIM_POLL_MS = 10, /* below the 17 ms UI tick, so no tick is skipped */
     IDLE_SPINS = 64,
     PILL_SPINS = 100000,
     PILL_WAIT_MS = 30,
@@ -169,6 +183,11 @@ extern uint32_t __stack_top[];
 extern int32_t avh_call(int32_t (*fn)(void *), void *argument);
 extern int32_t material_native_start(uint8_t *, size_t, uint32_t);
 extern uint8_t *material_native_pixels(uint32_t, uint32_t);
+/* Returns and clears the areas drawn since the previous call. */
+enum { DIRTY_RECTS = 3 };
+extern int32_t material_native_dirty(uint32_t, uint32_t, uint16_t out[DIRTY_RECTS][4]);
+/* Returns 1 if the NEON pixel loops may run in this task and turns them on. */
+extern int32_t material_native_simd(void);
 extern int32_t material_native_display_report(uint32_t focus, uint32_t backlight, uint32_t limit);
 extern int32_t material_native_anim(uint32_t focus, uint32_t ms);
 
@@ -240,6 +259,12 @@ static struct {
     uint32_t noted_key, noted_key_ms, noted_window, noted_wheel, noted_wheel_ms;
     uint32_t button_retry_ms, frames_ms, frame_copy_ms, frame_draw_ms;
     uint8_t button_result, button_noted, button_tries, frames, frame_worst;
+    /* Split copy telemetry, see AVH_LOG_COPY in bridge.h. */
+    uint8_t frame_direct, frame_exchanged;
+    uint32_t frame_put_ms, frame_wait_ms, frame_tiles;
+    /* Offset from Pioneer's Device framebuffer window to the write-combining
+     * one, or 0 when fb_map_wc() left the page table alone. */
+    uint32_t fb_off;
 #ifdef AVH_VM_DISPLAY
     uint32_t vm_seq, vm_session, vm_item, vm_art;
 #endif
@@ -270,6 +295,15 @@ static struct {
     uint32_t last_fb_caps;
     uint32_t direction_ms, wheel_capture;
     uint8_t claimed_directions, direction_transport;
+    /* Touches on Pioneer Home before the first Material frame. */
+    uint32_t early_since, early_last;
+    uint8_t early_down, deferred;
+    /* Task 31 only, see keep_home(). */
+    uint8_t av_explicit, av_armed, home_tries;
+    uint32_t av_armed_ms, home_ms;
+    /* Diagnostic history only, see note_wait(). */
+    uint8_t wait_reason, wait_noted, wait_notes;
+    uint32_t wait_since;
 } state;
 
 _Static_assert(offsetof(__typeof__(state), cookie) == 0u * 4u, "state.cookie offset");
@@ -289,8 +323,12 @@ static int ready(void) { return reserved() && !load(&state.disabled); }
 static int enter(void) { return !__atomic_exchange_n(&state.busy, 1, __ATOMIC_ACQUIRE); }
 static void leave(void) { store(&state.busy, 0); }
 
-enum { LINK_TAG_LIGHT_ERROR = 17 }; /* overlay log only, see linux_link.h */
+/* Overlay log only, see linux_link.h. avh_diag.h lists the reasons. */
+enum { LINK_TAG_LIGHT_ERROR = 17, LINK_TAG_OFF = 23, LINK_TAG_WAIT = 24, LINK_TAG_HOME = 25 };
+enum { OFF_HOLD = 1, OFF_MEMORY, OFF_GUARD, OFF_REQUEST, OFF_PRESENT };
+enum { WAIT_NONE, WAIT_TOUCH, WAIT_OWNER, WAIT_DISPLAY, WAIT_REDRAW, WAIT_CALL, WAIT_PRIORITY };
 static void linux_link_note(uint8_t tag, uint8_t a, uint8_t b, uint32_t value);
+static void linux_link_retired(uint8_t reason, uint32_t value);
 
 /* Task 31 only. Retain events across suspend until Rust has a live grant. */
 static void log_event(uint32_t ms, uint8_t tag, uint8_t a, uint8_t b, uint32_t value) {
@@ -301,6 +339,43 @@ static void log_event(uint32_t ms, uint8_t tag, uint8_t a, uint8_t b, uint32_t v
     else
         state.log_head = (state.log_head + 1) % LOG_CAP;
     linux_link_note(tag, a, b, value);
+}
+
+/* Pioneer's 0xa9... framebuffer window is Device memory, so every pixel is a
+ * separate bus write. Map the same DRAM once more as Normal Non-cacheable at
+ * 0xb1a00000, where the CPU may merge writes into bursts.
+ *
+ * The boot table at 0x2010022c lists {VA, PA, attributes}. The loop at
+ * 0x20100200 stores PA | attributes for each MiB, and uses attributes 0 from
+ * 0xb0000000 up. An unused entry is thus its own address, a fault, not 0.
+ * 0x12002 (the 0xa8... window) is TEX=2 C=0 B=0: Device. TTBR0 is 0xa0000000
+ * with non-cacheable walks. DACR is all ones, so stock entries omit AP.
+ *
+ * 0x1c12 is a section with TEX=1 C=0 B=0, AP=3 and XN. S stays clear: an
+ * outer cache can look up Shareable non-cacheable accesses. The presenter
+ * only ever writes here and reads pixels back through the stock window.
+ * Runs before the kernel starts. Any surprise keeps the stock window. */
+enum { FB_WC_OFFSET = 0x08000000, FB_SECTIONS = 4 };
+static void fb_map_wc(void) {
+    uint32_t sctlr, ttbr, ttbcr;
+    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
+    __asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(ttbr));
+    __asm__ volatile("mrc p15, 0, %0, c2, c0, 2" : "=r"(ttbcr));
+    /* MMU on, no TEX remapping, no access flag, one short-format table. */
+    if (!(sctlr & 1u) || (sctlr & (3u << 28)) || ttbcr || ttbr != 0xa0000000u)
+        return;
+    volatile uint32_t *table = (volatile uint32_t *)0xa8000000u;
+    for (uint32_t i = 0; i < FB_SECTIONS; ++i)
+        if (table[0xa9au + i] != (0xa1a12002u + (i << 20)) ||
+            table[0xb1au + i] != (0xb1a00000u + (i << 20)))
+            return;
+    for (uint32_t i = 0; i < FB_SECTIONS; ++i)
+        table[0xb1au + i] = 0xa1a01c12u + (i << 20);
+    __asm__ volatile("dsb sy\n\t"
+                     "mcr p15, 0, %0, c8, c7, 0\n\t" /* TLBIALL */
+                     "dsb sy\n\t"
+                     "isb sy" :: "r"(0) : "memory");
+    state.fb_off = FB_WC_OFFSET;
 }
 
 /* The controller has already zeroed its BSS and copied its data. Claim both
@@ -325,6 +400,7 @@ void avh_construct(void) {
         *out = 0;
     avh_light_reset(&state.light);
     *__stack_floor = GUARD;
+    fb_map_wc();
     log_event(0, AVH_LOG_BOOT, 0, 0, RESERVED_END);
     store(&state.cookie, COOKIE);
 }
@@ -486,7 +562,9 @@ static void clear_contacts(void) {
     state.queued = 0;
 }
 
-static void abandon(void) {
+static void abandon(uint8_t reason, uint32_t value) {
+    if (!load(&state.disabled))
+        linux_link_retired(reason, value);
     clear_contacts();
     uint32_t defer_inval = load(&state.tainted) && word(REDRAW_INHIBIT);
     store(&state.disabled, 1);
@@ -558,6 +636,8 @@ static void queue_transport(uint32_t source, uint32_t session, uint32_t cmd,
 
 /* All Rust entry points run on a dedicated stack. A panic permanently
  * retires this UI instance and returns to the original controller task. */
+static void present_damage(const uint16_t rects[DIRTY_RECTS][4]);
+static void present_damage_all(void);
 static int32_t application(void *arg) {
     const struct request *r = arg;
     int32_t flags;
@@ -568,6 +648,7 @@ static int32_t application(void *arg) {
                 return code;
             state.started = 1;
             state.local = r->local;
+            material_native_simd();
             if (r->value <= MATERIAL_NIGHT && r->value != state.light.last_lights) {
                 int32_t clk = material_clock(r->local, r->value);
                 if (clk < 0)
@@ -745,20 +826,28 @@ static int32_t application(void *arg) {
     }
     if (avh_sound_capture(s.revision, s.sound_revision) < 0)
         avh_sound_cancel();
+    uint16_t dirty[DIRTY_RECTS][4];
+    if (material_native_dirty(s.focus, s.frame, dirty))
+        present_damage_all();
+    else
+        present_damage(dirty);
     state.pixels = material_native_pixels(s.focus, s.frame);
     return state.pixels == state.arena ? flags : MATERIAL_STATE;
 }
 static void enter_pioneer_mode(uint32_t now);
 static int32_t run_request(const struct request *r) {
     if (*__stack_floor != GUARD) {
-        abandon();
+        abandon(OFF_GUARD, r->op);
         return MATERIAL_STATE;
     }
     uint32_t began = stock_tick();
     int32_t result = avh_call(application, (void *)r);
     state.frame_draw_ms += stock_tick() - began;
     if (*__stack_floor != GUARD || result < 0) {
-        abandon();
+        if (*__stack_floor != GUARD)
+            abandon(OFF_GUARD, r->op);
+        else
+            abandon(OFF_REQUEST, r->op << 16 | ((uint32_t)-result & 0xffffu));
         return MATERIAL_STATE;
     }
     if (result & MATERIAL_FACTORY) {
@@ -846,8 +935,14 @@ static int pioneer_av_menu_open(void) {
     return word(STOCK_AV_MENU_OPEN) == 1u && word(STOCK_AV_MENU_ALPHA) == 0xffu;
 }
 
+/* Pioneer Home is showing by choice, or because an early touch put off the
+ * first automatic opening. Both offer the return button and long HOME. */
+static int pioneer_return_offered(void) {
+    return state.pioneer_mode || (state.deferred && !load(&state.initial_grant_shown));
+}
+
 static int pioneer_return_eligible(void) {
-    return state.pioneer_mode && !load(&state.disabled) && !load(&state.bypass) &&
+    return pioneer_return_offered() && !load(&state.disabled) && !load(&state.bypass) &&
            !load(&state.tainted) && !load(&state.focus) && owner() != 0;
 }
 
@@ -876,7 +971,8 @@ static void return_from_pioneer(uint32_t now, uint32_t home, uint8_t touch) {
     state.pioneer_mode = 0;
     /* If HOME wins a race with a held pill, still consume that touch's UP. */
     state.pioneer_pill_cancel = 1;
-    state.return_home = RETURN_TO_HOME;
+    /* A first opening already starts on Home. */
+    state.return_home = state.started ? RETURN_TO_HOME : 0;
     state.tracking = 1;
     store(&state.root, home);
     state.origin = now - STOCK_GRACE_MS;
@@ -889,6 +985,7 @@ static void enter_pioneer_mode(uint32_t now) {
     state.pioneer_left_home = 0;
     state.pioneer_pill_down = 0;
     state.return_home = 0;
+    state.av_armed = state.home_tries = 0;
     state.button_result = state.button_noted = state.button_tries = 0;
     release();
     invalidate();
@@ -2104,6 +2201,9 @@ static uint32_t perform_action(uint32_t op, int32_t a, int32_t b, int *log_sys_a
         return perform_bt_action(op, arg, (uint32_t)b);
     case AVH_ACT_FOLDER_STEP: return avh_folder_step(a, (uint32_t)b);
     case AVH_ACT_DISC_OPEN: return avh_disc_open();
+    case AVH_ACT_AV_OPEN:
+        if (b || (arg != 0 && arg != 1)) return 0;
+        return avh_av_open(arg == 1);
     case AVH_ACT_MEDIA_LIST:
     case AVH_ACT_LIST_SCROLL:
     case AVH_ACT_LIST_PLAY:
@@ -2341,6 +2441,15 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         return;
     }
     store(&state.selecting, 0);
+    int leave_home = action.op == AVH_ACT_OPEN_PIONEER_SRC ||
+                     (action.op == AVH_ACT_AV_OPEN && action.a == 1);
+    if (leave_home && rc == AVH_SOURCE_DISPATCHED)
+        state.av_explicit = 1;
+    else if (rc && (selecting || action.op == AVH_ACT_DISC_OPEN || action.op == AVH_ACT_AV_OPEN ||
+                    action.op == AVH_ACT_SOURCE_OFF)) {
+        state.av_armed = 1;
+        state.av_armed_ms = now;
+    }
     if (selecting) {
         log_event(now, rc ? AVH_LOG_SOURCE_SELECT : AVH_LOG_SOURCE_REJECT,
                   source, rc, stock_front_source());
@@ -2361,7 +2470,7 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
         log_event(now, AVH_LOG_SYS_ACTION, action.op, action.a, rc);
     }
     if (ready() && load(&state.focus) == focus) {
-        int handoff = selecting || action.op == AVH_ACT_OPEN_PIONEER_SRC;
+        int handoff = selecting || leave_home;
         int dialog = action.op == AVH_ACT_AUTOEQ_MEASURE ||
                      action.op == AVH_ACT_OPEN_CAMERA || action.op == AVH_ACT_SYSTEM_INFO;
         if ((action.op >= AVH_ACT_AV_INPUT && action.op <= AVH_ACT_DEMO) ||
@@ -2390,7 +2499,8 @@ static void dispatch_native_actions(uint32_t now, uint32_t root) {
                 store(&state.lost, 1);
             }
         } else if (selecting || transport || action.op == AVH_ACT_SOURCE_OFF ||
-                   action.op == AVH_ACT_FOLDER_STEP || action.op == AVH_ACT_DISC_OPEN) {
+                   action.op == AVH_ACT_FOLDER_STEP || action.op == AVH_ACT_DISC_OPEN ||
+                   action.op == AVH_ACT_AV_OPEN) {
             /* Folder labels use a slower poll than track titles. Refresh
              * both on navigation, even when two files have identical tags. */
             if (action.op == AVH_ACT_FOLDER_STEP ||
@@ -2426,11 +2536,22 @@ static void note_diagnostics(uint32_t now) {
         uint32_t copy = state.frame_copy_ms > 0xffffu ? 0xffffu : state.frame_copy_ms;
         uint32_t draw = state.frame_draw_ms > 0xffffu ? 0xffffu : state.frame_draw_ms;
         log_event(now, AVH_LOG_FRAMES, state.frames, state.frame_worst, copy | draw << 16);
+        uint32_t put = state.frame_put_ms > 0xfffu ? 0xfffu : state.frame_put_ms;
+        uint32_t wait = state.frame_wait_ms > 0xfffu ? 0xfffu : state.frame_wait_ms;
+        /* 1792 tiles make a screen. Count up, there is no hardware divider. */
+        uint32_t share = 0, step = state.frames * 18u;
+        for (uint32_t left = state.frame_tiles; share < 100u && left >= step; left -= step)
+            ++share;
+        log_event(now, AVH_LOG_COPY, state.frame_direct, state.frame_exchanged,
+                  put | wait << 12 | share << 24 |
+                      (state.fb_off ? 1u << 31 : 0u));
         state.frames_ms = now;
         state.frames = state.frame_worst = 0;
+        state.frame_direct = state.frame_exchanged = 0;
         state.frame_copy_ms = state.frame_draw_ms = 0;
+        state.frame_put_ms = state.frame_wait_ms = state.frame_tiles = 0;
     }
-    if (!state.pioneer_mode)
+    if (!pioneer_return_offered())
         return;
     uint32_t tainted = load(&state.tainted) != 0;
     if (state.button_result != state.button_noted) {
@@ -2450,6 +2571,41 @@ static void note_diagnostics(uint32_t now) {
         ++state.button_tries;
         invalidate();
     }
+}
+
+/* Record why Material is not opening while Pioneer Home stays up, once per
+ * reason. Service reads match the guard that is holding it back. */
+static void note_wait(uint32_t now) {
+    uint8_t reason = WAIT_NONE;
+    uint32_t value = 0;
+    if (!load(&state.focus) && !state.pioneer_mode && stock_window() == HOME_ID) {
+        if (!owner()) {
+            reason = WAIT_OWNER;
+            value = (word(REDRAW_INHIBIT) != 0) | (uint32_t)camera_priority() << 1 |
+                    (word(0xa018b2ac) & 255u) << 8;
+        } else if (!back()) {
+            reason = WAIT_DISPLAY;
+            value = word(0xa0641dac);
+        } else if (load(&state.lost) || load(&state.tainted)) {
+            reason = WAIT_REDRAW;
+            value = load(&state.lost) | (load(&state.tainted) != 0) << 1;
+        } else if (load(&state.initial_grant_shown)) {
+            if (phone_busy())
+                reason = WAIT_CALL;
+            else if (avh_source_interrupt_blocked(stock_front_source()))
+                reason = WAIT_PRIORITY;
+        }
+    }
+    if (reason != state.wait_reason) {
+        state.wait_reason = reason;
+        state.wait_since = now;
+    } else if (reason && reason != state.wait_noted && now - state.wait_since >= WAIT_NOTE_MS &&
+               state.wait_notes < WAIT_NOTES_MAX) {
+        state.wait_noted = reason;
+        ++state.wait_notes;
+        linux_link_note(LINK_TAG_WAIT, reason, 0, value);
+    }
+    if (load(&state.focus)) state.wait_noted = WAIT_NONE;
 }
 
 /* Hidden Material does not poll telemetry. If the user changes the stock
@@ -2474,6 +2630,54 @@ static void sync_preferences(uint32_t now) {
     prefs_poll(now);
     if (prefs_unapplied() && !load(&state.pressed) && !state.pending)
         (void)issue(PREFS, now, 0, 0, 0, 0);
+}
+
+/* Source screens that replace Home on their own after a switch, from the
+ * stock table at 0x20ce28c4. Material has a player for each of them. Screens
+ * that can show video come back to Home only after a choice made in Material. */
+static int keep_home_window(uint32_t window, int chosen) {
+    switch (window) {
+    case AVH_WIN_BTAUDIO: case AVH_WIN_RADIO: case AVH_WIN_USB_AUDIO: case AVH_WIN_SOURCE_OFF:
+        return 1;
+    case AVH_WIN_DISC:
+        return chosen || stock_disc_form() == 2 || stock_disc_form() == 14;
+    case AVH_WIN_AUX: case AVH_WIN_USB_VIDEO:
+        return chosen;
+    default:
+        return 0;
+    }
+}
+
+/* Once Material has been shown, only its Pioneer buttons leave it for a stock
+ * source screen. The switch itself is asynchronous: stock opens the matching
+ * window later and destroys Home with it. Ask for Home the way those screens
+ * do themselves (0x20404b80). Camera, calls, projection, alerts and every
+ * other window keep the display. Call without the lease. */
+static void keep_home(uint32_t now) {
+    if (!ready() || load(&state.bypass) || !load(&state.initial_grant_shown))
+        return;
+    if (state.av_armed && now - state.av_armed_ms > HOME_ARMED_MS)
+        state.av_armed = 0;
+    if (load(&state.focus)) {
+        if (load(&state.visible))
+            state.av_explicit = state.home_tries = 0;
+        return;
+    }
+    if (state.pioneer_mode || state.av_explicit || state.home_tries >= HOME_TRIES ||
+        (state.home_tries && now - state.home_ms < HOME_RETRY_MS))
+        return;
+    uint32_t window = stock_window();
+    if (!keep_home_window(window, state.av_armed) || word(REDRAW_INHIBIT) || camera_priority())
+        return;
+    uint32_t front = stock_front_source();
+    if (phone_busy() || stock_ext_mode() || avh_overlay_state() ||
+        avh_source_interrupt_blocked(front))
+        return;
+    ++state.home_tries;
+    state.home_ms = now;
+    state.return_home |= RETURN_FAST_REENTRY | RETURN_RESTORED;
+    linux_link_note(LINK_TAG_HOME, (uint8_t)window, state.home_tries, front);
+    stock_win_open(AVH_WIN_HOME, AVH_WIN_EMPTY, 0, 0);
 }
 
 static uintptr_t present_flush_target(void);
@@ -2516,6 +2720,7 @@ uint32_t avh_drain(void) {
             store(&state.lost, 0);
             invalidate();
         }
+        if (reserved() && linux_link_busy()) linux_link_poll(stock_tick());
         return result;
     }
     if (!enter()) {
@@ -2529,15 +2734,16 @@ uint32_t avh_drain(void) {
     uint32_t focus = load(&state.focus);
     if (!focus && !load(&state.bypass)) check_hidden_music(now);
     note_diagnostics(now);
+    note_wait(now);
     /* Material's telemetry drains the Linux log only while it is shown. */
     if (!focus && !load(&state.disabled))
         linux_link_poll(now);
+    if (!load(&state.bypass) && state.pioneer_pill_down && (!root || !pioneer_pill_root()))
+        state.pioneer_pill_cancel = 1;
     if (load(&state.bypass)) {
-        abandon();
+        abandon(OFF_HOLD, state.early_last - state.early_since);
     } else if (state.pioneer_mode) {
         if (!root) state.pioneer_left_home = 1;
-        if (state.pioneer_pill_down && (!root || !pioneer_pill_root()))
-            state.pioneer_pill_cancel = 1;
     } else if (load(&state.lost) || !root || !back() || (focus && load(&state.root) != root)) {
         uint32_t tainted = load(&state.tainted);
         uint32_t was_lost = load(&state.lost);
@@ -2585,7 +2791,8 @@ uint32_t avh_drain(void) {
                 state.tracking = 1;
                 state.origin = now;
             } else if (now - state.origin >=
-                       ((state.return_home & RETURN_FAST_REENTRY) ? FAST_GRACE_MS : STOCK_GRACE_MS)) {
+                       ((state.return_home & RETURN_RESTORED) ? RESTORE_GRACE_MS :
+                        (state.return_home & RETURN_FAST_REENTRY) ? FAST_GRACE_MS : STOCK_GRACE_MS)) {
                 if (!state.arena) {
                     /* Arena [STACK_TOP, RESERVED_END) was reserved once in
                      * avh_construct() before any task started; never call the
@@ -2598,7 +2805,7 @@ uint32_t avh_drain(void) {
                     state.arena = 0;
                 }
                 if (!state.arena)
-                    abandon();
+                    abandon(OFF_MEMORY, word(0xa06481c8));
                 else {
                     uint32_t lights = avh_light_illumination();
                     uint32_t local = avh_clock_read(&state.clock, now);
@@ -2617,7 +2824,7 @@ uint32_t avh_drain(void) {
         /* HIDE drops the PIN editor. run_request checks the stack guard
          * before entering Rust. A timeout alone need not leave secrets. */
         release();
-        abandon();
+        abandon(OFF_PRESENT, now - state.since);
     } else {
         int asked = pair_changed(now);
         if (call_changed(now) || asked || osd || load(&state.cancel)) {
@@ -2645,7 +2852,7 @@ uint32_t avh_drain(void) {
     /* Immediately settle any preemption or bypass that arrived mid-pass. */
     if (!load(&state.disabled)) {
         if (load(&state.bypass)) {
-            abandon();
+            abandon(OFF_HOLD, state.early_last - state.early_since);
         } else if (load(&state.focus) &&
                    (load(&state.lost) || owner_continuity(0) != load(&state.root) || !back())) {
             store(&state.lost, 0);
@@ -2656,6 +2863,7 @@ uint32_t avh_drain(void) {
     clear_contacts();
     sync_preferences(now); /* Issue Rust calls while we still hold the lease. */
     dispatch_native_actions(now, root);
+    keep_home(now);
     show_frame();
     return result;
 }
@@ -2696,6 +2904,39 @@ static int direction_key(const struct event *msg) {
     return (state.claimed_directions & mask) != 0;
 }
 
+/* Pioneer Home keeps every touch before the first Material frame. A tap or
+ * drag restarts the wait for an idle Home, so Material never appears under
+ * a finger. Only one contact held for RECOVERY_HOLD_MS opts out for the boot. */
+static void early_touch(uint32_t now, uint32_t kind, uint32_t root, const struct event *msg) {
+    if (state.pioneer_mode || load(&state.initial_grant_shown) || load(&state.bypass)) {
+        state.early_down = 0;
+        return;
+    }
+    if (state.early_down && now - state.early_last > TOUCH_GAP_MS)
+        state.early_down = 0;
+    if (!state.early_down) {
+        if (!root || kind == 1)
+            return;
+        state.early_down = 1;
+        state.early_since = now;
+        if (!state.deferred) /* Once per boot. Ghost contacts show here too. */
+            linux_link_note(LINK_TAG_WAIT, WAIT_TOUCH, 0,
+                            ((uint32_t)msg->x & 0xffffu) << 16 | ((uint32_t)msg->y & 0xffffu));
+        state.deferred = 1;
+    }
+    state.early_last = now;
+    state.tracking = 0;
+    if (kind == 1)
+        state.early_down = 0;
+    else if (now - state.early_since >= RECOVERY_HOLD_MS)
+        store(&state.bypass, 1);
+    if (load(&state.focus)) {
+        /* Opened but not shown yet. Withdraw it until Home is idle again. */
+        store(&state.visible, 0);
+        store(&state.lost, 1);
+    }
+}
+
 /* The stock 16-byte message already includes the compact panel's +20 X
  * correction. Forward hardware keys, timers, calls and all service messages. */
 uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
@@ -2723,7 +2964,7 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         return 0;
     if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
         ready() && !load(&state.bypass)) {
-        if (msg->kind == 5 && msg->x == 14 && msg->y >= 1000 && state.pioneer_mode) {
+        if (msg->kind == 5 && msg->x == 14 && msg->y >= 1000 && pioneer_return_offered()) {
             /* Short HOME taps belong to Pioneer so navigating Pioneer Home/AV
              * never bounces back to Material. Holding HOME (>=1s) or tapping
              * the touchscreen Material UI pill returns to Material. */
@@ -2820,11 +3061,7 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
             store(&state.cancel, 1);
         return 0;
     }
-    /* Keep Pioneer for this boot on deliberate touch while its own Home is
-     * visible before the first Material grant.
-     * Avoid permanent bypass on transient contention after a visible grant. */
-    if (!state.pioneer_mode && root && kind == 0 && !visible && !load(&state.initial_grant_shown))
-        store(&state.bypass, 1);
+    early_touch(now, kind, root, msg);
     return stock_dispatch(ctx, msg);
 }
 

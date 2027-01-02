@@ -71,6 +71,7 @@ pub unsafe extern "C" fn avh_vm_raster(
         pixels: buf,
         fonts: [font(0), font(1), font(2)],
         t: Theme::new(true, false),
+        bottom: H as i32,
     };
     let r = Area(x, y, w, h);
     let c = c as Ink;

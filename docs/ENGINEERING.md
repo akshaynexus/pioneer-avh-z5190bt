@@ -18,7 +18,7 @@ The port in `panel/port/avh811/` targets the pinned India 8.11 `CVJ2791-G` (`/XN
 * **Assembly checks.** `src/package/controller/native.rs` checks the ELF segments, `MATERIAL_SOURCE` and all 72 stock service addresses against `SERVICES`. It recalculates the 31 controller block word sums and checks all 37 sums. The undo check restores the five words and `0xFF` padding and requires a byte-for-byte match with the original file.
 * **Boot reservation.** After `stock_constructor`, `avh_construct` checks for a zero initial `brk` and the expected linker bounds. One pre-kernel `stock_morecore(0x1d0038)` call must return `FIRST = 0xa11b0ec8` and leave `brk` at `RESERVED_END = 0xa1380f00` before Material initializes its RAM and publishes `state.cookie`. The 64 KiB from `LOCAL = 0xa11b0f00` to `STACK_TOP = 0xa11c0f00` holds data and a guarded 48 KiB stack. The `0x1c0000`-byte arena holds the 1,612,800-byte RGBA surface and 222,208 bytes of other heap. Material makes no late `stock_malloc` call. See [startup and memory checks](NATIVE-STARTUP.md).
 * **Activation.** `reserved()` requires a valid cookie and `RESERVED_END <= brk <= LIMIT` (`0xa15effff`). Initial Home activation waits 2,000 ms (`STOCK_GRACE_MS`) and requires 1 MiB (`KEEP = 0x100000`) of unextended stock heap. Only `OPEN` binds `state.arena` to `STACK_TOP`. Touching factory Home during the grace window bypasses Material for that boot and leaves the arena pointer null. The reservation still leaves 2,552,064 bytes above `RESERVED_END` for stock.
-* **Return to Pioneer.** Tapping **Pioneer** returns `MATERIAL_FACTORY` and retires Material for the boot. Rust runs on the private stack via `avh_call` so `material_board_fault` can retire Material without unwinding across stock frames. `avh_present` swaps pixels reversibly with the validated inactive descriptor-9 display slot. Only `stock_present` flips pages.
+* **Return to Pioneer.** Tapping **Pioneer** returns `MATERIAL_FACTORY` and switches to Pioneer mode until **Material UI** is tapped or **HOME** is held. Rust runs on the private stack via `avh_call` so `material_board_fault` can retire Material without unwinding across stock frames. `avh_present` writes to the validated inactive descriptor-9 display slot. The first frame of a grant swaps pixels so Pioneer’s picture can be restored at once. Later frames only write. Only `stock_present` flips pages.
 * **[Touch and crop](NATIVE-TOUCH.md).** Compact mode displays columns 20–819 and adds 20 to touch X. Wide mode uses all 840 columns. Task 16 repeats Home touches every 125 ms (8 Hz), independently of Task 31’s 17 ms UI timer. The adapter cancels anomalous zero releases, ignores invalid holds through release and defers source feedback during presses. Deliberate lateral brightness drags allow 44 px of drift at the 32 px default. EQ presses preview immediately. Priority and partial redraw behavior remain unverified on hardware.
 * **Task 31 service calls.** The stock UI task handles light, time, sound and source requests.
   * `light.h` ([LIGHT.md](LIGHT.md)) delegates explicit UI brightness and Sunlight requests to `stock_picture_adjust(4, step, 2)` (preserving stock thermal caps) and polls `stock_backlight_duty` and `stock_dimmer_mode` read-only without changing refresh rate or touching display registers.
@@ -28,7 +28,7 @@ The port in `panel/port/avh811/` targets the pinned India 8.11 `CVJ2791-G` (`/XN
 
 Material preferences, including local preamp, stay in session RAM. Pioneer services can act on accepted edits. Their persistence and physical DSP response are unverified. Material sends no master volume or mute commands and provides no direct DSP routing, phone Atmos playback or wireless projection.
 
-For the exact run, see [NATIVE.md](NATIVE.md). Check the package's `image.json` and `logs/native-assemble.log` for image identity and layout, `logs/native-check.log` for the 19 candidate CPU scenarios, `logs/compact-stress.log` for ARM memory measurements and `logs/package-tests.log` for package tests. [BUILD.md](BUILD.md) explains the two capture paths and emulation limits.
+For the exact run, see [NATIVE.md](NATIVE.md). Check the package's `image.json` and `logs/native-assemble.log` for image identity and layout, `logs/native-check.log` for the candidate CPU scenarios, `logs/compact-stress.log` for ARM memory measurements and `logs/package-tests.log` for package tests. [BUILD.md](BUILD.md) explains the two capture paths and emulation limits.
 
 **Keep `CVJ2791-G.avh.candidate` off USB.** It is not an installable update. CPU checks cannot establish cold boot, abnormal restart behavior, camera or call priority, updater acceptance or physical recovery. Neither file undo nor RAM retirement can restore a non-booting unit. [Independent recovery](RECOVERY.md) remains unverified.
 
@@ -36,18 +36,63 @@ For the exact run, see [NATIVE.md](NATIVE.md). Check the package's `image.json` 
 
 Read-only inspection of the pinned India 8.11 `CVJ2791-G` controller ROM and local ARM32 outputs established the following architectural facts; **physical hardware behavior remains unknown/unverified**, and no CPU clock, LCD clock, or IRQ changes are made:
 
-* **CPU, CP15, and MMU permissions:** The controller runs on a Cortex-A9 in ARM SYS mode (`0x1f`, PL1) with `VBAR = 0x20100000` (all fault vectors hang in place), `ACTLR.SMP = 1` with SCU and L2 cache enabled before static constructors, and VFP enabled with boot-registered per-task/IRQ context save/restore (`[0xa0d91128] = 1`). The L1 MMU table (`TTBR0 = 0xa0000000`, all domains Manager) maps XIP `0x20000000..0x28000000` (covering Material's `0x20e00000..0x21000000` slot) as Normal write-through, main RAM `0xa0000000..0xa8000000` (`LOCAL` and arena) as Normal WBWA Shareable (`S = 1`), and both the framebuffer alias `0xa8000000..0xafc00000` (`0xa9a252e0`/`0xa9baeee0`) and `0x9c000000..0x9d000000` as Non-shareable Device.
-* **ISA, alignment, and atomics:** Compiled `controller.o`, `task.o`, and `material-home.o` emit pure ARM32 soft-float with zero Thumb-16, zero VFP/NEON, and zero `sdiv`/`udiv` (Cortex-A9 lacks hardware IDIV), and `avh_present` uses aligned 32-bit loads/stores on Device framebuffers. Stock startup inherits `SCTLR.A` from the bootloader. The native build uses strict alignment for Rust and passes `-mno-unaligned-access` to Clang for `controller.c`, `task.S` and `compact_harness.c`. `tools/native.sh` requires `llvm-readelf -A` to report `CPU_unaligned_access: Not Permitted` on those three objects and the linked `controller.elf`. Normal WBWA Shareable RAM with `ACTLR.SMP = 1` and SCU supports `LDREX`/`STREX`, though stock µITRON executes no `CLREX` in IRQ or task-switch paths; no IRQ changes are made, and presentation/render updates are handled separately in `present.h`.
+* **CPU, CP15, and MMU permissions:** The controller runs on a Cortex-A9 in ARM SYS mode (`0x1f`, PL1) with `VBAR = 0x20100000` (all fault vectors hang in place), `ACTLR.SMP = 1` with SCU and L2 cache enabled before static constructors, and VFP enabled with boot-registered per-task/IRQ context save/restore (`[0xa0d91128] = 1`). The L1 MMU table (`TTBR0 = 0xa0000000`, all domains Manager) maps XIP `0x20000000..0x28000000` (covering Material's `0x20e00000..0x21000000` slot) as Normal write-through, main RAM `0xa0000000..0xa8000000` (`LOCAL` and arena) as Normal WBWA Shareable (`S = 1`), and both the framebuffer alias `0xa8000000..0xafc00000` (`0xa9a252e0`/`0xa9baeee0`) and `0x9c000000..0x9d000000` as Non-shareable Device. Material adds one Normal non-cacheable alias of the framebuffer at `0xb1a00000..0xb1e00000` ([startup checks and fallback](NATIVE-STARTUP.md)).
+* **ISA, alignment, and atomics:** All C and Rust compiles to pure ARM32 soft-float with zero Thumb-16, zero VFP/NEON, and zero `sdiv`/`udiv` (Cortex-A9 lacks hardware IDIV). The one exception is the [hand-written pixel loops](#neon-pixel-loops). Also, and `avh_present` uses aligned 32-bit loads/stores on Device framebuffers. Stock startup inherits `SCTLR.A` from the bootloader. The native build uses strict alignment for Rust and passes `-mno-unaligned-access` to Clang for `controller.c`, `task.S` and `compact_harness.c`. `tools/native.sh` requires `llvm-readelf -A` to report `CPU_unaligned_access: Not Permitted` on those three objects and the linked `controller.elf`. Normal WBWA Shareable RAM with `ACTLR.SMP = 1` and SCU supports `LDREX`/`STREX`, though stock µITRON executes no `CLREX` in IRQ or task-switch paths; no IRQ changes are made, and presentation/render updates are handled separately in `present.h`.
 * **Synchronous Task 31 presentation vs. Task 30 and stacks:** The static task table configures Task 30 (4 KiB stack, priority 83) and Task 31 (24 KiB stack, priority 83), activating both and shifting their priorities in lockstep (`83 <-> 50`). However, all 59 stock graphics command wrappers—including both `avh_present` call paths (`0x2032ce14`, `0x2032f680`)—invoke `0x20333154` synchronously on the caller's task (**Task 31**), while the sole sender to Task 30's mailbox 14 (`0x20333328`) has zero callers or table references in the 31 MiB controller ROM. Even under a hypothetical Task 30 call, the stock chain plus `avh_present`, `stock_present`, and IRQ/switch frames remains well within 4 KiB (~680 B). µITRON explicitly 8-byte-aligns allocated task stacks and performs no runtime TCB stack-bounds check that conflicts with preemption on `avh_call`'s 48 KiB private stack (`0xa11c0f00`).
 * **Task 31 and timing boundaries:** Because `avh_present` executes synchronously on Task 31, never call stock UI services from `avh_present`, and keep any stock UI service that can flush presentation outside `state.busy`. Task 31's 17 ms stock UI loop timer is separate from the physical panel refresh rate (unknown; `refresh_millihz` stays `0`). Stock service calls use ARM32 AAPCS32 integer/pointer arguments with 4-byte-aligned entry points.
 
 `src/package/controller.rs` remains available for external full-board links (`AVH_BOARD=<board-dir> ./build.sh receiver-image`), checking every byte of the ELF's load segments, verifying the embedded source ID, and rejecting uncovered changes. The host-side test changes data across all 31 blocks in memory and reconstructs the stock file without writing a test update to disk.
 
+### NEON pixel loops
+
+[pixels.S](../panel/port/avh811/pixels.S) holds the only VFP or NEON instructions in the controller. [kernel.rs](../panel/src/draw/kernel.rs) includes it and has an integer version of every loop.
+
+| Symbol | Purpose |
+| --- | --- |
+| `avh_neon_probe` | Decides once whether the others may run |
+| `avh_neon_span` | Horizontal gradient behind album art |
+| `avh_neon_lerp` | Blend of two rows while scaling a cover |
+| `avh_neon_blend` | One translucent color over a row, for ripples, pressed controls and new artwork |
+
+The same file has `avh_copy_up` and `avh_copy_down`, which move rows with ordinary `LDM` and `STM`.
+
+**Registers.** The loops may use only `d0`–`d7` and `d16`–`d31`. `d8`–`d15` belong to the caller under AAPCS, and no C or Rust code here saves them. Avoid saturating instructions, which change the sticky flag in `FPSCR`.
+
+**Gate.** `application` in `controller.c` calls `material_native_simd` once, right after Rust starts. The loops stay off unless all of these hold:
+
+1. `[0xa0d91128] == 1`. The stock kernel then saves VFP and NEON registers for every task and interrupt.
+2. `CPACR & 0xc0f00000 == 0x00f00000`. Both coprocessors are open, with neither NEON nor `d16`–`d31` disabled.
+3. `FPEXC` bit 30 is set.
+4. `MVFR0 & 15 == 2`, which means 32 double registers.
+5. `MVFR1` bits 8–11 and 12–15 are both nonzero, for NEON loads and integer math.
+
+The result is in `avh_neon_on`. Host builds and user-mode tests never run the check.
+
+**Checks.** `tools/neon-check.sh audit` disassembles the linked object and controller. It rejects VFP or NEON outside the four symbols above and any use of `d8`–`d15` inside them. `tools/neon-check.sh compare` runs both versions under `qemu-arm` on random rows and on full screens, with known values in `d8`–`d15`. The `neon-gate` scenario breaks conditions 1 to 3 one at a time and compares whole screens with the gate open and closed. `vm-native-test` confirms that the stock boot opens it. To add a loop, name it in `tools/neon-check.sh`, `tools/receiver.sh` and this table.
+
+### Framebuffer copies
+
+[present.h](../panel/port/avh811/present.h) moves the 840 × 480 canvas into the inactive slot in two ways.
+
+* **Exchange.** The first frame of a grant saves Pioneer’s pixels in the canvas while drawing. If a camera, call or popup arrives before the flip, the original picture goes back immediately.
+* **Write only.** Once a Material frame is on screen, the inactive slot holds nothing worth saving. Pixels go out through the write-combining window in aligned 16-byte bursts. Reads, restores and the **Material UI** pill always use the stock Device window. The copy ends with `dsb` and a Device readback before the flip. If it is interrupted, the slot is never flipped and Pioneer redraws it.
+
+Rust reports up to three rectangles that changed since the last frame was collected. Each of the two display slots keeps its own three, because a change must reach both. Partial copies need the previous Material flip to be confirmed in the expected slot, and 16 tiles outside the changed area are compared on each frame. Any mismatch, missed frame, new grant or Pioneer draw copies the whole screen. So does a new page.
+
+Within a page, Rust finds the changes in one of two ways.
+
+* **Direct.** The playback position, the volume overlay, equalizer drags, pressed controls, ripples, switches and new artwork redraw only their own area. Tests compare each result with a complete render.
+* **Checksums.** Anything else redraws the page. Rust keeps a 32-bit checksum for each 40 × 16 tile and reports the tiles that differ. A different tile goes unnoticed with a chance of about one in four billion. It would then show old pixels until something redraws it.
+
+A sliding page still copies its 724 columns on every frame.
+
+Material’s animation poll runs every 10 ms. The stock UI loop can still limit it to one frame per 17 ms. The `frame_copy` event in the [diagnostic export](../linux-dap/avh_diag.h) records how many frames used each path, the copy time, the time spent in Pioneer’s flip, the share of the screen copied and whether the window is active. Emulation proves pixels and ordering, not speed. Read this event from the receiver before claiming a frame rate.
+
 ### Display readback after a Material flip
 
-While `state.busy` excludes Rust calls, `present.h` uses the top **7 KiB** of the idle 48 KiB private stack for 1,792 original 32-bit tile colors. The copy compares every pixel, including alpha. Uniform tiles use the saved color even if stock changes the display slot. Mixed tiles still read each pixel from the slot, so a stock write there can affect the restored canvas.
+This applies to the exchange path. While `state.busy` excludes Rust calls, `present.h` uses the top **7 KiB** of the idle 48 KiB private stack for 1,792 original 32-bit tile colors. The copy compares every pixel, including alpha. Uniform tiles use the saved color even if stock changes the display slot. Mixed tiles still read each pixel from the slot, so a stock write there can affect the restored canvas.
 
-The `compact-priority-crop` fixture changes stock pixels after the flip at both gutters, the visible edges and the center. It checks that those writes survive and the full Rust canvas matches its input, including a mixed tile whose last pixel differs only in alpha. In an isolated seven-screen ARM comparison, all seven captures matched byte for byte and post-flip framebuffer reads fell from **2,822,400 to 857,190** 32-bit words (69.6%). These counts exclude the initial stock save and establish neither hardware timing nor panel refresh rate.
+The `window-mapping`, `slot-damage` and `lost-partial-copy` scenarios cover the mapping, both slots and interrupted copies, with the new window and with the stock fallback. The `compact-priority-crop` fixture changes stock pixels after the flip at both gutters, the visible edges and the center. It checks that those writes survive and the full Rust canvas matches its input, including a mixed tile whose last pixel differs only in alpha. In an isolated seven-screen ARM comparison, all seven captures matched byte for byte and post-flip framebuffer reads fell from **2,822,400 to 857,190** 32-bit words (69.6%). These counts exclude the initial stock save and establish neither hardware timing nor panel refresh rate.
 
 ## Firmware container
 

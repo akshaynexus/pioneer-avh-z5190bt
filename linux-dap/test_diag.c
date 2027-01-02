@@ -101,6 +101,25 @@ int main(void) {
                       "bt_slot=2 volume=21 mute=0 dimmer=0 backlight=100 "
                       "brightness_request=48 wheel=2\n"));
 
+    uint8_t off[16] = {0};
+    off[5] = 23; off[6] = 1; vol_put(off + 8, 3000); off[12] = 4;
+    diag_seal(off, DIAG_EVENT);
+    deliver(off);
+    off[5] = 24; off[6] = 3; off[12] = 5;
+    diag_seal(off, DIAG_EVENT);
+    deliver(off);
+    off[5] = 25; off[6] = 6; off[7] = 1; vol_put(off + 8, 22);
+    diag_seal(off, DIAG_EVENT);
+    deliver(off);
+    off[5] = 26; off[6] = 40; off[7] = 1; vol_put(off + 8, 0x8d150050u); off[12] = 6;
+    diag_seal(off, DIAG_EVENT);
+    deliver(off);
+    CHECK(slurp("./diag.log", log, sizeof log) > 0);
+    CHECK(strstr(log, "event=frame_copy a=40 b=1 value=2366963792 seq=6\n"));
+    CHECK(strstr(log, "event=material_home a=6 b=1 value=22 seq=5\n"));
+    CHECK(strstr(log, "event=material_off a=1 b=0 value=3000 seq=4\n"));
+    CHECK(strstr(log, "event=material_wait a=3 b=0 value=3000 seq=5\n"));
+
     /* A corrupted private frame is consumed and records nothing. */
     long before = slurp("./diag.log", log, sizeof log);
     p[8] ^= 1;

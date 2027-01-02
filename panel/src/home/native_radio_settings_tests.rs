@@ -392,3 +392,68 @@ fn radio_pty_discards_queued_commands_if_feedback_changes_before_dispatch() {
     push_telemetry(&mut m, f, t).unwrap();
     assert_eq!(take_action(&mut m, f), Ok(None));
 }
+
+#[test]
+fn radio_pty_reports_only_a_search_that_ended_by_itself_on_the_same_station() {
+    let done = button("pty_done");
+    // (cancelled, station after the search, tuner settles through an unknown poll, notice)
+    for (cancel, khz, unknown, notice) in [
+        (false, 93300, false, true),
+        (false, 93300, true, true),
+        (false, 98300, false, false),
+        (true, 93300, false, false),
+    ] {
+        for player in [false, true] {
+            let (mut m, idle) = fm_tuner();
+            let f = m.focus;
+            let at = |mode, group| NativeTelemetry {
+                radio_pty_mode: mode,
+                radio_pty_group: group,
+                ..idle
+            };
+            push_telemetry(&mut m, f, at(145, 2)).unwrap();
+            hit(&mut m, button("pty_search"), 100);
+            push_telemetry(&mut m, f, at(9, 2)).unwrap();
+            assert!(m.frame.as_ref().unwrap().center(done).is_none());
+            if player {
+                m.input(f, Input::Back, 200).unwrap();
+            }
+            if cancel {
+                hit(&mut m, button("pty_cancel"), 300);
+            }
+            while take_action(&mut m, f).unwrap().is_some() {}
+            if unknown {
+                let gap = NativeTelemetry {
+                    radio_family: 0,
+                    radio_subband: 0,
+                    ..idle
+                };
+                push_telemetry(&mut m, f, gap).unwrap();
+                assert!(m.frame.as_ref().unwrap().center(done).is_none());
+            }
+            let now = Now {
+                khz,
+                ..m.panel.now.unwrap()
+            };
+            m.playback(f, now).unwrap();
+            push_telemetry(&mut m, f, idle).unwrap();
+            let frame = m.frame.as_ref().unwrap();
+            assert_eq!(frame.center(done).is_some(), notice);
+            if !notice {
+                continue;
+            }
+            assert_compact_frame_clean(frame, "pty-missed");
+            if player {
+                // Retuning settles it for good, also on the way back.
+                for khz in [98300, 93300] {
+                    m.playback(f, Now { khz, ..now }).unwrap();
+                    assert!(m.frame.as_ref().unwrap().center(done).is_none());
+                }
+            } else {
+                hit(&mut m, done, 900);
+                assert!(m.frame.as_ref().unwrap().center(done).is_none());
+            }
+            assert_eq!(take_action(&mut m, f), Ok(None));
+        }
+    }
+}

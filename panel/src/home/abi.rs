@@ -24,6 +24,8 @@ mod bt_art;
 #[cfg(any(test, target_os = "none"))]
 #[path = "native_bridge.rs"]
 mod native_bridge;
+#[cfg(test)]
+pub(super) use native_bridge::push_volume;
 #[cfg(any(test, target_os = "none"))]
 #[path = "native_prefs.rs"]
 mod native_prefs;
@@ -210,9 +212,10 @@ pub extern "C" fn material_native_anim(focus: u32, ms: u32) -> i32 {
     with(|s| s.anim_tick(focus, ms))
 }
 
-/// Read the dirty pixel bounding box `[x0, y0, x1, y1]` for `frame`.
+/// Take three rectangles `[x0, y0, x1, y1]` that cover everything drawn since
+/// the previous call, up to and including `frame`. Empty when `x0 >= x1`.
 /// # Safety
-/// `out` must point to 4 writable aligned `u16` values.
+/// `out` must point to 12 writable aligned `u16` values.
 #[cfg(target_os = "none")]
 #[no_mangle]
 pub unsafe extern "C" fn material_native_dirty(focus: u32, frame: u32, out: *mut u16) -> i32 {
@@ -220,9 +223,9 @@ pub unsafe extern "C" fn material_native_dirty(focus: u32, frame: u32, out: *mut
         return INVALID;
     }
     with(|s| {
-        let rect = s.dirty_rect(focus, frame)?;
-        // SAFETY: caller provides 4 aligned writable u16s.
-        unsafe { ptr::copy_nonoverlapping(rect.as_ptr(), out, 4) };
+        let rects = s.take_dirty(focus, frame)?.rects();
+        // SAFETY: caller provides 12 aligned writable u16s.
+        unsafe { ptr::copy_nonoverlapping(rects.as_ptr().cast(), out, 12) };
         Ok(0)
     })
 }

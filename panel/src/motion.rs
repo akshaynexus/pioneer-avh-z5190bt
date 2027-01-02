@@ -75,7 +75,8 @@ pub struct Motion {
     pub switch_to_on: bool,
     pub switch_start: u32,
     pub switch_active: bool,
-    pub cover_radius: u8,
+    /// How much still covers new artwork, from 7 down to 0.
+    pub cover_veil: u8,
     cover_start: Option<u32>,
 }
 
@@ -102,7 +103,7 @@ impl Default for Motion {
             switch_to_on: false,
             switch_start: 0,
             switch_active: false,
-            cover_radius: 0,
+            cover_veil: 0,
             cover_start: None,
         }
     }
@@ -114,17 +115,18 @@ impl Motion {
     }
 
     pub fn is_active(&self) -> bool {
-        self.nav_active
-            || self.page_active
-            || self.ripple_active
-            || self.switch_active
-            || self.cover_radius != 0
+        self.content_active() || self.cover_veil != 0
+    }
+
+    /// Like [`Motion::is_active`], but artwork can still be resolving.
+    pub fn content_active(&self) -> bool {
+        self.nav_active || self.page_active || self.ripple_active || self.switch_active
     }
 
     // Cover callbacks don't carry the board clock. Start on the next refresh.
     pub fn focus_cover(&mut self) {
         self.cover_start = None;
-        self.cover_radius = 7;
+        self.cover_veil = 7;
     }
 
     pub fn start_nav(&mut self, from: u8, to: u8, now_ms: u32) {
@@ -166,23 +168,6 @@ impl Motion {
         }
     }
 
-    /// Content opacity in percent and remaining tile lift in pixels.
-    pub fn settings_reveal(&self, row: usize) -> (u32, i32) {
-        if !self.settings_active {
-            return (100, 0);
-        }
-        let delay = row.min(5) as u32 * 10;
-        let elapsed = self
-            .now_ms
-            .wrapping_sub(self.page_start)
-            .saturating_sub(delay);
-        // Rows also inherit the page fade, so a 50% floor keeps the
-        // earliest row frame at 25% and avoids a black flash on slow LCDs.
-        let opacity = 50 + ((50 * emphasized_std(elapsed, 142) + 2048) >> 12);
-        let lift = (10 * (4096 - emphasized_std(elapsed, 190)) + 2048) >> 12;
-        (opacity, lift as i32)
-    }
-
     pub fn start_ripple(&mut self, area: Area, x: i32, y: i32, now_ms: u32) {
         self.now_ms = now_ms;
         if area.2 <= 8 || area.3 <= 8 {
@@ -215,10 +200,10 @@ impl Motion {
             return 0;
         }
         self.now_ms = now_ms;
-        if self.cover_radius != 0 {
+        if self.cover_veil != 0 {
             let elapsed = now_ms.wrapping_sub(*self.cover_start.get_or_insert(now_ms));
             let t = 4096 - emphasized_std(elapsed, FOCUS_MS);
-            self.cover_radius = ((7 * t + 2048) >> 12) as u8;
+            self.cover_veil = ((7 * t + 2048) >> 12) as u8;
         }
         if self.nav_active && now_ms.wrapping_sub(self.nav_start) >= NAV_MS {
             self.nav_active = false;

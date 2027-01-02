@@ -23,8 +23,8 @@ mkdir -p "$kit"/{application,verification}
 lib=target/armv7a-none-eabi/receiver/libavh_panel.a
 obj="$kit/application/material-home.o"
 roots=(material_{memory,heap_peak,abi,start,stop,resume,suspend,event,clock,media_key,display_report,projection,playback,cover,setting,status,blit,save,wallpaper,audio,audio_prepare,audio_stop,run,bt_art}
-       material_native_{start,cover,pixels,dirty,anim,sound,seed,stage,stage_seed,tone,tone_seed,display_report,volume,telemetry,log,action_take,dial_take,catalog,prefs,prefs_restore}
-       MATERIAL_SOURCE)
+       material_native_{start,simd,cover,pixels,dirty,anim,sound,seed,stage,stage_seed,tone,tone_seed,display_report,volume,telemetry,log,action_take,dial_take,catalog,prefs,prefs_restore}
+       avh_neon_{on,probe,span,lerp,blend} MATERIAL_SOURCE)
 printf '%s\n' "${roots[@]}" | sort > "$scratch/exports"
 ld.lld -m armelf -r --gc-sections --strip-debug "${roots[@]/#/-u}" "$lib" -o "$scratch/raw.o"
 # Keep ARM relocations and the public API while making compiler-builtins
@@ -42,6 +42,8 @@ grep -vx '__aeabi_unwind_cpp_pr0' "$kit/verification/imports.txt" > "$scratch/re
 [[ $(cat "$scratch/required") == material_board_fault ]] || fail "Unexpected board dependencies."
 grep -aFq -- "$AVH_HOME_SOURCE" "$obj" || fail "Missing source fingerprint."
 if grep -aFq -e "$PWD/" -e "$HOME/" "$obj"; then fail "Host path in the ARM object."; fi
+tools/neon-check.sh audit "$obj" | tee "$kit/verification/neon.txt"
+tools/neon-check.sh compare "$lib" | tee -a "$kit/verification/neon.txt"
 cp panel/port/material_home.h "$kit/application/"
 jq '[.[] | .sections[].rows[] | select(.kind=="range" or .kind=="choice" or .kind=="toggle" or .id=="contrast")
     | if .id=="contrast" then .kind="toggle"|.initial=0 else . end] | unique_by(.id)' \

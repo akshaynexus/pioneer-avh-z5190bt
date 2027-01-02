@@ -84,8 +84,11 @@ All ARM VMAs map from the leading CVJ2791-G application image by
 Notes on regional/sibling sources:
 * **AUX vs. AV:** `sys_src = 14` (`req_code = 10`, `(avail[1] >> 3) & 1`) is
   positively identified as **AUX**. Composite **AV** (`sys_src = 13`,
-  `req_code = 9`, `(avail[1] >> 5) & 1`) is distinct and intentionally not
-  conflated with `MATERIAL_AUX`.
+  `req_code = 9`, `(avail[1] >> 5) & 1`) is distinct and never conflated with
+  `MATERIAL_AUX`. Action 155 selects it (arg 0) through `avh_av_open`, or opens
+  its picture in Pioneer (arg 1) when it is already the front source. Both
+  inputs use stock window 3. Selecting keeps Material in front. Only the
+  explicit button leaves it there.
 * **FM/AM Radio vs. HD Radio:** India `CVJ2791-G /XNID` uses standard AM/FM
   tuner (`sys_src = 2`, `req_code = 5`). HD Radio (`sys_src = 10`,
   `req_code = 8`) is separate and excluded.

@@ -33,7 +33,30 @@ pub(crate) fn map_seek_x(x: i32) -> i32 {
     144 + ((x - SEEK_LEFT).clamp(0, SEEK_WIDTH) * 640 + SEEK_WIDTH / 2) / SEEK_WIDTH
 }
 
+/// How far the glow reaches around the pause button.
+fn halo(position_ms: u32) -> i32 {
+    [3, 4, 5, 6, 7, 6, 5, 4][(position_ms / 250) as usize & 7]
+}
+
 impl Panel {
+    /// Whether the page shows a track with a cover, time and progress, without
+    /// anything above it that could hide a change of the playback position.
+    pub(crate) fn track_visible(&self) -> bool {
+        let src = self.settings.mixer.active_source();
+        self.page == Page::Player
+            && self.factory_home
+            && matches!(src, 2 | 4)
+            && (src != 4 || self.media_front().is_some())
+            && self
+                .now
+                .is_some_and(|n| n.state != 0 && n.source == u32::from(src))
+            && !(self.media_browser && self.can_browse_media())
+            && self.wallpaper.is_none()
+            && self
+                .telemetry
+                .as_ref()
+                .is_none_or(|t| t.call_key().is_none() && t.pair_key().is_none())
+    }
     pub fn source_enabled(&self, id: u8) -> bool {
         match id {
             2 => self.settings.value("bt_audio") != 0,
@@ -42,6 +65,27 @@ impl Panel {
         }
     }
 }
+
+// Use the same integer circle for the scalloped sleeve and the moving
+// highlight. No trigonometry or image buffers on the controller.
+const ORBIT: [(i32, i32); 16] = [
+    (68, 0),
+    (63, 26),
+    (48, 48),
+    (26, 63),
+    (0, 68),
+    (-26, 63),
+    (-48, 48),
+    (-63, 26),
+    (-68, 0),
+    (-63, -26),
+    (-48, -48),
+    (-26, -63),
+    (0, -68),
+    (26, -63),
+    (48, -48),
+    (63, -26),
+];
 
 fn clock(ms: u32) -> String {
     let s = ms / 1000;
@@ -103,6 +147,10 @@ fn repeat_label(code: u8) -> &'static str {
 }
 
 fn fill_triangle(p: &mut Canvas, pts: [(f32, f32); 3], ink: Ink) {
+    // The path rasterizer does not know about the strip limit.
+    if pts.iter().all(|pt| pt.1 >= p.bottom as f32) {
+        return;
+    }
     let mut pb = PathBuilder::new();
     pb.move_to(pts[0].0, pts[0].1);
     pb.line_to(pts[1].0, pts[1].1);
@@ -241,26 +289,6 @@ impl Frame {
         let (cx, cy) = (square.cx(), square.cy());
         self.p.block(square, 30, bg);
 
-        // Use the same integer circle for the scalloped sleeve and the moving
-        // highlight. No trigonometry or image buffers on the controller.
-        const ORBIT: [(i32, i32); 16] = [
-            (68, 0),
-            (63, 26),
-            (48, 48),
-            (26, 63),
-            (0, 68),
-            (-26, 63),
-            (-48, 48),
-            (-63, 26),
-            (-68, 0),
-            (-63, -26),
-            (-48, -48),
-            (-26, -63),
-            (0, -68),
-            (26, -63),
-            (48, -48),
-            (63, -26),
-        ];
         let (sleeve, vinyl, label) = if t.night {
             (ring, tint(bg, t.canvas, 54), accent)
         } else {
@@ -668,6 +696,14 @@ impl Frame {
             }
         }
 
+        self.draw_play_button(n);
+    }
+
+    /// The button pulses with the playback position.
+    fn draw_play_button(&mut self, n: &Now) {
+        let t = self.p.t;
+        let cover = sleeve(self.native, n.source as u8);
+        let center = cover.1 + cover.3 - 38;
         let playing = n.state == media::PLAYING;
         let toggle = if playing { Pause } else { Play };
         if n.command(toggle, 0).is_none() {
@@ -675,8 +711,7 @@ impl Frame {
         }
         let primary = Area(556, center - 38, 128, 76);
         if playing {
-            let phase = ((n.position_ms / 250) as usize) & 7;
-            let pad = [3, 4, 5, 6, 7, 6, 5, 4][phase];
+            let pad = halo(n.position_ms);
             self.p.block(
                 Area(
                     primary.0 - pad,
@@ -736,6 +771,58 @@ impl Frame {
         }
     }
 
+    /// Clear an area of the player down to its background.
+    fn restore_player(&mut self, m: &Panel, area: Area) {
+        match m.current_cover().filter(|_| !self.p.t.contrast) {
+            Some(cover) => cover.background(&mut self.p, area),
+            None => self.p.block(area, 0, self.p.t.canvas),
+        }
+    }
+
+    /// Only the playback position of the visible track changed from `old`.
+    /// Redraw what depends on it and return the area. The pixels and hit areas
+    /// match a complete render.
+    pub(crate) fn repaint_progress(&mut self, m: &Panel, n: &Now, old: u32) -> Dirty {
+        let mut drawn = Dirty::default();
+        let hits = self.hits.len();
+        let cover = m.current_cover().is_some();
+        let sleeve = sleeve(self.native, n.source as u8);
+        let playing = n.state == media::PLAYING;
+        let (phase, was) = (n.position_ms / 250, old / 250);
+        if playing && !cover && phase % 16 != was % 16 {
+            self.p.block(sleeve, 0, self.p.t.canvas);
+            let src = if m.disc_view { 6 } else { n.source as u8 };
+            self.record_in(src, Some(phase), sleeve);
+            // Only the highlight on the record moved.
+            for phase in [phase, was] {
+                let (x, y) = ORBIT[phase as usize % ORBIT.len()];
+                drawn.add(Area(sleeve.cx() + x - 5, sleeve.cy() + y - 5, 11, 11));
+            }
+        }
+        let band = Area(SEEK_LEFT - 8, PROGRESS_Y - 19, SEEK_WIDTH + 16, 62);
+        self.restore_player(m, band);
+        self.draw_progress(n, cover && !self.p.t.contrast);
+        drawn.add(band);
+        if playing && halo(n.position_ms) != halo(old) && n.command(Pause, 0).is_some() {
+            let center = sleeve.1 + sleeve.3 - 38;
+            let glow = Area(548, center - 46, 144, 92);
+            self.restore_player(m, glow);
+            self.draw_play_button(n);
+            drawn.add(glow);
+        }
+        // Their targets did not move and are already in the list.
+        self.hits.truncate(hits);
+        drawn
+    }
+
+    /// Redraw only new artwork as it resolves. Returns its area.
+    pub(crate) fn repaint_cover(&mut self, m: &Panel) -> Option<Area> {
+        let cover = m.current_cover()?;
+        let area = sleeve(self.native, m.settings.mixer.active_source());
+        cover.draw(&mut self.p, area, m.motion.cover_veil);
+        Some(area)
+    }
+
     fn track_identity(&mut self, m: &Panel, src: u8, n: &Now) {
         let t = self.p.t;
         let disc = m.telemetry.as_ref().filter(|_| src == 4 && m.disc_view);
@@ -749,7 +836,7 @@ impl Frame {
         // Anchor the type to the sleeve, even before an image arrives.
         let sleeve = sleeve(m.factory_home, src);
         if let Some(cover) = m.current_cover() {
-            cover.draw(&mut self.p, sleeve, m.motion.cover_radius);
+            cover.draw(&mut self.p, sleeve, m.motion.cover_veil);
         } else {
             self.record_in(
                 if disc.is_some() { 6 } else { src },

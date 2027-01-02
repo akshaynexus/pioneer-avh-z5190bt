@@ -1,7 +1,7 @@
 //! Covers are scoped to a source session and track. The receiver decodes USB
 //! records into eight bytes per 4×4 block in the private ARM arena.
 use crate::{
-    draw::{Area, Canvas, Theme, W},
+    draw::{kernel, Area, Canvas, Theme, W},
     media::Now,
     tones::TONES,
 };
@@ -209,34 +209,35 @@ impl Cover {
             ..t
         }
     }
-    pub(crate) fn background(&self, canvas: &mut Canvas, radius: u8) {
+    /// Paint the album colors behind the player, but only inside `area`.
+    pub(crate) fn background(&self, canvas: &mut Canvas, area: Area) {
         let t = canvas.t;
         if t.contrast {
             return;
         }
         #[cfg(all(feature = "vm-display", target_os = "none"))]
-        if vm_draw(&self.field, Area(0, 0, 840, 480), t.canvas, t.night, radius) {
+        if vm_draw(&self.field, area, t.canvas, t.night, 0) {
             return;
         }
-        ambient::paint(
-            canvas.pixels.data_mut(),
-            &self.field,
-            t.canvas,
-            t.night,
-            radius,
-        );
+        ambient::paint(canvas.rows(), &self.field, t.canvas, t.night, area);
     }
 
-    pub(crate) fn draw(&self, canvas: &mut Canvas, rect: Area, radius: u8) {
+    /// `veil` / 7 is how much of the canvas color still hides the cover.
+    pub(crate) fn draw(&self, canvas: &mut Canvas, rect: Area, veil: u8) {
+        let ink = canvas.t.canvas;
         #[cfg(all(feature = "vm-display", target_os = "none"))]
-        if vm_draw(&self.pixels, rect, 0, false, radius) {
+        if vm_draw(&self.pixels, rect, ink, false, veil) {
             return;
         }
-        self.render(canvas.pixels.data_mut(), rect, radius);
+        // A strip repaint keeps everything below its last row.
+        if rect.1 < canvas.bottom {
+            self.render(canvas.rows(), rect, veil, ink);
+        }
     }
 
-    // Linear filtering with fixed-point coordinates. No per-frame image allocations.
-    fn render(&self, data: &mut [u8], rect: Area, blur: u8) {
+    // Linear filtering with fixed-point coordinates. No per-frame image
+    // allocations. Stretch each source row once, then blend pairs of rows.
+    fn render(&self, data: &mut [u8], rect: Area, veil: u8, ink: u32) {
         let Area(left, top, width, height) = rect;
         debug_assert!(width == height && width <= 288);
         let last = (self.side - 1) as i32;
@@ -248,54 +249,54 @@ impl Cover {
                 (x % 256) as u32,
             )
         };
-        let mut cols = [(0u16, 0u16, 0u16); 288];
-        for x in 0..width {
-            let (a, b, q) = sample(x);
-            cols[x as usize] = (a as u16, b as u16, q as u16);
+        let mut cols = [(0u16, 0u16); 288];
+        for (x, col) in cols[..width as usize].iter_mut().enumerate() {
+            let (a, _, f) = sample(x as i32);
+            *col = (a as u16, f as u16);
         }
-        let mut insets = [0u8; 288];
-        // Only two decoded rows are live, even while scaling a full cover.
-        let mut rows = [[[0u8; 3]; 288]; 2];
+        // Only two stretched rows are live, even while scaling a full cover.
+        let mut source = [[0u8; 3]; 288];
+        let mut rows = [[[0u16; 4]; 288]; 2];
         let mut cached = [usize::MAX; 2];
         let radius = 28;
-        let mut inset;
+        let ink = ink.swap_bytes() >> 8;
+        let lines = kernel::words(data).as_chunks_mut::<{ W as usize }>().0;
         for y in 0..height {
+            let Some(dst) = lines.get_mut((top + y) as usize) else {
+                break;
+            };
             let k = y.min(height - 1 - y);
+            let mut inset = 0;
             if k < radius {
                 let dy = radius - k;
-                inset = 0;
                 while (radius - inset) * (radius - inset) + dy * dy > radius * radius {
                     inset += 1;
                 }
-            } else {
-                inset = 0;
             }
-            insets[y as usize] = inset as u8;
             let (a, b, fy) = sample(y);
             for line in [a, b] {
                 if cached[line % 2] != line {
-                    self.row(line, &mut rows[line % 2]);
+                    self.row(line, &mut source);
+                    for (wide, &(x, f)) in rows[line % 2].iter_mut().zip(&cols[..width as usize]) {
+                        let x = usize::from(x);
+                        let [r, g, b] = source[x];
+                        let [r1, g1, b1] = source[(x + 1).min(last as usize)];
+                        let (e, f) = (256 - u32::from(f), u32::from(f));
+                        // Both halves stay below 65536, so they cannot mix.
+                        let rb = (u32::from(r) | u32::from(b) << 16) * e
+                            + (u32::from(r1) | u32::from(b1) << 16) * f;
+                        let g = u32::from(g) * e + u32::from(g1) * f;
+                        *wide = [rb as u16, (rb >> 16) as u16, g as u16, 0];
+                    }
                     cached[line % 2] = line;
                 }
             }
-            let row = ((top + y) as usize * W as usize + left as usize) * 4;
-            let dst = &mut data[row..row + width as usize * 4];
-            for x in inset as usize..(width - inset) as usize {
-                let (l, r, fx) = cols[x];
-                let get = |y: usize, x: u16| rows[y % 2][x as usize];
-                let (tl, tr, bl, br) = (get(a, l), get(a, r), get(b, l), get(b, r));
-                let fx = fx as u32;
-                for c in 0..3 {
-                    let lerp = |s: u8, e: u8| (256 - fx) * u32::from(s) + fx * u32::from(e);
-                    dst[x * 4 + c] =
-                        (((256 - fy) * lerp(tl[c], tr[c]) + fy * lerp(bl[c], br[c]) + 32768) >> 16)
-                            as u8;
-                }
-                dst[x * 4 + 3] = 255;
+            let (l, r) = (inset as usize, (width - inset) as usize);
+            let dst = &mut dst[left as usize + l..left as usize + r];
+            kernel::lerp(dst, &rows[a % 2][l..r], &rows[b % 2][l..r], fy);
+            if veil != 0 {
+                kernel::blend(dst, ink, u32::from(veil) * 24);
             }
-        }
-        if blur != 0 {
-            ambient::soften(data, rect, usize::from(blur), &insets);
         }
     }
 }
@@ -303,7 +304,7 @@ impl Cover {
 // Like the other VM raster commands, the guest owns the layout and the SDL
 // host runs the same pixel kernel. Only compact artwork crosses the boundary.
 #[cfg(all(feature = "vm-display", target_os = "none"))]
-fn vm_draw(bytes: &[u8], r: Area, canvas: u32, night: bool, radius: u8) -> bool {
+fn vm_draw(bytes: &[u8], r: Area, canvas: u32, night: bool, veil: u8) -> bool {
     extern "C" {
         fn avh_vm_draw(command: *const i32);
     }
@@ -315,7 +316,7 @@ fn vm_draw(bytes: &[u8], r: Area, canvas: u32, night: bool, radius: u8) -> bool 
         r.3,
         canvas as i32,
         i32::from(night),
-        i32::from(radius),
+        i32::from(veil),
         0,
         0,
         bytes.as_ptr() as i32,
@@ -336,8 +337,8 @@ pub unsafe extern "C" fn avh_vm_art(
     cmd: *const [i32; 12],
     data: *const [u8; BYTES],
 ) -> i32 {
-    let [op, x, y, w, h, canvas, night, radius, _, _, _, len] = unsafe { *cmd };
-    if op != 8 || !(0..=7).contains(&radius) {
+    let [op, x, y, w, h, canvas, night, veil, _, _, _, len] = unsafe { *cmd };
+    if op != 8 || !(0..=7).contains(&veil) {
         return -1;
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(pixels, 840 * 480 * 4) };
@@ -348,7 +349,7 @@ pub unsafe extern "C" fn avh_vm_art(
             bytes[..ambient::BYTES].try_into().unwrap(),
             canvas as u32,
             night != 0,
-            radius as u8,
+            Area(x, y, w, h),
         );
     } else if len == BYTES as i32
         && w == h
@@ -366,7 +367,7 @@ pub unsafe extern "C" fn avh_vm_art(
             hues: None,
             field: [0; ambient::BYTES],
         };
-        image.render(buf, Area(x, y, w, h), radius as u8);
+        image.render(buf, Area(x, y, w, h), veil as u8, canvas as u32);
     } else {
         return -1;
     }

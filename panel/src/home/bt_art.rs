@@ -48,7 +48,7 @@ impl Home {
         item: u32,
         generation: u16,
     ) -> Reply<i32> {
-        let n = self.panel.now.as_ref().ok_or(STALE)?;
+        let n = self.panel.now.ok_or(STALE)?;
         if n.session != session
             || self.session != session
             || n.item != item
@@ -58,13 +58,17 @@ impl Home {
         {
             return Err(STALE);
         }
-        let image = self.bt_art.image(generation).ok_or(STALE)?;
+        if self.bt_art.image(generation).is_none() {
+            return Err(STALE);
+        }
         // Decode into our private, idle surface, then repaint all of it.
+        self.forget_pixels();
+        let image = self.bt_art.image(generation).ok_or(STALE)?;
         let frame = self.frame.as_mut().ok_or(STATE)?.p.pixels.data_mut();
         let blocks = frame.get_mut(..BYTES).ok_or(STATE)?;
         self.panel.cover = None;
         if jpeg::cover(image, blocks) {
-            self.panel.cover = Cover::from_blocks(n, blocks);
+            self.panel.cover = Cover::from_blocks(&n, blocks);
         }
         Ok(self.paint_cover(true))
     }

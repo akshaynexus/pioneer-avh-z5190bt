@@ -45,7 +45,8 @@ static void diag_record(const uint8_t *p) {
         [9] = "volume_osd", [10] = "volume_cmd", [11] = "light",
         [14] = "bt_event", [15] = "log_export", [17] = "light_error",
         [18] = "key", [19] = "steering", [20] = "window", [21] = "button",
-        [22] = "frames"
+        [22] = "frames", [23] = "material_off", [24] = "material_wait",
+        [25] = "material_home", [26] = "frame_copy"
     };
     struct timespec now = {0, 0};
     (void)clock_gettime(CLOCK_MONOTONIC, &now);

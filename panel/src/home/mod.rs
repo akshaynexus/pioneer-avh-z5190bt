@@ -5,12 +5,14 @@ use crate::{
     bridge::{
         ACTION_CAP, AVH_ACT_AUTOEQ, AVH_ACT_AUTOEQ_MEASURE, AVH_ACT_AUX_EN, AVH_ACT_BT_AUDIO_EN,
         AVH_ACT_CAM_EN, AVH_ACT_CAM_GUIDES, AVH_ACT_CROSSOVER_HP, AVH_ACT_DAP_SYNC,
-        AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF, AVH_ACT_EXPORT_LOGS,
+        AVH_ACT_AV_OPEN, AVH_ACT_DIMMER_PERSIST, AVH_ACT_DISC_OPEN, AVH_ACT_DISPLAY_OFF,
+        AVH_ACT_EXPORT_LOGS,
         AVH_ACT_FOLDER_STEP, AVH_ACT_LISTEN_POS, AVH_ACT_LOAD_SOUND, AVH_ACT_MEDIA_LIST,
         AVH_ACT_MUTE_TOGGLE, AVH_ACT_OPEN_CAMERA, AVH_ACT_OPEN_PIONEER_SRC, AVH_ACT_PIC_ADJUST,
         AVH_ACT_REAR_OUT, AVH_ACT_SAVE_SOUND, AVH_ACT_SLA, AVH_ACT_SMARTPHONE_MODE,
         AVH_ACT_SOURCE_OFF, AVH_ACT_SPK_LEVEL, AVH_ACT_USB_MTP, AVH_ACT_VOL_DOWN, AVH_ACT_VOL_UP,
     },
+    draw::{kernel, Area, Dirty, MotionPatch, Tiles},
     menu::{Command, View},
     screen::Contact,
     ui::{Act, Frame, Page, Panel},
@@ -30,6 +32,8 @@ mod owner;
 mod pixels;
 #[cfg(test)]
 mod radio_tests;
+#[cfg(test)]
+mod redraw_tests;
 #[cfg(test)]
 mod tests;
 pub use pixels::Format;
@@ -308,6 +312,12 @@ fn spatial_retriever(virt: i16, space: i16, width: i16) -> u8 {
     from_virt.max(from_space).max(from_width)
 }
 
+/// Two frames that differ in this rarely share any pixels.
+type Shown = (Page, Option<View>, [bool; 6]);
+
+/// Some of the pixels are only known to the VM host.
+const HOST_PIXELS: bool = cfg!(all(feature = "vm-display", target_os = "none"));
+
 pub struct Home {
     panel: Panel,
     frame: Option<Frame>,
@@ -335,12 +345,20 @@ pub struct Home {
     native_actions: VecDeque<(u32, i32, i32)>,
     anim_enabled: bool,
     bt_art: crate::artwork::chunks::Chunks,
-    dirty_rect: [u16; 4],
-    motion_patch: crate::draw::MotionPatch,
+    /// Everything drawn since [`Home::take_dirty`].
+    dirty: Dirty,
+    /// Checksums of the frame, apart from what was drawn in `touched` later.
+    tiles: Tiles,
+    touched: Dirty,
+    /// The view in the frame. None if something else overwrote its pixels.
+    shown: Option<Shown>,
+    motion_patch: MotionPatch,
     session: u32,
     // Last confirmed stock input for this grant. Some(0) means a tile was
     // tapped before the first poll, so the first sample is a baseline only.
     front_baseline: Option<u8>,
+    /// Source picked just before the display was lost, see `release`.
+    resume_source: Option<u8>,
     readback_due: bool,
     command: (u32, u32),
 }
@@ -385,10 +403,14 @@ impl Home {
             native_actions: VecDeque::new(),
             anim_enabled: false,
             bt_art: Default::default(),
-            dirty_rect: [0, 0, 840, 480],
-            motion_patch: crate::draw::MotionPatch::default(),
+            dirty: Dirty::full(),
+            tiles: Tiles::default(),
+            touched: Dirty::default(),
+            shown: None,
+            motion_patch: MotionPatch::default(),
             session: 0,
             front_baseline: None,
+            resume_source: None,
             readback_due: false,
             command: (0, 0),
         };
@@ -523,15 +545,126 @@ impl Home {
         }
         // Reuse the existing 840x480 Pixmap buffer in place to avoid 1.61 MiB
         // alloc/free churn and double-fill on every touch or redraw.
-        let prev = self.frame.take().map(|f| f.p.pixels);
+        let mut prev = self.frame.take().map(|f| f.p.pixels);
+        let view = self.view();
+        let same = !HOST_PIXELS
+            && prev.is_some()
+            && self.shown == Some(view)
+            && !self.panel.motion.page_active;
+        if !same {
+            self.tiles.forget();
+        } else if let Some(px) = prev.as_mut() {
+            // Partial repaints can add up to more than another checksum costs.
+            if !self.tiles.known() || self.touched.pixels() > 840 * 480 / 4 {
+                self.tiles.update(kernel::words(px.data_mut()));
+                self.touched = Dirty::default();
+            }
+        }
         self.preview_visible = self.touch.preview().is_some() || self.panel.pressed_area.is_some();
         self.frame = Date::on_receiver(self.local, || {
             self.panel.preview_into(prev, self.touch.preview())
         });
-        self.dirty_rect = [0, 0, 840, 480];
+        if let (true, Some(frame)) = (same, self.frame.as_mut()) {
+            self.dirty.add_all(self.touched);
+            self.dirty.add_all(self.tiles.update(kernel::words(frame.p.rows())));
+        } else {
+            self.dirty = Dirty::full();
+        }
+        self.touched = Dirty::default();
+        self.shown = Some(view);
         self.motion_patch.clear();
         self.generation = token();
         FRAME
+    }
+    fn view(&self) -> Shown {
+        let p = &self.panel;
+        let live = |f: fn(&crate::bridge::NativeTelemetry) -> bool| p.telemetry.as_ref().is_some_and(f);
+        (
+            p.page,
+            p.menu.current(),
+            [
+                p.day_colors_open,
+                p.fine || p.expanded_eq,
+                p.media_browser,
+                p.files.is_some(),
+                live(|t| t.call_key().is_some()),
+                live(|t| t.pair_key().is_some()),
+            ],
+        )
+    }
+    /// The frame holds the current track. A finished call can leave its screen
+    /// there until the finger lifts.
+    fn track_shown(&self) -> bool {
+        self.shown == Some(self.view()) && self.panel.track_visible()
+    }
+    /// Report pixels drawn straight into the current frame.
+    fn drew(&mut self, areas: Dirty) -> i32 {
+        self.dirty.add_all(areas);
+        self.touched.add_all(areas);
+        self.generation = token();
+        FRAME
+    }
+    /// The frame holds something other than the last painted page.
+    fn forget_pixels(&mut self) {
+        self.dirty = Dirty::full();
+        self.touched = Dirty::default();
+        self.tiles.forget();
+        self.shown = None;
+    }
+    /// Slide the page that was just painted into place.
+    fn start_slide(&mut self) {
+        let Some(frame) = self.frame.as_mut() else {
+            return;
+        };
+        frame.motion = self.panel.motion;
+        self.motion_patch
+            .start_slide(&mut frame.p, frame.motion.content_offset());
+        if frame.motion.nav_active {
+            frame.repaint_nav(&self.panel);
+        }
+        self.drew(Dirty::full());
+    }
+    /// Show, change or hide the volume overlay without painting the page under
+    /// it again. False if only a full paint can do that.
+    #[cfg(any(test, target_os = "none"))]
+    fn paint_volume(&mut self) -> bool {
+        use crate::ui::{below_hud, HUD};
+        // Reports that arrive during a touch wait for the next full paint.
+        if HOST_PIXELS
+            || self.pressed.is_some()
+            || self.panel.motion.is_active()
+            || self.shown != Some(self.view())
+        {
+            return false;
+        }
+        let Some(mut frame) = self.frame.take() else {
+            return false;
+        };
+        let mut ok = true;
+        if self.panel.vol_hud_active {
+            frame.volume_hud(&self.panel);
+        } else {
+            let strip = Date::on_receiver(self.local, || {
+                let pixels = Some(frame.p.pixels);
+                self.panel
+                    .preview_rows(pixels, self.touch.preview(), HUD.1 + HUD.3)
+            });
+            let Some(strip) = strip else {
+                return false;
+            };
+            // The rows below must still show the same controls.
+            ok = strip.hits.iter().filter(|h| below_hud(&h.0)).eq(&frame.hits);
+            frame = strip;
+        }
+        self.frame = Some(frame);
+        let mut drawn = Dirty::default();
+        drawn.add(if self.panel.vol_hud_active {
+            HUD
+        } else {
+            Area(0, 0, 840, HUD.1 + HUD.3)
+        });
+        self.drew(drawn);
+        ok
     }
     fn cancel(&mut self) {
         self.touch = Contact::surface();
@@ -547,7 +680,7 @@ impl Home {
         self.cancel();
         self.panel.motion.reset();
         self.motion_patch.clear();
-        self.dirty_rect = [0, 0, 840, 480];
+        self.forget_pixels();
         self.focus = token();
         let mut query = self.new_session();
         if self.panel.factory_home {
@@ -562,7 +695,7 @@ impl Home {
         self.preview_visible = false;
         self.panel.motion.reset();
         self.motion_patch.clear();
-        self.dirty_rect = [0, 0, 840, 480];
+        self.forget_pixels();
         self.frame = None;
         self.policy = 0;
         self.panel.reported_light = None;
@@ -593,6 +726,12 @@ impl Home {
             && self.panel.now.is_some_and(|v| {
                 v.state != 0 && v.source == u32::from(self.panel.settings.mixer.active_source())
             });
+        // Pioneer can cover Home as soon as a switch completes, before the new
+        // source has reported playback. Return to its player only once the
+        // receiver confirms that source, see `follow_front`.
+        self.resume_source =
+            (self.panel.factory_home && self.panel.page == Page::Player && !resume_player)
+                .then(|| self.panel.settings.mixer.active_source());
         self.end_session();
         if self.panel.factory_home
             && !resume_player
@@ -627,6 +766,8 @@ impl Home {
     // Hardware, steering and Pioneer controls can change the source while any
     // Material page is open. Follow confirmed changes without selecting it again.
     fn follow_front(&mut self, snap: &crate::bridge::NativeTelemetry) -> i32 {
+        // Only the first report after Material returns may reopen the player.
+        let resume = self.resume_source.take();
         if matches!(self.panel.menu.current(), Some(View::RadioScan { .. }))
             && self.panel.radio_review() != self.panel.menu.current()
         {
@@ -646,7 +787,7 @@ impl Home {
         }
         let front = snap.front_source;
         let source = match front {
-            1 => None, // Source OFF
+            1 | 13 => None, // Source OFF, or composite AV without a Material player.
             22 => Some(2),
             2 => Some(3),
             6 | 16 => Some(4), // Disc and USB have distinct sessions.
@@ -696,6 +837,14 @@ impl Home {
             return FRAME;
         };
         let disc = front == 6;
+        if resume == Some(id) && self.panel.page == Page::Home && !self.panel.arranging {
+            self.panel.page = Page::Player;
+            if self.panel.disc_view == disc && self.session != 0 {
+                return FRAME;
+            }
+            self.panel.disc_view = disc;
+            return FRAME | self.new_session();
+        }
         if self.panel.settings.mixer.active_source() == id
             && self.panel.disc_view == disc
             && self.session != 0
@@ -802,7 +951,24 @@ impl Home {
             )
             // This view has no elapsed time or album line.
             && (!stable || self.panel.now.as_ref().is_some_and(|old| old.title != report.title));
-        self.panel.now = Some(report);
+        let old = self.panel.now.replace(report);
+        // Once a second while a track plays.
+        let moved = old.filter(|old| {
+            !album_changed
+                && !retire_cover
+                && !self.preview_visible
+                && !self.panel.motion.content_active()
+                && self.track_shown()
+                && crate::media::Now {
+                    position_ms: report.position_ms,
+                    ..*old
+                } == report
+        });
+        if let (Some(old), Some(frame)) = (moved, self.frame.as_mut()) {
+            let drawn = frame.repaint_progress(&self.panel, &report, old.position_ms);
+            return Ok(self.drew(drawn));
+        }
+        self.panel.settle_pty();
         if report.source == 4 && !self.panel.can_browse_media() {
             self.close_media_browser();
         }
@@ -812,7 +978,7 @@ impl Home {
                 if matches!(self.panel.menu.current(), Some(View::RadioScan { .. })) {
                     self.panel.menu_action(Command::Back, 0);
                 }
-            } else if self.panel.motion.cover_radius != 0 {
+            } else if self.panel.motion.cover_veil != 0 {
                 return Ok(self.paint_snapshot());
             }
             return Ok(self.paint());
@@ -848,6 +1014,8 @@ impl Home {
         if !pixels.is_empty() {
             self.panel.cover = crate::artwork::Cover::from_blocks(n, pixels);
         }
+        // New colors change nearly every pixel, so don't look for the rest.
+        self.forget_pixels();
         Ok(self.paint_cover(had_art))
     }
     fn paint_cover(&mut self, repaint: bool) -> i32 {
@@ -1315,11 +1483,15 @@ impl Home {
                 Act::Menu(
                     cmd @ Command::Tap(
                         "pty_open" | "pty_up" | "pty_down" | "pty_search" | "pty_cancel"
-                        | "pty_close",
+                        | "pty_close" | "pty_done",
                     ),
                 ) => {
                     if self.focus == 0 {
                         return 0;
+                    }
+                    // A stopped search has no outcome to report.
+                    if !matches!(cmd, Command::Tap("pty_up" | "pty_down" | "pty_search")) {
+                        self.panel.pty_search = None;
                     }
                     if let Some((op, target, stamp)) = self.panel.radio_pty_request(cmd) {
                         if !self.native_actions.iter().any(|a| a.0 == op) {
@@ -1522,6 +1694,18 @@ impl Home {
                     self.panel.source_settings = None;
                     self.panel.menu = Default::default();
                     return self.paint() | query;
+                }
+                Act::AvOpen => {
+                    if self.panel.telemetry.is_some_and(|t| t.av_ready() && t.front_source != 13) {
+                        self.queue_native_action(AVH_ACT_AV_OPEN, 0, 0);
+                    }
+                    return self.paint();
+                }
+                Act::AvVideo => {
+                    if self.panel.telemetry.is_some_and(|t| t.front_source == 13) {
+                        self.queue_native_action(AVH_ACT_AV_OPEN, 1, 0);
+                    }
+                    return self.paint();
                 }
                 Act::SourceOff(front) => {
                     if !(2..=34).contains(&front)
@@ -2052,11 +2236,15 @@ impl Home {
                 && !self.panel.menu.calibrating()
                 && flags & FACTORY == 0
             {
-                // Begin before drawing the first frame so there's no flash
-                // of the final page or double render on a tap.
-                self.panel
-                    .motion
-                    .start_settings(self.panel.menu.depth() < depth, ms);
+                // Paint the final page once. The slide moves its pixels.
+                let back = self.panel.menu.depth() < depth;
+                if !self.panel.vol_hud_active {
+                    self.paint();
+                    self.panel.motion.start_settings(back, ms);
+                    self.start_slide();
+                    return flags | effects | FRAME;
+                }
+                self.panel.motion.start_settings(back, ms);
                 return flags | effects | self.paint_snapshot();
             }
         }
@@ -2332,14 +2520,9 @@ impl Home {
             if let (Some(area), Some(frame)) = (next_pressed, self.frame.as_mut()) {
                 frame.pressed_ring(area);
                 self.preview_visible = true;
-                self.dirty_rect = [
-                    area.0.max(0) as u16,
-                    area.1.max(0) as u16,
-                    (area.0 + area.2).min(840) as u16,
-                    (area.1 + area.3).min(480) as u16,
-                ];
-                self.generation = token();
-                return Ok(FRAME);
+                let mut drawn = Dirty::default();
+                drawn.add(area);
+                return Ok(self.drew(drawn));
             }
         }
         let flags = if let Some((act, cx)) = commit {
@@ -2439,13 +2622,8 @@ impl Home {
                     if self.panel.vol_hud_active {
                         // The volume overlay stays fixed above the moving page.
                         self.paint_snapshot();
-                    } else if let Some(frame) = self.frame.as_mut() {
-                        self.motion_patch
-                            .start_slide(&mut frame.p, self.panel.motion.content_offset());
-                        frame.motion = self.panel.motion;
-                        if frame.motion.nav_active {
-                            frame.repaint_nav(&self.panel);
-                        }
+                    } else {
+                        self.start_slide();
                     }
                 } else if let (Some(area), Some(frame)) = (commit_area, self.frame.as_mut()) {
                     if area.0 >= 96 && area.0 + area.2 <= 820 && area.2 > 8 && area.3 > 8 {
@@ -2474,6 +2652,9 @@ impl Home {
                                 );
                             }
                             frame.draw_ripple(true);
+                            let mut drawn = Dirty::default();
+                            drawn.add(area);
+                            self.drew(drawn);
                         }
                     }
                 }
@@ -2495,17 +2676,12 @@ impl Home {
                     && !self.panel.vol_hud_active
                     && !self.panel.motion.is_active()
                 {
-                    self.frame
-                        .as_mut()
-                        .ok_or(STATE)?
-                        .repaint_band(&self.panel, band, travel);
-                    self.dirty_rect = if self.panel.expanded_eq {
-                        [56, 13, 812, 464]
-                    } else {
-                        [101, 13, 812, 397]
-                    };
-                    self.generation = token();
-                    return Ok(FRAME);
+                    let drawn = self.frame.as_mut().ok_or(STATE)?.repaint_band(
+                        &self.panel,
+                        band,
+                        travel,
+                    );
+                    return Ok(self.drew(drawn));
                 }
             }
             self.paint()
@@ -2534,12 +2710,23 @@ impl Home {
         let sw_y = i32::from(self.panel.motion.switch_y);
         let sw_on = self.panel.motion.switch_to_on;
         let old_offset = self.panel.motion.content_offset();
-        let old_radius = self.panel.motion.cover_radius;
+        let old_veil = self.panel.motion.cover_veil;
         let state = self.panel.motion.advance(ms);
-        if old_radius != 0 {
-            if self.panel.motion.cover_radius != old_radius {
-                // The ambient backdrop gains color as the artwork resolves.
-                self.paint_snapshot();
+        if old_veil != 0 {
+            if self.panel.motion.cover_veil != old_veil {
+                let shown = self.track_shown();
+                let area = self
+                    .frame
+                    .as_mut()
+                    .filter(|_| shown)
+                    .and_then(|f| f.repaint_cover(&self.panel));
+                if let Some(area) = area {
+                    let mut drawn = Dirty::default();
+                    drawn.add(area);
+                    self.drew(drawn);
+                } else {
+                    self.paint_snapshot();
+                }
             }
             return Ok(state);
         }
@@ -2555,16 +2742,7 @@ impl Home {
         let Some(frame) = self.frame.as_mut() else {
             return Ok(0);
         };
-        let mut x0 = 840i32;
-        let mut y0 = 480i32;
-        let mut x1 = 0i32;
-        let mut y1 = 0i32;
-        let mut include = |r: crate::draw::Area| {
-            x0 = x0.min(r.0.max(0));
-            y0 = y0.min(r.1.max(0));
-            x1 = x1.max((r.0 + r.2).min(840));
-            y1 = y1.max((r.1 + r.3).min(480));
-        };
+        let mut drawn = Dirty::default();
         frame.motion = self.panel.motion;
         if was_page {
             let offset = frame.motion.content_offset();
@@ -2579,20 +2757,22 @@ impl Home {
                     820,
                 );
                 self.motion_patch.restore(&mut frame.p, offset);
-                include(crate::draw::Area(96, 0, 724, 480));
+                drawn.add(Area(96, 0, 724, 480));
             }
         }
         if old_emphasis != frame.motion.nav_emphasis(nav_to, nav_to) {
-            include(frame.repaint_nav(&self.panel));
+            for area in frame.repaint_nav(&self.panel) {
+                drawn.add(area);
+            }
         }
         if was_rip {
             let area = self.motion_patch.area().ok_or(STATE)?;
             frame.p.block(area, 0, frame.p.t.canvas);
             self.motion_patch.restore(&mut frame.p, (0, 0));
-            include(area);
+            drawn.add(area);
         }
         if was_sw && sw_x >= 0 && sw_y >= 0 {
-            include(frame.repaint_switch(&self.panel, sw_x, sw_y, sw_on));
+            drawn.add(frame.repaint_switch(&self.panel, sw_x, sw_y, sw_on));
         }
         if was_rip {
             frame.draw_ripple(true);
@@ -2600,18 +2780,19 @@ impl Home {
         if !frame.motion.page_active && !frame.motion.ripple_active {
             self.motion_patch.clear();
         }
-        if x0 < x1 && y0 < y1 {
-            self.dirty_rect = [x0 as u16, y0 as u16, x1 as u16, y1 as u16];
-            self.generation = token();
+        if drawn != Dirty::default() {
+            self.drew(drawn);
         }
         Ok(state)
     }
-    pub fn dirty_rect(&self, focus: u32, frame: u32) -> Reply<[u16; 4]> {
+    /// The area drawn since the previous call. Several paints can precede one
+    /// presentation.
+    pub fn take_dirty(&mut self, focus: u32, frame: u32) -> Reply<Dirty> {
         self.require(focus)?;
         if self.generation != frame {
             return Err(STALE);
         }
-        Ok(self.dirty_rect)
+        Ok(core::mem::take(&mut self.dirty))
     }
     pub fn copy_frame(
         &self,

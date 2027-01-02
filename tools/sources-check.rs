@@ -299,6 +299,7 @@ int entry_radio(uint32_t cmd, uint32_t arg, uint32_t front, uint32_t item) {
     return avh_radio_transport(cmd, arg, front, item);
 }
 int entry_disc_open(void) { return avh_disc_open(); }
+int entry_av_open(int video) { return avh_av_open(video); }
 int entry_folder(int32_t step, uint32_t front) { return avh_folder_step(step, front); }
 /* Comparison fixture only. The old 71/16 request and stock window close
  * cannot identify a file. The shipped controller uses catalog.h instead. */
@@ -1245,6 +1246,40 @@ SECTIONS {{
     cpu.write_u32(env_addr + O_MASKS_RC, 2);
     assert_eq!(cpu.call(disc_open, &[]), 1);
     assert_eq!(read_log(), [(1, 6, 0, 0)]);
+
+    // Composite AV needs its own list entry and bit, never the AUX ones.
+    let av_open = sym_addr(&harness_elf, "entry_av_open");
+    reset_env();
+    assert_eq!(cpu.call(av_open, &[0]), 0);
+    cpu.write(env_addr + O_AVAIL + 1, &[1 << 5]);
+    assert_eq!(cpu.call(av_open, &[0]), 0);
+    cpu.write(env_addr + O_LIST, &[2, 13, 14, 0]);
+    assert_eq!(cpu.call(av_open, &[1]), 0);
+    for off in [O_MASKS_RC, O_FRONT] {
+        let old = cpu.get(env_addr + off);
+        cpu.write_u32(env_addr + off, 0);
+        assert_eq!(cpu.call(av_open, &[0]), 0);
+        cpu.write_u32(env_addr + off, old);
+    }
+    assert!(read_log().is_empty());
+    assert_eq!(cpu.call(av_open, &[0]), 1);
+    assert_eq!(read_log(), [(1, 9, 0, 0)]);
+    // Its picture: uncover window 3, or let Pioneer open it.
+    for (window, overlay, call) in [
+        (1, 0, Some((3, 43, 0, 0))),
+        (0, 0, Some((1, 9, 0, 0))),
+        (1, 1, Some((1, 9, 0, 0))),
+        (2, 0, None),
+        (1, 2, None),
+    ] {
+        reset_env();
+        cpu.write_u32(env_addr + O_FRONT, 13);
+        set_win(3, window);
+        set_win(20, overlay);
+        assert_eq!(cpu.call(av_open, &[0]), 0);
+        assert_eq!(cpu.call(av_open, &[1]), u32::from(call.is_some()));
+        assert_eq!(read_log(), Vec::from_iter(call));
+    }
 
     for (front, tag, next, repeat) in [(16, 7, 10, 4), (6, 9, 8, 6)] {
         reset_env();

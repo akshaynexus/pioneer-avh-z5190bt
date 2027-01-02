@@ -8,6 +8,7 @@
 * Added read-only receiver time, dimmer scheduling and [backlight feedback](docs/LIGHT.md) with Pioneer thermal limits. The [69 emulated captures](docs/native/README.md) include all 61 settings pages. [The settings guide](docs/SETTINGS.md) distinguishes live controls from session preferences and audio previews. Apple Music Dolby Atmos over projection remains unsupported.
 * Added `./build.sh receiver-native` and `Builds/native-latest/` with editable source, checksums and [build evidence](docs/NATIVE.md#required-build-checks). The default target remains Material 06. Linux workbench 05 stays separate.
 * [One engineering build](docs/NATIVE.md#measured-results) passed all 19 ARM scenarios and the isolated service checks. The compact stress run completed 1,029 renders. All 122 package checksums and 37 block sums matched. Local reconstruction reproduced the original India 8.11 file byte for byte.
+* Cut the work per frame. The playback position, volume overlay, equalizer drags and new artwork redraw only their own area, and the display copies only what changed. Album art can use [checked NEON loops](docs/ENGINEERING.md#neon-pixel-loops). Settings pages slide in without the staggered fade, and new covers fade in instead of sharpening.
 * **Engineering build. Keep it off USB.** Cold boot, abnormal restart, camera and call priority, real hardware behavior, updater acceptance and [physical recovery](docs/RECOVERY.md) remain unverified.
 
 ## Material 06 · receiver application

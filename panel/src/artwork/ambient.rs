@@ -42,7 +42,8 @@ pub(super) fn sample(cover: &Cover) -> Field {
 
 // Bilinear upsampling in horizontal spans. Apply the scrim once per grid
 // point, with extra attenuation under the title and time labels on the right.
-pub(super) fn paint(dst: &mut [u8], field: &Field, canvas: u32, night: bool, radius: u8) {
+// The color of a pixel does not depend on `area`.
+pub(super) fn paint(dst: &mut [u8], field: &Field, canvas: u32, night: bool, area: Area) {
     let mut colors = [[0i32; 3]; GRID * GRID];
     let base = [(canvas >> 16) & 255, (canvas >> 8) & 255, canvas & 255];
     for (i, cell) in colors.iter_mut().enumerate() {
@@ -53,7 +54,7 @@ pub(super) fn paint(dst: &mut [u8], field: &Field, canvas: u32, night: bool, rad
         } else {
             [65, 78, 66, 48, 40, 42]
         };
-        let weight = strength[i % GRID] * (16 - i32::from(radius)) / 16;
+        let weight = strength[i % GRID];
         for c in 0..3 {
             let value = (i32::from(rgb[c]) * 2 - luma).clamp(0, 255);
             let base = base[c] as i32;
@@ -63,12 +64,11 @@ pub(super) fn paint(dst: &mut [u8], field: &Field, canvas: u32, night: bool, rad
     const WIDTH: usize = W as usize;
     const DX: usize = (WIDTH - 40) / (GRID - 1);
     const DY: usize = 480 / (GRID - 1);
-    for (y, line) in dst
-        .as_chunks_mut::<{ WIDTH * 4 }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
+    let Area(x0, y0, w, h) = area;
+    let (x0, x1) = (x0.max(20) as usize, (x0 + w).min(820) as usize);
+    let lines = kernel::words(dst).as_chunks_mut::<WIDTH>().0;
+    let rows = y0.max(0) as usize..((y0 + h).max(0) as usize).min(lines.len());
+    for y in rows {
         let mut knots = [[0i32; 3]; GRID];
         for (x, knot) in knots.iter_mut().enumerate() {
             let i = y / DY * GRID + x;
@@ -77,56 +77,16 @@ pub(super) fn paint(dst: &mut [u8], field: &Field, canvas: u32, night: bool, rad
                 *v = (a << 16) + ((colors[i + GRID][c] - a) * (y % DY) as i32 * 65536) / DY as i32;
             }
         }
-        for (x, span) in line[20 * 4..820 * 4]
-            .as_chunks_mut::<{ DX * 4 }>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let mut color = knots[x];
-            let step: [i32; 3] = core::array::from_fn(|c| (knots[x + 1][c] - color[c]) / DX as i32);
-            for px in span.as_chunks_mut::<4>().0 {
-                for c in 0..3 {
-                    px[c] = ((color[c] + 32768) >> 16) as u8;
-                    color[c] += step[c];
-                }
-                px[3] = 255;
-            }
-        }
-    }
-}
-
-// Separable, edge-clamped box blur. Each scan reuses a single line of
-// scratch space. Rounded corners never pull in the background color.
-pub(super) fn soften(pixels: &mut [u8], rect: Area, radius: usize, insets: &[u8; 288]) {
-    let Area(x, y, w, _) = rect;
-    let origin = y as usize * W as usize + x as usize;
-    let stride = W as usize;
-    let mut buf = [[0u8; 4]; 288];
-    let pixels = pixels.as_chunks_mut::<4>().0;
-    let scale = 65536 / (2 * radius + 1) as i32;
-    for (dx, dy) in [(1, stride), (stride, 1)] {
-        for (i, &inset) in insets[..w as usize].iter().enumerate() {
-            let first = origin + dy * i + dx * inset as usize;
-            let n = w as usize - 2 * inset as usize;
-            for (j, p) in buf[..n].iter_mut().enumerate() {
-                *p = pixels[first + j * dx];
-            }
-            let mut sum = buf[0].map(|v| i32::from(v) * radius as i32);
-            for p in &buf[..=radius] {
-                for c in 0..3 {
-                    sum[c] += i32::from(p[c]);
-                }
-            }
-            for j in 0..n {
-                let out = &mut pixels[first + j * dx];
-                let a = buf[j.saturating_sub(radius)];
-                let b = buf[(j + radius + 1).min(n - 1)];
-                for c in 0..3 {
-                    out[c] = ((sum[c] * scale + 32768) >> 16) as u8;
-                    sum[c] += i32::from(b[c]) - i32::from(a[c]);
-                }
-            }
+        let mut x = x0;
+        while x < x1 {
+            let cell = (x - 20) / DX;
+            let left = 20 + cell * DX;
+            let end = (left + DX).min(x1);
+            let a = knots[cell];
+            let step: [i32; 3] = core::array::from_fn(|c| (knots[cell + 1][c] - a[c]) / DX as i32);
+            let from = core::array::from_fn(|c| a[c] + step[c] * (x - left) as i32);
+            kernel::span(&mut lines[y][x..end], from, step);
+            x = end;
         }
     }
 }

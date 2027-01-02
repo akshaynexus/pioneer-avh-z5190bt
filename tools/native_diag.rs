@@ -1,6 +1,7 @@
 //! Exercise the packaged controller and its real service-16 callback. The
 //! Linux bridge itself is tested on ARM against stock glibc by test_diag.c.
 use super::*;
+use super::super::{FLOOR, HEADROOM_MAX_BRK, HEAP_BRK};
 
 fn seal(p: &mut [u8]) {
     let mut crc = 0xffffu16;
@@ -124,6 +125,91 @@ pub(crate) fn verify(image: &[u8], state: u32, avh_call: u32) -> String {
     }
     assert!(got_state);
     b.check_stack();
-    "AVD1 Linux version gate, occupied slot, CRC, reply sequence, telemetry and expiry passed."
+    retirement(image, state);
+    "AVD1 Linux version gate, occupied slot, CRC, reply sequence, telemetry, expiry and retirement reasons passed."
         .into()
+}
+
+/// Every way Material can go off for the boot must still reach the Linux log,
+/// and the link must go quiet afterwards.
+fn retirement(image: &[u8], state: u32) {
+    const SLOT: u32 = 0xa00c_c040 + 4 * 16;
+    for (reason, name) in [(1, "hold"), (2, "memory"), (3, "guard"), (5, "present")] {
+        let b = Board::init(image, state);
+        let d = &b.d;
+        d.put(LINUX_VERSION, 823);
+        d.put(SLOT, 0);
+        return_byte(d, ISC_SEND, 0);
+        let sent = RefCell::new(Vec::<Vec<u8>>::new());
+        // Answer each query before the next pass, as the Linux bridge would.
+        let pass = |ms: u32| {
+            b.tick(ms);
+            let Some(seq) = sent.borrow().last().filter(|p| p[4] == b'Q').map(|p| super::super::read_u32(p, 5))
+            else {
+                return;
+            };
+            let mut msg = [0u8; 22];
+            msg[..6].copy_from_slice(&[16, 0, 0xd4, 0, 16, 0]);
+            msg[6..15].copy_from_slice(&[b'A', b'V', b'D', b'1', b'N', 5, 0, 0, 0]);
+            msg[15..19].copy_from_slice(&seq.to_le_bytes());
+            seal(&mut msg[6..]);
+            d.write(OUT + 0x500, &msg);
+            d.run(d.get(SLOT) - B, 0, &[OUT + 0x500]);
+        };
+        d.with_code_hook(
+            ISC_SEND,
+            ISC_SEND,
+            |_| {
+                if d.reg(R0 + 2) == 16 {
+                    let payload = d.bytes(d.reg(R0 + 3), 16);
+                    if payload.starts_with(b"AVD1") {
+                        sent.borrow_mut().push(payload);
+                    }
+                }
+            },
+            || {
+                match reason {
+                    2 => d.put(HEAP_BRK, HEADROOM_MAX_BRK + 1),
+                    3 => d.put(FLOOR, 0xdead_beef),
+                    _ => {}
+                }
+                pass(2000);
+                if reason == 1 {
+                    for ms in (2500..=5500).step_by(125) {
+                        b.produce(0, 240, 240);
+                        d.put(TICK_MS, ms);
+                        b.forward(0);
+                        pass(ms);
+                    }
+                }
+                for ms in (5600..=12000).step_by(110) {
+                    pass(ms);
+                }
+                assert_eq!(b.s(DISABLED), 1, "{name}");
+                let quiet = sent.borrow().len();
+                pass(20000);
+                pass(23000);
+                assert_eq!(sent.borrow().len(), quiet, "{name}: traffic after the last record");
+            },
+        );
+        let sent = sent.take();
+        let events = |tag: u8| {
+            sent.iter()
+                .filter(|p| p[4] == b'E' && p[5] == tag)
+                .map(|p| (p[6], super::super::read_u32(p, 8)))
+                .collect::<Vec<_>>()
+        };
+        let off = events(23);
+        assert_eq!(off.len(), 1, "{name}: {off:?}");
+        assert_eq!(off[0].0, reason, "{name}");
+        match reason {
+            1 => {
+                assert_eq!(off[0].1, 3000);
+                assert_eq!(events(24), [(1, 240 << 16 | 240)]);
+            }
+            2 => assert_eq!(off[0].1, HEADROOM_MAX_BRK + 1),
+            5 => assert!(off[0].1 >= 3000),
+            _ => {}
+        }
+    }
 }

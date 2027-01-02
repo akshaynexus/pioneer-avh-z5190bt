@@ -8,7 +8,7 @@ The [receiver audit](MATERIAL-PARITY.md) covers all 65 settings pages. It distin
 
 **Opening or resuming Material sends no sound or brightness changes.** It reads the active Custom EQ, subwoofer, balance, fader and tone settings when available. Audio edits can reach Pioneer immediately. Leaving Material does not undo them. Physical results and what Pioneer retains after reboot remain unverified.
 
-Tap **Pioneer** for the factory interface. Tap **Material UI** on factory Home or the expanded AV grid, or press **Home** to return after priority screens clear. Touching Home during the boot delay is a separate bypass. See [native behavior](NATIVE.md).
+Tap **Pioneer** for the factory interface. Tap **Material UI** on factory Home or the expanded AV grid, or hold **HOME** to return after priority screens clear. Touching Home during the boot delay is a separate bypass. See [native behavior](NATIVE.md).
 
 ### Keeping preferences across restarts
 
@@ -55,11 +55,11 @@ The label appears only after the dimmer has initialized and the brightness ramp 
 
 On **Phone**, open [**Phone & guidance audio**](NATIVE-GUIDANCE.md) to change the receiver's prompt volume for CarPlay or Android Auto. During an active AppRadio mix, the same controls adjust app audio. Each step or mute change waits for the receiver's reply. Other sources keep their existing master volume.
 
-Select **Bluetooth**, **Radio**, **USB**, **Disc** or **AUX** on Sources. Material follows the active input and displays the available transport controls. AUX playback stays on the attached device. [Radio](NATIVE-RADIO.md) supports preset recall, hold to store, Best Stations Memory and FM program type search.
+Select **Bluetooth**, **Radio**, **USB**, **Disc** or **AUX** on Sources. Material follows the active input and displays the available transport controls. AUX playback stays on the attached device. If the AV input is available, **AV** at the top of Sources selects it and **Open video in Pioneer** shows the [picture](NATIVE-VIDEO.md#composite-av). [Radio](NATIVE-RADIO.md) supports preset recall, hold to store, Best Stations Memory and FM program type search. A search that finds nothing says **No other station found**.
 
 **Settings → Steering wheel** (also reachable directly from the top bar on **Settings**) shows volume, mute, playback and tuning feedback. On Material screens, Left and Right skip tracks or seek radio stations once per press. Volume, mute and other buttons retain their Pioneer behavior. Park with the parking brake applied and open [**Wheel setup**](NATIVE-INPUTS.md#steering-volume-and-setup) to switch the steering connection (**With adapter**, **Direct 1**, **Direct 2**) or press any direct wheel button (including unassigned keys) and assign **Volume down**, **Volume up**, or any of the 14 functions directly inside Material with a two-second hold. For an overview of all learned direct keys, open [**Button assignments**](NATIVE-INPUTS.md#steering-button-assignments).
 
-**Phone & Bluetooth** lets you change the [Bluetooth PIN](NATIVE-PAIRING.md) while parked. Enter it twice and confirm. Start pairing on your phone and approve the matching request in Pioneer. Material shows **Answer**, **Decline** and **Hang up** for a single hands-free call when it owns the screen. If the phone or call changes, release and tap again. Pioneer retains priority for its own call windows.
+**Phone & Bluetooth** lets you change the [Bluetooth PIN](NATIVE-PAIRING.md) while parked. Enter it twice and confirm. Start pairing on your phone and tap **Pair** in Material if both show the same code. Material shows **Answer**, **Decline** and **Hang up** for a single hands-free call when it owns the screen. If the phone or call changes, release and tap again. Pioneer retains priority for its own call windows.
 
 **Phone & Bluetooth → Phone projection** reports USB status. Tap **Apple CarPlay** or **Android Auto** here or on **Sources** to [open an existing, permitted wired session](SOURCE-ROUTING.md). If the connected status screen remains visible, tap **Open USB session** to retry.
 

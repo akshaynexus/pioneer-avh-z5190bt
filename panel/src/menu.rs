@@ -31,6 +31,7 @@ mod pairing;
 mod phone;
 #[path = "ui/radio.rs"]
 mod radio;
+pub use radio::PtySearch;
 #[path = "ui/radio_settings.rs"]
 mod radio_settings;
 #[path = "ui/receiver_clock.rs"]
@@ -976,9 +977,8 @@ impl Frame {
                 if dense { 226 } else { 344 },
                 h,
             );
-            let (opacity, lift) = self.motion.settings_reveal(1 + i / cols);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
+            let t = self.p.t;
+            let r = hit;
             let ch = match hex {
                 "e869" => '\u{e8b8}',
                 "e868" => '\u{e88e}',
@@ -989,7 +989,7 @@ impl Frame {
             };
             let category = matches!(view, View::Category(_) | View::Favorites);
             self.p
-                .block(Area(r.0, r.1 + 4, r.2, h - 8), 20 + lift, t.rail);
+                .block(Area(r.0, r.1 + 4, r.2, h - 8), 20, t.rail);
             if dense {
                 self.p.icon(Icon::Symbol(ch), r.cx(), r.cy() - 17, 29, t.key);
                 let label = match name {
@@ -1081,16 +1081,15 @@ impl Frame {
             m.factory_home && m.time_unset && matches!(id, "clock" | "date_order" | "clock_style");
         for (i, name) in entries.iter().enumerate() {
             let hit = Area(116 + 360 * (i % 2) as i32, 78 + h * (i / 2) as i32, 336, h);
-            let (opacity, lift) = self.motion.settings_reveal(1 + i / 2);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
+            let t = self.p.t;
+            let r = hit;
             let disabled = choice_block.is_some()
                 || time_choices_disabled
                 || (m.factory_home && m.time_unset && id == "trigger" && i == 1);
             let on = selected == i as i16 && !disabled;
             let fill = if on { t.shade } else { t.rail };
             self.p
-                .block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18 + lift, fill);
+                .block(Area(r.0, r.1 + 4, r.2, r.3 - 8), 18, fill);
             if on {
                 self.p.icon(Icon::Check, r.0 + 300, r.cy(), 24, t.on_shade);
             }
@@ -2113,7 +2112,6 @@ impl Frame {
         }
         let h = ((422 - y) / p.rows.len() as i32).min(88);
         for (i, r) in p.rows.iter().enumerate() {
-            self.p.t = t.reveal(self.motion.settings_reveal(i + 1).0);
             self.group_item(
                 Area(x - 10, y + 2, 828 - x, h - 4),
                 i == 0,
@@ -2121,7 +2119,6 @@ impl Frame {
                 self.p.t.rail,
             );
             self.row(m, r, Area(x, y, 812 - x, h));
-            self.p.t = t;
             y += h;
         }
         self.p.note(
@@ -2165,19 +2162,17 @@ impl Frame {
         .into_iter()
         .enumerate()
         {
-            let (alpha, lift) = self.motion.settings_reveal(i + 1);
-            let row = t.reveal(alpha);
-            let y = 123 + i as i32 * 80 + lift;
-            self.p.icon(Icon::Source(i as u8), 149, y, 28, row.key);
-            self.p.left(Area(182, y - 28, 192, 56), name, 20, row.text);
+            let y = 123 + i as i32 * 80;
+            self.p.icon(Icon::Source(i as u8), 149, y, 28, t.key);
+            self.p.left(Area(182, y - 28, 192, 56), name, 20, t.text);
             if live {
                 let state = if i == 2 { "Connected" } else { "Audio focus" };
-                self.p.label(Area(376, y - 24, 176, 48), state, 16, row.key);
+                self.p.label(Area(376, y - 24, 176, 48), state, 16, t.key);
             }
             self.p
-                .right(Area(560, y - 28, 224, 56), format, 18, row.hint);
+                .right(Area(560, y - 28, 224, 56), format, 18, t.hint);
             if i < 2 {
-                self.p.block(Area(182, y + 40, 602, 1), 0, row.edge);
+                self.p.block(Area(182, y + 40, 602, 1), 0, t.edge);
             }
         }
         self.p.block(Area(116, 343, 692, 108), 24, t.rail);

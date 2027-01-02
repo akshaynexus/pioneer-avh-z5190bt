@@ -22,7 +22,7 @@ pub unsafe extern "C" fn material_native_cover(
     }
     with(|home| {
         home.require(focus)?;
-        let n = home.panel.now.as_ref().ok_or(STALE)?;
+        let n = home.panel.now.ok_or(STALE)?;
         if n.session != session
             || home.session != session
             || n.item != item
@@ -42,6 +42,7 @@ pub unsafe extern "C" fn material_native_cover(
         // This is our private, idle RGBA surface, never a stock display slot.
         // Reuse it for a stable snapshot and the block output. Every path
         // after the first write below must repaint the entire surface.
+        home.forget_pixels();
         let frame = home.frame.as_mut().ok_or(STATE)?.p.pixels.data_mut();
         if frame.len() < len + BYTES {
             return Err(STATE);
@@ -58,7 +59,7 @@ pub unsafe extern "C" fn material_native_cover(
         if record::cover(snapshot, event, blocks)
             && snapshot.iter().enumerate().all(|(i, &v)| v == read(i))
         {
-            home.panel.cover = Cover::from_blocks(n, blocks);
+            home.panel.cover = Cover::from_blocks(&n, blocks);
         }
         Ok(home.paint_cover(true))
     })

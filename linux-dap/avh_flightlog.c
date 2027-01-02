@@ -7,9 +7,12 @@
  *                                 from /dev/kmsg + /run/avh-diag.log to
  *                                 /data/log/avh-boot.0.txt once /data is ext4.
  *   avh-flightlog --foreground    Same as above without forking (for tests).
- *   avh-flightlog --mark <text>   Synchronously append and fsync one sanitized
- *                                 step marker to /run/avh-flight-marks.log and
+ *   avh-flightlog --mark <text>   Synchronously append one sanitized step marker
+ *                                 to /run/avh-flight-marks.log and
  *                                 /data/log/avh-boot.0.txt (if /data is ext4).
+ *                                 Returns after fsync and a flash cache flush, so
+ *                                 a marker survives a crash in the next step.
+ *                                 Add --sync to flush every filesystem too.
  *
  * Safety invariants:
  *   - Never writes to /data until /proc/mounts confirms ext4 on /data (never
@@ -19,6 +22,7 @@
  *     (`fuser -k -TERM -m /data && umount /data`) is never blocked.
  *   - Hard 48 KiB cap per boot, rotating last 3 previous boots:
  *     avh-boot.0.txt (current), avh-boot.1.txt, avh-boot.2.txt, avh-boot.3.txt.
+ *     The last 4 KiB are kept for crash lines and markers.
  *   - Strict positive allow-list + printable ASCII + MAC/phone redaction so no
  *     PINs, SSIDs, serials, MAC addresses, or phone numbers are ever stored.
  *   - Honors /tmp/avh-bypass immediately.
@@ -40,8 +44,11 @@ extern int fork(void);
 extern int setsid(void);
 extern int dup2(int, int);
 extern int usleep(unsigned);
+extern int ioctl(int, unsigned long, ...);
+extern void sync(void);
 #else
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #endif
 
@@ -54,6 +61,12 @@ extern int usleep(unsigned);
 #ifndef AVH_FLIGHT_DATA
 #define AVH_FLIGHT_DATA "/data"
 #endif
+/* /data sits on mtdblock, which keeps the last erase block in RAM. fsync only
+ * reaches flash when the mount uses barriers. BLKFLSBUF always does. */
+#ifndef AVH_FLIGHT_MTD
+#define AVH_FLIGHT_MTD "/dev/mtdblock"
+#endif
+#define AVH_BLKFLSBUF 0x1261ul
 #ifndef AVH_FLIGHT_DIR
 #define AVH_FLIGHT_DIR "/data/log"
 #endif
@@ -74,6 +87,7 @@ extern int usleep(unsigned);
 #endif
 
 #define AVH_FLIGHT_MAX_BYTES   (48 * 1024)
+#define AVH_FLIGHT_RESERVE     (4 * 1024)
 #define AVH_FLIGHT_LINE_MAX    192u
 #define AVH_FLIGHT_PREBUF_SIZE (16 * 1024)
 #define AVH_FLIGHT_CRASH_LINES 80
@@ -81,6 +95,8 @@ extern int usleep(unsigned);
 static char   g_prebuf[AVH_FLIGHT_PREBUF_SIZE];
 static size_t g_prebuf_len = 0u;
 static int    g_crash_window = 0;
+static bool   g_crash_unflushed = false;
+static char   g_data_device[192]; /* /data source from the last mounts read */
 
 static bool is_bypass(void) {
     return access(AVH_FLIGHT_BYPASS, F_OK) == 0;
@@ -101,6 +117,22 @@ static bool str_contains(const char *hay, const char *needle) {
     return false;
 }
 
+static char lower(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+}
+
+/* Case-insensitive. `needle` is lowercase. With `word`, a letter may not come
+ * right before the match ("debug:" is not "bug:", "loops" is not "oops"). */
+static bool find_nocase(const char *hay, const char *needle, bool word) {
+    char prev = ' ';
+    for (const char *p = hay; *p; prev = lower(*p++)) {
+        size_t i = 0u;
+        while (needle[i] && lower(p[i]) == needle[i]) ++i;
+        if (!needle[i] && !(word && prev >= 'a' && prev <= 'z')) return true;
+    }
+    return false;
+}
+
 static bool is_hex(char c) {
     return (c >= '0' && c <= '9') ||
            (c >= 'a' && c <= 'f') ||
@@ -111,8 +143,19 @@ static bool is_digit(char c) {
     return c >= '0' && c <= '9';
 }
 
-/* Reject colon-separated 6-byte MACs (xx:xx:xx:xx:xx:xx). */
+/* Reject colon-separated 6-byte MACs (xx:xx:xx:xx:xx:xx) and bare ones, which
+ * are runs of exactly 12 hex digits. Kernel addresses have 8, trace IDs 16. */
 static bool has_mac_pattern(const char *s) {
+    size_t run = 0u;
+    for (const char *p = s;; ++p) {
+        if (is_hex(*p)) {
+            ++run;
+            continue;
+        }
+        if (run == 12u) return true;
+        run = 0u;
+        if (!*p) break;
+    }
     size_t n = strlen(s);
     if (n < 17u) return false;
     for (size_t i = 0u; i + 17u <= n; ++i) {
@@ -141,6 +184,22 @@ static bool has_phone_pattern(const char *s) {
     return false;
 }
 
+/* Identifiers that funcmng and the USB core print next to useful fields. */
+static bool has_identifier(const char *s) {
+    static const char *const keys[] = {
+        "serialnumber", "serial number", "dev_addr", "host_addr",
+        "manufacturer", "iproduct", " product:"
+    };
+    for (size_t i = 0u; i < sizeof(keys) / sizeof(*keys); ++i) {
+        if (find_nocase(s, keys[i], false)) return true;
+    }
+    return strncmp(s, "Product:", 8) == 0;
+}
+
+static bool is_private(const char *s) {
+    return has_identifier(s) || has_mac_pattern(s) || has_phone_pattern(s);
+}
+
 static void mount_line(char *line, int *is_ext4) {
     char *point = strchr(line, ' ');
     if (!point) return;
@@ -149,6 +208,10 @@ static void mount_line(char *line, int *is_ext4) {
     *type++ = '\0';
     if (strcmp(point, AVH_FLIGHT_DATA) != 0) return;
     *is_ext4 = (strncmp(type, "ext4 ", 5) == 0) ? 1 : 0; /* last mount wins */
+    size_t n = (size_t)(point - 1 - line);
+    if (n >= sizeof(g_data_device)) n = 0u;
+    memcpy(g_data_device, line, n);
+    g_data_device[n] = '\0';
 }
 
 static bool data_is_ext4(void) {
@@ -187,6 +250,15 @@ static bool write_all_sync(int fd, const char *buf, size_t len) {
     return fsync(fd) == 0;
 }
 
+/* Push the erase block that mtdblock still holds in RAM to flash. */
+static void flush_flash(void) {
+    if (strncmp(g_data_device, AVH_FLIGHT_MTD, sizeof(AVH_FLIGHT_MTD) - 1u) != 0) return;
+    int fd = open(g_data_device, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)ioctl(fd, AVH_BLKFLSBUF, 0);
+    close(fd);
+}
+
 /* Rotate avh-boot.{2->3, 1->2, 0->1} once per boot once /data is ext4. */
 static bool ensure_rotated(void) {
     if (!data_is_ext4()) return false;
@@ -222,33 +294,40 @@ static bool ensure_rotated(void) {
     return fd >= 0;
 }
 
-/* Open -> append -> fsync -> close. Never holds an open FD on /data. */
-static bool persist_append(const char *data, size_t len) {
+/* Open -> append -> fsync -> close. Never holds an open FD on /data.
+ * False means /data is not usable yet. Lines past the cap count as done. */
+static bool persist_append(const char *data, size_t len, bool important) {
     if (len == 0u || is_bypass()) return false;
     if (!ensure_rotated()) return false;
+    const long cap = AVH_FLIGHT_MAX_BYTES - (important ? 0 : AVH_FLIGHT_RESERVE);
     int dir = open(AVH_FLIGHT_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) return false;
     int fd = openat(dir, "avh-boot.0.txt",
                     O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
-    close(dir);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        close(dir);
+        return false;
+    }
     long cur = lseek(fd, 0, SEEK_END);
     bool ok = false;
-    if (cur >= 0 && cur + (long)len <= AVH_FLIGHT_MAX_BYTES) {
-        ok = write_all_sync(fd, data, len);
+    if (cur >= 0) {
+        ok = cur + (long)len > cap || write_all_sync(fd, data, len);
     }
     close(fd);
+    if (cur == 0) (void)fsync(dir); /* The file may be new. */
+    close(dir);
     return ok;
 }
 
-static void emit_record(const char *line, size_t len) {
+static void emit_record(const char *line, size_t len, bool important) {
     if (len == 0u || is_bypass()) return;
     if (g_prebuf_len > 0u) {
-        if (persist_append(g_prebuf, g_prebuf_len)) {
+        if (persist_append(g_prebuf, g_prebuf_len, false)) {
             g_prebuf_len = 0u;
         }
     }
-    if (g_prebuf_len == 0u && persist_append(line, len)) {
+    if (g_prebuf_len == 0u && persist_append(line, len, important)) {
+        if (important) g_crash_unflushed = true;
         return;
     }
     if (g_prebuf_len + len <= sizeof(g_prebuf)) {
@@ -259,7 +338,7 @@ static void emit_record(const char *line, size_t len) {
 
 static void flush_prebuf_if_ready(void) {
     if (g_prebuf_len == 0u || is_bypass()) return;
-    if (persist_append(g_prebuf, g_prebuf_len)) {
+    if (persist_append(g_prebuf, g_prebuf_len, false)) {
         g_prebuf_len = 0u;
     }
 }
@@ -324,6 +403,14 @@ static bool is_crash_header(const char *s) {
     for (size_t i = 0u; i < sizeof(keys) / sizeof(*keys); ++i) {
         if (str_contains(s, keys[i])) return true;
     }
+    /* Other spellings, for example from funcmng or a relayed klogd line. */
+    static const char *const loose[] = {
+        "panic", "oops", "bug:", "bug at ", "unable to handle kernel",
+        "internal error:", "call trace:", "backtrace:", "fatal exception"
+    };
+    for (size_t i = 0u; i < sizeof(loose) / sizeof(*loose); ++i) {
+        if (find_nocase(s, loose[i], true)) return true;
+    }
     return false;
 }
 
@@ -377,12 +464,6 @@ static bool is_crash_body(const char *s) {
 }
 
 static bool is_allowed_kmsg_diag(const char *s) {
-    /* Exclude free-form USB descriptor strings that might include serials. */
-    if (str_contains(s, "SerialNumber:") ||
-        str_contains(s, "Manufacturer:") ||
-        str_contains(s, "Product:")) {
-        return false;
-    }
     static const char *const keys[] = {
         "New USB device found, idVendor=",
         "new high-speed USB device",
@@ -423,19 +504,20 @@ static bool is_allowed_kmsg_diag(const char *s) {
 
 static void handle_kmsg_line(const char *raw) {
     const char *msg = strip_kmsg_header(raw);
-    char clean[AVH_FLIGHT_LINE_MAX];
+    /* Check the whole line. Truncation could cut an address short enough to
+     * slip past the patterns. */
+    char clean[512];
     size_t clen = sanitize_ascii(msg, clean, sizeof(clean));
-    if (clen == 0u) return;
-    if (has_mac_pattern(clean) || has_phone_pattern(clean)) return;
+    if (clen == 0u || is_private(clean)) return;
+    clean[AVH_FLIGHT_LINE_MAX - 1u] = '\0';
 
-    bool keep = false;
+    bool keep = false, crash = false;
     if (is_crash_header(clean)) {
         g_crash_window = AVH_FLIGHT_CRASH_LINES;
-        keep = true;
+        keep = crash = true;
     } else if (g_crash_window > 0) {
-        if (is_crash_body(clean)) {
-            keep = true;
-        }
+        crash = is_crash_body(clean);
+        keep = crash || is_allowed_kmsg_diag(clean);
         --g_crash_window;
         if (str_contains(clean, "---[ end trace")) {
             g_crash_window = 0;
@@ -448,7 +530,7 @@ static void handle_kmsg_line(const char *raw) {
     char rec[AVH_FLIGHT_LINE_MAX + 32u];
     int n = snprintf(rec, sizeof(rec), "%ld kmsg %s\n", uptime_sec(), clean);
     if (n > 0 && (size_t)n < sizeof(rec)) {
-        emit_record(rec, (size_t)n);
+        emit_record(rec, (size_t)n, crash);
     }
 }
 
@@ -466,6 +548,8 @@ static bool is_allowed_diag_line(const char *s) {
     if (strncmp(sp, "event=", 6) == 0) {
         static const char *const tags[] = {
             "event=material_open ", "event=material_release ",
+            "event=material_off ", "event=material_wait ",
+            "event=material_home ",
             "event=pioneer_enter ", "event=pioneer_return ",
             "event=source_select ", "event=source_reject ",
             "event=volume_cmd ", "event=bt_event ",
@@ -521,19 +605,19 @@ static void poll_diag_file(long *offset) {
         *nl = '\0';
         char clean[AVH_FLIGHT_LINE_MAX];
         size_t clen = sanitize_ascii(p, clean, sizeof(clean));
-        if (clen > 0u && !has_mac_pattern(clean) && !has_phone_pattern(clean) &&
+        if (clen > 0u && !is_private(clean) &&
             is_allowed_diag_line(clean)) {
             char rec[AVH_FLIGHT_LINE_MAX + 16u];
             int rn = snprintf(rec, sizeof(rec), "diag %s\n", clean);
             if (rn > 0 && (size_t)rn < sizeof(rec)) {
-                emit_record(rec, (size_t)rn);
+                emit_record(rec, (size_t)rn, false);
             }
         }
         p = nl + 1;
     }
 }
 
-static int run_mark(const char *raw) {
+static int run_mark(const char *raw, bool sync_all) {
     if (is_bypass() || !raw) return 0;
     char clean[160];
     size_t j = 0u;
@@ -547,7 +631,7 @@ static int run_mark(const char *raw) {
     }
     while (j > 0u && clean[j - 1u] == ' ') --j;
     clean[j] = '\0';
-    if (j == 0u || has_mac_pattern(clean) || has_phone_pattern(clean)) return 0;
+    if (j == 0u || is_private(raw) || is_private(clean)) return 0;
 
     char rec[208];
     int n = snprintf(rec, sizeof(rec), "%ld mark %s\n", uptime_sec(), clean);
@@ -562,7 +646,8 @@ static int run_mark(const char *raw) {
         }
         close(rfd);
     }
-    (void)persist_append(rec, (size_t)n);
+    if (persist_append(rec, (size_t)n, true)) flush_flash();
+    if (sync_all) sync();
     return 0;
 }
 
@@ -584,7 +669,13 @@ static int daemonize(void) {
 
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--mark") == 0) {
-        return run_mark(argv[2]);
+        bool sync_all = false;
+        const char *text = NULL;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--sync") == 0) sync_all = true;
+            else if (!text) text = argv[i];
+        }
+        return run_mark(text, sync_all);
     }
     bool foreground = (argc >= 2 && strcmp(argv[1], "--foreground") == 0);
     if (is_bypass()) return 0;
@@ -634,6 +725,11 @@ int main(int argc, char **argv) {
 
         poll_diag_file(&diag_off);
         flush_prebuf_if_ready();
+        if (g_crash_unflushed) {
+            /* Once per burst, not once per line. */
+            g_crash_unflushed = false;
+            flush_flash();
+        }
 
         if (kfd >= 0) {
             struct pollfd pfd = { .fd = kfd, .events = POLLIN, .revents = 0 };

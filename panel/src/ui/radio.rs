@@ -6,6 +6,7 @@ use alloc::{format, string::String};
 
 #[path = "radio_pty.rs"]
 mod pty;
+pub use pty::PtySearch;
 
 const BANDS: [&str; 4] = ["FM1", "FM2", "FM3", "AM"];
 

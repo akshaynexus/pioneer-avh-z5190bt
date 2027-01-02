@@ -11,7 +11,7 @@ Material 07 links a dark Rust Home screen directly into the ARM32 controller in 
 
 Material takes over after **two uninterrupted seconds** on an eligible Pioneer Home screen. The timer restarts after a window change. Touching Pioneer Home during the startup wait bypasses Material for that boot. The **Pioneer** button inside Material switches interfaces without setting that bypass.
 
-From factory Home or its expanded source grid, tap **Material UI** or press **Home** to return. Material keeps its own player for ordinary supported sources. Live camera video, microphone measurement, projection, priority windows and installation still use the appropriate receiver service. A three-second presentation timeout, stack guard failure or panic retires Material for the boot.
+From factory Home or its expanded source grid, tap **Material UI** or hold **HOME** to return. Material keeps its own player for ordinary supported sources. Composite [AV](NATIVE-VIDEO.md#composite-av) is selected in Material and its picture opens in Pioneer on request. Live camera video, microphone measurement, projection, priority windows and installation still use the appropriate receiver service. A three-second presentation timeout, stack guard failure or panic retires Material for the boot.
 
 The [touch adapter](NATIVE-TOUCH.md) handles the full 840 × 480 surface and the center 800 × 480 crop with a 20-pixel offset. The stock Home input coordinator repeats held touches every 125 ms. LCD refresh remains unmeasured.
 
@@ -23,7 +23,7 @@ The [receiver inventory](MATERIAL-PARITY.md) covers 65 settings pages and identi
 
 | Control | What the native code does |
 | --- | --- |
-| [Sources](SOURCE-ROUTING.md) | Material selects Bluetooth audio, Radio, USB, Disc and AUX using receiver services. [Radio](NATIVE-RADIO.md) includes presets, BSM and program type search. [Files and Track list](NATIVE-FILES.md) support ordinary USB audio, CDs and supported data discs. CarPlay and Android Auto require a permitted session. |
+| [Sources](SOURCE-ROUTING.md) | Material selects Bluetooth audio, Radio, USB, Disc, AUX and composite AV using receiver services. [Radio](NATIVE-RADIO.md) includes presets, BSM and program type search. [Files and Track list](NATIVE-FILES.md) support ordinary USB audio, CDs and supported data discs. CarPlay and Android Auto require a permitted session. |
 | [Graphic EQ](NATIVE-AUDIO.md) | Reads the active Custom1 or Custom2 curve. Edits to the 13-band curve wait for confirmation and preserve untouched bands. |
 | Subwoofer | Requests on/off, level, cutoff, phase and supported slopes. Changing cutoff preserves the slope. Unknown or unlisted slopes show no selection and survive reset. The three speaker shortcuts show level in dB, cutoff in Hz and local delay in ms. |
 | Stage | Balance and fader require valid readings. Network mode or a rear output assigned to the subwoofer allows balance only. For the front listening position and speaker distances see [time alignment](TIME-ALIGNMENT.md). |
@@ -40,7 +40,7 @@ The [Dark and Sunlight comparison](LIGHT.md#dark-and-sunlight-under-the-same-sim
 ### Session and hardware limits
 
 * Stock Linux 820 keeps Material choices for this boot. The optional overlay can restore [selected preferences](SETTINGS.md#keeping-preferences-across-restarts). Pioneer’s retention of its own settings is unverified.
-* Material handles Bluetooth PIN entry and eligible single calls. Device-bound pairing approval, multiple calls and priority screens retain their receiver handlers. Opening Auto EQ measurement or System Information requires explicit confirmation. Firmware installation stays in the factory updater.
+* Material handles Bluetooth PIN entry and eligible single calls. It also asks for [pairing approval](NATIVE-PAIRING.md). Multiple calls and priority screens retain their receiver handlers. Opening Auto EQ measurement or System Information requires explicit confirmation. Firmware installation stays in the factory updater.
 * [Stock Linux 820](NATIVE-WIRELESS.md) supports wired projection. Wireless adapter detection, radio service, phone authentication and actual projection are separate states. The packaged controller alone cannot establish wireless support.
 * Listening presets request stereo EQ and tone adjustments. Phone audio shows the capabilities of CarPlay, Android Auto and Bluetooth. These stock inputs do not deliver an Atmos stream to Material. See [audio limits](NATIVE-AUDIO.md).
 
@@ -57,7 +57,7 @@ Run `make -C linux-dap prefs-test` on the host. For the same store and bridge te
 
 ## Controller changes and memory
 
-The [assembler](../src/package/controller/native.rs) places Home in an unused 2 MiB slot in the 31 MiB controller payload of the 56,409,088-byte stock file. The assembler checks [stock service addresses](../panel/port/avh811/controller.ld) against the pinned build. Outside the slot it changes **five integration sites** (one pre-kernel initializer, two UI-loop calls and two display calls) and 31 controller block sums. Reset, kernel task tables and stacks, the stock allocator, diagnostics, updater metadata, Linux payload and 8.11 trailer stay unchanged on disk.
+The [assembler](../src/package/controller/native.rs) places Home in an unused 2 MiB slot in the 31 MiB controller payload of the 56,409,088-byte stock file. The assembler checks [stock service addresses](../panel/port/avh811/controller.ld) against the pinned build. At run time it adds one [write-combining framebuffer window](NATIVE-STARTUP.md) to the page table in RAM. On disk, outside the slot, it changes **five integration sites** (one pre-kernel initializer, two UI-loop calls and two display calls) and 31 controller block sums. Reset, kernel task tables and stacks, the stock allocator, diagnostics, updater metadata, Linux payload and 8.11 trailer stay unchanged on disk.
 
 [Startup](NATIVE-STARTUP.md) makes **one early reservation** with `stock_morecore(0x1d0038)` before tasks start. The exact range is checked before use. It includes alignment padding, 64 KiB of local storage including a 48 KiB stack, and a 1,835,008-byte arena including the 1,612,800-byte RGBA surface. Material makes no later stock allocation. Even opting out leaves the reservation in place, with 2,552,064 bytes available above it for Pioneer. First activation requires at least 1 MiB of unused stock heap.
 
@@ -67,7 +67,7 @@ Peak stock heap use on hardware is unknown. An abnormal restart could retain bot
 
 The [native build](../tools/native.sh) requires strict ARM alignment. It uses `-mno-unaligned-access` and checks the controller, task and compact harness objects and linked controller ELF with `llvm-readelf -A`. The CPU attribute must report unaligned access as **Not Permitted**.
 
-All [ARM controller scenarios](../tools/native-check.rs) must pass. They cover brightness, clock, sound, sources, [USB artwork](NATIVE-ART.md), settings, preference restore, diagnostic replies, touch and navigation, Home bypass, delayed input, interrupted gestures, same-drain presentation, graphics contention, stale frames, popups and camera priority, compact cropping, timeouts and clock wrap, low memory, guard faults, residual memory and service safety, and invalid display formats.
+All [ARM controller scenarios](../tools/native-check.rs) must pass. They cover brightness, clock, sound, sources, [USB artwork](NATIVE-ART.md), settings, preference restore, diagnostic replies, touch and navigation, Home bypass, delayed input, interrupted gestures, same-drain presentation, graphics contention, stale frames, popups and camera priority, compact cropping, [framebuffer mapping and per-slot damage](ENGINEERING.md#framebuffer-copies), timeouts and clock wrap, low memory, guard faults, residual memory and service safety, and invalid display formats.
 
 Use the logs from the package you are inspecting. Paths below are relative to `Builds/native-latest/`.
 

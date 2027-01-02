@@ -285,18 +285,16 @@ impl Frame {
                 344,
                 76,
             );
-            let (opacity, lift) = self.motion.settings_reveal(1 + index / 2);
-            let c = t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + 3 + lift, hit.2, 70);
-            self.p.block(r, 18, c.rail);
+            let r = Area(hit.0, hit.1 + 3, hit.2, 70);
+            self.p.block(r, 18, t.rail);
             self.p.left(
                 Area(r.0 + 18, r.1, 92, 70),
                 &format!("Key {}", slot + 1),
                 16,
-                c.hint,
+                t.hint,
             );
             self.p
-                .left(Area(r.0 + 112, r.1, 220, 70), title, 20, c.text);
+                .left(Area(r.0 + 112, r.1, 220, 70), title, 20, t.text);
             if m.wheel_editable(slot, mode, from) {
                 self.cmd(
                     hit,

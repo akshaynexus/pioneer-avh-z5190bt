@@ -74,7 +74,12 @@ enum avh_log_tag {
     AVH_LOG_STEERING = 19, /* a=setting 81, b=setting 82, value=input model ok */
     AVH_LOG_WINDOW = 20,   /* a=1 when factory Home owns the screen, value=window */
     AVH_LOG_BUTTON = 21,   /* a=last draw result, value=attempts */
-    AVH_LOG_FRAMES = 22    /* a=frames, b=worst ms/4, value=total ms, per 2 s */
+    AVH_LOG_FRAMES = 22,   /* a=frames, b=worst ms/4, value=total ms, per 2 s */
+    /* 23..25 are the Linux-only material_off, material_wait and material_home.
+     * Sent with each FRAMES event. a=write-only copies, b=exchange copies,
+     * value bits 0..11=ms copying pixels, 12..23=ms inside Pioneer's flip,
+     * 24..30=percent of the screen copied per frame, 31=write-combining. */
+    AVH_LOG_COPY = 26
 };
 
 /* Outbound hardware action opcodes dequeued by material_native_action_take().
@@ -186,6 +191,7 @@ enum avh_native_action {
     AVH_ACT_DVD_MENU = 149,
     AVH_ACT_MIX_EFFECT = 150, /* arg0 = 1..10 toggle or 11 save, arg1 = observed mix_effects */
     AVH_ACT_RADIO_PTY = 151, /* arg0 = open/up/down/search/cancel/close, arg1 = observed route */
+    AVH_ACT_AV_OPEN = 155, /* arg0 = 0 select composite AV, 1 open its picture in Pioneer */
     AVH_ACT_BT_PAIR = 152, /* arg0 = 1 accept or 2 decline, arg1 = one-shot pair_ticket */
     AVH_ACT_WHEEL_SETUP = 159, /* arg0 = connection, arg1 = previous configuration */
     AVH_ACT_WHEEL_ASSIGN = 157, /* arg0 = function, arg1 = index | prior << 8 | mode << 16 */

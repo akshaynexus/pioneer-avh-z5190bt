@@ -20,6 +20,7 @@ include!("arm_cpu.rs");
 mod controller_vm;
 mod native_clock;
 mod native_crop;
+mod native_display;
 mod native_services;
 mod native_sources;
 mod native_touch;
@@ -506,10 +507,39 @@ fn stock_pattern(seed: u32) -> Vec<u8> {
     out
 }
 
+/// Backing store for the framebuffer's stock and write-combining windows.
+#[repr(align(4096))]
+struct Dram([u8; FB_BYTES]);
+const FB_BYTES: usize = 0x60_0000;
+const FB_WINDOW: u32 = 0xa9a0_0000;
+/// VA of the write-combining window and its offset from the stock one.
+const WC_WINDOW: u32 = 0xb1a0_0000;
+const WC_OFFSET: u32 = WC_WINDOW - FB_WINDOW;
+
+thread_local! {
+    /// Leave the MMU off in the constructor, so it keeps Pioneer's window.
+    static STOCK_WINDOW_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a display scenario again with the write-combining window unavailable.
+fn on_stock_window(run: impl FnOnce() -> String) -> String {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STOCK_WINDOW_ONLY.set(false);
+        }
+    }
+    STOCK_WINDOW_ONLY.set(true);
+    let _reset = Reset;
+    run()
+}
+
 struct Board {
+    /// Dropped before `_dram`, which it maps.
     d: Cpu,
     state: u32,
     ui: u32,
+    _dram: Box<Dram>,
 }
 
 impl Board {
@@ -528,6 +558,10 @@ impl Board {
             (0x20e, 0x20e0_000a),
             (0xa11, 0xa111_100e),
             (0xa9a, 0xa1a1_2002),
+            (0xa9d, 0xa1d1_2002),
+            // Attributes 0 from 0xb0000000 up: a fault entry, but not zero.
+            (0xb1a, 0xb1a0_0000),
+            (0xb1d, 0xb1d0_0000),
         ] {
             assert_eq!(d.get(0xa000_0000 + 4 * idx), value);
         }
@@ -535,7 +569,21 @@ impl Board {
         if run_constructor {
             // Original startup clears RAM, copies initialized data, then calls
             // the sole initializer. Do not emulate the secondary processor.
-            d.go(B + 0x1a30, B + 0x1a84);
+            d.go(B + 0x1a30, B + 0x1a54);
+            let map = !STOCK_WINDOW_ONLY.get();
+            if map {
+                // The table this firmware just built, walked by the CPU model.
+                native_display::mmu(&d, true);
+            }
+            d.go(B + 0x1a54, B + 0x1a84);
+            native_display::mmu(&d, false);
+            for i in 0..4 {
+                assert_eq!(
+                    d.get(0xa000_0000 + 4 * (0xb1a + i)),
+                    if map { 0xa1a0_1c12 } else { 0xb1a0_0000 } + (i << 20),
+                    "write-combining section {i}"
+                );
+            }
         } else {
             // Run RAM zero + initialized data copy up to constructor loop.
             d.go(B + 0x1a30, B + 0x1a54);
@@ -562,7 +610,14 @@ impl Board {
         // Fixture scheduler, compact-panel strap, idle accelerators and inactive
         // scan interrupts. The display routines run in full against mapped RAM.
         d.put(UI_TCB, ui);
-        d.map(0xa9a0_0000, 0x60_0000, 3); // covers FRAMES[0], FRAMES[1], and SERVICE_SLOT
+        // Covers FRAMES[0], FRAMES[1] and SERVICE_SLOT. Scenarios run without
+        // the MMU, so give the second window the same memory explicitly.
+        // SAFETY: an all-zero byte array is valid.
+        let mut dram: Box<Dram> = unsafe { Box::new_zeroed().assume_init() };
+        d.map_host(FB_WINDOW, &mut dram.0, 3);
+        if !STOCK_WINDOW_ONLY.get() {
+            d.map_host(WC_WINDOW, &mut dram.0[..0x40_0000], 3);
+        }
         d.map(0x9c05_6000, 0x1000, 1);
         d.map(0x9c10_0000, 0x20000, 1);
         d.map(0x9c20_0000, 0x4000, 3);
@@ -596,7 +651,7 @@ impl Board {
         assert_eq!(d.run(STOCK_SPEAKER_MODE, 0, &[]), 0);
         assert_eq!(d.run(STOCK_EQ_PRESET, 0, &[]), 0);
         assert_eq!(d.run(STOCK_SUB_ENABLED, 0, &[]), 0);
-        Self { d, state, ui }
+        Self { d, state, ui, _dram: dram }
     }
 
     fn init(image: &[u8], state: u32) -> Self {
@@ -848,6 +903,10 @@ impl Board {
         for (i, v) in [kind, 0, key, held_ms].into_iter().enumerate() {
             assert_eq!(read_u32(&msg, i * 4), v);
         }
+    }
+
+    fn stock_key(&self, key: u32, held_ms: u32) {
+        self.forward_key(5, key, held_ms);
     }
 
     fn tap(&self, ms: u32, x: u32, y: u32) {
@@ -1464,54 +1523,123 @@ fn volume_osd(image: &[u8], state: u32, avh_call: u32) -> String {
 }
 
 fn early_stock_touch(image: &[u8], state: u32) -> String {
-    // Case A: touch DOWN during the 2000ms grace period while stock Home is on screen.
+    const AV_MENU_OPEN: u32 = 0xa058_5d5c;
+    const AV_MENU_ALPHA: u32 = 0xa053_26e0;
+    // Every early sample must still reach Pioneer unchanged.
+    let sample = |b: &Board, ms: u32, kind: u32| {
+        b.produce(kind, 240, 240);
+        b.d.put(TICK_MS, ms);
+        b.forward(kind);
+        b.tick(ms);
+    };
+
+    // Case A: a tap during the 2000 ms grace period only restarts the wait.
     let b = Board::init(image, state);
     b.tick(1000);
     assert_eq!(b.s(TRACKING), 1);
-    assert_eq!(b.s(FOCUS), 0);
-    assert_eq!(b.s(VISIBLE), 0);
-    b.produce(0, 240, 240);
-    b.d.put(TICK_MS, 1500);
-    b.forward(0);
-    b.produce(1, 240, 240);
-    b.d.put(TICK_MS, 1540);
-    b.forward(1);
-    b.tick(1540);
-    assert_eq!(b.s(DISABLED), 1);
-    assert_eq!(b.s(ARENA), 0, "state.arena must stay NULL after early stock selection");
-    assert_eq!(b.s(FOCUS), 0);
-    assert_eq!(b.d.get(HEAP_BRK), RESERVED_END);
-    b.assert_arena_pristine("early touch bypass");
-    b.tick(4000);
-    assert_eq!(b.s(FOCUS), 0);
-    assert_eq!(b.s(ARENA), 0);
-    b.assert_arena_pristine("post-grace after early touch bypass");
+    sample(&b, 1500, 0);
+    sample(&b, 1540, 1);
+    assert_eq!((b.s(DISABLED), b.s(FOCUS), b.s(ARENA)), (0, 0, 0));
+    b.tick(3539);
+    assert_eq!(b.s(FOCUS), 0, "opened before Home was idle for 2000 ms after the tap");
+    b.assert_arena_pristine("grace period restarted by a tap");
     b.present(0, false);
+    b.tick(3540);
+    assert_ne!(b.s(FOCUS), 0, "one tap cancelled automatic opening");
+    b.present(1, true);
+    assert_eq!((b.s(DISABLED), b.s(VISIBLE)), (0, 1));
+    b.check_stack();
+
+    // Case B: a 3000 ms hold is the recovery bypass, including across a clock
+    // wrap. Nothing may open under the finger or for the rest of the boot.
+    for start in [1500, u32::MAX - 1000] {
+        let b = Board::init(image, state);
+        b.tick(start.wrapping_sub(500));
+        for held in (0..3000).step_by(125) {
+            sample(&b, start.wrapping_add(held), 0);
+            assert_eq!((b.s(DISABLED), b.s(FOCUS)), (0, 0), "changed after holding {held} ms");
+        }
+        sample(&b, start.wrapping_add(3000), 0);
+        assert_eq!(b.s(DISABLED), 1, "recovery hold did not keep Pioneer");
+        sample(&b, start.wrapping_add(3040), 1);
+        b.tick(start.wrapping_add(9000));
+        b.stock_key(14, 1000);
+        b.tick(start.wrapping_add(9100));
+        assert_eq!((b.s(FOCUS), b.s(ARENA)), (0, 0));
+        assert_eq!(b.d.get(HEAP_BRK), RESERVED_END);
+        b.assert_arena_pristine("recovery hold");
+        b.present(0, false);
+        b.d.put(AV_MENU_OPEN, 1);
+        b.d.put(AV_MENU_ALPHA, 0xff);
+        b.present(1, false);
+    }
+
+    // Case C: separate taps, and contacts whose release was lost, never add
+    // up to a hold.
+    let b = Board::init(image, state);
+    b.tick(1000);
+    for i in 0..30 {
+        sample(&b, 1200 + i * 200, 0);
+        sample(&b, 1260 + i * 200, 1);
+    }
+    for i in 0..8 {
+        sample(&b, 7200 + i * 600, 0);
+    }
+    assert_eq!((b.s(DISABLED), b.s(FOCUS)), (0, 0));
+    b.tick(13400);
+    assert_ne!(b.s(FOCUS), 0);
+
+    // Case D: a tap after OPEN but before the first frame withdraws that frame.
+    let b = Board::init(image, state);
+    b.start();
+    assert_ne!(b.s(FOCUS), 0);
+    assert_eq!(b.s(VISIBLE), 0);
+    for (ms, kind) in [(3050, 0), (3090, 1)] {
+        b.produce(kind, 240, 240);
+        b.d.put(TICK_MS, ms);
+        b.forward(kind);
+    }
+    // The compositor can run before the next UI pass.
+    b.present(0, false);
+    assert_eq!(b.s(VISIBLE), 0);
+    b.tick(3100);
+    assert_eq!((b.s(DISABLED), b.s(FOCUS), b.s(SURFACE)), (0, 0, 0));
     b.present(1, false);
-    b.produce(0, 240, 240);
-    b.forward(0);
+    b.tick(3200);
+    b.tick(5199);
+    assert_eq!(b.s(FOCUS), 0);
+    b.tick(5200);
+    assert_ne!(b.s(FOCUS), 0, "a tap before the first frame cancelled opening");
+    b.present(0, true);
 
-    // Case B: touch DOWN after OPEN (FOCUS != 0) but BEFORE first present() sets VISIBLE == 1.
-    let b2 = Board::init(image, state);
-    b2.start();
-    assert_ne!(b2.s(FOCUS), 0);
-    assert_eq!(b2.s(VISIBLE), 0);
-    b2.produce(0, 240, 240);
-    b2.d.put(TICK_MS, 3050);
-    b2.forward(0);
-    b2.produce(1, 240, 240);
-    b2.d.put(TICK_MS, 3090);
-    b2.forward(1);
-    // Compositor runs before UI drain: must respect bypass and leave stock pixels untouched.
-    b2.present(0, false);
-    assert_eq!(b2.s(VISIBLE), 0);
-    b2.tick(3100);
-    assert_eq!(b2.s(DISABLED), 1);
-    assert_eq!(b2.s(FOCUS), 0);
-    assert_eq!(b2.s(SURFACE), 0);
-    b2.present(1, false);
+    // Case E: while an early touch holds Material back, the AV menu button and
+    // long HOME open it at once. Without that touch they stay with Pioneer.
+    for button in [true, false] {
+        let b = Board::init(image, state);
+        b.d.put(AV_MENU_OPEN, 1);
+        b.d.put(AV_MENU_ALPHA, 0xff);
+        b.tick(1000);
+        b.present(0, false);
+        b.stock_key(14, 1000);
+        sample(&b, 1500, 0);
+        sample(&b, 1540, 1);
+        b.present_pioneer_home(1);
+        if button {
+            b.dispatch_swallowed(1700, 0, 519, 412);
+            b.tick(1700);
+            assert_eq!(b.s(FOCUS), 0);
+            b.dispatch_swallowed(1760, 1, 519, 412);
+        } else {
+            b.stock_key(14, 0);
+            b.dispatch_raw_swallowed(1760, 5, 14, 1000);
+        }
+        b.tick(1760);
+        assert_ne!(b.s(FOCUS), 0, "return control ignored (button: {button})");
+        assert_eq!((b.s(DISABLED), b.s(PAGE)), (0, 0));
+        b.present(0, true);
+    }
 
-    "Early stock touch selection (during grace period and pre-first-present) forwards to stock and retires cleanly.".into()
+    "Early taps reach Pioneer and restart the 2000 ms wait, the AV menu button and long HOME work meanwhile, and only a 3000 ms hold keeps Pioneer for the boot.".into()
 }
 
 fn timeouts_and_clock_wrap(image: &[u8], state: u32) -> String {
@@ -2090,12 +2218,24 @@ fn popup_and_camera_mid_frame(image: &[u8], state: u32) -> String {
     let mut ms = 3300u32;
 
     // Helper: run mid-frame owner switch at the 2nd stock_window (0x325dc8) call in avh_present.
-    let run_mid_frame = |site: usize,
+    // The first frame of a grant keeps stock's pixels and hands them straight
+    // back. Later ones overwrite them, so the slot must wait for a redraw.
+    let run_mid_frame = |first: bool,
+                         site: usize,
                          seed: u32,
                          label: &str,
                          mutate: &dyn Fn(&Board),
                          restore_owner: &dyn Fn(&Board),
                          ms: &mut u32| {
+        if first {
+            *ms += 50;
+            b.release(*ms);
+            *ms += 50;
+            b.tick(*ms);
+            *ms += 2000;
+            b.tick(*ms);
+            assert_ne!(b.s(FOCUS), 0, "{label}: no new grant");
+        }
         let slot = b.d.get(BACK_SLOT);
         let front = FRAMES[1 - slot as usize];
         let front_before = b.d.bytes(front, PIXELS);
@@ -2115,25 +2255,46 @@ fn popup_and_camera_mid_frame(image: &[u8], state: u32) -> String {
         assert_eq!(b.s(BUSY), 0, "{label}: busy leaked");
         assert_eq!(b.s(VISIBLE), 0, "{label}: visible must clear on mid-frame owner switch");
         assert_eq!(b.s(LOST), 1, "{label}: lost must be set");
-        assert_eq!(b.s(SURFACE), 0, "{label}: surface pointer must be cleared");
-        assert_eq!(b.d.get(FRONT_SLOT), slot, "{label}: stock_present must flip restored buffer");
-        assert_eq!(b.d.get(BACK_SLOT), 1 - slot);
-        assert_eq!(b.d.get(PENDING), 0);
         assert!(b.d.bytes(front, PIXELS) == front_before, "{label}: modified active front buffer");
-        assert!(
-            b.d.bytes(FRAMES[slot as usize], PIXELS) == stock_back,
-            "{label}: failed to restore original stock pixels byte-for-byte"
-        );
+        if first {
+            assert_eq!(b.s(SURFACE), 0, "{label}: surface pointer must be cleared");
+            assert_eq!(b.d.get(FRONT_SLOT), slot, "{label}: stock_present must flip restored buffer");
+            assert_eq!(b.d.get(BACK_SLOT), 1 - slot);
+            assert_eq!(b.d.get(PENDING), 0);
+            assert!(
+                b.d.bytes(FRAMES[slot as usize], PIXELS) == stock_back,
+                "{label}: failed to restore original stock pixels byte-for-byte"
+            );
+        } else {
+            assert_eq!(b.d.get(BACK_SLOT), slot, "{label}: flipped a lost Material frame");
+            assert_eq!(b.d.get(PENDING), 1, "{label}: dropped stock's pending flip");
+            let pc = PRESENT[site];
+            assert_eq!(b.call(pc, pc + 4, &[0]), 1);
+            assert_eq!(b.d.get(BACK_SLOT), slot, "{label}: retry flipped stale Material");
+            assert!(b.d.bytes(front, PIXELS) == front_before, "{label}: modified active front buffer");
+        }
 
         // UI drain must cleanly release while camera/popup owns display.
         *ms += 50;
         b.tick(*ms);
         assert_eq!(b.s(FOCUS), 0, "{label}: focus not released on drain");
         assert_eq!(b.s(VISIBLE), 0);
-        assert_eq!(b.s(LOST), 0);
+        // The half-written slot stays blocked until stock may redraw it.
+        let held = !first && b.d.get(REDRAW_INHIBIT) != 0;
+        assert_eq!(b.s(LOST), u32::from(held), "{label}");
         assert_eq!(b.s(SURFACE), 0);
         b.produce(0, 240, 240);
         b.forward(0);
+        if !first {
+            // The drain asked stock to redraw. Its frame passes untouched.
+            let fresh = stock_pattern(seed ^ 0x5a5a_5a5a);
+            b.d.write(FRAMES[slot as usize], &fresh);
+            b.d.put(PENDING, 1);
+            let pc = PRESENT[site];
+            assert_eq!(b.call(pc, pc + 4, &[0]), 1);
+            assert_eq!(b.d.get(FRONT_SLOT), slot, "{label}: fresh priority frame blocked");
+            assert!(b.d.bytes(FRAMES[slot as usize], PIXELS) == fresh, "{label}: overwrote a priority frame");
+        }
 
         // Restore Home ownership and confirm clean recovery + pixel-exact re-render.
         restore_owner(&b);
@@ -2145,51 +2306,57 @@ fn popup_and_camera_mid_frame(image: &[u8], state: u32) -> String {
         assert!(recovered == expected_home, "{label}: recovered Home pixels differ from clean Home");
     };
 
-    // Case A: camera (ID 17) mid-frame at 2nd stock_window call on PRESENT[0].
-    run_mid_frame(
-        0,
-        0x1111_0001,
-        "camera mid-frame (ID 17)",
-        &|board| board.d.put(TOP, 17),
-        &|board| board.d.put(TOP, 43),
-        &mut ms,
-    );
+    for first in [true, false] {
+        // Case A: camera (ID 17) mid-frame at 2nd stock_window call on PRESENT[0].
+        run_mid_frame(
+            first,
+            0,
+            0x1111_0001,
+            "camera mid-frame (ID 17)",
+            &|board| board.d.put(TOP, 17),
+            &|board| board.d.put(TOP, 43),
+            &mut ms,
+        );
 
-    // Case B: popup stacked above Home root in window manager (ID stays 43, depth=2, top!=ROOT) on PRESENT[1].
-    run_mid_frame(
-        1,
-        0x2222_0002,
-        "popup window stack mid-frame (depth=2)",
-        &|board| {
-            board.d.put(WM_DEPTH, 2);
-            board.d.put(WM_STACK_BASE + 4, ROOT + 0x100);
-        },
-        &|board| {
-            board.d.put(WM_DEPTH, 1);
-            board.d.put(WM_STACK_BASE + 4, 0);
-        },
-        &mut ms,
-    );
+        // Case B: popup stacked above Home root in window manager (ID stays 43, depth=2, top!=ROOT) on PRESENT[1].
+        run_mid_frame(
+            first,
+            1,
+            0x2222_0002,
+            "popup window stack mid-frame (depth=2)",
+            &|board| {
+                board.d.put(WM_DEPTH, 2);
+                board.d.put(WM_STACK_BASE + 4, ROOT + 0x100);
+            },
+            &|board| {
+                board.d.put(WM_DEPTH, 1);
+                board.d.put(WM_STACK_BASE + 4, 0);
+            },
+            &mut ms,
+        );
 
-    // Case C: popup logical window ID (e.g. ID 50) mid-frame at 2nd stock_window call on PRESENT[0].
-    run_mid_frame(
-        0,
-        0x3333_0003,
-        "popup logical ID mid-frame (ID 50)",
-        &|board| board.d.put(TOP, 50),
-        &|board| board.d.put(TOP, 43),
-        &mut ms,
-    );
+        // Case C: popup logical window ID (e.g. ID 50) mid-frame at 2nd stock_window call on PRESENT[0].
+        run_mid_frame(
+            first,
+            0,
+            0x3333_0003,
+            "popup logical ID mid-frame (ID 50)",
+            &|board| board.d.put(TOP, 50),
+            &|board| board.d.put(TOP, 43),
+            &mut ms,
+        );
 
-    // Case D: redraw inhibit flag mid-frame at 2nd stock_window call on PRESENT[1].
-    run_mid_frame(
-        1,
-        0x4444_0004,
-        "redraw inhibit mid-frame",
-        &|board| board.d.put(REDRAW_INHIBIT, 1),
-        &|board| board.d.put(REDRAW_INHIBIT, 0),
-        &mut ms,
-    );
+        // Case D: redraw inhibit flag mid-frame at 2nd stock_window call on PRESENT[1].
+        run_mid_frame(
+            first,
+            1,
+            0x4444_0004,
+            "redraw inhibit mid-frame",
+            &|board| board.d.put(REDRAW_INHIBIT, 1),
+            &|board| board.d.put(REDRAW_INHIBIT, 0),
+            &mut ms,
+        );
+    }
 
     // Case E: camera switch occurring during stock_present (at 3rd stock_window call).
     let stock_back = stock_pattern(0x5555_0005);
@@ -2253,7 +2420,6 @@ fn mid_frame_busy_stale_flip(image: &[u8], state: u32) -> String {
         assert_eq!(res, 1, "{label}: 1st avh_present return value");
         assert_eq!(b.s(BUSY), 0, "{label}: busy leaked after 1st avh_present");
         assert_eq!(b.s(VISIBLE), 0, "{label}: visible stayed 1 after mid-copy busy");
-        assert_eq!(b.s(SURFACE), 0, "{label}: surface not cleared after mid-copy busy");
         assert_eq!(b.d.get(BACK_SLOT), slot, "{label}: flipped slot while accelerator was busy");
         assert!(b.d.bytes(front, PIXELS) == front_before, "{label}: active front buffer modified during 1st call");
         assert!(b.d.bytes(SERVICE_SLOT, PIXELS) == svc_guard, "{label}: service slot modified during 1st call");
@@ -3526,6 +3692,43 @@ fn main() {
             Box::new(|img, st, _, _| residual_slot_and_service_safety(img, st)),
         ),
         ("direct-flip", Box::new(|img, st, _, _| direct_flip(img, st))),
+        (
+            "window-mapping",
+            Box::new(|img, st, _, _| native_display::window_mapping(img, st)),
+        ),
+        ("neon-gate", Box::new(|img, st, _, _| native_display::neon_gate(img, st))),
+        (
+            "slot-damage",
+            Box::new(|img, st, _, _| native_display::slot_damage(img, st)),
+        ),
+        (
+            "slot-damage/stock-window",
+            Box::new(|img, st, _, _| on_stock_window(|| native_display::slot_damage(img, st))),
+        ),
+        (
+            "lost-partial-copy",
+            Box::new(|img, st, _, _| native_display::lost_partial_copy(img, st)),
+        ),
+        (
+            "lost-partial-copy/stock-window",
+            Box::new(|img, st, _, _| on_stock_window(|| native_display::lost_partial_copy(img, st))),
+        ),
+        (
+            "direct-flip/stock-window",
+            Box::new(|img, st, _, _| on_stock_window(|| direct_flip(img, st))),
+        ),
+        (
+            "popup-camera-mid-frame/stock-window",
+            Box::new(|img, st, _, _| on_stock_window(|| popup_and_camera_mid_frame(img, st))),
+        ),
+        (
+            "residual-slot/stock-window",
+            Box::new(|img, st, _, _| on_stock_window(|| residual_slot_and_service_safety(img, st))),
+        ),
+        (
+            "compact-priority-crop/stock-window",
+            Box::new(|img, st, _, _| on_stock_window(|| native_crop::crop(img, st))),
+        ),
         (
             "delayed-contact-queue",
             Box::new(|img, st, _, _| delayed_contact_release_and_queue_contention(img, st)),

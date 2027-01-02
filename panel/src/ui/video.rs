@@ -262,11 +262,9 @@ impl Frame {
         for (i, &(index, name, note)) in entries.iter().enumerate() {
             let on = mode == FIT_CODES[index];
             let hit = Area(114 + i as i32 * stride, 154, stride - 12, 214);
-            let (opacity, lift) = self.motion.settings_reveal(1 + i);
-            let c = t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + lift, hit.2, hit.3);
-            self.p.block(r, 26, if on { c.shade } else { c.rail });
-            let ink = if on { c.on_shade } else { c.text };
+            let r = hit;
+            self.p.block(r, 26, if on { t.shade } else { t.rail });
+            let ink = if on { t.on_shade } else { t.text };
             if on {
                 self.p.icon(Icon::Check, r.0 + r.2 - 26, r.1 + 26, 24, ink);
             }
@@ -276,7 +274,7 @@ impl Frame {
             self.p.block(
                 Area(cx - w / 2, r.1 + 39, w, 60),
                 5,
-                if on { c.shade } else { c.rail },
+                if on { t.shade } else { t.rail },
             );
             self.p
                 .dot(cx, r.1 + 69, if index >= 2 { 24. } else { 14. }, ink);
@@ -285,7 +283,7 @@ impl Frame {
                 Area(r.0, r.1 + 156, r.2, 36),
                 note,
                 16,
-                if on { ink } else { c.hint },
+                if on { ink } else { t.hint },
             );
             self.cmd(hit, Command::Choose("zoom", index as i16));
         }
@@ -300,9 +298,8 @@ impl Frame {
                 226,
                 68,
             );
-            let (opacity, lift) = self.motion.settings_reveal(1 + i / 3);
-            let t = self.p.t.reveal(opacity);
-            let r = Area(hit.0, hit.1 + 4 + lift, hit.2, hit.3 - 8);
+            let t = self.p.t;
+            let r = Area(hit.0, hit.1 + 4, hit.2, hit.3 - 8);
             let on = value == Ok(i as i16);
             self.p.block(r, 18, if on { t.shade } else { t.rail });
             if on {

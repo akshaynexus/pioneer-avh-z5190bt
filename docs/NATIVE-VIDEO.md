@@ -4,11 +4,15 @@ On the India AVH-Z5190BT with the native Material controller, park with the brak
 
 Photo interval is a separate receiver-wide setting. Choose **5 seconds**, **10 seconds**, **15 seconds** or **Manual**. For screen fit, select the actual video or photo source first. The portable gallery uses its own local preference. Material does not change parental PINs or enforce DVD ratings.
 
+## Composite AV
+
+When the AV input is selectable, an **AV** button appears at the top of Sources. It asks Pioneer for the input (`0x203d2ab4` with request 9, source 13) and Material stays on screen. Material has no video surface, so the picture stays in Pioneer’s window 3. Tap **Open video in Pioneer** to see it. That button replaces the clock while AV is playing. Pioneer applies its own parking rules to the picture. **Off** ends the source. See [AV and AUX routing](SOURCE-ROUTING.md).
+
 ## 8.11 controller contract
 
 [Material](../panel/src/ui/video.rs) dispatches an explicit edit with the requested value and a stamp of the last reported value, front input and disc form. The [controller](../panel/port/avh811/video.h) checks its grant, model, source, brake and idle Auto EQ, validates both values and samples the receiver again before sending. DVD operations require a present, active and stable disc. Readback determines the displayed selection. Losing the source or brake during a press cancels it.
 
-The 500-byte telemetry record contains subtitle, audio and menu language words at bytes 440, 442 and 444, followed by aspect, angle icon, autoplay and photo interval at bytes 446 to 449. Zero is unavailable. Language values use packed decimal bytes in the outgoing order, e.g. `05 14`. Menu IDs and addresses below refer to the unmodified CVJ2791-G controller.
+The 512-byte telemetry record contains subtitle, audio and menu language words at bytes 440, 442 and 444, followed by aspect, angle icon, autoplay and photo interval at bytes 446 to 449. Zero is unavailable. Language values use packed decimal bytes in the outgoing order, e.g. `05 14`. Menu IDs and addresses below refer to the unmodified CVJ2791-G controller.
 
 | Setting | Stock selector | Packet |
 | --- | --- | --- |

@@ -496,6 +496,7 @@ fn native_drag_delta_matches_full_frame_and_targets() {
         let x = 128 + 54 * band;
         m.input(f, Input::Down(x, 141), 10).unwrap();
         for (i, y) in [117, 93, 157, 189, 149, 141, 109].into_iter().enumerate() {
+            m.take_dirty(f, m.generation).unwrap();
             m.input(f, Input::Move(x, y), 30 + i as u32 * 30).unwrap();
             let expected = m.panel.preview(m.touch.preview());
             let frame = m.frame.as_ref().unwrap();
@@ -510,11 +511,104 @@ fn native_drag_delta_matches_full_frame_and_targets() {
             assert_eq!(diff, None, "Band {band}, y={y}");
             assert_eq!(frame.hits, expected.hits);
             if i == 1 {
-                assert_eq!(m.dirty_rect(f, m.generation), Ok([101, 13, 812, 397]));
+                // The neighboring bands, the gain readout and its slider.
+                let d = m.take_dirty(f, m.generation).unwrap().pixels();
+                assert!(d < 840 * 480 * 16 / 100, "Band {band}: {d} pixels");
             }
         }
         m.input(f, Input::Cancel, 300).unwrap();
     }
+}
+
+/// The controller copies nothing outside the reported area. Replay it like the
+/// two display slots do, each updated every other frame.
+#[test]
+fn native_dirty_area_covers_every_changed_pixel() {
+    struct Slots {
+        px: [Vec<u8>; 2],
+        stale: [Dirty; 2],
+        shown: u32,
+        partial: usize,
+    }
+    impl Slots {
+        fn show(&mut self, m: &mut Home, label: &str) {
+            if m.generation == self.shown {
+                return;
+            }
+            let d = m.take_dirty(m.focus, m.generation).unwrap();
+            assert_eq!(m.take_dirty(m.focus, m.generation), Ok(Dirty::default()));
+            self.shown = m.generation;
+            for s in &mut self.stale {
+                s.add_all(d);
+            }
+            self.px.swap(0, 1);
+            self.stale.swap(0, 1);
+            let stale = core::mem::take(&mut self.stale[0]);
+            self.partial += usize::from(stale.pixels() < 840 * 480);
+            let now = m.frame.as_ref().unwrap().p.pixels.data();
+            for [x0, y0, x1, y1] in stale.rects().map(|r| r.map(usize::from)) {
+                for y in y0..y1 {
+                    let row = (y * 840 + x0) * 4..(y * 840 + x1) * 4;
+                    self.px[0][row.clone()].copy_from_slice(&now[row]);
+                }
+            }
+            let bad = self.px[0].iter().zip(now).position(|(a, b)| a != b);
+            assert_eq!(
+                bad.map(|n| (n / 4 % 840, n / 4 / 840)),
+                None,
+                "{label}: stale pixel after {stale:?}"
+            );
+        }
+    }
+    let mut m = native_opened();
+    let f = m.focus;
+    let mut slots = Slots {
+        px: [vec![0; 840 * 480 * 4], vec![0; 840 * 480 * 4]],
+        stale: [Dirty::default(); 2],
+        shown: 0,
+        partial: 0,
+    };
+    let mut ms = 100;
+    m.anim_tick(f, ms).unwrap();
+    slots.show(&mut m, "open");
+    let mut seed = 0x2545_f491u32;
+    for step in 0..240 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        // Mostly content, and every fourth touch on the rail.
+        let x = if step % 4 == 0 { 58 } else { 100 + seed % 716 } as u16;
+        let y = (4 + (seed >> 12) % 472) as u16;
+        if m.focus != f {
+            break;
+        }
+        m.input(f, Input::Down(x, y), ms).unwrap();
+        if seed & 1 == 0 {
+            slots.show(&mut m, "down");
+        }
+        for i in 1..=(seed >> 28) % 4 {
+            ms += 17;
+            let y = (u32::from(y) + 9 * i).min(478) as u16;
+            m.input(f, Input::Move(x, y), ms).unwrap();
+            slots.show(&mut m, "move");
+        }
+        ms += 30;
+        m.input(f, Input::Up(x, y), ms).unwrap();
+        if seed & 2 == 0 {
+            slots.show(&mut m, "up");
+        }
+        for i in 0..14 {
+            ms += 17;
+            m.anim_tick(f, ms).unwrap();
+            // A slow copy misses some ticks.
+            if (seed >> (i % 16)) & 3 != 0 {
+                slots.show(&mut m, "animation");
+            }
+        }
+        // Discard queued receiver work, as the controller does each drain.
+        m.native_actions.clear();
+    }
+    assert!(slots.partial > 200, "only {} partial copies", slots.partial);
 }
 
 #[test]
@@ -573,15 +667,23 @@ fn native_rail_highlight_cancels_and_animation_settles_exactly() {
     let mut m = native_opened();
     let f = m.focus;
     let before = m.frame.as_ref().unwrap().p.pixels.data().to_vec();
+    assert_eq!(m.take_dirty(f, m.generation), Ok(Dirty::full()));
     assert_eq!(m.anim_tick(f, 1), Ok(0));
     assert_eq!(m.input(f, Input::Down(58, 144), 10), Ok(FRAME));
-    assert_eq!(m.dirty_rect(f, m.generation), Ok([22, 98, 94, 190]));
+    let d = m.take_dirty(f, m.generation).unwrap();
+    assert_eq!(d.rects(), [[22, 98, 94, 190], [0; 4], [0; 4]]);
     assert!(m.frame.as_ref().unwrap().p.pixels.data() != before);
     assert_eq!(m.input(f, Input::Cancel, 20), Ok(FRAME));
     assert!(m.frame.as_ref().unwrap().p.pixels.data() == before);
     hit(&mut m, Act::Show(Page::Light), 30);
+    assert_eq!(m.take_dirty(f, m.generation), Ok(Dirty::full()));
     assert_eq!(m.anim_tick(f, 60), Ok(1));
-    assert_eq!(m.dirty_rect(f, m.generation), Ok([0, 0, 820, 480]));
+    // The sliding page, then the two rail destinations that changed.
+    let d = m.take_dirty(f, m.generation).unwrap();
+    assert_eq!(
+        d.rects(),
+        [[96, 0, 820, 480], [20, 0, 96, 96], [20, 288, 96, 384]]
+    );
     assert_eq!(m.anim_tick(f, 300), Ok(2));
     assert!(m.frame.as_ref().unwrap().p.pixels.data() == m.panel.render().p.pixels.data());
     let (x, y) = m.frame.as_ref().unwrap().center(Act::Contrast).unwrap();
@@ -594,7 +696,7 @@ fn native_rail_highlight_cancels_and_animation_settles_exactly() {
     assert!(m.frame.as_ref().unwrap().p.pixels.data() == m.panel.render().p.pixels.data());
 }
 
-fn check_motion_pixels(m: &Home) {
+pub(super) fn check_motion_pixels(m: &Home) {
     let expected = m.panel.render();
     let actual = m.frame.as_ref().unwrap();
     let mismatch = actual
@@ -636,10 +738,8 @@ fn native_page_motion_matches_fresh_render_in_both_directions() {
         assert_eq!(m.panel.motion.content_offset(), initial, "tap {i}");
         if (1..=4).contains(&i) {
             assert!(m.panel.motion.settings_active);
-            assert!(m.motion_patch.area().is_none());
-        } else {
-            assert!(m.motion_patch.area().is_some(), "uncached tap {i}");
         }
+        assert!(m.motion_patch.area().is_some(), "uncached tap {i}");
         check_motion_pixels(&m);
         let mut previous = initial;
         let mut changes = 0;
@@ -671,9 +771,6 @@ fn settings_motion_tracks_depth_and_quick_reversals_keep_touch_targets() {
     let initial = m.frame.as_ref().unwrap().center(eq);
     m.anim_tick(f, 80).unwrap();
     assert_eq!(initial, m.frame.as_ref().unwrap().center(eq));
-    let motion = m.panel.motion;
-    assert!(motion.settings_reveal(1).0 > motion.settings_reveal(4).0);
-    assert!(motion.settings_reveal(1).1 < motion.settings_reveal(4).1);
     check_motion_pixels(&m);
     hit(&mut m, eq, 90);
     assert!(m.panel.motion.content_offset().0 > 0);
@@ -4030,7 +4127,7 @@ fn cover_focus_settles_and_theme_follows_the_current_item_off_player() {
         artist: [0; 96],
     };
     assert_eq!(m.playback(f, now), Ok(FRAME));
-    // Checkerboard blocks make it possible to distinguish the softened edge.
+    // Checkerboard blocks make it possible to see the cover through its veil.
     let checker =
         [0x00, 0xf8, 0x00, 0x00, 0x44, 0x11, 0x44, 0x11].repeat(crate::artwork::BYTES / 8);
     assert_eq!(m.cover(f, now.session, 1, &checker), Ok(FRAME));
@@ -4050,7 +4147,8 @@ fn cover_focus_settles_and_theme_follows_the_current_item_off_player() {
     assert_eq!(m.anim_tick(f, 545), Ok(2));
     assert_eq!(m.anim_tick(f, 560), Ok(0));
     assert_ne!(pixel(&m, 203, 201), soft);
-    assert_ne!(pixel(&m, 383, 98), ambient);
+    // The colors around the cover are final from the first frame.
+    assert_eq!(pixel(&m, 383, 98), ambient);
     check_motion_pixels(&m);
     let primary = m.frame.as_ref().unwrap().p.t.key;
     assert_ne!(primary, original);
