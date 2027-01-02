@@ -10,12 +10,13 @@ fail(){ echo "$*" >&2; exit 1; }
 
 # find does not follow links, but the shell traverses the fixed parents of
 # globs and explicit vendor paths before find sees them.
-for dir in tools drivers drivers/aic8800 third_party third_party/livi third_party/livi/iap2-mfi; do
+for dir in tools tools/real-adapter drivers drivers/aic8800 third_party third_party/livi third_party/livi/iap2-mfi; do
     [[ -d $dir && ! -L $dir ]] || fail "Missing or linked source directory: $dir"
 done
 trees=(docs drivers/lts src controls state radio-check panel prototype audio receiver wireless viewer progress fixtures linux-dap
     third_party/{material,bluez,libm,musl} third_party/livi/{src,sdp,iap2-mfi/src})
-files=(drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,avh-wireless.json,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh}
+files=(drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,avh-wireless.json,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh,unit-abi.config,unit-abi.patch,unit_abi.c}
+    tools/real-adapter/{README.md,aap-host.c,aap-media.c,attach.c,bluetooth.py,bridge.c,build.sh,init,relay.c,run.sh,screen.c,screen.h}
     .gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md todo.md build.sh
     tools/benchmark-report.py tools/test-benchmark-report.py tools/alignment-check.c tools/pairing-check.c tools/phone-volume-check.c tools/prefs-check.c tools/kernel-workload.c tools/stream-sink.c drivers/S60material drivers/COPYING third_party/livi/{NOTICE,LICENSE,Cargo.toml,Cargo.lock,iap2-mfi/Cargo.toml})
 for path in "${trees[@]}"; do
@@ -24,7 +25,7 @@ done
 for path in "${files[@]}"; do
     [[ -f $path && ! -L $path ]] || fail "Missing or linked source file: $path"
 done
-for path in tools/controller-window.c tools/firmware-vm.c tools/vm-bench.h tools/vm-profile.h tools/*.rs tools/*.sh tools/*.mk tools/*.txt drivers/*.sh drivers/*.mk drivers/*.txt drivers/*SHA256SUMS; do
+for path in tools/controller-window.c tools/firmware-vm.c tools/vm-bench.h tools/vm-bluetooth.h tools/vm-projection.h tools/vm-profile.h tools/*.rs tools/*.sh tools/*.mk tools/*.txt drivers/*.sh drivers/*.mk drivers/*.txt drivers/*SHA256SUMS; do
     if [[ -f $path && ! -L $path ]]; then files+=("$path"); fi
 done
 
@@ -73,7 +74,7 @@ select_files(){
             drivers/lts/guest-init|drivers/lts/avh.config|drivers/lts/board/*.dts|drivers/lts/board/*.dtsi|drivers/lts/*.patch|drivers/lts/*/Kbuild|\
             drivers/lts/port-report.py|drivers/lts/test-port-report.py|\
             drivers/lts/*/Kconfig|drivers/lts/*/Makefile|drivers/aic8800/firmware.list|drivers/aic8800/S75avh-wifi|\
-            drivers/aic8800/linux-3.14-usb.patch|drivers/aic8800/avh-wireless.json|drivers/aic8800/*.py|tools/benchmark-report.py|tools/test-benchmark-report.py|\
+            drivers/aic8800/linux-3.14-usb.patch|drivers/aic8800/unit-abi.config|drivers/aic8800/unit-abi.patch|tools/real-adapter/init|tools/real-adapter/bluetooth.py|drivers/aic8800/avh-wireless.json|drivers/aic8800/*.py|tools/benchmark-report.py|tools/test-benchmark-report.py|\
             .gitignore|linux-dap/Makefile|fixtures/avh-settings.json|fixtures/android-board.example.json|\
             fixtures/*-sysfs/*/.keep|fixtures/sample-sysfs/*/device|fixtures/sample-sysfs/*/vendor|\
             fixtures/openjoc/timestamps.ec3|state/pages.json|state/coverage.json|\

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Emulated receiver: the firmware's own filesystem, modules, watcher and
+# wireless receiver. Only the adapter's USB cable and the phone's Bluetooth
+# channel come from the computer running it.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm; mount -t devpts devpts /dev/pts
+for d in /tmp /var /media; do mount -t tmpfs tmpfs $d; done
+mkdir -p /var/run /var/log /var/lock /var/tmp /var/lib/misc
+exec </dev/console >/dev/console 2>&1
+echo 8 > /proc/sys/kernel/printk
+host=10.0.2.2
+for a in $(cat /proc/cmdline); do case "$a" in AVH_*=*) export "$a" ;; esac; done
+extra=/lib/modules/3.14.19/extra
+# The Linux 6 add-on puts its modules in the same place. Its network card,
+# unlike the one in Linux 3.14, is a module.
+for m in $(cat $extra/first 2>/dev/null); do insmod $extra/$m.ko; done
+ifconfig lo 127.0.0.1 up; ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
+echo "EMU kernel $(uname -r), firmware files ready"
+insmod $extra/usbip-core.ko; insmod $extra/vhci-hcd.ko
+/emu/attach $host ${AVH_USB:-3241} 7 &
+/usr/bin/bluetooth $host ${AVH_BT:-3242} &
+/etc/init.d/S75avh-wifi start
+# Pioneer's Android Auto program waits for the phone's virtual USB accessory.
+: > /tmp/avh-virtual-usb
+AVH_SCREEN=${AVH_SCREEN:-3244} /emu/aap-host $host ${AVH_SCREEN:-3244} ${AVH_BT_ADDR:-} &
+: > /run/avh-wireless.log
+tail -n +1 -F /run/avh-wifi.log /run/avh-wireless.log 2>/dev/null | sed 's/^/LOG /' &
+last= n=0
+while :; do
+    sleep 1; n=$((n + 1))
+    now=$(cat /run/avh-wireless.status 2>/dev/null)
+    [ "$now" = "$last" ] || { echo "STATUS $now"; last=$now; }
+    net=$(echo $(ls /sys/class/net)); [ "$net" = "$oldnet" ] || { echo "EMU interfaces: $net"; oldnet=$net; }
+    [ $((n % 30)) -ne 0 ] || echo "EMU alive ${n}s $(grep MemFree /proc/meminfo)"
+    [ "$n" -lt "${AVH_SECONDS:-1000000000}" ] || { echo EMU-DONE; poweroff -f; }
+done

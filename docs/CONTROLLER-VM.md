@@ -103,6 +103,17 @@ Ordinary VM launches, tests, benchmarks, native builds and receiver firmware
 do not start the Mac reader. The accelerated VM test sends synthetic tracks
 to exercise the same guest playback, artwork, color and clearing paths.
 
+## Real Wi-Fi adapter and phone
+
+[The real-adapter emulator](../tools/real-adapter/README.md) joins this window
+to the receiver's Linux side, a USB Wi-Fi adapter plugged into the computer and
+the computer's own Bluetooth. Set `AVH_VM_BLUETOOTH` to the port of its
+Bluetooth service to use real phones in the window.
+
+`--wander SEED` taps at random through Material and the Pioneer screens and
+fails on a crash. `--script FILE` replays `tap X Y`, `wait MS`, `home` and
+`shot FILE.bmp` lines.
+
 ## Measure frame and touch timing
 
 Run one benchmark at a time with the host otherwise idle. Both use the same
@@ -202,7 +213,9 @@ establish physical audio output or fitness to flash.
   The table at `0x20d08754` maps this pair to AVH-Z5190BT. Synthetic
   messages 37 and 45 enter the guest queue at `0x203685dc`. The host
   supplies a Source OFF status and asks the guest to initialize its source
-  list, open Home (43) and dismiss Loading (71). These timings and messages
+  list, open the base window (21), open Home (43) and dismiss Loading (71).
+  Window 21 stays under every screen and receives Pioneer's system messages,
+  including Bluetooth pairing. These timings and messages
   are simulated inputs. The firmware allocates and draws the windows.
 * The host observes window requests at `0x2045ef48` and supplies the
   missing peer response through `0x20425a60` at idle. If the display

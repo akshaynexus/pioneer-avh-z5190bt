@@ -24,7 +24,7 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md todo.m
     fixtures/{avh-settings,android-board.example}.json fixtures/empty-sysfs/class/net/.keep
     fixtures/sample-sysfs/bus/sdio/devices/mmc1:0001:1/vendor fixtures/openjoc/timestamps.ec3
     tools/benchmark-report.py tools/test-benchmark-report.py tools/{bench-jobs.sh,test-bench-jobs.sh,compare-kernels.sh,compare-panels.sh,compare-controller.sh,compare-wireless.sh,compare-all.sh}
-    tools/{probe.rs,vm-profile.h,vm-bench.h,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
+    tools/{probe.rs,vm-profile.h,vm-bench.h,vm-bluetooth.h,vm-projection.h,build.mk,packages.txt,test-source.sh,alignment-check.c,pairing-check.c,phone-volume-check.c,prefs-check.c,kernel-workload.c,stream-sink.c}
     drivers/lts/{build.sh,jobs.sh,guest-init,wireless-init.sh,avh.config,usb-only.patch,usb/Makefile,board/Kbuild,board/Kconfig}
     drivers/lts/{port-report.py,test-port-report.py}
     drivers/lts/board/{avh-vexpress-v2p-ca9.dts,gerda-linux6.dtsi,gerda-boot-vm.dtsi,gerda-machine.c,check-guest.sh,vm.sh}
@@ -33,7 +33,8 @@ public=(.gitignore AGENTS.md Cargo.toml Cargo.lock README.md CHANGELOG.md todo.m
     drivers/lts/projection/{Cargo.toml,Cargo.lock,prepare.sh,prepare-cp.sh,src/main.rs,src/cp.rs,src/cp_wired.rs,vexpress.h,video/sink.c,video/reference.rs,audio/avh-phone-audio.c}
     drivers/lts/{isc/com-test.c,vpu/avc-moving.h,vpu/software-check.h}
     panel/src/surface/mapped.rs state/src/projection_input.rs receiver/platform/video_map.rs receiver/src/{projection,adapter}.rs
-    drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,avh-wireless.json,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh}
+    drivers/aic8800/{aic-modeswitch.c,firmware.list,avh-wifi-setup.sh,avh-wireless.json,S75avh-wifi,build.sh,README.md,linux-3.14-usb.patch,mock-usb.c,sizes.py,test-runtime.py,verify.py,vexpress.sh,unit-abi.config,unit-abi.patch,unit_abi.c}
+    tools/real-adapter/{README.md,aap-host.c,aap-media.c,attach.c,bluetooth.py,bridge.c,build.sh,init,relay.c,run.sh,screen.c,screen.h}
     drivers/{S60material,COPYING,SHA256SUMS,bluez.mk,build-reference.sh,LAB.txt}
     third_party/material/{symbols.ttf,roboto-400.woff2} third_party/bluez/COPYING.LIB
     third_party/libm/LICENSE.txt third_party/musl/COPYRIGHT

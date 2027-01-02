@@ -40,6 +40,7 @@ enum { WIDTH = 840, HEIGHT = 480 };
 #define FRONT 0xa031de10u
 #define DESC 0xa0641da8u
 #define DISPATCH 0x20418a14u
+#define WINDOW_DEPTH 0xa018b2acu
 static unsigned tasks, ticks, transfers, eoi, enabled[8];
 // Map peripheral windows directly. Even address-filtered UC_HOOK_MEM_*
 // callbacks add instrumentation to every translated ARM framebuffer access.
@@ -123,6 +124,8 @@ static void transfer(unsigned char v) {
   flash.address = (flash.address + 1) & 0xffffff;
 }
 
+#include "vm-bluetooth.h"
+#include "vm-projection.h"
 #include "vm-profile.h"
 
 // GERDA indexed tile path observed during boot. The ARM code decompresses
@@ -319,6 +322,23 @@ static void device_write(uc_engine *u, uint64_t offset, unsigned size,
   io(UC_MEM_WRITE, d->base + offset, value);
   memcpy(d->bytes + offset, &value, size);
 }
+// The guest's own translation table maps the first megabyte with full
+// access. Pioneer's window code relies on that when it follows an empty
+// window or model pointer, so the unit carries on. Read zeros and drop
+// writes. Executing from here still stops the emulator.
+static uint64_t low_read(uc_engine *u, uint64_t a, unsigned n, void *d) {
+  (void)u;
+  (void)d;
+  TRACE("PC %08x null read %x size %u\n", reg(UC_ARM_REG_PC), (unsigned)a, n);
+  return 0;
+}
+static void low_write(uc_engine *u, uint64_t a, unsigned n, uint64_t v,
+                      void *d) {
+  (void)u;
+  (void)d;
+  (void)v;
+  TRACE("PC %08x null write %x size %u\n", reg(UC_ARM_REG_PC), (unsigned)a, n);
+}
 static bool fault(uc_engine *u, uc_mem_type type, uint64_t a, int n,
                   int64_t value, void *d) {
   (void)u;
@@ -326,6 +346,18 @@ static bool fault(uc_engine *u, uc_mem_type type, uint64_t a, int n,
   (void)value;
   fprintf(stderr, "PC %08x access %d address %08x size %d\n",
           reg(UC_ARM_REG_PC), type, (unsigned)a, n);
+  // Registers and likely return addresses locate the stock caller.
+  for (int i = 0; i < 13; i++)
+    fprintf(stderr, "r%d=%08x ", i, reg(UC_ARM_REG_R0 + i));
+  fprintf(stderr, "lr=%08x\n", reg(UC_ARM_REG_LR));
+  unsigned sp = reg(UC_ARM_REG_SP), v;
+  for (int i = 0, k = 0; i < 400 && k < 16; i++)
+    if (!uc_mem_read(cpu, sp + 4 * i, &v, 4) && v > RESET && v < 0x21000000 &&
+        !(v & 3) && !uc_mem_read(cpu, v - 4, &a, 4) &&
+        ((unsigned)a & 0x0f000000) == 0x0b000000) {
+      fprintf(stderr, " called from %08x\n", v - 4);
+      k++;
+    }
   return false;
 }
 static void event(uc_engine *u, uint64_t a, unsigned n, void *d) {
@@ -347,6 +379,18 @@ static void event(uc_engine *u, uint64_t a, unsigned n, void *d) {
   }
   if (a == 0x20418a38 || a == 0x20418a68) {
     acknowledged = true;
+    return;
+  }
+  if (a == AAP_SHOW) {
+    phone_send(SHOW, 0, 0);
+    return;
+  }
+  if (a == SELECT_SOURCE) {
+    bt_select();
+    return;
+  }
+  if (a == BT_SEND) {
+    bt_command();
     return;
   }
   if (a == DISPATCH) {
@@ -434,6 +478,7 @@ static void init(const char *image) {
   }
   map(RESET, 0x1f00000, UC_PROT_READ | UC_PROT_EXEC);
   load(f, 0x1a00, RESET, 0x1f00000);
+  CHECK(uc_mmio_map(cpu, 0, 0x100000, low_read, NULL, low_write, NULL));
   map(0x20000000, 0x100000, UC_PROT_READ);
   map(0x22000000, 0x6000000, UC_PROT_READ);
   // Cached and uncached windows refer to the same DRAM.
@@ -482,6 +527,13 @@ static void init(const char *image) {
   CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, WINDOW_REQUEST,
                     WINDOW_REQUEST));
   CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, DISPATCH, DISPATCH));
+  if (phone)
+    CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, AAP_SHOW, AAP_SHOW));
+  if (bt_port) {
+    CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, BT_SEND, BT_SEND));
+    CHECK(uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, SELECT_SOURCE,
+                      SELECT_SOURCE));
+  }
   CHECK(
       uc_hook_add(cpu, &h, UC_HOOK_CODE, event, NULL, 0x20418a38, 0x20418a38));
   CHECK(
@@ -496,13 +548,14 @@ static void init(const char *image) {
 // A nonzero Unicorn timeout creates and joins a thread for each SPI byte
 // and each timer interrupt. Keep the three-second per-run limit with a
 // single watchdog, disarmed at idle (including while SDL waits for input).
+// It counts processor time, so a busy computer or sleep is not a hang.
 static atomic_uint_fast64_t deadline;
 static atomic_bool finished;
 static int watchdog(void *unused) {
   (void)unused;
   while (!atomic_load(&finished)) {
     uint64_t until = atomic_load(&deadline);
-    if (until && SDL_GetPerformanceCounter() >= until &&
+    if (until && (uint64_t)clock() >= until &&
         atomic_load(&deadline) == until)
       uc_emu_stop(cpu);
     SDL_Delay(10);
@@ -510,8 +563,8 @@ static int watchdog(void *unused) {
   return 0;
 }
 static void run(unsigned start) {
-  atomic_store(&deadline,
-               SDL_GetPerformanceCounter() + 3 * SDL_GetPerformanceFrequency());
+  uint64_t began = clock(), until = began + 3 * CLOCKS_PER_SEC;
+  atomic_store(&deadline, until);
   uc_err e = uc_emu_start(cpu, start, IDLE, 0, 0);
   // Unicorn rejects the NSACR write on some hosts. Only the secure CPU
   // runs here, so nonsecure VFP access permissions have no consumer.
@@ -522,6 +575,10 @@ static void run(unsigned start) {
   if (e != UC_ERR_OK || reg(UC_ARM_REG_PC) != IDLE) {
     fprintf(stderr, "Stopped before idle at %08x (%s)\n", reg(UC_ARM_REG_PC),
             e ? uc_strerror(e) : "timeout");
+    fprintf(stderr, "entry %08x lr %08x sp %08x cpsr %08x task %08x after %.2f s\n",
+            start, reg(UC_ARM_REG_LR), reg(UC_ARM_REG_SP),
+            reg(UC_ARM_REG_CPSR), word(0xa0d91140u),
+            (double)((uint64_t)clock() - began) / CLOCKS_PER_SEC);
     exit(1);
   }
 }
@@ -645,20 +702,24 @@ static void step(void) {
   if (ticks % 1000 == 990)
     clock_sample();
   // Run the factory source-list initializer on the volatile SPI image.
-  // Commit Home (43), then dismiss Loading (71) via the window manager.
+  // Window 21 stays under every screen and receives the system messages,
+  // including pairing. Commit it, then Home (43), then dismiss Loading (71) via the window manager.
   if (ticks == 995)
     notify(0x2036ac28, 0, 0, 0, 0);
+  if (ticks == 990)
+    notify(0x20425a60, 21, 110, 0, 0);
   if (ticks == 1000)
     notify(0x20425a60, 43, 110, 0, 0);
   if (ticks == 1030)
     notify(0x20424b28, 71, 0, 0, 0);
+  bt_poll();
   if (pending) {
     pending = false;
     notify(0x20425a60, request[0], request[1], request[2], request[3]);
   }
   // Without a live AV source there is no underlying source window.
-  // When the last window closes, return to Home before the next render.
-  if (ticks > 1100 && !word(0xa018b2ac))
+  // When only the base is left, return to Home before the next render.
+  if (ticks > 1100 && word(WINDOW_DEPTH) < 2)
     notify(0x20425a60, 43, 110, 0, 0);
   if (ticks % 50 == 0 || ticks % 50 == 17 || ticks % 50 == 34) {
     const unsigned lines[] = {214, 217, 219};
@@ -700,7 +761,7 @@ static void advance(unsigned ms) {
     step();
 }
 static bool home(void) {
-  unsigned depth = word(0xa018b2ac);
+  unsigned depth = word(WINDOW_DEPTH);
   unsigned root = word(0xa0530834);
   return root && depth && depth <= 32 && word(0xa018b228 + 4 * depth) == root;
 }
@@ -717,6 +778,8 @@ static void verify(bool ok, const char *what);
 static bool material(void);
 
 static bool present(SDL_Window *win, SDL_Surface *surface, int crop) {
+  if (phone_on && crop)
+    return phone_present(win, surface);
   unsigned *pixels = frame();
   if (!pixels || SDL_LockSurface(surface))
     return false;
@@ -781,7 +844,7 @@ static void display(bool test, bool bench) {
     benchmark(win, surface);
     goto done;
   }
-  bool held = false;
+  bool held = false, on_phone = false; // a touch stays where it began
   int x = 0, y = 0;
   uint64_t next = SDL_GetPerformanceCounter();
   if (!present(win, surface, crop))
@@ -799,12 +862,13 @@ static void display(bool test, bool bench) {
         goto done;
       if (e.type == SDL_KEYDOWN && !e.key.repeat && !held &&
           (e.key.keysym.sym == SDLK_h || e.key.keysym.sym == SDLK_HOME))
-        home_key();
+        phone_on ? phone_send(HIDE, 0, 0) : home_key();
       if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
         held = true;
         x = SDL_clamp(e.button.x, 0, view_w - 1) + crop;
         y = SDL_clamp(e.button.y, 0, HEIGHT - 1);
-        touch(true, x, y);
+        on_phone = phone_on;
+        on_phone ? phone_send(PRESS, x - crop, y) : touch(true, x, y);
       } else if (held && e.type == SDL_MOUSEMOTION) {
         SDL_Event motion;
         while (SDL_PeepEvents(&motion, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT,
@@ -813,13 +877,13 @@ static void display(bool test, bool bench) {
           e = motion;
         x = SDL_clamp(e.motion.x, 0, view_w - 1) + crop;
         y = SDL_clamp(e.motion.y, 0, HEIGHT - 1);
-        touch(true, x, y);
+        on_phone ? phone_send(MOVE, x - crop, y) : touch(true, x, y);
       } else if (held && ((e.type == SDL_MOUSEBUTTONUP &&
                            e.button.button == SDL_BUTTON_LEFT) ||
                           (e.type == SDL_WINDOWEVENT &&
                            e.window.event == SDL_WINDOWEVENT_FOCUS_LOST))) {
         held = false;
-        touch(false, x, y);
+        on_phone ? phone_send(RELEASE, x - crop, y) : touch(false, x, y);
       }
     }
 #ifdef AVH_VM_DISPLAY
@@ -832,6 +896,7 @@ static void display(bool test, bool bench) {
       next_status = ticks + 500;
     }
 #endif
+    phone_poll();
     advance(next_refresh());
     if (frame() && !present(win, surface, crop))
       goto fail;
@@ -1028,9 +1093,69 @@ static void exercise(void) {
     verify(home() && text_pixels(200) > 100, "Factory AV source grid");
   }
 }
+// Commands from a file: "tap X Y", "home", "wait MS" and "shot FILE.bmp".
+static void follow(const char *path) {
+  FILE *f = fopen(path, "r");
+  char line[256], name[200];
+  int x, y;
+  verify(f != NULL, path);
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "tap %d %d", &x, &y) == 2) {
+      touch(true, x, y);
+      advance(80);
+      touch(false, x, y);
+      advance(550);
+    } else if (sscanf(line, "wait %d", &x) == 1) {
+      // Real time as well, so a service on this computer can answer.
+      for (; x > 0; x -= 50) {
+        advance(50);
+        SDL_Delay(20);
+      }
+    } else if (!strncmp(line, "home", 4)) {
+      home_key();
+      advance(800);
+    } else if (sscanf(line, "shot %199s", name) == 1) {
+      unsigned *pixels = frame();
+      verify(pixels != NULL, "Frame to save");
+      SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom(
+          pixels, WIDTH, HEIGHT, 32, WIDTH * 4,
+          layer_active() ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_ARGB8888);
+      verify(s && !SDL_SaveBMP(s, name), name);
+      SDL_FreeSurface(s);
+    }
+  }
+  fclose(f);
+}
+// Tap through whatever the guest shows, starting in Pioneer's own screens.
+// The printed trail reproduces a failure with the same seed.
+static void wander(unsigned seed, unsigned taps) {
+  if (state)
+    tap(544, 43);
+  for (unsigned n = 0; n < taps; n++) {
+    seed = seed * 1103515245u + 12345u;
+    unsigned r = seed >> 8;
+    int x = 22 + r % 796, y = 2 + (r >> 10) % 476;
+    printf("  tap %u at %d,%d  window %u/%u depth %u\n", n, x, y, request[0],
+           request[2], word(WINDOW_DEPTH));
+    fflush(stdout);
+    touch(true, x, y);
+    advance(r % 9 ? 80 : 1500);
+    touch(false, x, y);
+    advance(400);
+    if (r % 31 == 0) {
+      home_key();
+      advance(800);
+      if (material())
+        tap(544, 43);
+    }
+  }
+  printf("AVH-VM-WANDER-PASS\n");
+}
 int main(int argc, char **argv) {
   const char *image = "firmware/CVJ2791-G.avh";
   bool test = false, bench = false;
+  unsigned seed = 0;
+  const char *script = NULL;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--trace"))
       trace = true;
@@ -1038,6 +1163,13 @@ int main(int argc, char **argv) {
       bench = true;
     else if (!strcmp(argv[i], "--test"))
       test = true;
+    else if (!strcmp(argv[i], "--script") && i + 1 < argc) {
+      script = argv[++i];
+      test = true;
+    } else if (!strcmp(argv[i], "--wander") && i + 1 < argc) {
+      seed = strtoul(argv[++i], NULL, 0);
+      test = true;
+    }
     else if (!strcmp(argv[i], "--layer") && i + 1 < argc) {
       refresh = strtoul(argv[++i], NULL, 0);
       if (refresh < 0x20e00000 || refresh >= 0x21000000 || (refresh & 3))
@@ -1052,6 +1184,10 @@ int main(int argc, char **argv) {
   }
   if (((refresh || bench) && !state) || (test && bench))
     return 2;
+  const char *port = getenv("AVH_VM_BLUETOOTH");
+  if (port)
+    bt_port = atoi(port);
+  phone_open();
   init(image);
   SDL_Thread *guard = SDL_CreateThread(watchdog, "vm-watchdog", NULL);
   if (!guard)
@@ -1090,7 +1226,11 @@ int main(int argc, char **argv) {
   }
 #endif
   display(test, bench);
-  if (test)
+  if (script)
+    follow(script);
+  else if (seed)
+    wander(seed, 60);
+  else if (test)
     exercise();
   atomic_store(&finished, true);
   SDL_WaitThread(guard, NULL);
