@@ -34,7 +34,7 @@ all: libavh_dap.so libavh_isc_bridge.so avh-dap-ctl
 libavh_dap.so: avh_dap_dsp.c avh_dap_alsa.c avh_dap_dsp.h avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	$(CC) $(CFLAGS) -fPIC -shared -Wl,-soname,libavh_dap.so -o $@ avh_dap_dsp.c avh_dap_alsa.c -lm -ldl $(LDFLAGS)
 
-PREFS_HEADERS = avh_prefs_socket.h avh_prefs_protocol.h avh_volume_socket.h avh_phone_volume.h avh_dap_sys.h
+PREFS_HEADERS = avh_prefs_socket.h avh_prefs_protocol.h avh_volume_socket.h avh_phone_volume.h avh_dap_sys.h avh_funcmng_usb.h
 
 libavh_isc_bridge.so: avh_isc_bridge.c avh_dap_cfg.h $(PREFS_HEADERS) avh_diag.h avh_diag_linux.h
 	$(CC) $(CFLAGS) -fPIC -shared -Wl,-soname,libavh_isc_bridge.so -o $@ avh_isc_bridge.c -ldl $(LDFLAGS)

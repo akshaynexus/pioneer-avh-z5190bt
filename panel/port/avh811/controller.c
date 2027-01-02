@@ -1785,14 +1785,24 @@ static uint32_t perform_bt_action(uint32_t op, uint32_t arg, uint32_t generation
     case AVH_ACT_BT_DISCONNECT:
     case AVH_ACT_BT_DELETE:
     case AVH_ACT_BT_CLEAR_MEM: {
-        if (!generation || generation != state.bt_generation || !state.bt_occupied ||
+        uint32_t hfp_only = (op == AVH_ACT_BT_CONNECT) && ((generation & 0x80000000u) != 0u);
+        uint32_t gen = hfp_only ? (generation & 0x7fffffffu) : generation;
+        if (!gen || gen != state.bt_generation || !state.bt_occupied ||
             stock_bt_connect_busy() != 0 || !read_bt_devices(0)) return 0;
         if (op == AVH_ACT_BT_CLEAR_MEM)
             return arg == 0 ? stock_bt_clear_mem() : 0;
         if (arg < 1 || arg > 5 || !(state.bt_occupied & (1u << (arg - 1)))) return 0;
-        int active = state.bt_audio == arg || state.bt_hands_free == arg;
-        if (op == AVH_ACT_BT_CONNECT)
-            return active ? 0 : stock_bt_connect(arg, 0);
+        int audio_active = state.bt_audio == arg;
+        int hfp_active = state.bt_hands_free == arg;
+        int active = audio_active || hfp_active;
+        if (op == AVH_ACT_BT_CONNECT) {
+            if (hfp_only)
+                return (audio_active && !hfp_active) ? stock_bt_connect(arg, 0) : 0;
+            if (active) return 0;
+            uint32_t rc = stock_bt_connect(arg, 0);
+            stock_bt_select_device(arg, 1);
+            return rc ? rc : 1u;
+        }
         if (op == AVH_ACT_BT_DISCONNECT)
             return active ? stock_bt_disconnect(arg, 255) : 0;
         if (op == AVH_ACT_BT_DELETE)
@@ -2691,9 +2701,10 @@ uint32_t avh_dispatch(uint32_t ctx, const struct event *msg) {
         return 0;
     if (!ctx && msg && !msg->target && (msg->kind == 5 || msg->kind == 6) &&
         ready() && !load(&state.bypass)) {
-        if (msg->kind == 5 && msg->x == 14 && state.pioneer_mode) {
-            /* Navigation history is diagnostic only. HOME over a priority
-             * window still belongs to stock. */
+        if (msg->kind == 5 && msg->x == 14 && msg->y >= 1000 && state.pioneer_mode) {
+            /* Short HOME taps belong to Pioneer so navigating Pioneer Home/AV
+             * never bounces back to Material. Holding HOME (>=1s) or tapping
+             * the touchscreen Material UI pill returns to Material. */
             uint32_t home = pioneer_return_root();
             if (home) {
                 return_from_pioneer(stock_tick(), home, 0);

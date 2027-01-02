@@ -39,6 +39,7 @@
 #include "avh_prefs_socket.h"
 #include "avh_volume_socket.h"
 #include "avh_diag_linux.h"
+#include "avh_funcmng_usb.h"
 
 typedef int (*fn_ISC_read_t)(int ch, void *buf, int len);
 

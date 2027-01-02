@@ -120,11 +120,12 @@ impl Panel {
                     && registered(t, slot)
                     && self.menu.current() == Some(View::Leaf("paired")) =>
             {
-                let active = t.bt_connected != 0 && t.bt_active_slot == slot
-                    || t.bt_hfp_state != 0 && t.bt_hfp_slot == slot;
+                let audio_active = t.bt_connected != 0 && t.bt_active_slot == slot;
+                let hfp_active = t.bt_hfp_state != 0 && t.bt_hfp_slot == slot;
+                let active = audio_active || hfp_active;
                 let op = match act {
                     Act::BtSelectDevice(_) => AVH_ACT_BT_SELECT_DEV,
-                    Act::BtConnect(_) if !active => AVH_ACT_BT_CONNECT,
+                    Act::BtConnect(_) if !(audio_active && hfp_active) => AVH_ACT_BT_CONNECT,
                     Act::BtDisconnect(_) if active => AVH_ACT_BT_DISCONNECT,
                     _ => return None,
                 };
@@ -546,5 +547,30 @@ mod tests {
             assert_eq!(p.menu.current(), Some(View::Leaf(leaf)));
             assert_eq!(p.native_bt_request(act), None);
         }
+    }
+
+    #[test]
+    fn partial_bt_connection_exposes_missing_profile_action() {
+        // Slot 3 has Phone (HFP) connected but Audio disconnected -> exposes + Audio (BtSelectDevice) and Disconnect.
+        let mut p = phone_panel(View::Leaf("paired"));
+        p.telemetry.as_mut().unwrap().bt_connected = 0;
+        let f = p.render();
+        reachable(&f, Act::BtSelectDevice(3));
+        reachable(&f, Act::BtDisconnect(3));
+        assert_eq!(
+            p.native_bt_request(Act::BtSelectDevice(3)),
+            Some((AVH_ACT_BT_SELECT_DEV, 3))
+        );
+        // Slot 3 has Audio connected but Phone disconnected -> exposes + Phone (BtConnect) and Disconnect.
+        let t = p.telemetry.as_mut().unwrap();
+        t.bt_connected = 1;
+        t.bt_hfp_state = 0;
+        let f = p.render();
+        reachable(&f, Act::BtConnect(3));
+        reachable(&f, Act::BtDisconnect(3));
+        assert_eq!(
+            p.native_bt_request(Act::BtConnect(3)),
+            Some((AVH_ACT_BT_CONNECT, 3))
+        );
     }
 }

@@ -705,7 +705,7 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
                     action(op, 1, g, &[]); // hole, or nonzero Clear argument
                 }
                 action(14, 2, g, &[SelectDevice(2, 1)]);
-                action(24, 2, g, &[Connect(2, 0)]);
+                action(24, 2, g, &[Connect(2, 0), SelectDevice(2, 1)]);
                 action(25, 2, g, &[]); // inactive
                 d.write(0xa000_9c43, &[0]);
                 action(26, 2, g, &[]); // deletion not ready
@@ -733,7 +733,7 @@ pub(super) fn native_actions(image: &[u8], state: u32, avh_call: u32) -> String 
                 for (op, slot) in [(14, 2), (24, 2), (26, 2), (27, 0)] {
                     action(op, slot, g, &[]);
                 }
-                action(24, 2, replacement, &[Connect(2, 0)]);
+                action(24, 2, replacement, &[Connect(2, 0), SelectDevice(2, 1)]);
                 // Between reports, a queued delete must catch a replacement
                 // itself. Reverting the record cannot revive old consent.
                 d.write(second + 0x0d, b"020000000004");

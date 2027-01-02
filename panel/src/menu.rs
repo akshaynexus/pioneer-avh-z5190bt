@@ -2369,65 +2369,123 @@ impl Frame {
         );
     }
     fn native_paired_view(&mut self, m: &Panel, full: bool) {
-        use crate::bridge::{AVH_BT_CAP_AUDIO, AVH_BT_CAP_HFP, AVH_BT_CAP_IAP, AVH_BT_CAP_SPP};
+        use crate::bridge::{AVH_BT_CAP_AUDIO, AVH_BT_CAP_HFP};
         let t = self.p.t;
         let mut shown = 0usize;
-        // Rows share the space above the buttons, so few phones get tall rows.
-        let bottom = if full { 352 } else { 384 };
+        let saved_count = m
+            .telemetry
+            .as_ref()
+            .map_or(0, |tel| (0..5).filter(|&i| !tel.bt_name_str(i).is_empty()).count());
+        // Reserve a slim live-status banner above the cards and action bar below.
+        let list_top = if saved_count >= 5 { 96 } else { 104 };
+        let bottom = if saved_count >= 5 {
+            378
+        } else if full {
+            364
+        } else {
+            392
+        };
         if let Some(tel) = &m.telemetry {
-            let saved = (0..5).filter(|&i| !tel.bt_name_str(i).is_empty()).count();
-            let row = ((bottom - 74) / saved.max(1) as i32).min(96);
+            let audio_name = if tel.bt_connected != 0 && (1..=5).contains(&tel.bt_active_slot) {
+                tel.bt_name_str(usize::from(tel.bt_active_slot - 1))
+            } else {
+                ""
+            };
+            let hfp_name = phone::hands_free_name(tel);
+            let banner = if phone::busy(tel) {
+                "Call or pairing in progress — wait before changing connections".into()
+            } else if !audio_name.is_empty() && audio_name == hfp_name {
+                format!("Connected: {audio_name} · Audio & Phone")
+            } else if !audio_name.is_empty() && !hfp_name.is_empty() {
+                format!("Audio: {audio_name} · Phone: {hfp_name}")
+            } else if !audio_name.is_empty() {
+                format!("Audio: {audio_name} · Phone not connected")
+            } else if !hfp_name.is_empty() {
+                format!("Phone: {hfp_name} · Audio not connected")
+            } else {
+                "Tap any saved phone to connect Audio & Phone".into()
+            };
+            self.p.text(
+                Area(116, 70, 696, list_top - 72),
+                &banner,
+                16,
+                if !audio_name.is_empty() || !hfp_name.is_empty() {
+                    t.key
+                } else {
+                    t.hint
+                },
+                false,
+                false,
+            );
+            let row = ((bottom - list_top) / saved_count.max(1) as i32).clamp(56, 92);
             for idx in 0..5 {
                 let name = tel.bt_name_str(idx);
                 if name.is_empty() {
                     continue;
                 }
                 let slot = (idx + 1) as u8;
-                let y = 76 + row * shown as i32;
-                let info_r = Area(112, y, 388, row);
+                let y = list_top + row * shown as i32;
                 let gap = if row > 64 { 4 } else { 2 };
                 let audio_active = tel.bt_connected != 0 && tel.bt_active_slot == slot;
                 let hfp_active = tel.bt_hfp_slot == slot && tel.bt_hfp_state != 0;
                 let active = audio_active || hfp_active;
-                // One card per phone. Its whole left side connects the phone.
+                let card_h = row - 2 * gap;
                 self.p.block(
-                    Area(112, y + gap, 700, row - 2 * gap),
+                    Area(112, y + gap, 700, card_h),
                     20,
                     if active { t.shade } else { t.rail },
                 );
-                let top = y + row / 2 - 28;
+                // Leading Bluetooth status badge.
+                let badge_cx = 144;
+                let badge_cy = y + row / 2;
+                self.p.dot(
+                    badge_cx,
+                    badge_cy,
+                    18.,
+                    if active { t.key } else { t.edge },
+                );
+                self.p.icon(
+                    Icon::Symbol('\u{e1a7}'),
+                    badge_cx,
+                    badge_cy,
+                    20,
+                    if active { t.on_key } else { t.text },
+                );
+                let partial = audio_active != hfp_active;
+                let info_w = if partial { 276 } else { 366 };
+                let info_r = Area(112, y, info_w + 64, row);
+                let top = y + row / 2 - 26;
                 self.p.left(
-                    Area(info_r.0 + 20, top, info_r.2 - 28, 32),
+                    Area(174, top, info_w, 30),
                     name,
-                    22,
+                    21,
                     if active { t.on_shade } else { t.text },
                 );
                 let caps = tel.bt_slot_caps[idx];
-                let mut badges: Vec<&str> = Vec::new();
-                if active {
-                    badges.push("Connected");
-                }
-                if (caps & AVH_BT_CAP_AUDIO) != 0 {
-                    badges.push("Audio");
-                }
-                if (caps & AVH_BT_CAP_HFP) != 0 {
-                    badges.push("HFP");
-                }
-                if (caps & AVH_BT_CAP_SPP) != 0 {
-                    badges.push("SPP");
-                }
-                if (caps & AVH_BT_CAP_IAP) != 0 {
-                    badges.push("iAP");
-                }
-                let sub = if badges.is_empty() {
-                    format!("Slot {slot} · Paired")
+                let sub = if audio_active && hfp_active {
+                    "Audio & Phone connected".into()
+                } else if audio_active {
+                    "Audio connected · Phone off".into()
+                } else if hfp_active {
+                    "Phone connected · Audio off".into()
                 } else {
-                    format!("Slot {slot} · {}", badges.join(" · "))
+                    let mut profs: Vec<&str> = Vec::new();
+                    if (caps & AVH_BT_CAP_AUDIO) != 0 {
+                        profs.push("Audio");
+                    }
+                    if (caps & AVH_BT_CAP_HFP) != 0 {
+                        profs.push("Phone");
+                    }
+                    if profs.is_empty() {
+                        format!("Slot {slot} · Tap to connect")
+                    } else {
+                        format!("Tap to connect · {}", profs.join(" + "))
+                    }
                 };
                 self.p.text(
-                    Area(info_r.0 + 20, top + 32, info_r.2 - 28, 24),
+                    Area(174, top + 30, info_w, 22),
                     &sub,
-                    15,
+                    14,
                     if active { t.on_shade } else { t.hint },
                     false,
                     false,
@@ -2436,37 +2494,63 @@ impl Frame {
                     let status = if phone::busy(tel) {
                         "Phone busy"
                     } else {
-                        "Refreshing devices"
+                        "Refreshing…"
                     };
-                    self.p.label(Area(508, y, 296, row), status, 18, t.hint);
+                    self.p.label(Area(520, y, 286, row), status, 17, t.hint);
                     shown += 1;
                     continue;
                 }
-                let inner = row - 2 * gap - 12;
-                let conn_r = Area(508, y, 178, row);
-                let pill = Area(conn_r.0, conn_r.cy() - inner / 2, conn_r.2, inner);
-                self.p
-                    .block(pill, inner / 2, if active { t.key } else { t.shade });
-                self.p.label(
-                    pill,
-                    if active { "Disconnect" } else { "Connect" },
-                    19,
-                    if active { t.on_key } else { t.on_shade },
-                );
-                if active {
-                    self.add(info_r, Act::BtSelectDevice(slot));
-                    self.add(conn_r, Act::BtDisconnect(slot));
-                } else {
+                let inner = (card_h - 12).max(40);
+                let del_r = Area(714, y, 98, row);
+                if !active {
+                    // Whole card left of Delete connects both Audio & Phone.
+                    let conn_r = Area(548, y, 160, row);
+                    let pill = Area(conn_r.0, conn_r.cy() - inner / 2, conn_r.2, inner);
+                    self.p.block(pill, inner / 2, t.key);
+                    self.p.label(pill, "Connect", 19, t.on_key);
                     self.add(
-                        Area(info_r.0, y, conn_r.0 + conn_r.2 - info_r.0, row),
+                        Area(112, y, conn_r.0 + conn_r.2 - 112, row),
                         Act::BtConnect(slot),
                     );
+                } else if partial {
+                    // One profile connected: expose direct 1-tap connect for the
+                    // missing profile plus Disconnect.
+                    let add_r = Area(454, y, 118, row);
+                    let add_pill = Area(add_r.0, add_r.cy() - inner / 2, add_r.2, inner);
+                    self.p.block(add_pill, inner / 2, t.key);
+                    self.p.label(
+                        add_pill,
+                        if !audio_active { "+ Audio" } else { "+ Phone" },
+                        17,
+                        t.on_key,
+                    );
+                    let add_act = if !audio_active {
+                        Act::BtSelectDevice(slot)
+                    } else {
+                        Act::BtConnect(slot)
+                    };
+                    self.add(
+                        Area(112, y, add_r.0 + add_r.2 - 112, row),
+                        add_act,
+                    );
+                    let disc_r = Area(578, y, 132, row);
+                    let disc_pill = Area(disc_r.0, disc_r.cy() - inner / 2, disc_r.2, inner);
+                    self.p.block(disc_pill, inner / 2, t.rail);
+                    self.p.label(disc_pill, "Disconnect", 16, t.text);
+                    self.add(disc_r, Act::BtDisconnect(slot));
+                } else {
+                    // Both Audio & Phone connected.
+                    let disc_r = Area(548, y, 160, row);
+                    let disc_pill = Area(disc_r.0, disc_r.cy() - inner / 2, disc_r.2, inner);
+                    self.p.block(disc_pill, inner / 2, t.key);
+                    self.p.label(disc_pill, "Disconnect", 18, t.on_key);
+                    self.add(info_r, Act::BtSelectDevice(slot));
+                    self.add(disc_r, Act::BtDisconnect(slot));
                 }
-                let del_r = Area(692, y, 120, row);
                 self.p.label(
                     del_r,
                     "Delete",
-                    18,
+                    17,
                     if active { t.on_shade } else { t.hint },
                 );
                 self.cmd(del_r, Command::Open(View::ForgetPhone(Some(slot))));
@@ -2474,9 +2558,9 @@ impl Frame {
             }
         }
         if shown == 0 {
-            self.p.icon(Icon::Source(2), 464, 142, 44, t.key);
+            self.p.icon(Icon::Source(2), 464, 152, 44, t.key);
             self.p.label(
-                Area(116, 180, 696, 40),
+                Area(116, 190, 696, 40),
                 if m.telemetry.is_some() {
                     "No saved phones"
                 } else {
@@ -2486,24 +2570,25 @@ impl Frame {
                 t.text,
             );
             self.p.text(
-                Area(116, 224, 696, 36),
-                "To pair a phone, open its Bluetooth settings.",
+                Area(116, 234, 696, 36),
+                "Tap Pair phone below, then select AVH-Z5190BT on your phone.",
                 18,
                 t.hint,
                 false,
                 true,
             );
         }
+        let bar_h = if saved_count >= 5 { 64 } else { 72 };
         for (x, label, view) in [
             (112, "Pair phone", View::PairPhone),
             (348, "Pairing settings", View::Leaf("pairing")),
             (584, "Phone", View::HandsFree),
         ] {
-            let r = Area(x, bottom + 4, 228, 76);
+            let r = Area(x, bottom + 4, 228, bar_h);
             let primary = view == View::PairPhone;
             self.p.block(
                 r,
-                if primary { 38 } else { 24 },
+                if primary { bar_h / 2 } else { 24 },
                 if primary { t.key } else { t.shade },
             );
             self.p
@@ -2512,7 +2597,7 @@ impl Frame {
         }
         if full {
             self.p.note(
-                Area(116, 436, 696, 36),
+                Area(116, bottom + bar_h + 6, 696, 30),
                 "12 favorites pinned. Unpin one to add another.",
                 15,
             );

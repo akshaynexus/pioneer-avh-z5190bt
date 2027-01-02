@@ -969,6 +969,8 @@ impl Frame {
                 .as_ref()
                 .is_some_and(|tel| tel.disc_avail != 0 || tel.front_source == 6);
         let native_disc_playing = m.telemetry.as_ref().is_some_and(|tel| tel.disc_active());
+        let front_source = m.telemetry.as_ref().map_or(0, |tel| tel.front_source);
+        let source_on = m.factory_home && !m.arranging && (2..=34).contains(&front_source);
         let heading = match (m.arranging, m.first) {
             (false, _) => "Audio sources",
             (true, None) => "Move a source",
@@ -976,13 +978,32 @@ impl Frame {
         };
         if native_clock && native_disc_ready {
             self.p
-                .text(Area(116, 8, 120, 68), "Sources", 27, t.text, true, false);
+                .text(Area(116, 8, 86, 68), "Sources", 23, t.text, true, false);
             self.text_action(
-                Area(238, 10, 80, 64),
+                Area(204, 10, 58, 64),
                 "Disc",
                 Act::DiscOpen,
                 native_disc_playing,
             );
+            if source_on {
+                self.text_action(
+                    Area(264, 10, 58, 64),
+                    "Off",
+                    Act::SourceOff(front_source),
+                    false,
+                );
+            }
+        } else if source_on {
+            self.p
+                .text(Area(116, 8, 100, 68), "Sources", 26, t.text, true, false);
+            let r = Area(218, 10, 102, 64);
+            let pill = Area(r.0, r.cy() - 24, r.2, 48);
+            self.p.block(pill, 24, t.rail);
+            self.p
+                .icon(Icon::Symbol('\u{e8ac}'), r.0 + 22, r.cy(), 20, t.key);
+            self.p
+                .label(Area(r.0 + 34, r.1, r.2 - 38, r.3), "Off", 16, t.key);
+            self.add(r, Act::SourceOff(front_source));
         } else if native_clock || native_disc_ready {
             self.p
                 .text(Area(116, 8, 200, 68), heading, 30, t.text, true, false);

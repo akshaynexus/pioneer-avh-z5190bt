@@ -1226,13 +1226,18 @@ fn interactions(image: &[u8], state: u32, dir: &Path) -> String {
     assert_ne!(b.s(FOCUS), old_focus);
     assert_eq!((b.s(DISABLED), b.s(PAGE)), (0, 0));
     b.present(1, true);
-    // Enter Pioneer mode a second time and verify hardware HOME key return too.
+    // Enter Pioneer mode a second time: short HOME passes through to Pioneer
+    // so navigating Pioneer Home/AV does not bounce back; long-press HOME (>=1s)
+    // returns cleanly to Material.
     let mid_focus = b.s(FOCUS);
     b.touch(20076, 0, 545, 42);
     b.touch(20078, 1, 545, 42);
     assert_eq!(b.s(FOCUS), 0);
     b.present_pioneer_home(0);
-    b.dispatch_raw_swallowed(20080, 5, 14, 0);
+    b.forward_key(5, 14, 0);
+    b.tick(20079);
+    assert_eq!(b.s(FOCUS), 0);
+    b.dispatch_raw_swallowed(20080, 5, 14, 1000);
     b.tick(20080);
     assert_ne!(b.s(FOCUS), 0);
     assert_ne!(b.s(FOCUS), mid_focus);

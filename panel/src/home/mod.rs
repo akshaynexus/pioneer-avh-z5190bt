@@ -1459,10 +1459,14 @@ impl Home {
                         let generation = if matches!(act, Act::Menu(_)) {
                             0
                         } else {
-                            self.panel
-                                .telemetry
-                                .as_ref()
-                                .map_or(0, |t| i32::from(t.bt_generation))
+                            self.panel.telemetry.as_ref().map_or(0, |t| {
+                                let base = u32::from(t.bt_generation);
+                                let hfp_only = matches!(act, Act::BtConnect(slot)
+                                    if t.bt_connected != 0
+                                        && t.bt_active_slot == slot
+                                        && !(t.bt_hfp_state != 0 && t.bt_hfp_slot == slot));
+                                (if hfp_only { base | 0x8000_0000 } else { base }) as i32
+                            })
                         };
                         self.queue_native_action(op, arg, generation);
                     }
@@ -1530,22 +1534,28 @@ impl Home {
                     {
                         return 0;
                     }
-                    let context = match previous_view {
-                        Some(View::Leaf("update")) if self.panel.update_source() == Ok(front) => {
-                            crate::bridge::AVH_ACT_SYSTEM_INFO as i32
+                    let context = if matches!(self.panel.page, Page::Home | Page::Player) {
+                        0
+                    } else {
+                        match previous_view {
+                            Some(View::Leaf("update"))
+                                if self.panel.update_source() == Ok(front) =>
+                            {
+                                crate::bridge::AVH_ACT_SYSTEM_INFO as i32
+                            }
+                            Some(View::Leaf("speaker_output" | "measure")) => 0,
+                            Some(View::Leaf("general"))
+                                if self.panel.demo_source_off() == Some(front) =>
+                            {
+                                0
+                            }
+                            Some(View::Leaf("radio" | "rds"))
+                                if self.panel.tuner_source_off() == Some(front) =>
+                            {
+                                crate::bridge::AVH_ACT_RADIO_FM_STEP as i32
+                            }
+                            _ => return 0,
                         }
-                        Some(View::Leaf("speaker_output" | "measure")) => 0,
-                        Some(View::Leaf("general"))
-                            if self.panel.demo_source_off() == Some(front) =>
-                        {
-                            0
-                        }
-                        Some(View::Leaf("radio" | "rds"))
-                            if self.panel.tuner_source_off() == Some(front) =>
-                        {
-                            crate::bridge::AVH_ACT_RADIO_FM_STEP as i32
-                        }
-                        _ => return 0,
                     };
                     self.queue_native_action(AVH_ACT_SOURCE_OFF, front.into(), context);
                     return self.paint();

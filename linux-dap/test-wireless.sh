@@ -62,6 +62,11 @@ compile -shared -DAVH_AAP_BYPASS_PATH='"./bypass"' "$src/avh_aap_bus.c" -o libav
 compile -DAVH_TEST_WITH_MOCK_SO "$src/test_aap_bus.c" -lmock_usb -o test_usb
 exercise ./libavh_aap_bus.so ./test_usb
 
+compile -shared -DAVH_BUILD_MOCK_FUNCMNG_USB "$src/test_funcmng_usb.c" "$src/mock_isc.c" -o libmock_funcmng_usb.so
+compile -shared -DAVH_FUNCMNG_BYPASS_PATH='"./fm-bypass"' "$src/avh_isc_bridge.c" -o libavh_funcmng_isc.so
+compile "$src/test_funcmng_usb.c" -lmock_funcmng_usb -o test_funcmng_usb
+exercise ./libavh_funcmng_isc.so ./test_funcmng_usb
+
 compile -shared -DAVH_BUILD_MOCK_AIRPLAY "$src/test_aap_bus.c" -o libmock_airplay.so
 compile -shared -DAVH_AIRPLAY_BYPASS_PATH='"./bypass"' -DAVH_CARPLAY_IFACE_PATH='"./iface"' \
     "$src/avh_airplay_iface.c" -o libavh_airplay_iface.so
