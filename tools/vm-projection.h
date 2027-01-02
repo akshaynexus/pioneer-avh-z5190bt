@@ -36,7 +36,10 @@ static void phone_send(unsigned action, unsigned x, unsigned y) {
 }
 // Called once per displayed frame.
 static void phone_poll(void) {
-  static unsigned before;
+  static unsigned before, wait;
+  // The decoder may start after this window.
+  if (!phone && wait++ % 32 == 0)
+    phone_open();
   if (!phone)
     return;
   unsigned now = __atomic_load_n(&phone->state, __ATOMIC_ACQUIRE);

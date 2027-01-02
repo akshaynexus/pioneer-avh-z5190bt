@@ -32,16 +32,22 @@ mkdir -p "$work/root/emu"
 install -m755 "$here/init" "$work/root/init"
 install -m755 "$work/attach" "$work/root/emu/attach"
 install -m755 "$work/aap-host" "$work/aap-media.so" "$work/root/emu/"
+extra=lib/modules/3.14.19/extra modules=$top/drivers/aic8800/out/rootfs/lib/modules/3.14.19/extra
+if [[ -d $modules ]]; then cp "$modules"/*.ko "$work/root/$extra/"; fi
 install -m755 "$work/libavh_aap_bus.so" "$work/root/usr/lib/avh/"
 install -m755 "$work/relay" "$work/root/usr/bin/bluetooth"
 (cd "$work/root"; find . -print0 | cpio --null --quiet -o -H newc --owner 0:0 | gzip -1) > "$out/init.gz"
 cp "$top/out/vm-unit/"{zImage,vexpress-v2p-ca9.dtb} "$top/third_party/livi/sdp/AA.xml" "$here/run.sh" "$here/bluetooth.py" "$out/"
 if [[ -n ${LTS:-} ]]; then
     # Linux 6 replaces the modules in the folder the firmware already uses.
-    extra=$work/linux6/lib/modules/3.14.19/extra; mkdir -p "$extra" "$work/lts" "$out/linux6"
-    first=(mdio-bus libphy smsc911x) mods=(usbip-core vhci-hcd cfg80211 aic_load_fw aic8800_fdrv)
+    extra=$work/linux6/$extra; mkdir -p "$extra" "$work/lts" "$out/linux6"
+    first=(virtio_ring virtio virtio_mmio virtio_net) mods=(usbip-core vhci-hcd cfg80211 aic_load_fw aic8800_fdrv)
     gzip -dc "$LTS/lab.cpio.gz" | (cd "$work/lts"; cpio -idu --quiet 'lib/*.ko')
-    for m in "${first[@]}" "${mods[@]}"; do install -m644 "$work/lts/lib/$m.ko" "$extra/"; done
+    for m in "${first[@]}" "${mods[@]}"; do
+        # LTS_EXTRA holds modules missing from an older Linux 6 build.
+        from=$work/lts/lib/$m.ko; [[ -f $from ]] || from=${LTS_EXTRA:?Linux 6 build lacks $m}/$m.ko
+        install -m644 "$from" "$extra/"
+    done
     echo "${first[*]}" > "$extra/first"
     (cd "$work/linux6"; find . -print0 | cpio --null --quiet -o -H newc --owner 0:0 | gzip -9) > "$out/linux6/modules.gz"
     cp "$LTS/"{zImage,vexpress-v2p-ca9.dtb} "$out/linux6/"

@@ -42,6 +42,7 @@ and `window.log` the interface.
 | Variable | Effect |
 | --- | --- |
 | `LINUX=6` | Use Linux 6.18 instead of 3.14, with the same firmware files. |
+| `DEBUG=1` | Check kernel memory for corruption. Much slower. |
 | `NO_ADAPTER=1` | Do not open the USB adapter. |
 | `NO_BLUETOOTH=1` | Leave the computer's Bluetooth alone. |
 | `NO_WINDOW=1` | Linux side only. |

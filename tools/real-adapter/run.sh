@@ -24,10 +24,12 @@ if [[ ${LINUX:-3} == 6 ]]; then
     kernel=linux6/zImage dtb=linux6/vexpress-v2p-ca9.dtb initrd=$log/init.gz memory=760 # this kernel has no highmem
     cat init.gz linux6/modules.gz > "$initrd"
 fi
+# The board's own network card carries under 1 MB/s here. Use the fast one.
+net=(-netdev user,id=net -device virtio-net-device,netdev=net)
 linux() {
     qemu-system-arm -M vexpress-a9 -smp 2 -m "${MEMORY:-$memory}" -display none -serial stdio -monitor none \
-        -audio none -no-reboot -pidfile "$log/qemu.pid" -nic user,model=lan9118 -kernel "$kernel" -dtb "$dtb" -initrd "$initrd" \
-        -append "console=ttyAMA0 rdinit=/init panic=1 slub_debug=FZPU printk.time=1 ignore_loglevel ${car:+AVH_BT_ADDR=$car} AVH_AAP_LOG=${AAP_LOG:-7} ${EXTRA:-}" \
+        -audio none -no-reboot -pidfile "$log/qemu.pid" "${net[@]}" -kernel "$kernel" -dtb "$dtb" -initrd "$initrd" \
+        -append "console=ttyAMA0 rdinit=/init panic=1 ${DEBUG:+slub_debug=FZPU} printk.time=1 ignore_loglevel ${car:+AVH_BT_ADDR=$car} AVH_AAP_LOG=${AAP_LOG:-7} ${EXTRA:-}" \
         < /dev/null 2>&1 | stdbuf -o0 tr -d '\r\000' | tee "$log/receiver.log" |
     while IFS= read -r line; do
         # The window shows the receiver's own wireless status.
@@ -39,6 +41,7 @@ linux() {
 }
 if [[ -n ${NO_WINDOW:-} ]]; then linux; exit; fi
 linux > "$log/all.log" & pids+=($!)
+for _ in {1..50}; do grep -q '^screen ready' "$log/screen.log" && break; sleep 0.1; done
 read -r state refresh < controller.args
 echo "Starting. The Material window opens in a few seconds. Logs: $PWD/$log"
 AVH_VM_BLUETOOTH=3243 AVH_VM_SCREEN=$PWD/$log/screen.shm AVH_WIRELESS_STATUS=$status LD_LIBRARY_PATH=$PWD \

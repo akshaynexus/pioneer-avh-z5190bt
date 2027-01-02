@@ -896,7 +896,12 @@ static void display(bool test, bool bench) {
       next_status = ticks + 500;
     }
 #endif
+    bool was_on = phone_on;
     phone_poll();
+    // Opening the phone screen from Material also opens Pioneer's own page,
+    // which is empty without its video layer. Return to Material's Home.
+    if (was_on && !phone_on && !home())
+      home_key();
     advance(next_refresh());
     if (frame() && !present(win, surface, crop))
       goto fail;

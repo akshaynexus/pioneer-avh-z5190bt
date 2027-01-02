@@ -19,6 +19,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list), *__errno_location(v
 extern int socket(int, int, int), connect(int, const void *, unsigned), close(int), usleep(unsigned);
 extern long send(int, const void *, size_t, int), read(int, void *, size_t), write(int, const void *, size_t);
 extern int timerfd_create(int, int), timerfd_settime(int, int, const struct its *, void *), clock_gettime(int, struct ts *);
+extern void g_object_set(void *, const char *, ...) __attribute__((weak));
 #define API __attribute__((visibility("default")))
 #define NEXT(name) ((__typeof__(&name))dlsym((void *)-1, #name))
 enum { VIDEO = 1, SOUND, SOUND_OPEN, SOUND_CLOSE };
@@ -62,7 +63,10 @@ API void *gst_element_factory_make(const char *factory, const char *name)
 {
     if (!strcmp(factory, "omx_h264dec") || !strcmp(factory, "h264parse")) factory = "identity";
     if (!strcmp(factory, "omx_videosink")) factory = "fakesink";
-    return NEXT(gst_element_factory_make)(factory, name);
+    void *e = NEXT(gst_element_factory_make)(factory, name);
+    /* Otherwise these print three lines for every picture. */
+    if (e && (!strcmp(factory, "identity") || !strcmp(factory, "fakesink"))) g_object_set(e, "silent", 1, (void *)0);
+    return e;
 }
 struct buffer { void *klass; int refs; unsigned flags; void *private; uint8_t *data; unsigned size; };
 API int gst_app_src_push_buffer(void *source, struct buffer *b)
@@ -71,40 +75,57 @@ API int gst_app_src_push_buffer(void *source, struct buffer *b)
     return NEXT(gst_app_src_push_buffer)(source, b);
 }
 
-/* A sound card that plays at the right speed and passes everything on. */
-struct pcm { int fd, stream; unsigned rate, channels, bytes, size, period; long long written, start; int running; };
-static int streams;
-static long long played(struct pcm *p)
+/*
+ * A sound card that passes everything on. It plays at the right speed, except
+ * when sound has piled up after a stall: then it takes it faster, as a late
+ * sound would otherwise stay late. screen.c removes the surplus.
+ * PLAYER is the start of the player's sound thread. Its argument is the
+ * player, which keeps the card and the bytes still waiting in it at fixed
+ * places. They are only read.
+ */
+struct pcm;
+#define PLAYER ((void *(*)(void *))0x1a68d)
+struct player { char a[0x14]; volatile unsigned waiting; char b[0x64 - 0x18]; struct pcm *card; };
+struct pcm { int fd, stream; unsigned rate, channels, bytes, size, period; long long used, last; int running; struct player *player; };
+static int streams; static struct pcm *newest;
+API int pthread_create(void *thread, const void *how, void *(*f)(void *), void *arg)
 {
-    struct ts t; if (!p->running) return 0;
-    clock_gettime(1, &t);
-    return ((t.s * 1000000000ll + t.ns) - p->start) / 1000 * p->rate / 1000000;
+    struct player *p = arg;
+    if (f == PLAYER && p->card && p->card == newest) newest->player = p;
+    return NEXT(pthread_create)(thread, how, f, arg);
 }
 static long room(struct pcm *p)
 {
-    long long used = p->written - played(p);
-    if (used < 0) { p->running = 0; p->written = 0; used = 0; }
-    return used > p->size ? 0 : p->size - used;
+    struct ts t; if (!p->running) return p->size;
+    clock_gettime(1, &t); long long now = t.s * 1000000ll + t.ns / 1000, gone = now - p->last;
+    unsigned held = p->player ? p->player->waiting / p->bytes : 0; /* it starts to play at 8 periods */
+    if (held > p->period * 14 && held < p->rate * 10) gone *= 4;
+    long long frames = gone * p->rate / 1000000;
+    if (!frames) return p->used > p->size ? 0 : p->size - p->used;
+    p->last = now; p->used -= frames;
+    /* A late player may catch up, or sound would arrive too slowly. */
+    if (p->used < -(long long)p->rate / 5) p->used = -(long long)p->rate / 5;
+    return p->used > p->size ? 0 : p->size - p->used;
 }
 API int snd_pcm_open(struct pcm **o, const char *name, int capture, int mode)
 {
     (void)name; (void)mode; if (capture) return -19;
     struct pcm *p = malloc(sizeof *p), none = {0}; *p = none;
     p->fd = timerfd_create(1, 04000); p->stream = __sync_fetch_and_add(&streams, 1) & 255;
-    struct its t = {{0, 10000000}, {0, 10000000}}; timerfd_settime(p->fd, 0, &t, 0);
-    *o = p; return 0;
+    struct its t = {{0, 5000000}, {0, 5000000}}; timerfd_settime(p->fd, 0, &t, 0);
+    *o = newest = p; return 0;
 }
-API int snd_pcm_close(struct pcm *p) { post(SOUND_CLOSE, p->stream, 0, 0); close(p->fd); free(p); return 0; }
+API int snd_pcm_close(struct pcm *p) { if (newest == p) newest = 0; post(SOUND_CLOSE, p->stream, 0, 0); close(p->fd); free(p); return 0; }
 API int snd_pcm_set_params(struct pcm *p, int format, int access, unsigned channels, unsigned rate, int soft, unsigned latency)
 {
     (void)access; (void)soft; (void)latency;
     p->rate = rate; p->channels = channels; p->bytes = channels * (format == 2 ? 2 : format == 6 ? 4 : 1);
-    p->period = rate / 50; p->size = p->period * 8;
+    p->period = rate / 100; p->size = p->period * 4;
     uint32_t info[3] = {rate, channels, p->bytes / channels * 8};
     post(SOUND_OPEN, p->stream, info, sizeof info); return 0;
 }
 API int snd_pcm_get_params(struct pcm *p, unsigned long *size, unsigned long *period) { *size = p->size; *period = p->period; return 0; }
-API int snd_pcm_prepare(struct pcm *p) { p->running = 0; p->written = 0; return 0; }
+API int snd_pcm_prepare(struct pcm *p) { p->running = 0; p->used = 0; return 0; }
 API int snd_pcm_resume(struct pcm *p) { (void)p; return 0; }
 API int snd_pcm_nonblock(struct pcm *p, int on) { (void)p; (void)on; return 0; }
 API int snd_pcm_drop(struct pcm *p) { return snd_pcm_prepare(p); }
@@ -117,7 +138,9 @@ API int snd_pcm_poll_descriptors(struct pcm *p, struct pollfd *f, unsigned n) { 
 API int snd_pcm_poll_descriptors_revents(struct pcm *p, struct pollfd *f, unsigned n, unsigned short *r)
 {
     uint64_t ticks; *r = 0;
-    if (n && f->revents & 1) { read(p->fd, &ticks, 8); if (room(p) >= (long)p->period) *r = 4; }
+    /* The player writes one period per turn. Leave the timer ready until the
+     * card is full, so that a late turn is followed by others at once. */
+    if (n && f->revents & 1) { if (room(p) >= (long)p->period) *r = 4; else read(p->fd, &ticks, 8); }
     return 0;
 }
 API long snd_pcm_writei(struct pcm *p, const void *data, unsigned long frames)
@@ -125,7 +148,7 @@ API long snd_pcm_writei(struct pcm *p, const void *data, unsigned long frames)
     unsigned long space = room(p);
     if (!space) return -11;
     if (frames > space) frames = space;
-    if (!p->running) { struct ts t; clock_gettime(1, &t); p->start = t.s * 1000000000ll + t.ns; p->running = 1; }
-    p->written += frames; post(SOUND, p->stream, data, frames * p->bytes);
+    if (!p->running) { struct ts t; clock_gettime(1, &t); p->last = t.s * 1000000ll + t.ns / 1000; p->running = 1; }
+    p->used += frames; post(SOUND, p->stream, data, frames * p->bytes);
     return frames;
 }

@@ -25,8 +25,9 @@ static AVCodecContext *video;
 static struct SwsContext *scale;
 static AVFrame *picture;
 static AVPacket *packet;
-static struct { SDL_AudioDeviceID id; unsigned per_second; bool playing; } sound[256];
-static unsigned long frames, sounds, dropped;
+static struct sound { SDL_AudioDeviceID id; unsigned rate, channels, read, held, since; bool playing; int16_t *ring; } sound[256];
+static unsigned long frames; static bool first = true;
+static unsigned gaps, skipped, latest, cuts; // since the last report
 
 static void decode(uint8_t *data, int size)
 {
@@ -40,31 +41,78 @@ static void decode(uint8_t *data, int size)
         scale = sws_getCachedContext(scale, picture->width, picture->height, picture->format,
             SCREEN_W, SCREEN_H, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, 0, 0, 0);
         if (!scale) continue;
-        if (!frames++) printf("first picture, %dx%d\n", picture->width, picture->height);
-        sws_scale(scale, (const uint8_t *const *)picture->data, picture->linesize, 0, picture->height, to, stride);
+        frames++; if (first) printf("first picture, %dx%d\n", picture->width, picture->height);
+        first = false; sws_scale(scale, (const uint8_t *const *)picture->data, picture->linesize, 0, picture->height, to, stride);
         __atomic_store_n(&out->frame, next, __ATOMIC_RELEASE);
     }
 }
-static void close_sound(int s)
+// Sound is kept 60 to 120 ms behind the phone, close to the picture. A stall
+// delivers a pile of sound at once. Without the limits it would stay late.
+// "read" and "held" count samples of all channels in a ring of one second.
+static void SDLCALL speaker(void *user, uint8_t *to, int size)
 {
-    if (sound[s].id) SDL_CloseAudioDevice(sound[s].id);
-    memset(&sound[s], 0, sizeof sound[s]);
+    struct sound *s = user; int16_t *o = (int16_t *)to; unsigned n = size / 2, room = s->rate * s->channels;
+    memset(to, 0, size);
+    if (!s->playing && s->held < room * 60 / 1000) return;
+    if (s->playing && s->held < n) gaps++;
+    s->playing = s->held >= n;
+    if (n > s->held) n = s->held;
+    for (unsigned i = 0; i < n; i++) o[i] = s->ring[(s->read + i) % room];
+    s->read = (s->read + n) % room; s->held -= n;
 }
-static void open_sound(int s, const uint32_t *v)
+static void close_sound(int i)
 {
-    SDL_AudioSpec want = {.freq = v[0], .channels = v[1], .format = AUDIO_S16SYS, .samples = 512};
-    close_sound(s);
-    if (v[2] != 16) return;
-    sound[s].id = SDL_OpenAudioDevice(0, 0, &want, 0, 0); sound[s].per_second = v[0] * v[1] * 2;
-    printf("sound %d: %u Hz, %u channel(s)%s%s\n", s, v[0], v[1], sound[s].id ? "" : ": ", sound[s].id ? "" : SDL_GetError());
+    if (sound[i].id) SDL_CloseAudioDevice(sound[i].id);
+    free(sound[i].ring); memset(&sound[i], 0, sizeof sound[i]);
 }
-static void play(int s, const void *data, int size)
+static void open_sound(int i, const uint32_t *v)
 {
-    if (!sound[s].id) return;
-    unsigned waiting = SDL_GetQueuedAudioSize(sound[s].id);
-    if (waiting > sound[s].per_second / 2) { dropped++; return; } // the two clocks differ slightly
-    SDL_QueueAudio(sound[s].id, data, size); sounds++;
-    if (!sound[s].playing && waiting > sound[s].per_second / 12) { sound[s].playing = true; SDL_PauseAudioDevice(sound[s].id, 0); }
+    struct sound *s = &sound[i]; close_sound(i);
+    if (v[2] != 16 || !v[0] || v[0] > 96000 || !v[1] || v[1] > 2 || !(s->ring = calloc(v[0] * v[1], 2))) return;
+    s->rate = v[0]; s->channels = v[1];
+    SDL_AudioSpec want = {.freq = v[0], .channels = v[1], .format = AUDIO_S16SYS, .samples = v[0] / 100, .callback = speaker, .userdata = s};
+    s->id = SDL_OpenAudioDevice(0, 0, &want, 0, 0); if (s->id) SDL_PauseAudioDevice(s->id, 0);
+    printf("sound %d: %u Hz, %u channel(s)%s%s\n", i, v[0], v[1], s->id ? "" : ": ", s->id ? "" : SDL_GetError());
+}
+// Late sound: drop 8 to 20 ms where the wave repeats, and blend the join. Unlike
+// playing faster, this keeps the pitch.
+static void shorten(struct sound *s)
+{
+    enum { MOST = 96000 / 1000 * 30 };
+    unsigned c = s->channels, room = s->rate * c, ms = s->rate / 1000, blend = 10 * ms, all = blend + 20 * ms, drop = 20 * ms;
+    static float mono[MOST]; double best = -2;
+    if (all > MOST || s->held < all * c) return;
+    unsigned at = s->read + s->held - all * c;
+#define SAMPLE(frame, channel) s->ring[(at + (frame) * c + (channel)) % room]
+    for (unsigned k = 0; k < all; k++) { mono[k] = 0; for (unsigned j = 0; j < c; j++) mono[k] += SAMPLE(k, j); }
+    for (unsigned lag = 8 * ms; lag <= 20 * ms; lag += 2) {
+        double xy = 0, xx = 1, yy = 1;
+        for (unsigned k = 0; k < blend; k += 4) { float x = mono[k], y = mono[k + lag]; xy += x * y; xx += x * x; yy += y * y; }
+        double like = xy / SDL_sqrt(xx * yy);
+        if (like > best) { best = like; drop = lag; }
+    }
+    for (unsigned k = 0; k + drop < all; k++) for (unsigned j = 0; j < c; j++) {
+        int x = SAMPLE(k, j), y = SAMPLE(k + drop, j);
+        SAMPLE(k, j) = k < blend ? x + (y - x) * (int)k / (int)blend : y;
+    }
+#undef SAMPLE
+    s->held -= drop * c;
+}
+static void play(int i, const void *data, int size)
+{
+    struct sound *s = &sound[i]; const int16_t *from = data; if (!s->id) return;
+    unsigned room = s->rate * s->channels, n = size / 2, ms = room / 1000;
+    SDL_LockAudioDevice(s->id);
+    for (unsigned k = 0; k < n; k++) {
+        if (s->held == room) { s->read = (s->read + 1) % room; s->held--; }
+        s->ring[(s->read + s->held++) % room] = from[k];
+    }
+    if (s->held > 400 * ms) { unsigned late = (s->held - 90 * ms) / s->channels * s->channels; s->read = (s->read + late) % room; s->held -= late; skipped += late / ms; }
+    // At most ten times a second, and not for the lumps in which sound arrives.
+    if (s->held < 150 * ms) s->since = SDL_GetTicks() + 300;
+    else if (SDL_TICKS_PASSED(SDL_GetTicks(), s->since)) { shorten(s); cuts++; s->since = SDL_GetTicks() + 100; }
+    if (s->held / ms > latest) latest = s->held / ms;
+    SDL_UnlockAudioDevice(s->id);
 }
 
 struct peer { int fd; unsigned have, room; uint8_t *data; bool host; };
@@ -90,7 +138,7 @@ static bool take(struct peer *p)
         case STATE: if (size != 4) break;
             p->host = true;
             if (out->state != v[0]) printf("Android Auto %s\n", v[0] == SCREEN_SHOWN ? "on screen" : v[0] ? "connected" : "not connected");
-            if (!v[0]) { avcodec_flush_buffers(video); frames = 0; }
+            if (!v[0]) { avcodec_flush_buffers(video); first = true; }
             __atomic_store_n(&out->state, v[0], __ATOMIC_RELEASE); break;
         }
         at += 8 + size;
@@ -116,7 +164,7 @@ int main(int c, char **v)
     if (SDL_Init(SDL_INIT_AUDIO)) printf("no sound: %s\n", SDL_GetError());
     signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
     out->magic = SCREEN_MAGIC; puts("screen ready");
-    struct peer peer[8] = {0}; uint32_t seen = 0, tick = SDL_GetTicks(); unsigned long before = 0;
+    struct peer peer[8] = {0}; uint32_t seen = 0, tick = SDL_GetTicks(), second = tick; unsigned long before = 0, last = 0, best = 0;
     for (int i = 0; i < 8; i++) peer[i].fd = -1;
     for (;;) {
         struct pollfd p[9] = {{l, POLLIN, 0}};
@@ -138,9 +186,13 @@ int main(int c, char **v)
             if (m[2] >= SHOW) { m[0] = SCREEN; m[2] = m[2] == SHOW; }
             for (int i = 0; i < 8; i++) if (peer[i].host) send(peer[i].fd, m, sizeof m, MSG_NOSIGNAL);
         }
+        if (SDL_GetTicks() - second >= 1000) {
+            if (frames - last > best) best = frames - last;
+            last = frames; second = SDL_GetTicks();
+        }
         if (SDL_GetTicks() - tick >= 10000) {
-            if (frames > before) printf("%.1f pictures/s, %lu sound blocks, %lu dropped\n", (frames - before) / 10.0, sounds, dropped);
-            before = frames; tick = SDL_GetTicks();
+            if (frames > before) printf("%.1f pictures/s, busiest second %lu, sound up to %u ms behind, %u gaps, %u cuts, %u ms skipped\n", (frames - before) / 10.0, best, latest, gaps, cuts, skipped);
+            before = frames; best = 0; gaps = cuts = skipped = latest = 0; tick = SDL_GetTicks();
         }
     }
 }
