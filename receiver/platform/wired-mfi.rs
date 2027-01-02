@@ -58,9 +58,20 @@ unsafe fn send(mut data: *const u8, mut len: usize) {
 
 // Use the same advisory lock as libiPod_cp_dio.openIpodCp. Never wait behind
 // wired iAP, hold the bus while waiting for a peer, reset GPIO or scan I2C.
+// Pioneer may keep usb0 after the cable is gone. Only a live link counts.
+unsafe fn wired() -> bool {
+    let fd = open(c"/sys/class/net/usb0/carrier".as_ptr(), 0);
+    if fd < 0 {
+        return false;
+    }
+    let mut link = [0u8; 1];
+    let n = read(fd, link.as_mut_ptr(), 1); // fails while the device is down
+    close(fd);
+    n == 1 && link[0] == b'1'
+}
 unsafe fn claim() -> c_int {
     if access(c"/tmp/avh-bypass".as_ptr(), 0) == 0
-        || access(c"/sys/class/net/usb0".as_ptr(), 0) == 0
+        || wired()
     {
         fail(1);
     }

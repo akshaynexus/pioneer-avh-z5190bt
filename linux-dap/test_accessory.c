@@ -45,6 +45,10 @@ int main(void) {
         CHECK(!strcmp((char *)record + 4 + i*64, fields[i]));
         CHECK(record[4 + i*64 + 55] == 0);
     }
+    unsigned char saved[267];
+    fd = open("./saved", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, saved, sizeof saved) == 266 && !memcmp(saved, record, 266));
+    close(fd);
     info[0x127] = 1;
     CHECK(iapSetAccessoryInfo(info) == 4 && errno == EIO && access("./identity", F_OK) != 0);
     info[0x127] = 0;
@@ -59,6 +63,7 @@ int main(void) {
     close(fd);
     CHECK(iapSetAccessoryInfo(info) == 0 && access("./identity", F_OK) != 0);
     unlink("./skip");
+    CHECK(access("./saved", F_OK) == 0); /* an earlier accepted record remains */
     printf("PASS wired identity fields, padding, rejection, bypass and forwarding\n");
     return 0;
 }

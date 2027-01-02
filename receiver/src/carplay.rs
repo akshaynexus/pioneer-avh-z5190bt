@@ -149,6 +149,12 @@ impl Endpoint {
     }
 }
 
+/// Pioneer may keep usb0 after the cable is gone, and reading the link state
+/// fails while the device is down. Only a live link is a wired session.
+fn wired_link(carrier: &str) -> bool {
+    fs::read(carrier).is_ok_and(|state| state.first() == Some(&b'1'))
+}
+
 /// Only accept a local IPv6 listener, not an address in a settings file.
 /// Check for a live connection separately from an invitation or TCP listener.
 pub fn socket_state(port: u16, address: Ipv6Addr, established: bool) -> Result<bool> {
@@ -218,20 +224,48 @@ pub fn server_socket_state(
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    Identifying,
-    Identified,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Identity {
+    #[default]
+    Unknown,
+    Sent,
+    Accepted,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Proof {
+    #[default]
+    None,
     Certificate,
     Answered,
-    Ready,
-    Invited,
+    Accepted,
+}
+/// The phone chooses whether it identifies or authenticates the accessory
+/// first. Neither replaces the other: network details wait for both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Phase {
+    identity: Identity,
+    proof: Proof,
+    invited: bool,
 }
 impl Phase {
     fn authenticated(&self) -> bool {
-        matches!(self, Self::Ready | Self::Invited)
+        self.identity == Identity::Accepted && self.proof == Proof::Accepted
     }
+}
+
+/// Parameter numbers in a rejection, each a field of IdentificationInformation.
+fn rejected_fields(frame: &[u8]) -> String {
+    let mut fields = Vec::new();
+    let mut rest = frame.get(6..).unwrap_or_default();
+    while let [a, b, c, d, ..] = *rest {
+        let len = usize::from(u16::from_be_bytes([a, b]));
+        if len < 4 || len > rest.len() {
+            break;
+        }
+        fields.push(u16::from_be_bytes([c, d]).to_string());
+        rest = &rest[len..];
+    }
+    fields.join(", ")
 }
 
 fn respond(
@@ -242,33 +276,38 @@ fn respond(
     addr: Ipv6Addr,
     auth: &mut dyn AuthCoprocessor,
 ) -> Result<Option<Vec<u8>>> {
-    use Phase::*;
     let (kind, _) = frame_header(frame)?;
     let answer = match kind {
-        StartIdentification::MSG_ID if matches!(phase, Idle | Identifying) => {
+        StartIdentification::MSG_ID if phase.identity != Identity::Accepted => {
             StartIdentification::decode(frame)?;
-            *phase = Identifying;
+            phase.identity = Identity::Sent;
             device.identify(net)
         }
-        IdentificationAccepted::MSG_ID if *phase == Identifying => {
+        IdentificationAccepted::MSG_ID if phase.identity == Identity::Sent => {
             IdentificationAccepted::decode(frame)?;
-            *phase = Identified;
+            phase.identity = Identity::Accepted;
             return Ok(None);
         }
         IdentificationRejected::MSG_ID => {
-            return Err("iPhone declined accessory identification".into())
+            return Err(format!(
+                "iPhone declined accessory identification (fields {})",
+                rejected_fields(frame)
+            )
+            .into())
         }
-        RequestAuthenticationCertificate::MSG_ID if matches!(phase, Identified | Certificate) => {
+        RequestAuthenticationCertificate::MSG_ID
+            if matches!(phase.proof, Proof::None | Proof::Certificate) =>
+        {
             RequestAuthenticationCertificate::decode(frame)?;
             let certificate = auth.read_certificate()?;
             require(
                 !certificate.is_empty() && certificate.len() <= 8192,
                 "Accessory certificate unavailable",
             )?;
-            *phase = Certificate;
+            phase.proof = Proof::Certificate;
             AuthenticationCertificate { certificate }.encode()
         }
-        RequestAuthenticationChallengeResponse::MSG_ID if *phase == Certificate => {
+        RequestAuthenticationChallengeResponse::MSG_ID if phase.proof == Proof::Certificate => {
             let req = RequestAuthenticationChallengeResponse::decode(frame)?;
             require(
                 !req.challenge.is_empty() && req.challenge.len() <= iap2_mfi::CHALLENGE_MAX,
@@ -279,12 +318,12 @@ fn respond(
                 !response.is_empty() && response.len() <= 2048,
                 "Accessory authorization failed",
             )?;
-            *phase = Answered;
+            phase.proof = Proof::Answered;
             AuthenticationResponse { response }.encode()
         }
-        AuthenticationSucceeded::MSG_ID if *phase == Answered => {
+        AuthenticationSucceeded::MSG_ID if phase.proof == Proof::Answered => {
             AuthenticationSucceeded::decode(frame)?;
-            *phase = Ready;
+            phase.proof = Proof::Accepted;
             return Ok(None);
         }
         AuthenticationFailed::MSG_ID => {
@@ -294,7 +333,7 @@ fn respond(
         RequestAccessoryWiFiConfigurationInformation::MSG_ID if phase.authenticated() => {
             RequestAccessoryWiFiConfigurationInformation::decode(frame)?;
             if matches!(device.handoff, Handoff::PioneerBonjour { .. }) {
-                *phase = Invited;
+                phase.invited = true;
             }
             net.apple_configuration()
         }
@@ -312,7 +351,7 @@ fn respond(
                 socket_state(service.port, addr, false)?,
                 "Local AirPlay service stopped",
             )?;
-            *phase = Invited;
+            phase.invited = true;
             Endpoint::invitation(service, net, addr)
         }
         WirelessCarPlayUpdate::MSG_ID if phase.authenticated() => {
@@ -409,10 +448,10 @@ impl Bootstrap {
             )
     }
 
-    fn send(&mut self, bt: &mut impl Write, output: &[u8], phase: Phase) -> io::Result<()> {
+    fn send(&mut self, bt: &mut impl Write, output: &[u8], invited: bool) -> io::Result<()> {
         match bt.write_all(output) {
             Ok(()) => {
-                if !self.sent && phase == Phase::Invited {
+                if !self.sent && invited {
                     self.sent = self.offer_in(output);
                 }
             }
@@ -480,7 +519,7 @@ pub fn run_with_media<B: Read + Write + AsRawFd>(
     let mut controller = None;
     let mut pending_network = None;
     let mut listening = false;
-    // The wired path delegates to CoreUtils only after IdentificationAccepted.
+    // The wired path delegates to CoreUtils only when the phone asks for proof.
     // Keep the dedicated-bus integration separate. Never probe the shared bus.
     let mut hardware: Box<dyn AuthCoprocessor> = match authentication {
         Authentication::PioneerWired => Box::new(crate::wired_mfi::Wired::default()),
@@ -494,7 +533,7 @@ pub fn run_with_media<B: Read + Write + AsRawFd>(
     let now = Instant::now();
     let ticks = || now.elapsed().as_millis() as u64;
     link.start(false, ticks());
-    let mut phase = Phase::Idle;
+    let mut phase = Phase::default();
     let mut frames = Frames::default();
     let mut data = [0u8; 4096];
     let mut bootstrap = Bootstrap::new(&device.handoff);
@@ -504,7 +543,7 @@ pub fn run_with_media<B: Read + Write + AsRawFd>(
         // A cable may arrive between authentication and the media handoff,
         // or after the Bluetooth channel has closed. Leave the USB owner alone.
         if authentication == Authentication::PioneerWired
-            && (std::path::Path::new("/sys/class/net/usb0").try_exists()?
+            && (wired_link("/sys/class/net/usb0/carrier")
                 || std::path::Path::new("/tmp/avh-bypass").try_exists()?)
         {
             return Err(iap2_mfi::MfiError::Io("Wired CarPlay or bypass active".into()).into());
@@ -527,14 +566,14 @@ pub fn run_with_media<B: Read + Write + AsRawFd>(
                                 if let Handoff::PioneerBonjour { peer } = device.handoff {
                                     // Only the authenticated Wi-Fi request transitions us to
                                     // Invited. Launch before issuing the ephemeral network data.
-                                    if phase == Phase::Invited && controller.is_none() {
+                                    if phase.invited && controller.is_none() {
                                         controller =
                                             Some(PioneerServer::launch_on(peer, ap.interface())?);
                                     }
                                     // A successful spawn does not establish that the stock
                                     // runtime could bind the AP. Continue servicing iAP2 ACKs
                                     // while withholding settings until it owns the listener.
-                                    if phase == Phase::Invited && !listening {
+                                    if phase.invited && !listening {
                                         pending_network = Some(response);
                                         continue;
                                     }
@@ -551,7 +590,7 @@ pub fn run_with_media<B: Read + Write + AsRawFd>(
                 }
             }
             if bootstrap.open {
-                bootstrap.send(bt, &link.take_output(), phase)?;
+                bootstrap.send(bt, &link.take_output(), phase.invited)?;
             }
         }
         require(
@@ -567,7 +606,7 @@ pub fn run_with_media<B: Read + Write + AsRawFd>(
                     listening = server_socket_state(server, port, addr, false)?;
                     if listening {
                         link.send(CONTROL_SESSION_ID, response, ticks());
-                        bootstrap.send(bt, &link.take_output(), phase)?;
+                        bootstrap.send(bt, &link.take_output(), phase.invited)?;
                     } else {
                         pending_network = Some(response);
                     }
@@ -654,8 +693,7 @@ mod tests {
         radio.send(CONTROL_SESSION_ID, offer, 0);
         assert!(!radio.writable());
         let mut wire = Vec::new();
-        bt.send(&mut wire, &radio.take_output(), Phase::Invited)
-            .unwrap();
+        bt.send(&mut wire, &radio.take_output(), true).unwrap();
         assert!(!bt.sent);
         phone.feed(&wire, 0);
         phone.advance_time(600);
@@ -663,11 +701,9 @@ mod tests {
         let packet = radio.take_output();
         assert!(bt.offer_in(&packet));
         let mut short = vec![0; packet.len() - 1];
-        assert!(bt
-            .send(&mut short.as_mut_slice(), &packet, Phase::Invited)
-            .is_err());
+        assert!(bt.send(&mut short.as_mut_slice(), &packet, true).is_err());
         assert!(!bt.sent);
-        bt.send(&mut io::sink(), &packet, Phase::Invited).unwrap();
+        bt.send(&mut io::sink(), &packet, true).unwrap();
         assert!(bt.sent);
     }
 
@@ -694,7 +730,7 @@ mod tests {
             0,
         );
         bootstrap
-            .send(&mut channel, &radio.take_output(), Phase::Invited)
+            .send(&mut channel, &radio.take_output(), true)
             .unwrap();
         assert!(!bootstrap.sent);
         radio.send(
@@ -711,19 +747,15 @@ mod tests {
             0,
         );
         let packet = radio.take_output();
-        bootstrap.send(&mut channel, &packet, Phase::Ready).unwrap();
+        bootstrap.send(&mut channel, &packet, false).unwrap();
         assert!(!bootstrap.sent);
-        bootstrap
-            .send(&mut channel, &packet, Phase::Invited)
-            .unwrap();
+        bootstrap.send(&mut channel, &packet, true).unwrap();
         assert!(bootstrap.sent);
         drop(peer);
-        bootstrap
-            .send(&mut channel, b"late ACK", Phase::Invited)
-            .unwrap();
+        bootstrap.send(&mut channel, b"late ACK", true).unwrap();
         assert!(!bootstrap.open);
         let mut early = Bootstrap::new(&Handoff::PioneerBonjour { peer: [1; 6] });
-        assert!(early.send(&mut channel, &packet, Phase::Invited).is_err());
+        assert!(early.send(&mut channel, &packet, true).is_err());
     }
 
     #[test]
@@ -772,7 +804,7 @@ mod tests {
         };
         let addr = "fe80::1".parse::<Ipv6Addr>().unwrap();
         let mut auth = iap2_mfi::NoCoprocessor;
-        let mut phase = Phase::Idle;
+        let mut phase = Phase::default();
         let mut feed = |frame: Vec<u8>| respond(&frame, &mut phase, &device, &net, addr, &mut auth);
         assert!(feed(RequestAccessoryWiFiConfigurationInformation {}.encode()).is_err());
         assert!(feed(AuthenticationSucceeded {}.encode()).is_err());
@@ -795,7 +827,30 @@ mod tests {
         assert!(!phase.authenticated());
     }
     #[test]
+    fn an_idle_wired_interface_does_not_block_wireless() {
+        let path = std::env::temp_dir().join(format!("avh-carrier-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        assert!(!wired_link(file));
+        for (state, live) in [("0\n", false), ("1\n", true), ("", false)] {
+            fs::write(&path, state).unwrap();
+            assert_eq!(wired_link(file), live);
+        }
+        fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn rejection_names_the_declined_fields() {
+        let frame = [0x40, 0x40, 0, 14, 0x1d, 3, 0, 4, 0, 6, 0, 4, 0, 24];
+        assert_eq!(rejected_fields(&frame), "6, 24");
+        assert_eq!(rejected_fields(&frame[..11]), "6");
+        assert_eq!(rejected_fields(&[]), "");
+    }
+    #[test]
     fn network_details_wait_for_phone_confirmation_after_the_hardware_reply() {
+        for identify_first in [true, false] {
+            both_proofs_in_order(identify_first);
+        }
+    }
+    fn both_proofs_in_order(identify_first: bool) {
         // Test the control message order with opaque, non-credential bytes.
         // This fixture isn't available to the receiver or the Linux VM.
         struct TestChip;
@@ -832,7 +887,7 @@ mod tests {
             bssid: "02:00:00:00:00:01".into(),
             key: "Test only".into(),
         };
-        let mut phase = Phase::Idle;
+        let mut phase = Phase::default();
         let mut feed = |msg: Vec<u8>| {
             respond(
                 &msg,
@@ -844,8 +899,15 @@ mod tests {
             )
         };
         let request = RequestAccessoryWiFiConfigurationInformation {}.encode();
-        feed(StartIdentification {}.encode()).unwrap();
-        feed(IdentificationAccepted {}.encode()).unwrap();
+        let identify = [
+            StartIdentification {}.encode(),
+            IdentificationAccepted {}.encode(),
+        ];
+        if identify_first {
+            for msg in &identify {
+                feed(msg.clone()).unwrap();
+            }
+        }
         let cert = feed(RequestAuthenticationCertificate {}.encode())
             .unwrap()
             .unwrap();
@@ -868,8 +930,14 @@ mod tests {
         assert!(feed(challenge).is_err());
         assert!(feed(request.clone()).is_err());
         feed(AuthenticationSucceeded {}.encode()).unwrap();
+        if !identify_first {
+            assert!(feed(request.clone()).is_err());
+            for msg in identify {
+                feed(msg).unwrap();
+            }
+        }
         assert_eq!(feed(request).unwrap().unwrap(), net.apple_configuration());
-        assert_eq!(phase, Phase::Invited);
+        assert!(phase.authenticated() && phase.invited);
     }
     #[test]
     fn fragments_and_pipelining() {

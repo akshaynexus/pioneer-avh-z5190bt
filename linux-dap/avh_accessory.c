@@ -8,6 +8,11 @@
 #ifndef AVH_ACCESSORY_PATH
 #define AVH_ACCESSORY_PATH "/run/avh-accessory"
 #endif
+/* Pioneer may supply the fields only during a wired session. The receiver
+ * reads this copy after a restart. Owner only, on the unit's own storage. */
+#ifndef AVH_ACCESSORY_SAVED
+#define AVH_ACCESSORY_SAVED "/data/conf/avh-accessory"
+#endif
 #ifndef AVH_ACCESSORY_BYPASS
 #define AVH_ACCESSORY_BYPASS "/tmp/avh-bypass"
 #endif
@@ -19,6 +24,14 @@ __attribute__((constructor))
 static void init_accessory(void) {
     avh_strip_ld_preload("libavh_accessory.so");
     unlink(AVH_ACCESSORY_PATH);
+}
+
+static void replace(const char *path, char *tmp, const unsigned char *record, size_t size) {
+    int fd = mkstemp(tmp);
+    if (fd < 0) return;
+    long count = write(fd, record, size);
+    int rc = close(fd);
+    if (rc || count != (long)size || rename(tmp, path)) unlink(tmp);
 }
 
 static void publish(const unsigned char *info) {
@@ -40,13 +53,15 @@ static void publish(const unsigned char *info) {
         if (info[0x44 + i] > 9) return;
         record[260 + i] = info[0x44 + i];
     }
-    char tmp[] = AVH_ACCESSORY_PATH ".XXXXXX";
-    int fd = mkstemp(tmp);
-    if (fd < 0) return;
-    long count = write(fd, record, sizeof(record));
-    int rc = close(fd);
-    if (rc || count != (long)sizeof(record) || rename(tmp, AVH_ACCESSORY_PATH))
-        unlink(tmp);
+    char tmp[] = AVH_ACCESSORY_PATH ".XXXXXX", keep[] = AVH_ACCESSORY_SAVED ".XXXXXX";
+    replace(AVH_ACCESSORY_PATH, tmp, record, sizeof record);
+    /* Flash is written only when the fields change. */
+    unsigned char old[sizeof record + 1];
+    int fd = open(AVH_ACCESSORY_SAVED, O_RDONLY | O_CLOEXEC);
+    long count = fd < 0 ? 0 : read(fd, old, sizeof old);
+    if (fd >= 0) close(fd);
+    if (count != (long)sizeof record || memcmp(old, record, sizeof record))
+        replace(AVH_ACCESSORY_SAVED, keep, record, sizeof record);
 }
 
 AVH_EXPORT int iapSetAccessoryInfo(const unsigned char *info) {

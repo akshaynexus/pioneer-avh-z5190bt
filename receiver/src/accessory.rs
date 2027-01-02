@@ -1,4 +1,4 @@
-//! Read only the public fields of this boot's accepted Pioneer identification.
+//! Read only the public fields of Pioneer's accepted identification.
 //! The record is published atomically by AVModule_iAP in the RAM filesystem.
 use super::{Apple, AppleAuth, AppleMode, Result};
 use std::{
@@ -8,6 +8,8 @@ use std::{
 };
 
 const PATH: &str = "/run/avh-accessory";
+/// The last accepted record, for a start without a wired session.
+const SAVED: &str = "/data/conf/avh-accessory";
 const SIZE: usize = 266;
 
 fn text(data: &[u8]) -> Result<String> {
@@ -63,6 +65,7 @@ fn load(path: &str) -> Result<Apple> {
 
 pub(super) fn current() -> Result<Apple> {
     load(PATH)
+        .or_else(|_| load(SAVED))
         .map_err(|_| "Pioneer accessory identity unavailable. Start wired CarPlay first.".into())
 }
 
