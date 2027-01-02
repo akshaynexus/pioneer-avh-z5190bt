@@ -11,7 +11,14 @@ runtime=/var/run/avh-rcv
 wireless_log=/run/avh-wireless.log
 status=/run/avh-wireless.status
 modules=/lib/modules/3.14.19/extra
+flightlog=/usr/sbin/avh-flightlog
 [ ! -e "$bypass" ] || exit 0
+
+flight_mark() {
+    [ ! -e "$bypass" ] || return 0
+    [ -x "$flightlog" ] || return 0
+    "$flightlog" --mark "$1" >/dev/null 2>&1 || true
+}
 
 # Until the receiver owns the report, expose the three distinct startup
 # outcomes: no adapter, USB detected, or driver/service startup failure.
@@ -29,10 +36,13 @@ load_module() {
     [ ! -e "$bypass" ] || return 1
     [ -d "/sys/module/${2:-$1}" ] && return 0
     echo "Inserting $1"
+    flight_mark "insmod_start $1"
     if ! insmod "$modules/$1.ko"; then
         echo "Failed to insert $1. Check dmesg and replug to retry."
+        flight_mark "insmod_fail $1"
         return 1
     fi
+    flight_mark "insmod_ok $1"
 }
 
 start_receiver() {
@@ -43,6 +53,7 @@ start_receiver() {
         receiver_pid=
         startup_status ServiceUnavailable
         echo "Wireless receiver exited. Retrying after a delay."
+        flight_mark "receiver_exit"
     fi
     # Bound retries when a helper fails, without requiring a power cycle.
     if [ "$retry" -gt 0 ]; then
@@ -69,6 +80,7 @@ start_receiver() {
     [ -d "$runtime" ] || mkdir -m 700 "$runtime" || return
     [ ! -e "$bypass" ] || return
     echo "Starting wireless receiver in Pioneer SPP mode"
+    flight_mark "receiver_start"
     wpa=/usr/sbin/wpa_supplicant
     [ -x /usr/sbin/avh-wpa ] && wpa=/usr/sbin/avh-wpa
     AVH_WPA_SUPPLICANT="$wpa" \
@@ -83,18 +95,44 @@ scan() {
     for dev in /sys/bus/usb/devices/*; do
         [ -r "$dev/idVendor" ] || continue
         read -r vid < "$dev/idVendor" || continue
-        case "$vid" in 1111|a69c|368b) ;; *) continue ;; esac
         read -r pid < "$dev/idProduct" || continue
+        if [ "$vid" != 1d6b ]; then
+            case " $seen_usb " in
+                *" $vid:$pid "*) ;;
+                *)
+                    echo "USB seen $vid:$pid"
+                    flight_mark "usb_seen $vid:$pid"
+                    seen_usb="$seen_usb $vid:$pid"
+                    ;;
+            esac
+        fi
+        case "$vid" in 1111|a69c|368b) ;; *) continue ;; esac
         case "$vid:$pid" in
             1111:1111)
-                read -r maker < "$dev/manufacturer" || continue
-                read -r model < "$dev/product" || continue
-                [ "$maker:$model" = AIC:88M80 ] || continue ;;
+                maker=
+                model=
+                [ -r "$dev/manufacturer" ] && read -r maker < "$dev/manufacturer" || :
+                [ -r "$dev/product" ] && read -r model < "$dev/product" || :
+                if [ "$maker:$model" != AIC:88M80 ]; then
+                    case " $noted " in
+                        *" 1111:1111-id "*) ;;
+                        *)
+                            echo "Unrecognized USB 1111:1111"
+                            flight_mark "usb_1111_mismatch"
+                            noted="$noted 1111:1111-id"
+                            ;;
+                    esac
+                    continue
+                fi ;;
             a69c:8d80|a69c:8d81) ;;
             *)
                 case " $noted " in
                     *" $vid:$pid "*) ;;
-                    *) echo "Unrecognized USB $vid:$pid"; noted="$noted $vid:$pid" ;;
+                    *)
+                        echo "Unrecognized USB $vid:$pid"
+                        flight_mark "usb_unrecognized $vid:$pid"
+                        noted="$noted $vid:$pid"
+                        ;;
                 esac
                 continue ;;
         esac
@@ -109,10 +147,14 @@ scan() {
                 node=$(printf '/dev/bus/usb/%03d/%03d' "$bus" "$num") || continue
                 [ -c "$node" ] || continue
                 echo "$key AIC 88M80 storage, switching $node"
+                flight_mark "modeswitch_start $vid:$pid"
                 if /usr/sbin/aic-modeswitch "$node"; then
                     echo "Sent f3 then f2. Waiting for a69c:8d80 or 8d81."
+                    flight_mark "modeswitch_ok"
                 else
-                    echo "Mode switch failed ($?)."
+                    rc=$?
+                    echo "Mode switch failed ($rc)."
+                    flight_mark "modeswitch_fail rc=$rc"
                     startup_status DriverUnavailable
                     # A busy or slow adapter gets three attempts per plug-in.
                     tries=$((tries + 1))
@@ -120,6 +162,7 @@ scan() {
                 fi
             else
                 echo "$key detected $vid:$pid"
+                flight_mark "usb_detected $vid:$pid"
                 load_module aic_load_fw || { startup_status DriverUnavailable; last=$key; return; }
                 if [ "$pid" = 8d81 ]; then
                     # Built in on 3.14. The 6.18 lab ships cfg80211 as a
@@ -143,6 +186,7 @@ scan() {
                 iface=${net##*/}
                 if [ "$reported" != "$iface" ]; then
                     echo "$key WLAN interface $iface present"
+                    flight_mark "wlan_ready"
                     reported=$iface
                 fi
                 # USB detection alone must not redirect wired CarPlay.
@@ -156,15 +200,18 @@ scan() {
         pending=$((pending + 1))
         if [ "$pending" -eq 6 ]; then
             echo "No WLAN interface from $vid:$pid"
+            flight_mark "wlan_timeout $vid:$pid"
             startup_status DriverUnavailable
         fi
         return
     done
     if [ -n "$last" ]; then
         echo "$last disconnected"
+        flight_mark "usb_disconnected"
     fi
     tries=0
     last=
+    seen_usb=
     startup_status NoWifiDetected
 }
 
@@ -182,6 +229,7 @@ scan() {
     retry=0
     tries=0
     noted=
+    seen_usb=
     while [ ! -e "$bypass" ]; do
         scan
         sleep 2 || exit 0

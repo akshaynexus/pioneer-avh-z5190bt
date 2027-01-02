@@ -41,6 +41,66 @@
 #include "avh_diag_linux.h"
 #include "avh_funcmng_usb.h"
 
+#if defined(__arm__) && defined(__linux__) && !defined(AVH_DAP_USE_SYSROOT)
+typedef void (*avh_sighandler_t)(int);
+extern avh_sighandler_t signal(int sig, avh_sighandler_t handler);
+#define AVH_SIG_DFL ((avh_sighandler_t)0)
+#define AVH_SIGILL  4
+#define AVH_SIGABRT 6
+#define AVH_SIGBUS  7
+#define AVH_SIGFPE  8
+#define AVH_SIGSEGV 11
+#else
+#include <signal.h>
+#define AVH_SIG_DFL SIG_DFL
+#define AVH_SIGILL  SIGILL
+#define AVH_SIGABRT SIGABRT
+#define AVH_SIGBUS  SIGBUS
+#define AVH_SIGFPE  SIGFPE
+#define AVH_SIGSEGV SIGSEGV
+#endif
+
+static void avh_crash_write_num(char *buf, size_t *pos, size_t cap, long v) {
+    char tmp[24];
+    size_t n = 0u;
+    if (v < 0) v = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0 && n < sizeof(tmp));
+    while (n > 0u && *pos < cap) {
+        buf[(*pos)++] = tmp[--n];
+    }
+}
+
+static void avh_crash_append(const char *path, const char *msg, size_t len, bool do_sync) {
+    int fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    (void)write(fd, msg, len);
+    if (do_sync) (void)fsync(fd);
+    close(fd);
+}
+
+static void avh_funcmng_crash_handler(int sig) {
+    struct timespec now = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    char msg[64];
+    size_t pos = 0u;
+    avh_crash_write_num(msg, &pos, sizeof(msg) - 1u, (long)now.tv_sec);
+    static const char tag[] = " funcmng_crash sig=";
+    for (size_t i = 0u; i < sizeof(tag) - 1u && pos < sizeof(msg) - 1u; ++i) {
+        msg[pos++] = tag[i];
+    }
+    avh_crash_write_num(msg, &pos, sizeof(msg) - 1u, (long)sig);
+    if (pos < sizeof(msg)) msg[pos++] = '\n';
+    avh_crash_append(AVH_DIAG_LOG, msg, pos, false);
+    /* Only append to /data/log/avh-boot.0.txt if flightlog already created it. */
+    avh_crash_append("/data/log/avh-boot.0.txt", msg, pos, true);
+    (void)signal(sig, AVH_SIG_DFL);
+    (void)kill(getpid(), sig);
+    _exit(128 + (sig & 0x7f));
+}
+
 typedef int (*fn_ISC_read_t)(int ch, void *buf, int len);
 
 AVH_EXPORT int ISC_read(int ch, void *buf, int len);
@@ -52,6 +112,13 @@ static void                       *g_isc_handle = NULL;
 __attribute__((constructor))
 static void avh_isc_bridge_ctor(void) {
     avh_strip_ld_preload("libavh_isc_bridge.so");
+    if (access(AVH_FUNCMNG_BYPASS_PATH, F_OK) != 0) {
+        (void)signal(AVH_SIGSEGV, avh_funcmng_crash_handler);
+        (void)signal(AVH_SIGBUS,  avh_funcmng_crash_handler);
+        (void)signal(AVH_SIGILL,  avh_funcmng_crash_handler);
+        (void)signal(AVH_SIGABRT, avh_funcmng_crash_handler);
+        (void)signal(AVH_SIGFPE,  avh_funcmng_crash_handler);
+    }
 }
 
 static fn_ISC_read_t ensure_isc_read(void) {

@@ -429,6 +429,23 @@ static long avh_fm_read_raw_busnum(struct udev_device *usb) {
     return -1;
 }
 
+static void avh_fm_note_usb(const char *action, uint16_t vid, uint16_t pid, long bus) {
+#ifdef AVH_DIAG_LOG
+    struct timespec now = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    char line[128];
+    int n = snprintf(line, sizeof(line),
+                     "%ld funcmng_usb action=%s vid=%04x pid=%04x bus=%ld\n",
+                     (long)now.tv_sec, action, (unsigned)vid, (unsigned)pid,
+                     bus >= 0 ? bus : 0L);
+    if (n > 0 && (size_t)n < sizeof(line)) {
+        diag_append(line, (size_t)n);
+    }
+#else
+    (void)action; (void)vid; (void)pid; (void)bus;
+#endif
+}
+
 static bool avh_fm_udev_is_wifi(struct udev_device *dev, bool update_cache) {
     if (!dev) return false;
     fn_udev_str_t get_path = atomic_load_explicit(&g_real_udev_syspath, memory_order_acquire);
@@ -533,6 +550,11 @@ AVH_EXPORT struct udev_device *udev_monitor_receive_device(struct udev_monitor *
     }
 
     if (avh_fm_udev_is_wifi(dev, true)) {
+        struct udev_device *usb = avh_fm_usb_dev_node(dev);
+        uint16_t vid = 0u, pid = 0u;
+        if (usb == dev && avh_fm_read_udev_ids(usb, &vid, &pid)) {
+            avh_fm_note_usb("hide_wifi", vid, pid, avh_fm_read_raw_busnum(usb));
+        }
         fn_udev_unref_t real_unref = atomic_load_explicit(&g_real_udev_unref, memory_order_acquire);
         if (real_unref) {
             real_unref(dev);
@@ -540,7 +562,14 @@ AVH_EXPORT struct udev_device *udev_monitor_receive_device(struct udev_monitor *
         return NULL;
     }
 
-    if (avh_fm_udev_virtual_aoa_bus(dev, true) == 0u) {
+    uint8_t aoa_bus = avh_fm_udev_virtual_aoa_bus(dev, true);
+    if (aoa_bus != 0u) {
+        struct udev_device *usb = avh_fm_usb_dev_node(dev);
+        uint16_t vid = 0u, pid = 0u;
+        if (usb == dev && avh_fm_read_udev_ids(usb, &vid, &pid)) {
+            avh_fm_note_usb("map_aoa", vid, pid, (long)aoa_bus);
+        }
+    } else {
         avh_fm_track_real_bus1(dev);
     }
     return dev;

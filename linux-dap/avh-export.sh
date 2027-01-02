@@ -53,6 +53,7 @@ snapshot() {
                 sub(/\.$/, "", $4); print "Module insertion failed " $4
             }
             /^Unrecognized USB (1111|a69c|368b):[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ {print}
+            /^USB seen [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ {print}
             /^No WLAN interface from (1111|a69c):[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ {print}
             /WLAN interface/ {print "WLAN interface present"}
             /Starting wireless receiver/ {print "Receiver start"}
@@ -65,15 +66,20 @@ snapshot() {
     /bin/dmesg 2>/dev/null | awk '
         function keep(re) { if (match($0, re)) print substr($0, RSTART, RLENGTH) }
         {
-            keep("(aic_load_fw|aic8800_fdrv): Unknown symbol [A-Za-z0-9_]+")
+            keep("(aic_load_fw|aic8800_fdrv|usbip_core|vhci_hcd): Unknown symbol [A-Za-z0-9_]+")
             keep("aic8800D80/[A-Za-z0-9_.]+ failed with error -?[0-9]+")
-            keep("(PC|LR) is at [A-Za-z0-9_.]+[+]0x[0-9a-f]+/0x[0-9a-f]+ [[](aic_load_fw|aic8800_fdrv|cfg80211|usbcore)[]]")
+            keep("(PC|LR) is at [A-Za-z0-9_.]+[+]0x[0-9a-f]+/0x[0-9a-f]+ [[](aic_load_fw|aic8800_fdrv|cfg80211|usbcore|usbip_core|vhci_hcd)[]]")
+            keep("(PC|LR) is at [A-Za-z0-9_.]+[+]0x[0-9a-f]+/0x[0-9a-f]+")
+            keep("[[][<][0-9a-f]+[]][>] [(][A-Za-z0-9_.]+[+]0x[0-9a-f]+/0x[0-9a-f]+[)]")
             keep("Unable to handle kernel [A-Za-z ]+")
             keep("Internal error: Oops[A-Za-z -]*: [0-9a-f]+")
+            keep("Kernel panic - not syncing: [A-Za-z0-9 _.:-]+")
+            keep("Out of memory: Kill process [0-9]+")
+            keep("New USB device found, idVendor=[0-9a-f]+, idProduct=[0-9a-f]+")
             keep("over-current (change|condition)")
             keep("device descriptor read/[0-9a-z]+, error -?[0-9]+")
             keep("device not accepting address [0-9]+, error -?[0-9]+")
-        }' | tail -n 80
+        }' | tail -n 120
     echo 'Controller and wireless changes'
     for log in /run/avh-diag.log.1 /run/avh-diag.log; do
         if [ -f "$log" ] && [ ! -L "$log" ]; then
@@ -81,8 +87,38 @@ snapshot() {
             awk '
                 /^[0-9]+ event=(source_select|source_reject|volume_osd|volume_cmd|light|light_error|bt_event|log_export|material_open|material_release|pioneer_enter|pioneer_return|key|steering|window|button|frames) a=[0-9]+ b=[0-9]+ value=[0-9]+ seq=[0-9]+$/ ||
                 /^[0-9]+ state front=[0-9]+ ext=[0-9]+ bt_connected=[01] bt_play_state=[0-3] bt_audio_enabled=[01] bt_slot=[0-5] volume=[0-9]+ mute=[0-9]+ dimmer=[0-9]+ backlight=[0-9]+ brightness_request=[0-9]+ wheel=[0-3]$/ ||
-                /^[0-9]+ net state=[0-9]+ configured=[0-3] platform=[0-2] error=[0-9]+$/ {print}
+                /^[0-9]+ net state=[0-9]+ configured=[0-3] platform=[0-2] error=[0-9]+$/ ||
+                /^[0-9]+ funcmng_usb action=(hide_wifi|map_aoa) vid=[0-9a-f][0-9a-f][0-9a-f][0-9a-f] pid=[0-9a-f][0-9a-f][0-9a-f][0-9a-f] bus=[0-9]+$/ ||
+                /^[0-9]+ funcmng_crash sig=[0-9]+$/ {print}
             ' "$log"
+        fi
+    done
+    filter_flight() {
+        awk '
+            /SerialNumber:|Manufacturer:|Product:|PIN |secret=|never-copy-this/ { next }
+            /[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]/ { next }
+            /\+[0-9][0-9]/ { next }
+            /^AVH flight log v1$/ { print; next }
+            /^[0-9]+ mark [A-Za-z0-9_.:=()\/ -]+$/ { print; next }
+            /^[0-9]+ funcmng_crash sig=[0-9]+$/ { print; next }
+            /^diag [0-9]+ (event=(source_select|source_reject|volume_osd|volume_cmd|light|light_error|bt_event|log_export|material_open|material_release|pioneer_enter|pioneer_return|key|steering|window|button) a=[0-9]+ b=[0-9]+ value=[0-9]+ seq=[0-9]+|state front=[0-9]+ ext=[0-9]+ bt_connected=[01] bt_play_state=[0-3] bt_audio_enabled=[01] bt_slot=[0-5] volume=[0-9]+ mute=[0-9]+ dimmer=[0-9]+ backlight=[0-9]+ brightness_request=[0-9]+ wheel=[0-3]|net state=[0-9]+ configured=[0-3] platform=[0-2] error=[0-9]+|funcmng_usb action=(hide_wifi|map_aoa) vid=[0-9a-f][0-9a-f][0-9a-f][0-9a-f] pid=[0-9a-f][0-9a-f][0-9a-f][0-9a-f] bus=[0-9]+|funcmng_crash sig=[0-9]+)$/ { print; next }
+            /^[0-9]+ kmsg / {
+                if ($0 ~ /(Unable to handle kernel|Internal error:|Oops|BUG:|kernel BUG|Kernel panic|WARNING:|cut here|Unhandled fault|Alignment trap|Out of memory|Killed process|oom-killer|soft lockup|hard lockup|hung_task|blocked for more than|PC is at |LR is at |Backtrace:|Call trace:|Modules linked in:|\[<|pc :|lr :|sp :|ip :|fp :|r10:|r[0-9] :|Flags:|Control:|Process |Stack:|Code:|CPU:|pgd =|\*pgd=|Exception stack|Function entered|---\[ end trace|Mem-Info|Free swap|Total swap|active_anon|New USB device found, idVendor=|new high-speed USB|new full-speed USB|new low-speed USB|USB disconnect|reset high-speed USB|reset full-speed USB|over-current|device descriptor read\/|device not accepting address|unable to enumerate|cannot enable|aic_load_fw|aic8800|aicwf|rwnx|usbip|vhci|cfg80211|Direct firmware load|firmware: failed|Unknown symbol|ehci|isp1760|usb-storage|EXT4-fs error|JBD2:|I\/O error|funcmng|avh-| [0-9a-f][0-9a-f][0-9a-f][0-9a-f]: [0-9a-f])/) {
+                    print
+                }
+            }
+        ' "$1" | tail -n 250
+    }
+    echo 'Persistent flight log (current boot)'
+    if [ -f /data/log/avh-boot.0.txt ] && [ ! -L /data/log/avh-boot.0.txt ]; then
+        filter_flight /data/log/avh-boot.0.txt
+    elif [ -f /run/avh-flight-marks.log ] && [ ! -L /run/avh-flight-marks.log ]; then
+        filter_flight /run/avh-flight-marks.log
+    fi
+    for prev in 1 2 3; do
+        echo "Previous boot $prev"
+        if [ -f "/data/log/avh-boot.$prev.txt" ] && [ ! -L "/data/log/avh-boot.$prev.txt" ]; then
+            filter_flight "/data/log/avh-boot.$prev.txt"
         fi
     done
     echo 'AVH diagnostics complete.'

@@ -75,7 +75,13 @@ prefs-test:
 prefs-arm-test: build/arm/avh_arm_crt.o
 	CC="$(ARM_CC)" QEMU_ARM="$(QEMU_ARM)" sh test-prefs.sh "$(ARM_SYSROOT)"
 
-test: wireless-test prefs-test libavh_dap.so libavh_isc_bridge.so avh-dap-ctl libmock_asound.so libmock_isc.so test_dap test_bridge test_wrap
+flightlog-test:
+	CC="$(CC)" sh test-flightlog.sh
+
+flightlog-arm-test: build/arm/avh_arm_crt.o
+	CC="$(ARM_CC)" QEMU_ARM="$(QEMU_ARM)" sh test-flightlog.sh "$(ARM_SYSROOT)"
+
+test: wireless-test prefs-test flightlog-test libavh_dap.so libavh_isc_bridge.so avh-dap-ctl libmock_asound.so libmock_isc.so test_dap test_bridge test_wrap
 	@echo "=== [HOST] libavh_dap.so (sole LD_PRELOAD) ==="
 	LD_PRELOAD=./libavh_dap.so ./test_dap
 	@echo "=== [HOST] libavh_dap.so (multi-entry LD_PRELOAD self-strip) ==="
@@ -142,6 +148,14 @@ build/arm/avh-prefsd: build/arm/avh_arm_crt.o build/arm/avh_prefsd.o
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/avh_prefsd.o \
 	    $(ARM_LIBDL) $(ARM_LIBC) -o $@
 
+build/arm/avh_flightlog.o: avh_flightlog.c avh_dap_sys.h
+	@mkdir -p build/arm
+	$(ARM_CC) $(ARM_CFLAGS) -c avh_flightlog.c -o $@
+
+build/arm/avh-flightlog: build/arm/avh_arm_crt.o build/arm/avh_flightlog.o
+	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/avh_flightlog.o \
+	    $(ARM_LIBC) -o $@
+
 build/arm/avh_dap_ctl.o: avh_dap_ctl.c avh_dap_cfg.h avh_audio_status.h avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_dap_ctl.c -o $@
@@ -164,7 +178,7 @@ build/arm/avh_accessory.o: avh_accessory.c avh_dap_sys.h
 	@mkdir -p build/arm
 	$(ARM_CC) $(ARM_CFLAGS) -c avh_accessory.c -o $@
 
-arm-objs: build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o build/arm/avh_isc_bridge.o build/arm/avh_dap_ctl.o build/arm/avh_bt_spp.o build/arm/avh_aap_bus.o build/arm/avh_airplay_iface.o build/arm/avh_accessory.o build/arm/avh_prefsd.o
+arm-objs: build/arm/avh_arm_crt.o build/arm/avh_dap_dsp.o build/arm/avh_dap_alsa.o build/arm/avh_isc_bridge.o build/arm/avh_dap_ctl.o build/arm/avh_bt_spp.o build/arm/avh_aap_bus.o build/arm/avh_airplay_iface.o build/arm/avh_accessory.o build/arm/avh_prefsd.o build/arm/avh_flightlog.o
 
 build/arm/libavh_accessory.so: build/arm/avh_accessory.o
 	$(ARM_LD) $(ARM_SOFLAGS) -soname=libavh_accessory.so \
@@ -222,7 +236,7 @@ build/arm/wrap/funcmng: avh_wrap.c avh_dap_sys.h build/arm/avh_arm_crt.o
 
 ARM_PRODUCTION = build/arm/libavh_dap.so build/arm/libavh_isc_bridge.so \
                  build/arm/libavh_bt_spp.so build/arm/libavh_aap_bus.so build/arm/libavh_airplay_iface.so \
-                 build/arm/avh-dap-ctl build/arm/libavh_accessory.so build/arm/avh-prefsd \
+                 build/arm/avh-dap-ctl build/arm/libavh_accessory.so build/arm/avh-prefsd build/arm/avh-flightlog \
                  $(addprefix build/arm/wrap/,$(ALL_WRAPPERS))
 
 arm: $(ARM_PRODUCTION)
@@ -269,7 +283,7 @@ build/arm/test_arm_real_asound: test_arm_real_asound.c avh_dap_sys.h avh_audio_s
 	$(ARM_LD) $(ARM_LDFLAGS) build/arm/avh_arm_crt.o build/arm/test_arm_real_asound.o \
 	    $(ARM_LIBDL) $(ARM_LIBC) -o $@
 
-arm-test: prefs-arm-test $(ARM_PRODUCTION) build/arm/test_dap build/arm/test_bridge build/arm/test_wrap build/arm/test_arm_real_asound
+arm-test: prefs-arm-test flightlog-arm-test $(ARM_PRODUCTION) build/arm/test_dap build/arm/test_bridge build/arm/test_wrap build/arm/test_arm_real_asound
 	@echo "=== [ARMv7 qemu-arm] libavh_dap.so full DSP + ALSA suite (sole LD_PRELOAD) ==="
 	$(QEMU_ARM) -L $(ARM_SYSROOT) -E "LD_LIBRARY_PATH=./build/arm:/lib:/usr/lib" \
 	    -E "LD_PRELOAD=./build/arm/libavh_dap.so" \

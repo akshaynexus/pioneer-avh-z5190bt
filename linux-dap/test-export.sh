@@ -29,6 +29,19 @@ echo '43 event=light a=10 b=15 value=90 seq=3' >> "$root/run/avh-diag.log"
 echo '44 state front=22 ext=0 bt_connected=1 bt_play_state=3 bt_audio_enabled=1 bt_slot=5 volume=20 mute=1 dimmer=2 backlight=60 brightness_request=48 wheel=2' >> "$root/run/avh-diag.log"
 echo '45 event=pin a=0 b=0 value=8642 seq=4' >> "$root/run/avh-diag.log"
 echo '46 event=key a=5 b=0 value=14 seq=5' >> "$root/run/avh-diag.log"
+echo '47 funcmng_usb action=hide_wifi vid=1111 pid=1111 bus=1' >> "$root/run/avh-diag.log"
+cat > "$root/data/log/avh-boot.0.txt" <<'DATA'
+AVH flight log v1
+5 mark usb_seen 1111:1111
+6 mark insmod_start aic_load_fw
+7 kmsg PC is at aicwf_usb_probe+0x44/0x280 [aic8800_fdrv]
+8 kmsg [<bf010044>] (aicwf_usb_probe+0x44/0x280 [aic8800_fdrv]) from [<c0262a10>] (usb_probe_interface+0x120/0x1f0)
+9 kmsg PIN 8642 never-copy-this
+10 kmsg Bluetooth 00:11:22:aa:bb:cc
+DATA
+printf 'AVH flight log v1\n2 mark prev_boot_1\n' > "$root/data/log/avh-boot.1.txt"
+printf 'AVH flight log v1\n2 mark prev_boot_2\n' > "$root/data/log/avh-boot.2.txt"
+printf 'AVH flight log v1\n2 mark prev_boot_3\n' > "$root/data/log/avh-boot.3.txt"
 cat >> "$root/run/avh-wifi.log" <<'DATA'
 Mode switch failed (7).
 Failed to insert aic8800_fdrv. Check dmesg and replug to retry.
@@ -44,7 +57,7 @@ DATA
 # Redirect only this test copy, keeping the production paths constant.
 sed -e 's|^PATH=.*|PATH=/usr/bin:/bin|' -e 's|^sync$|:|' \
     -e "s|/bin/dmesg|cat $root/run/kmsg|" \
-    -e "s| /tmp/| $root/tmp/|g; s| /run/| $root/run/|g; s| /var/| $root/var/|g; s| /usr/lib/avh/| $root/usr/lib/avh/|g" \
+    -e "s| /tmp/| $root/tmp/|g; s| /run/| $root/run/|g; s| /var/| $root/var/|g; s| /usr/lib/avh/| $root/usr/lib/avh/|g; s| /data/| $root/data/|g; s|\"/data/|\"$root/data/|g" \
     "$src/avh-export.sh" > export.sh
 run_export() {
     if [ -n "$stock" ]; then
@@ -68,6 +81,12 @@ grep -Fxq 'No WLAN interface from a69c:8d81' "$file"
 grep -Fxq 'aic8800_fdrv: Unknown symbol wiphy_new' "$file"
 grep -Fxq 'PC is at rwnx_init+0x10/0x200 [aic8800_fdrv]' "$file"
 grep -Fq 'event=key a=5 b=0 value=14 seq=5' "$file"
+grep -Fq 'funcmng_usb action=hide_wifi vid=1111 pid=1111 bus=1' "$file"
+grep -Fq '5 mark usb_seen 1111:1111' "$file"
+grep -Fq '7 kmsg PC is at aicwf_usb_probe+0x44/0x280 [aic8800_fdrv]' "$file"
+grep -Fq '2 mark prev_boot_1' "$file"
+grep -Fq '2 mark prev_boot_2' "$file"
+grep -Fq '2 mark prev_boot_3' "$file"
 if grep -Eq '8642|30 30 31|00:11:22|never-copy-this|98765' "$file"; then exit 1; fi
 [ "$(ls -A "$usb" | wc -l)" -eq 1 ]
 cmp secrets "$root/var/log/kern.log"

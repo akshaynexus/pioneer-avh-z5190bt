@@ -4,8 +4,9 @@
 
 case "$1" in
     start)
-        if [ ! -e /tmp/avh-bypass ] && [ -x /usr/sbin/avh-prefsd ]; then
-            /usr/sbin/avh-prefsd || true
+        if [ ! -e /tmp/avh-bypass ]; then
+            [ -x /usr/sbin/avh-prefsd ] && /usr/sbin/avh-prefsd || true
+            [ -x /usr/sbin/avh-flightlog ] && /usr/sbin/avh-flightlog || true
         fi
         ;;
     stop)

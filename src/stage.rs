@@ -638,7 +638,7 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         "funcmng",
         "dump_log_to_usb",
     ];
-    let artifacts: [(&str, &str); 12] = [
+    let artifacts: [(&str, &str); 13] = [
         // AVRCP volume works independently of wireless projection. With a zero
         // SPP profile mask, the adapter leaves stock RFCOMM registrations alone.
         (
@@ -665,8 +665,9 @@ pub fn build_linux_dap_rootfs() -> Result<Vec<u8>> {
         ("usr/bin/bluetooth", "linux-dap/build/arm/wrap/bluetooth"),
         ("usr/bin/mediaplay", "linux-dap/build/arm/wrap/mediaplay"),
         ("usr/bin/funcmng", "linux-dap/build/arm/wrap/funcmng"),
-        // Material preferences on /data. The funcmng bridge forwards to it.
+        // Material preferences & 3-boot flight recorder on /data.
         ("usr/sbin/avh-prefsd", "linux-dap/build/arm/avh-prefsd"),
+        ("usr/sbin/avh-flightlog", "linux-dap/build/arm/avh-flightlog"),
         ("etc/init.d/S71avh-prefs", "linux-dap/avh-prefs-init.sh"),
         ("usr/bin/dump_log_to_usb", "linux-dap/avh-export.sh"),
     ];
