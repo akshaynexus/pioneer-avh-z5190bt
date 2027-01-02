@@ -89,6 +89,9 @@ for name in aic_load_fw aic8800_fdrv; do
     "${CROSS_COMPILE}strip" --strip-debug -o "$modules/$name.ko" "$driver/$name/$name.ko"
     chmod 644 "$modules/$name.ko"
 done
+# These four lines are printed for every USB read. The receiver starts Linux
+# with "debug" on a 115200 baud console, where they take longer than the read.
+patch -p1 --fuzz=0 < "$here/usbip-quiet.patch"
 kernel_make M=drivers/staging/usbip modules
 for name in usbip-core vhci-hcd; do
     "${CROSS_COMPILE}strip" --strip-debug -o "$modules/$name.ko" "drivers/staging/usbip/$name.ko"

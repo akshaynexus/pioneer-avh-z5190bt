@@ -1,0 +1,40 @@
+--- a/drivers/staging/usbip/vhci_hcd.c
++++ b/drivers/staging/usbip/vhci_hcd.c
+@@ -622,7 +622,7 @@
+ 	struct vhci_priv *priv;
+ 	struct vhci_device *vdev;
+ 
+-	pr_info("dequeue a urb %p\n", urb);
++	pr_debug("dequeue a urb %p\n", urb);
+ 
+ 	spin_lock(&the_controller->lock);
+ 
+@@ -692,7 +692,7 @@
+ 
+ 		unlink->unlink_seqnum = priv->seqnum;
+ 
+-		pr_info("device %p seems to be still connected\n", vdev);
++		pr_debug("device %p seems to be still connected\n", vdev);
+ 
+ 		/* send cmd_unlink and try to cancel the pending URB in the
+ 		 * peer */
+--- a/drivers/staging/usbip/vhci_rx.c
++++ b/drivers/staging/usbip/vhci_rx.c
+@@ -123,7 +123,7 @@
+ 	spin_lock(&vdev->priv_lock);
+ 
+ 	list_for_each_entry_safe(unlink, tmp, &vdev->unlink_rx, list) {
+-		pr_info("unlink->seqnum %lu\n", unlink->seqnum);
++		pr_debug("unlink->seqnum %lu\n", unlink->seqnum);
+ 		if (unlink->seqnum == pdu->base.seqnum) {
+ 			usbip_dbg_vhci_rx("found pending unlink, %lu\n",
+ 					  unlink->seqnum);
+@@ -171,7 +171,7 @@
+ 
+ 		/* If unlink is successful, status is -ECONNRESET */
+ 		urb->status = pdu->u.ret_unlink.status;
+-		pr_info("urb->status %d\n", urb->status);
++		pr_debug("urb->status %d\n", urb->status);
+ 
+ 		spin_lock(&the_controller->lock);
+ 		usb_hcd_unlink_urb_from_ep(vhci_to_hcd(the_controller), urb);
