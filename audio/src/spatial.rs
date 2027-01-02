@@ -18,7 +18,7 @@ use openjoc_api::{
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufWriter, Read, Seek, Write},
     time::{Duration, Instant},
 };
 
@@ -66,11 +66,17 @@ fn check_frame(frame: &OpenJocPcmFrame, layout: &str) -> Result<()> {
     Ok(())
 }
 
+struct RenderReport {
+    units: usize,
+    input_samples: u64,
+    used_objects: bool,
+}
+
 fn render(
     data: &[u8],
     layout: &str,
     mut on_frame: impl FnMut(OpenJocPcmFrame) -> Result<()>,
-) -> Result<usize> {
+) -> Result<RenderReport> {
     if !matches!(layout, "2.0" | "5.1" | "5.1.2" | "5.1.4" | "7.1.4") {
         return Err("Unsupported lab layout".into());
     }
@@ -86,6 +92,7 @@ fn render(
     if units.is_empty() {
         return Err("Expected a raw E-AC-3 JOC file".into());
     }
+    let mut used_objects = false;
     for unit in &units {
         let first = &frames[unit.first_frame];
         let last = &frames[unit.first_frame + unit.frame_count - 1];
@@ -99,11 +106,13 @@ fn render(
         if status == OpenJocStatus::OutputPending {
             return Err("Unexpected pending output".into());
         }
+        used_objects |= decoder.renders_decoded_objects();
         while let Some(pcm) = decoder.receive_frame() {
             on_frame(pcm)?
         }
     }
     decoder.drain()?;
+    used_objects |= decoder.renders_decoded_objects();
     while let Some(pcm) = decoder.receive_frame() {
         on_frame(pcm)?
     }
@@ -119,7 +128,67 @@ fn render(
         units.len(),
         objects
     );
-    Ok(units.len())
+    Ok(RenderReport {
+        units: units.len(),
+        input_samples: units.iter().map(|unit| u64::from(unit.samples)).sum(),
+        used_objects,
+    })
+}
+
+/// Offline export for the stock USB WAV parser. Use OpenJOC's stereo
+/// speaker renderer directly so the receiver applies its own EQ only once.
+fn usb_wave(data: &[u8], writer: impl Write + Seek) -> Result<RenderReport> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::new(writer, spec)?;
+    let mut samples = 0u64;
+    let report = render(data, "2.0", |frame| {
+        if frame.sample_rate != spec.sample_rate
+            || frame.channel_count != 2
+            || frame.channel_labels != ["FL", "FR"]
+            || frame.sample_count.checked_mul(2) != Some(frame.interleaved_f32.len())
+        {
+            return Err("Expected a 48 kHz stereo JOC render".into());
+        }
+        samples += frame.sample_count as u64;
+        for x in frame.interleaved_f32 {
+            // The renderer already applies linked gain. Retain 1 dB of
+            // headroom for roundoff without independently clipping L/R.
+            if !x.is_finite() || x.abs() > 1.001 {
+                return Err("Invalid or over-range JOC sample".into());
+            }
+            wav.write_sample((x * 29204.0).round() as i16)?;
+        }
+        Ok(())
+    })?;
+    // Some repeated synthetic splice markers discard pending render blocks.
+    // Do not publish a truncated song as a successful conversion.
+    if samples < report.input_samples {
+        return Err("JOC render shorter than the input timeline".into());
+    }
+    wav.finalize()?;
+    Ok(report)
+}
+
+pub fn usb(input: &str, output: &str) -> Result<()> {
+    let data = input_clip(input)?;
+    let file = fs::File::create_new(output)?;
+    let report = match usb_wave(&data, BufWriter::new(file)) {
+        Ok(report) => report,
+        Err(error) => {
+            fs::remove_file(output)?;
+            return Err(error);
+        }
+    };
+    eprintln!(
+        "{} access units, bound object panning observed: {}. USB output is stereo PCM.",
+        report.units, report.used_objects
+    );
+    Ok(())
 }
 /// Read Dolby Atmos settings from `Settings` (defaults to `DolbyConfig::OFF` when unset).
 pub fn dolby_config(s: &Settings) -> DolbyConfig {
@@ -375,13 +444,63 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(n, 6);
+            assert_eq!(n.units, 6);
             assert!(received >= 6 * 1536);
             assert!(peak > 0.);
         }
         assert!(render(&CLIP[..23], "5.1", |_| Ok(())).is_err());
         assert!(render(CLIP, "5.1.9", |_| Ok(())).is_err());
     }
+    #[test]
+    fn usb_stereo_wave() {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let report = usb_wave(CLIP, &mut out).unwrap();
+        assert_eq!(report.input_samples, 6 * 1536);
+        out.set_position(0);
+        let mut wav = hound::WavReader::new(out).unwrap();
+        assert_eq!(wav.spec().channels, 2);
+        assert_eq!(wav.spec().sample_rate, 48000);
+        assert_eq!(wav.spec().bits_per_sample, 16);
+        assert_eq!(wav.spec().sample_format, hound::SampleFormat::Int);
+        assert_eq!(wav.duration(), 9248);
+        let peak = wav
+            .samples::<i16>()
+            .map(|s| s.unwrap().unsigned_abs())
+            .max()
+            .unwrap();
+        assert!((1..=29234).contains(&peak));
+        assert!(usb_wave(&CLIP[..23], std::io::Cursor::new(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn usb_follows_object_positions_and_rejects_a_broken_timeline() {
+        const LEFT: &[u8] = include_bytes!("../../fixtures/openjoc/left.ec3");
+        const RIGHT: &[u8] = include_bytes!("../../fixtures/openjoc/right.ec3");
+        // Identical carriers and reconstruction coefficients, different OAMD x.
+        let mut previous = Vec::new();
+        for (channel, data) in [LEFT, RIGHT].into_iter().enumerate() {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let report = usb_wave(data, &mut out).unwrap();
+            assert!(report.used_objects);
+            out.set_position(0);
+            let mut wav = hound::WavReader::new(out).unwrap();
+            assert_eq!(wav.duration(), 1568);
+            let pcm: Vec<_> = wav.samples::<i16>().map(|s| s.unwrap()).collect();
+            let mut active = Vec::new();
+            for pair in pcm.as_chunks::<2>().0 {
+                assert_eq!(pair[1 - channel], 0);
+                active.push(pair[channel]);
+            }
+            assert!(active.iter().any(|&s| s != 0));
+            if channel == 1 {
+                assert_eq!(active, previous);
+            }
+            previous = active;
+        }
+        let repeated = LEFT.repeat(4);
+        assert!(usb_wave(&repeated, std::io::Cursor::new(Vec::new())).is_err());
+    }
+
     #[test]
     fn controls_match_their_channels() {
         let mut s = Settings::default();

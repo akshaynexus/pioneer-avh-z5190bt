@@ -19,10 +19,11 @@ const USAGE: &str = "avh-audio tune INPUT.wav SETTINGS.json A|B stereo|2.1|4.1|s
 avh-audio stream SETTINGS.json RATE stereo|stereo24|2.1|4.1|sub < stereo-s16le.pcm > output.pcm
 avh-audio airplay SETTINGS.json alac16|alac24|aac-lc RATE stereo|stereo24|2.1|4.1|sub < framed-audio > output.pcm
 avh-audio joc INPUT.ec3 2.0|5.1|5.1.2|5.1.4|7.1.4 OUTPUT.wav
+avh-audio joc-usb INPUT.ec3 OUTPUT.wav
 avh-audio cabin INPUT.ec3 SETTINGS.json A|B OUTPUT.wav
 avh-audio monitor INPUT.ec3 SETTINGS.json > stereo-s16le-48k.pcm
 stereo24 writes signed 24-bit stereo in four-byte little-endian slots. Other pipe outputs use S16LE.
-Use --features airplay for framed audio and --features joc for the last three. Output must be a new file.";
+Use --features airplay for framed audio and --features joc for the last four. Output must be a new file.";
 use avh_state::spatial::HEADROOM;
 pub(crate) fn dolby_config(s: &avh_state::Settings) -> DolbyConfig {
     let enabled = s.value("dolby_enable") != 0;
@@ -140,6 +141,8 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "joc")]
         ["joc", input, layout, output] => spatial::decode(input, layout, None, output),
+        #[cfg(feature = "joc")]
+        ["joc-usb", input, output] => spatial::usb(input, output),
         #[cfg(feature = "joc")]
         ["cabin", input, settings, slot, output] => {
             let s = avh_state::Settings::load(settings)?;

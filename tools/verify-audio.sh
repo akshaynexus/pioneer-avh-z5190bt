@@ -2,7 +2,7 @@
 # Compare the desktop CLI against the corresponding ARM app under qemu-user.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-work=$(mktemp -d /tmp/avh-audio.XXXXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/avh-audio.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 settings=fixtures/avh-settings.json
 demo=fixtures/openjoc/timestamps.ec3
@@ -18,6 +18,16 @@ for arch in host arm;do
     "${app[@]}" tune "$work/stereo.wav" "$settings" A 4.1 "$prefix-mix.wav"
     "${app[@]}" stream "$settings" 48000 4.1 < "$work/in.pcm" > "$prefix-live.pcm"
     "${app[@]}" joc "$demo" 5.1.4 "$prefix-joc.wav"
+    "${app[@]}" joc-usb fixtures/openjoc/left.ec3 "$prefix-usb.wav"
+    if "${app[@]}" joc-usb fixtures/openjoc/right.ec3 "$prefix-usb.wav" 2>/dev/null; then
+        echo 'JOC export overwrote an existing file' >&2
+        exit 1
+    fi
+    if "${app[@]}" joc-usb "$work/in.pcm" "$prefix-invalid.wav" 2>/dev/null; then
+        echo 'Raw PCM accepted as JOC' >&2
+        exit 1
+    fi
+    test ! -e "$prefix-invalid.wav"
     "${app[@]}" cabin "$demo" "$settings" A "$prefix-cabin.wav"
     "${app[@]}" cabin "$demo" "$work/bed.json" B "$prefix-bed.wav"
     "${app[@]}" monitor "$demo" "$settings" >"$prefix-monitor.pcm"
@@ -34,13 +44,13 @@ for arch in host arm;do
     test ! -s "$prefix-off.pcm"
     grep -Fq 'Local JOC is off' "$prefix-off.log"
 done
-for suffix in mix.wav live.pcm joc.wav cabin.wav bed.wav monitor.pcm space.pcm;do
+for suffix in mix.wav live.pcm joc.wav usb.wav cabin.wav bed.wav monitor.pcm space.pcm;do
     cmp "$work/host-$suffix" "$work/arm-$suffix"
     printf 'Host/ARM identical • %s • ' "$suffix"
     sha256sum < "$work/host-$suffix" | cut -d' ' -f1
 done
 test "$(stat -c %s "$work/arm-live.pcm")" -eq $((12000*5*2))
-for format in mix:5:12000 joc:10:9248 cabin:5:9248 bed:5:9248;do
+for format in mix:5:12000 joc:10:9248 usb:2:1568 cabin:5:9248 bed:5:9248;do
     IFS=: read -r name channels frames <<< "$format"
     summary=$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate,channels,duration_ts \
         -of csv=p=0 "$work/arm-$name.wav")

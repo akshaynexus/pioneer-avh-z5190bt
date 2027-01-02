@@ -118,7 +118,7 @@ The byte order in Rust `NativeTone` and C `struct avh_tone` is `boost, loudness,
 | Input on stock 8.11 | Evidence from the receiver |
 | --- | --- |
 | CarPlay | `APSAudioSessionGetSupportedFormats` in `libAirPlaySupport.so` advertises media mask `0x8800`. The [format check](../tools/probe.rs) resolves those two bits to 16-bit stereo LPCM at 44.1 or 48 kHz. The general parser in `libAirPlay.so` also recognizes 24-bit and ALAC formats. Those entries are absent from the media mask. |
-| Android Auto | The channel helper in `libaapsink.so` accepts one or two channels. Tests of three through sixteen enter the error path. |
+| Android Auto | The [stock channel probe](../tools/probe.rs) accepts mono and stereo in `libaapsink.so` and rejects 3–16 channels. The [adapter configuration](../tools/real-adapter/aap-host.c) uses 16-bit, 48 kHz stereo media. The [Linux projection receiver](../drivers/lts/projection/src/android.rs) also requires 48 kHz stereo music and 16 kHz mono prompts. These paths expose PCM with no JOC payload. The channel probe alone does not identify the negotiated codec of a particular phone. |
 | Bluetooth | The stock A2DP audio path uses SBC/AAC decoding and opens 16-bit PCM on `hw:0,3`. No Atmos metadata reaches the stereo processing code along this path. |
 
 [The Evolution X Dolby project](https://github.com/Evolution-X-Devices/hardware_dolby) integrates Dolby components into Android. It supplies neither a receiver for a new phone transport nor a standalone renderer for this unit's ARM Linux environment. The Linux driver `gerda_pcm.ko` advertises one or two channels for both playback and capture, with format mask `0x44`. Replacing only the kernel leaves the phone negotiation, renderer and controller interface unchanged. Native Atmos would require a compatible source and receiver, an Atmos renderer, and a verified audio path from the renderer to the speakers. A phone's Atmos badge cannot verify that chain.
@@ -141,7 +141,7 @@ On a system running the updated Linux overlay, `/usr/lib/avh/avh-dap-ctl --statu
 
 Under **Settings → Spatial audio**, **Phone audio** shows the three input capabilities. The receiver reports audio focus and Bluetooth connection separately. Neither indication identifies a song’s codec. **Listening presets** changes stereo EQ and tone through the same controls as **Stereo effects**. These settings apply across sources. The controller keeps the existing page IDs for saved favorites.
 
-Local E-AC-3 JOC decoding (`avh-audio --features joc`) remains an offline/host tool and does not add Atmos/Spatial Audio transport to 8.11 CarPlay, Android Auto, or Bluetooth.
+For a local file containing the actual E-AC-3 JOC bitstream, [render a stereo USB WAV](JOC-USB.md) with `avh-audio joc-usb`. The computer performs the decode. The stock player receives ordinary stereo PCM. This leaves all phone transports unchanged.
 
 ---
 

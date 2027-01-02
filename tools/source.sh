@@ -77,7 +77,7 @@ select_files(){
             drivers/aic8800/linux-3.14-usb.patch|drivers/aic8800/unit-abi.config|drivers/aic8800/unit-abi.patch|drivers/aic8800/usbip-quiet.patch|tools/real-adapter/init|tools/real-adapter/bluetooth.py|drivers/aic8800/avh-wireless.json|drivers/aic8800/*.py|tools/benchmark-report.py|tools/test-benchmark-report.py|\
             .gitignore|linux-dap/Makefile|fixtures/avh-settings.json|fixtures/android-board.example.json|\
             fixtures/*-sysfs/*/.keep|fixtures/sample-sysfs/*/device|fixtures/sample-sysfs/*/vendor|\
-            fixtures/openjoc/timestamps.ec3|state/pages.json|state/coverage.json|\
+            fixtures/openjoc/timestamps.ec3|fixtures/openjoc/left.ec3|fixtures/openjoc/right.ec3|state/pages.json|state/coverage.json|\
             docs/receiver/*.png|docs/screenshots/*.png|third_party/material/*.ttf|\
             third_party/material/*.woff2|third_party/livi/sdp/*.xml|\
             *.rs|*.c|*.h|*.S|*.ld|*.sh|*.mk|*.toml|Cargo.lock|*/Cargo.lock|*.js|*.cjs|*.css|*.html.in|\
